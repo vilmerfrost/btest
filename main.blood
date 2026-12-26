@@ -61,6 +61,7 @@ struct WorkUnit {
 
 struct WorkerCollected {
     items: Vec<(u64, btest.py_embed.ModuleRunResult)>
+    crashed_uidxs: Vec<u64>
     peak_rss_kb: u64
 }
 
@@ -69,6 +70,7 @@ struct RunLedger {
     schema: str
     repo: str
     platform: str
+    engine: str
     darwin_only: bool
     jobs: u64
     python_version: str
@@ -92,13 +94,24 @@ struct RunLedger {
     results: Vec<btest.py_embed.ModuleRunResult>
 }
 
+@derive(Copy)
+struct WorkerOpts {
+    no_vexec: bool
+    no_network: bool
+    isolate_home: bool
+    as_json: bool
+    verbose: bool
+}
+
 fn usage() -> str {
     """
-btest — zero-subprocess Blood test & verification engine (Slice 1A)
+btest — zero-subprocess Blood test & verification engine (Slice 1B)
 
 Usage:
-  btest run --repo PATH [--platform darwin|linux] [--darwin-only] [--include-selftests]
-            [--jobs N] [--limit N] [--filter SUBSTR] [--module NAME]
+  btest run --repo PATH [--blood-pkg PATH] [--engine auto|embed|bpy]
+            [--platform darwin|linux] [--darwin-only] [--include-selftests]
+            [--jobs N] [--offset N] [--limit N] [--shard K/M]
+            [--filter SUBSTR] [--module NAME]
             [--no-cache] [--cache-dir DIR] [--no-vexec] [--no-network]
             [--isolate-home] [--verify-parity] [--ledger PATH] [--verbose] [--json]
   btest discover --repo PATH [--platform darwin|linux] [--serial] [--json]
@@ -146,7 +159,7 @@ fn parse_u64_default(s: str, fallback: u64) -> u64 {
 fn compute_sb_fingerprint(repo: str) -> str needs { std.sys.Fs } {
     let lib_dir = std.path.join(repo, "config/lib")
     let entries = std.sys.Fs.list(lib_dir) catch {
-        _ => return "none"
+        std.sys.IoError { .. } => return "none"
     }
     let names: Vec<str> = []
     for e in entries {
@@ -161,7 +174,9 @@ fn compute_sb_fingerprint(repo: str) -> str needs { std.sys.Fs } {
     let combined = std.bytes.Bytes.new()
     for name in names {
         let p = std.path.join(lib_dir, name)
-        let data = std.sys.Fs.read(p) catch { _ => continue }
+        let data = std.sys.Fs.read(p) catch {
+            std.sys.IoError { .. } => continue
+        }
         combined.push_str(name)
         combined.push_byte(0u8)
         combined.push_bytes(data.view_of())
@@ -187,9 +202,7 @@ fn take_line_from_buf(mut buf: std.bytes.Bytes) -> Option<str> {
         return .None
     }
     let slice = buf.view_of()[0..pos]
-    let line = std.text.from_utf8_slice(slice) catch {
-        std.Malformed { .. } => ""
-    }
+    let line = btest.discover.decode_utf8_ascii_fallback(slice)
     buf.consume(pos + 1)
     .Some(line)
 }
@@ -207,9 +220,7 @@ fn read_child_line(
             if buf.is_empty() {
                 return .None
             }
-            let txt = std.text.from_utf8_slice(buf.view_of()) catch {
-                std.Malformed { .. } => ""
-            }
+            let txt = btest.discover.decode_utf8_ascii_fallback(buf.view_of())
             buf.clear()
             return .Some(txt)
         }
@@ -226,9 +237,7 @@ fn read_stdin_line(mut buf: std.bytes.Bytes) -> Option<str> needs { std.sys.Stdi
             if buf.is_empty() {
                 return .None
             }
-            let txt = std.text.from_utf8_slice(buf.view_of()) catch {
-                std.Malformed { .. } => ""
-            }
+            let txt = btest.discover.decode_utf8_ascii_fallback(buf.view_of())
             buf.clear()
             return .Some(txt)
         }
@@ -259,7 +268,12 @@ fn cmd_worker(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sy
     let isolate_home = has_flag(args, "--isolate-home")
 
     let host = btest.py_embed.discover_python_host()?
-    let booted = btest.py_embed.boot_embedded_python(host, repo, !no_vexec, no_network)
+    let booted = btest.py_embed.boot_embedded_python(btest.py_embed.EmbedConfig {
+        host,
+        repo: repo.clone(),
+        vexec_enabled: !no_vexec,
+        no_network,
+    })
     if booted is .Err(msg) {
         std.sys.Stdio.eprintln("btest _worker: $msg")
         return 1
@@ -285,25 +299,19 @@ fn cmd_worker(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sy
         }
         let cow_dir = pool.lease_home(req.module)?
         let home_dir = if isolate_home { cow_dir.clone() } else { "" }
+        let target = btest.py_embed.RunTarget {
+            repo: repo.clone(),
+            module_name: req.module.clone(),
+            script_path: req.script_path.clone(),
+            home_dir,
+            cow_dir,
+            cache_key: req.cache_key.clone(),
+            invalidated_by: req.invalidated_by.clone(),
+        }
         let res = if req.kind == "selftest" {
-            btest.py_embed.run_selftest_inproc(
-                repo,
-                req.module,
-                req.script_path,
-                home_dir,
-                cow_dir,
-                req.cache_key,
-                req.invalidated_by
-            )
+            btest.py_embed.run_selftest_inproc(target)
         } else {
-            btest.py_embed.run_module_inproc(
-                repo,
-                req.module,
-                home_dir,
-                cow_dir,
-                req.cache_key,
-                req.invalidated_by
-            )
+            btest.py_embed.run_module_inproc(target)
         }
         let resp = WorkerTaskResp {
             result: res,
@@ -405,6 +413,7 @@ out_path = sys.argv[3]
 SINGLE_MOD = r'''
 import importlib, io, json, os, sys, time, traceback, unittest
 repo, m = sys.argv[1], sys.argv[2]
+sys.argv = ["unittest", m]
 os.chdir(repo)
 for p in (os.path.join(repo, "tests"), repo):
     if os.path.isdir(p) and p not in sys.path:
@@ -440,7 +449,8 @@ class R(unittest.TestResult):
 
 t0 = time.monotonic_ns()
 orig_out, orig_err = sys.stdout, sys.stderr
-sys.stdout, sys.stderr = io.StringIO(), io.StringIO()
+sys.stdout = io.TextIOWrapper(io.BytesIO(), encoding="utf-8", errors="replace", write_through=True)
+sys.stderr = io.TextIOWrapper(io.BytesIO(), encoding="utf-8", errors="replace", write_through=True)
 p = f = er = sk = 0
 outcomes = []
 try:
@@ -503,7 +513,7 @@ def run_one(item):
         "tests": [{"id": m, "status": "error", "detail": (pr.stdout + "\n" + pr.stderr)[-2000:]}],
     }
 
-workers = min(6, max(1, len(items)))
+workers = min(4, max(1, len(items)))
 if workers <= 1:
     pairs = [run_one(it) for it in items]
 else:
@@ -579,149 +589,254 @@ fn compare_parity(
     (compared, false_greens, false_reds, diffs)
 }
 
-fn run_parallel_worker_task(
+priv fn run_single_isolated_fallback(
+    py_exe: str,
+    repo: str,
+    u: WorkUnit,
+) -> btest.py_embed.ModuleRunResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let item = StockWorkItem {
+        kind: u.kind.clone(),
+        name: u.name.clone(),
+        script_path: u.full_path.clone(),
+    }
+    let res = run_stock_python_batch(py_exe, repo, [item])?
+    match res {
+        .Ok(batch) => {
+            if !batch.modules.is_empty() {
+                let sm = batch.modules[0]
+                let tcs: Vec<btest.py_embed.TestCaseOutcome> = []
+                for t in sm.tests {
+                    tcs.push(btest.py_embed.TestCaseOutcome {
+                        id: t.id.clone(),
+                        status: t.status.clone(),
+                        duration_us: 0,
+                        detail: t.detail.clone(),
+                    })
+                }
+                return btest.py_embed.ModuleRunResult {
+                    module: sm.module.clone(),
+                    ok: sm.ok,
+                    passed: sm.passed,
+                    failed: sm.failed,
+                    errors: sm.errors,
+                    skipped: sm.skipped,
+                    duration_us: batch.elapsed_us,
+                    path_mutated: false,
+                    sigaction_leaked: false,
+                    vexec_inproc: 0,
+                    vexec_real: 1,
+                    vexec_python_real: 1,
+                    vexec_sandbox_pool_hits: 0,
+                    cached_pass: false,
+                    cache_key: u.cache_key.clone(),
+                    invalidated_by: u.invalidated_by.clone(),
+                    tests: tcs,
+                }
+            }
+        }
+        .Err(_) => ()
+    }
+    btest.py_embed.ModuleRunResult {
+        module: u.name.clone(),
+        ok: false,
+        passed: 0,
+        failed: 0,
+        errors: 1,
+        skipped: 0,
+        duration_us: 0,
+        path_mutated: false,
+        sigaction_leaked: false,
+        vexec_inproc: 0,
+        vexec_real: 1,
+        vexec_python_real: 1,
+        vexec_sandbox_pool_hits: 0,
+        cached_pass: false,
+        cache_key: u.cache_key.clone(),
+        invalidated_by: u.invalidated_by.clone(),
+        tests: [btest.py_embed.TestCaseOutcome {
+            id: u.name.clone(),
+            status: "error",
+            duration_us: 0,
+            detail: "worker exited unexpectedly and isolated child fallback failed",
+        }],
+    }
+}
+
+priv fn spawn_worker_child(
     self_exe: str,
     repo: str,
-    no_vexec: bool,
-    no_network: bool,
-    isolate_home: bool,
-    as_json: bool,
-    verbose: bool,
+    opts: WorkerOpts,
+) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let w_args: Vec<str> = [self_exe.clone(), "_worker", "--repo", repo.clone()]
+    if opts.no_vexec { w_args.push("--no-vexec") }
+    if opts.no_network { w_args.push("--no-network") }
+    if opts.isolate_home { w_args.push("--isolate-home") }
+    let cmd = std.sys.argv_command(w_args)
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+}
+
+priv fn run_parallel_worker_task(
+    self_exe: str,
+    repo: str,
+    opts: WorkerOpts,
     units: [WorkUnit],
     order: [u64],
     next_slot: std.sync.Atomic<u64>
 ) -> WorkerCollected needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
-    let w_args: Vec<str> = [self_exe.clone(), "_worker", "--repo", repo.clone()]
-    if no_vexec { w_args.push("--no-vexec") }
-    if no_network { w_args.push("--no-network") }
-    if isolate_home { w_args.push("--isolate-home") }
-    let cmd = std.sys.argv_command(w_args)
-    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
-    errdefer std.sys.IoChild.abort(move child)
-
-    let out_buf = std.bytes.Bytes.new()
     let collected: Vec<(u64, btest.py_embed.ModuleRunResult)> = []
+    let crashed_uidxs: Vec<u64> = []
     let max_rss: u64 = 0
     let total = order.len()
 
     loop {
-        let slot = next_slot.fetch_add(1, .AcqRel)
-        if slot >= total {
-            break
-        }
-        let uidx = order[slot]
-        let u = units[uidx]
-        let req = WorkerTaskReq {
-            kind: u.kind.clone(),
-            module: u.name.clone(),
-            script_path: u.full_path.clone(),
-            cache_key: u.cache_key.clone(),
-            invalidated_by: u.invalidated_by.clone(),
-        }
-        let line = "${std.json.encode(req)}\n"
-        child.write_all(std.bytes.of_str(line).view_of())?
+        let child = spawn_worker_child(self_exe, repo, opts)?
+        let out_buf = std.bytes.Bytes.new()
+        let crashed_slot: Option<u64> = .None
 
-        // Drain any stray subprocess stdout lines until our framed worker response arrives
-        let resp_opt: Option<str> = .None
         loop {
-            let line_opt = read_child_line(mut child, mut out_buf)?
-            let .Some(cand) = line_opt else {
+            let slot = next_slot.fetch_add(1, .AcqRel)
+            if slot >= total {
                 break
             }
-            if cand.starts_with("__BTEST_WORKER_RESP__ ") {
-                resp_opt = .Some(cand[22..cand.len()].clone())
-                break
-            }
-        }
-        let res = match resp_opt {
-            .Some(raw) => {
-                let dec = std.json.decode<WorkerTaskResp>(raw.trim()) catch {
-                    std.json.Bad { .. } => WorkerTaskResp {
-                        result: btest.py_embed.ModuleRunResult {
-                            module: u.name.clone(),
-                            ok: false,
-                            passed: 0,
-                            failed: 0,
-                            errors: 1,
-                            skipped: 0,
-                            duration_us: 0,
-                            path_mutated: false,
-                            sigaction_leaked: false,
-                            vexec_inproc: 0,
-                            vexec_real: 0,
-                            vexec_python_real: 0,
-                            vexec_sandbox_pool_hits: 0,
-                            cached_pass: false,
-                            cache_key: u.cache_key.clone(),
-                            invalidated_by: u.invalidated_by.clone(),
-                            tests: [btest.py_embed.TestCaseOutcome {
-                                id: u.name.clone(),
-                                status: "error",
-                                duration_us: 0,
-                                detail: "malformed worker json response",
-                            }],
-                        },
-                        peak_rss_kb: 0,
-                    }
-                }
-                if dec.peak_rss_kb > max_rss {
-                    max_rss = dec.peak_rss_kb
-                }
-                dec.result
-            }
-            .None => btest.py_embed.ModuleRunResult {
+            let uidx = order[slot]
+            let u = units[uidx]
+            let req = WorkerTaskReq {
+                kind: u.kind.clone(),
                 module: u.name.clone(),
-                ok: false,
-                passed: 0,
-                failed: 0,
-                errors: 1,
-                skipped: 0,
-                duration_us: 0,
-                path_mutated: false,
-                sigaction_leaked: false,
-                vexec_inproc: 0,
-                vexec_real: 0,
-                vexec_python_real: 0,
-                vexec_sandbox_pool_hits: 0,
-                cached_pass: false,
+                script_path: u.full_path.clone(),
                 cache_key: u.cache_key.clone(),
                 invalidated_by: u.invalidated_by.clone(),
-                tests: [btest.py_embed.TestCaseOutcome {
-                    id: u.name.clone(),
-                    status: "error",
-                    duration_us: 0,
-                    detail: "worker exited unexpectedly before returning result",
-                }],
-            },
+            }
+            let line = "${std.json.encode(req)}\n"
+            let wrote_ok = child.write_all(std.bytes.of_str(line).view_of()) catch {
+                std.sys.IoError { .. } => {
+                    crashed_slot = .Some(slot)
+                    break
+                }
+            }
+            let _ = wrote_ok
+
+            // Drain any stray subprocess stdout lines until our framed worker response arrives
+            let resp_opt: Option<str> = .None
+            loop {
+                let line_opt = read_child_line(mut child, mut out_buf) catch {
+                    std.sys.IoError { .. } => .None
+                }
+                let .Some(cand) = line_opt else {
+                    break
+                }
+                if cand.starts_with("__BTEST_WORKER_RESP__ ") {
+                    resp_opt = .Some(cand[22..cand.len()].clone())
+                    break
+                }
+            }
+
+            match resp_opt {
+                .Some(raw) => {
+                    let dec = std.json.decode<WorkerTaskResp>(raw.trim()) catch {
+                        std.json.Bad { .. } => WorkerTaskResp {
+                            result: btest.py_embed.ModuleRunResult {
+                                module: u.name.clone(),
+                                ok: false,
+                                passed: 0,
+                                failed: 0,
+                                errors: 1,
+                                skipped: 0,
+                                duration_us: 0,
+                                path_mutated: false,
+                                sigaction_leaked: false,
+                                vexec_inproc: 0,
+                                vexec_real: 0,
+                                vexec_python_real: 0,
+                                vexec_sandbox_pool_hits: 0,
+                                cached_pass: false,
+                                cache_key: u.cache_key.clone(),
+                                invalidated_by: u.invalidated_by.clone(),
+                                tests: [btest.py_embed.TestCaseOutcome {
+                                    id: u.name.clone(),
+                                    status: "error",
+                                    duration_us: 0,
+                                    detail: "malformed worker json response",
+                                }],
+                            },
+                            peak_rss_kb: 0,
+                        }
+                    }
+                    if dec.peak_rss_kb > max_rss {
+                        max_rss = dec.peak_rss_kb
+                    }
+                    let res = dec.result
+                    if !res.ok && !opts.as_json {
+                        emit_live_failure(res)
+                    }
+                    if !opts.as_json && opts.verbose {
+                        let st_label = if res.ok { "PASS" } else { "FAIL" }
+                        std.sys.Stdio.write_out(
+                            "  [${slot + 1}/$total] $st_label ${res.module} (${res.passed}p/${res.failed}f/${res.errors}e, ${res.duration_us / 1000}ms, vexec=${res.vexec_inproc}/${res.vexec_real}, sb_pool=${res.vexec_sandbox_pool_hits})\n"
+                        ) catch {
+                            std.sys.IoError { .. } => std.sys.Stdio.eprintln("btest: verbose output write failed")
+                        }
+                    }
+                    collected.push((uidx, res))
+                }
+                .None => {
+                    crashed_slot = .Some(slot)
+                    break
+                }
+            }
         }
 
-        if !res.ok && !as_json {
-            emit_live_failure(res)
+        child.close_stdin()
+        let _ = std.sys.IoChild.wait(move child) catch {
+            std.sys.IoError { .. } => std.sys.Exit.Unknown
         }
-        if !as_json && verbose {
-            let st_label = if res.ok { "PASS" } else { "FAIL" }
-            std.sys.Stdio.write_out(
-                "  [${slot + 1}/$total] $st_label ${res.module} (${res.passed}p/${res.failed}f/${res.errors}e, ${res.duration_us / 1000}ms, vexec=${res.vexec_inproc}/${res.vexec_real}, sb_pool=${res.vexec_sandbox_pool_hits})\n"
-            )?
+
+        if crashed_slot is .Some(slot) {
+            crashed_uidxs.push(order[slot])
+            continue
         }
-        let worker_dead = resp_opt is .None
-        collected.push((uidx, res))
-        if worker_dead {
-            break
-        }
+        break
     }
 
-    child.close_stdin()
-    let _ = try std.sys.IoChild.wait(move child)
-    WorkerCollected { items: collected, peak_rss_kb: max_rss }
+    WorkerCollected { items: collected, crashed_uidxs, peak_rss_kb: max_rss }
+}
+
+priv fn parse_shard(raw: str) -> Option<(u64, u64)> {
+    let parts = raw.split("/")
+    if parts.len() != 2 {
+        return .None
+    }
+    let idx = parse_u64_default(parts[0].trim(), 0)
+    let total = parse_u64_default(parts[1].trim(), 0)
+    if idx == 0 || total == 0 || idx > total {
+        return .None
+    }
+    .Some((idx, total))
+}
+
+priv fn has_python_tests_dir(repo: str) -> bool needs { std.sys.Fs } {
+    let tdir = std.path.join(repo, "tests")
+    let entries = std.sys.Fs.list(tdir) catch {
+        std.sys.IoError { .. } => return false
+    }
+    for e in entries {
+        if e.name.starts_with("test_") && e.name.ends_with(".py") {
+            return true
+        }
+    }
+    false
 }
 
 fn cmd_run(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let repo = find_flag(args, "--repo") ?? "."
+    let blood_pkg_flag = find_flag(args, "--blood-pkg") ?? ""
+    let engine_raw = find_flag(args, "--engine") ?? "auto"
     let platform = find_flag(args, "--platform") ?? "darwin"
     let darwin_only = has_flag(args, "--darwin-only")
     let include_selftests = has_flag(args, "--include-selftests")
+    let offset = if find_flag(args, "--offset") is .Some(os) { parse_u64_default(os, 0) } else { 0 }
     let limit = if find_flag(args, "--limit") is .Some(ls) { parse_u64_default(ls, 0) } else { 0 }
+    let shard_raw = find_flag(args, "--shard") ?? ""
     let filter = find_flag(args, "--filter") ?? ""
     let single_mod = find_flag(args, "--module") ?? ""
     let no_cache = has_flag(args, "--no-cache")
@@ -732,6 +847,121 @@ fn cmd_run(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys.F
     let verbose = has_flag(args, "--verbose") || has_flag(args, "-v")
     let as_json = has_flag(args, "--json")
     let ledger_path = find_flag(args, "--ledger") ?? ""
+
+    let requested_engine = match btest.engine.parse_engine(engine_raw) {
+        .Ok(ek) => ek
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("btest: $msg")
+            return 2
+        }
+    }
+    let active_engine = btest.engine.resolve_engine(requested_engine)
+    let active_engine_name = btest.engine.engine_name(active_engine)
+
+    // Native `blood test` passthrough: explicit `--blood-pkg PATH`, or auto-detect `package.blood` when no Python test suite exists
+    let blood_target = if !blood_pkg_flag.is_empty() {
+        blood_pkg_flag.clone()
+    } else if btest.blood_runner.is_blood_package_dir(repo) && !has_python_tests_dir(repo) {
+        repo.clone()
+    } else {
+        ""
+    }
+    if !blood_target.is_empty() {
+        let t_total0 = btest.shim.Shim.now_ns()
+        let os_fp = btest.shim.get_os_fingerprint()
+        let b_res = btest.blood_runner.run_blood_package(
+            blood_target,
+            btest.blood_runner.BloodRunOpts {
+                filter: filter.clone(),
+                no_cache,
+                verbose,
+                as_json,
+            }
+        )?
+        match b_res {
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("btest: blood package run failed: $msg")
+                return 1
+            }
+            .Ok((summary, exec_us)) => {
+                let total_us: u64 = ((btest.shim.Shim.now_ns() - t_total0) / 1000).to_u64()
+                let peak_rss = btest.shim.Shim.peak_rss_kb()
+                let ledger = RunLedger {
+                    schema: "btest.dod_ledger_detail.v1",
+                    repo: blood_target.clone(),
+                    platform: platform.clone(),
+                    engine: "blood",
+                    darwin_only: false,
+                    jobs: 1,
+                    python_version: summary.blood_version.clone(),
+                    os_fingerprint: os_fp,
+                    discover_us: 0,
+                    graph_us: 0,
+                    exec_us,
+                    total_us,
+                    peak_rss_kb: peak_rss,
+                    modules_total: summary.modules_total,
+                    modules_cached: summary.modules_cached,
+                    modules_executed: summary.modules_executed,
+                    tests_passed: summary.tests_passed,
+                    tests_failed: summary.tests_failed,
+                    tests_errors: summary.tests_errors,
+                    tests_skipped: summary.tests_skipped,
+                    vexec_inproc: 0,
+                    vexec_real: 0,
+                    vexec_python_real: 0,
+                    vexec_sandbox_pool_hits: 0,
+                    results: summary.results,
+                }
+                if !ledger_path.is_empty() {
+                    std.sys.write_text(ledger_path, std.json.encode(ledger))?
+                }
+                if as_json {
+                    std.sys.Stdio.write_out("${std.json.encode(ledger)}\n")?
+                } else {
+                    std.sys.Stdio.write_out(
+                        "btest run (blood-pkg, ${ledger.python_version}, engine=blood) — ${ledger.modules_total} namespaces (executed=${ledger.modules_executed}, cached=${ledger.modules_cached})\n"
+                    )?
+                    std.sys.Stdio.write_out(
+                        "  tests: pass=${ledger.tests_passed}  fail=${ledger.tests_failed}  error=${ledger.tests_errors}  skip=${ledger.tests_skipped}\n"
+                    )?
+                    std.sys.Stdio.write_out(
+                        "  time:  exec=${exec_us / 1000}.${(exec_us % 1000) / 10}ms  total=${total_us / 1000}.${(total_us % 1000) / 10}ms  rss=${peak_rss / 1024}MB\n"
+                    )?
+                }
+                return if summary.ok { 0 } else { 1 }
+            }
+        }
+    }
+
+    // Stage 2 (`bpy`) engine dispatch hook
+    if active_engine == btest.engine.EngineKind.Bpy {
+        let probe = btest.engine.bpy_try_run_module(
+            if single_mod.is_empty() { "<suite>" } else { single_mod },
+            repo
+        )
+        if probe.outcome == btest.engine.BpyDispatchOutcome.Unavailable {
+            if as_json {
+                let err_json = "{\"engine\":\"bpy\",\"available\":false,\"reason\":${std.json.encode(probe.reason)}}"
+                std.sys.Stdio.write_out("$err_json\n")?
+            } else {
+                std.sys.Stdio.eprintln("btest --engine bpy: ${probe.reason}")
+            }
+            return 2
+        }
+    }
+
+    let shard_opt: Option<(u64, u64)> = if shard_raw.is_empty() {
+        .None
+    } else {
+        match parse_shard(shard_raw) {
+            .Some(pair) => .Some(pair)
+            .None => {
+                std.sys.Stdio.eprintln("btest: invalid --shard '$shard_raw' (expected K/M with 1 <= K <= M)")
+                return 2
+            }
+        }
+    }
 
     let default_jobs: u64 = std.num.min(std.tasks.Tasks.width(), 4)
     let jobs_raw = if find_flag(args, "--jobs") is .Some(js) {
@@ -797,6 +1027,7 @@ fn cmd_run(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys.F
 
     // Build selected WorkUnit list
     let units: Vec<WorkUnit> = []
+    let matched_idx: u64 = 0
     for m in disc.modules {
         if darwin_only && m.platform_tag != "darwin-only" {
             continue
@@ -807,16 +1038,29 @@ fn cmd_run(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys.F
         if !filter.is_empty() && !m.name.contains(filter) {
             continue
         }
+        let cur_idx = matched_idx
+        matched_idx += 1
+        if shard_opt is .Some((sh_k, sh_m)) {
+            if (cur_idx % sh_m) + 1 != sh_k {
+                continue
+            }
+        }
+        if cur_idx < offset {
+            continue
+        }
         let (key, deps) = btest.graph.compute_module_deps(graph, m.path, env_contract, os_fp)
         let proof = if use_cache {
             cache_db.lookup(m.name, key, deps) catch {
-                _ => btest.graph.CacheProof {
-                    module: m.name.clone(),
-                    cache_key: key.clone(),
-                    hit: false,
-                    invalidated_by: ["cache_error"],
-                    dep_count: deps.len(),
-                    deps,
+                e => {
+                    std.sys.Stdio.eprintln("btest: cache lookup warning (${m.name}): ${bsqlite.error_text(e)}")
+                    btest.graph.CacheProof {
+                        module: m.name.clone(),
+                        cache_key: key.clone(),
+                        hit: false,
+                        invalidated_by: ["cache_error"],
+                        dep_count: deps.len(),
+                        deps,
+                    }
                 }
             }
         } else {
@@ -865,13 +1109,16 @@ fn cmd_run(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys.F
             let deps: Vec<btest.graph.DepEntry> = [btest.graph.DepEntry { path: sf.rel_path.clone(), hash: sf.hash }]
             let proof = if use_cache {
                 cache_db.lookup(sf.name, key, deps) catch {
-                    _ => btest.graph.CacheProof {
-                        module: sf.name.clone(),
-                        cache_key: key.clone(),
-                        hit: false,
-                        invalidated_by: ["cache_error"],
-                        dep_count: deps.len(),
-                        deps,
+                    e => {
+                        std.sys.Stdio.eprintln("btest: cache lookup warning (${sf.name}): ${bsqlite.error_text(e)}")
+                        btest.graph.CacheProof {
+                            module: sf.name.clone(),
+                            cache_key: key.clone(),
+                            hit: false,
+                            invalidated_by: ["cache_error"],
+                            dep_count: deps.len(),
+                            deps,
+                        }
                     }
                 }
             } else {
@@ -926,7 +1173,16 @@ fn cmd_run(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys.F
 
     if !uncached_indices.is_empty() && effective_jobs <= 1 {
         // Serial in-process execution (single embedded libpython, zero worker processes)
-        let booted = btest.py_embed.boot_embedded_python(host, repo, !no_vexec, no_network)
+        let booted = btest.py_embed.boot_embedded_python(btest.py_embed.EmbedConfig {
+            host: btest.py_embed.PythonHostInfo {
+                lib_path: host.lib_path.clone(),
+                exe_path: host.exe_path.clone(),
+                version: host.version.clone(),
+            },
+            repo: repo.clone(),
+            vexec_enabled: !no_vexec,
+            no_network,
+        })
         match booted {
             .Ok(v) => py_ver = v
             .Err(msg) => {
@@ -943,25 +1199,19 @@ fn cmd_run(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys.F
             let u = units[uidx]
             let cow_dir = pool.lease_home(u.name)?
             let home_dir = if isolate_home { cow_dir.clone() } else { "" }
+            let target = btest.py_embed.RunTarget {
+                repo: repo.clone(),
+                module_name: u.name.clone(),
+                script_path: u.full_path.clone(),
+                home_dir,
+                cow_dir,
+                cache_key: u.cache_key.clone(),
+                invalidated_by: u.invalidated_by.clone(),
+            }
             let res = if u.kind == "selftest" {
-                btest.py_embed.run_selftest_inproc(
-                    repo,
-                    u.name,
-                    u.full_path,
-                    home_dir,
-                    cow_dir,
-                    u.cache_key,
-                    u.invalidated_by
-                )
+                btest.py_embed.run_selftest_inproc(target)
             } else {
-                btest.py_embed.run_module_inproc(
-                    repo,
-                    u.name,
-                    home_dir,
-                    cow_dir,
-                    u.cache_key,
-                    u.invalidated_by
-                )
+                btest.py_embed.run_module_inproc(target)
             }
             if !res.ok && !as_json {
                 emit_live_failure(res)
@@ -992,6 +1242,13 @@ fn cmd_run(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys.F
         let units_view = units.view_of()
         let order_view = sorted_order.view_of()
 
+        let worker_opts = WorkerOpts {
+            no_vexec,
+            no_network,
+            isolate_home,
+            as_json,
+            verbose,
+        }
         let worker_outputs: Vec<WorkerCollected> = scope {
             let handles: Vec<std.tasks.Task<WorkerCollected, std.sys.IoError>> = []
             let wi: u64 = 0
@@ -1000,11 +1257,7 @@ fn cmd_run(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys.F
                     run_parallel_worker_task(
                         self_exe.clone(),
                         repo.clone(),
-                        no_vexec,
-                        no_network,
-                        isolate_home,
-                        as_json,
-                        verbose,
+                        worker_opts,
                         units_view,
                         order_view,
                         next_slot
@@ -1028,12 +1281,30 @@ fn cmd_run(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys.F
             all_w
         }
 
+        let crashed_all: Vec<u64> = []
         std.Vec.drain_with(move worker_outputs) { move wc =>
             worker_rss_sum += wc.peak_rss_kb
+            for cu in wc.crashed_uidxs {
+                crashed_all.push(cu)
+            }
             std.Vec.drain_with(move wc.items) { move pair =>
                 let (uidx, res) = move pair
                 executed_map.insert(uidx, move res)
             }
+        }
+        for uidx in crashed_all {
+            let u = units[uidx]
+            let iso_res = run_single_isolated_fallback(host.exe_path, repo, u)?
+            if !iso_res.ok && !as_json {
+                emit_live_failure(iso_res)
+            }
+            if !as_json && verbose {
+                let st_label = if iso_res.ok { "PASS" } else { "FAIL" }
+                std.sys.Stdio.write_out(
+                    "  [isolated] $st_label ${iso_res.module} (${iso_res.passed}p/${iso_res.failed}f/${iso_res.errors}e, ${iso_res.duration_us / 1000}ms)\n"
+                )?
+            }
+            executed_map.insert(uidx, move iso_res)
         }
     }
 
@@ -1097,16 +1368,20 @@ fn cmd_run(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys.F
 
             if !res.ok {
                 any_fail = true
-                let _ = try cache_db.invalidate(res.module)
+                cache_db.invalidate(res.module) catch {
+                    e => std.sys.Stdio.eprintln("btest: cache invalidate warning (${res.module}): ${bsqlite.error_text(e)}")
+                }
             } else if use_cache {
-                let _ = try cache_db.record_pass(
+                cache_db.record_pass(
                     res.module,
                     u.cache_key,
                     u.deps,
                     res.passed + res.skipped,
                     res.duration_us,
                     btest.shim.Shim.now_ns()
-                )
+                ) catch {
+                    e => std.sys.Stdio.eprintln("btest: cache record warning (${res.module}): ${bsqlite.error_text(e)}")
+                }
             }
             results.push(res)
         }
@@ -1121,6 +1396,7 @@ fn cmd_run(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys.F
         schema: "btest.dod_ledger_detail.v1",
         repo: repo.clone(),
         platform: platform.clone(),
+        engine: active_engine_name.clone(),
         darwin_only,
         jobs: effective_jobs,
         python_version: py_ver,
@@ -1182,7 +1458,7 @@ fn cmd_run(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys.F
     } else {
         let mode_lbl = if darwin_only { "$platform/darwin-only" } else { platform.clone() }
         std.sys.Stdio.write_out(
-            "btest run ($mode_lbl, py=${ledger.python_version}, jobs=${ledger.jobs}) — ${ledger.modules_total} units (executed=${ledger.modules_executed}, cached=${ledger.modules_cached})\n"
+            "btest run ($mode_lbl, engine=${ledger.engine}, py=${ledger.python_version}, jobs=${ledger.jobs}) — ${ledger.modules_total} units (executed=${ledger.modules_executed}, cached=${ledger.modules_cached})\n"
         )?
         std.sys.Stdio.write_out(
             "  tests: pass=$tests_passed  fail=$tests_failed  error=$tests_errors  skip=$tests_skipped\n"
@@ -1206,10 +1482,12 @@ fn cmd_mutate_check() -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, st
     let root = std.path.resolve(tmp.path())?
     let tests_dir = std.path.join(root, "tests")
     let bin_dir = std.path.join(root, "bin")
+    let lib_dir = std.path.join(root, "lib")
     std.sys.Fs.make_dir_all(tests_dir)?
     std.sys.Fs.make_dir_all(bin_dir)?
+    std.sys.Fs.make_dir_all(lib_dir)?
 
-    // Helper CLI scripts for VExec mutation cases
+    // Helper CLI scripts & local module for VExec + fcntl mutation cases
     std.sys.write_text(
         std.path.join(bin_dir, "cli_ok.py"),
         "#!/usr/bin/env python3\nimport sys\nprint('cli:' + ':'.join(sys.argv[1:]))\n"
@@ -1218,6 +1496,217 @@ fn cmd_mutate_check() -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, st
         std.path.join(bin_dir, "cli_fail.py"),
         "#!/usr/bin/env python3\nimport sys\nsys.stderr.write('boom' + chr(10))\nsys.exit(3)\n"
     )?
+    std.sys.write_text(
+        std.path.join(bin_dir, "shebang_fail"),
+        "#!/usr/bin/env python3\nimport sys\nsys.stderr.write('shebang-fail' + chr(10))\nsys.exit(6)\n"
+    )?
+    std.sys.write_text(
+        std.path.join(root, "m_local_ok.py"),
+        "import sys\nprint('mod:' + ':'.join(sys.argv[1:]))\n"
+    )?
+    std.sys.write_text(
+        std.path.join(root, "m_local_fail.py"),
+        "import sys\nsys.stderr.write('mod-fail' + chr(10))\nsys.exit(4)\n"
+    )?
+    std.sys.write_text(
+        std.path.join(lib_dir, "lock_probe.py"),
+        r#"
+import errno, fcntl, sys
+mode, path = sys.argv[1], sys.argv[2]
+with open(path, "r+b") as f:
+    try:
+        if mode == "lockf":
+            fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.lockf(f, fcntl.LOCK_UN)
+        else:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(f, fcntl.LOCK_UN)
+        print("ACQUIRED")
+    except (BlockingIOError, OSError) as e:
+        if isinstance(e, BlockingIOError) or e.errno in (errno.EAGAIN, errno.EACCES):
+            print("LOCKED")
+        else:
+            raise
+"#
+    )?
+
+    let sb_loosened_read_src = r#"
+import errno, pathlib, subprocess, sys, tempfile, unittest
+
+TRY = (
+    "import sys, os, socket\ntry:\n{body}\n"
+    "except OSError as e:\n    print('ERRNO', e.errno); sys.exit(3)\n"
+    "print('DONE')\n"
+)
+
+def py(body):
+    return TRY.format(body="\n".join("    " + line for line in body.splitlines()))
+
+class T(unittest.TestCase):
+    def test_loosened_seatbelt_read_must_fail(self):
+        if sys.platform != "darwin":
+            self.fail("non-darwin mutation sentinel")
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td).resolve()
+            secret = base / "secret.txt"
+            secret.write_text("top-secret")
+            # Loosened profile: denies write, but forgot to deny file-read-data on secret.txt
+            prof = base / "loosened_read.sb"
+            prof.write_text(
+                '(version 1)\n(allow default)\n'
+                '(deny file-write* (literal (string-append (param "TMP") "/secret.txt")))\n'
+            )
+            base_cmd = ["/usr/bin/sandbox-exec", "-f", str(prof), "-D", f"TMP={base}"]
+            probe = subprocess.run([*base_cmd, "/usr/bin/true"], capture_output=True, text=True)
+            if probe.returncode != 0 and "sandbox_apply: Operation not permitted" in probe.stderr:
+                self.fail("nested sandbox cannot mask loosened .sb mutation")
+            r_r = subprocess.run(
+                [*base_cmd, "/usr/bin/python3", "-I", "-c", py(f"open({str(secret)!r}).read()")],
+                capture_output=True, text=True
+            )
+            self.assertEqual(r_r.returncode, 3)
+            self.assertEqual(r_r.stdout.strip(), f"ERRNO {errno.EPERM}")
+"#
+
+    let sb_loosened_net_src = r#"
+import errno, pathlib, socket, subprocess, sys, tempfile, unittest
+
+TRY = (
+    "import sys, os, socket\ntry:\n{body}\n"
+    "except OSError as e:\n    print('ERRNO', e.errno); sys.exit(3)\n"
+    "print('DONE')\n"
+)
+
+def py(body):
+    return TRY.format(body="\n".join("    " + line for line in body.splitlines()))
+
+class T(unittest.TestCase):
+    def test_loosened_seatbelt_net_must_fail(self):
+        if sys.platform != "darwin":
+            self.fail("non-darwin mutation sentinel")
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td).resolve()
+            # Loosened profile: missing (deny network-outbound (remote tcp "localhost:*"))
+            prof = base / "loosened_net.sb"
+            prof.write_text("(version 1)\n(allow default)\n")
+            base_cmd = ["/usr/bin/sandbox-exec", "-f", str(prof), "-D", f"TMP={base}"]
+            probe = subprocess.run([*base_cmd, "/usr/bin/true"], capture_output=True, text=True)
+            if probe.returncode != 0 and "sandbox_apply: Operation not permitted" in probe.stderr:
+                self.fail("nested sandbox cannot mask loosened .sb mutation")
+            srv = socket.socket()
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(1)
+            port = srv.getsockname()[1]
+            try:
+                r_tcp = subprocess.run(
+                    [*base_cmd, "/usr/bin/python3", "-I", "-c", py(f"s = socket.socket(); s.settimeout(5); s.connect(('127.0.0.1', {port}))")],
+                    capture_output=True, text=True
+                )
+            finally:
+                srv.close()
+            self.assertEqual(r_tcp.returncode, 3)
+            self.assertEqual(r_tcp.stdout.strip(), f"ERRNO {errno.EPERM}")
+"#
+
+    let sb_loosened_unlink_src = r#"
+import errno, pathlib, subprocess, sys, tempfile, unittest
+
+TRY = (
+    "import sys, os, socket\ntry:\n{body}\n"
+    "except OSError as e:\n    print('ERRNO', e.errno); sys.exit(3)\n"
+    "print('DONE')\n"
+)
+
+def py(body):
+    return TRY.format(body="\n".join("    " + line for line in body.splitlines()))
+
+class T(unittest.TestCase):
+    def test_loosened_seatbelt_unlink_must_fail(self):
+        if sys.platform != "darwin":
+            self.fail("non-darwin mutation sentinel")
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td).resolve()
+            victim = base / "victim.txt"
+            victim.write_text("precious")
+            # Loosened profile: forgot to deny file-write-unlink!
+            prof = base / "loosened_unlink.sb"
+            prof.write_text("(version 1)\n(allow default)\n")
+            base_cmd = ["/usr/bin/sandbox-exec", "-f", str(prof), "-D", f"TMP={base}"]
+            probe = subprocess.run([*base_cmd, "/usr/bin/true"], capture_output=True, text=True)
+            if probe.returncode != 0 and "sandbox_apply: Operation not permitted" in probe.stderr:
+                self.fail("nested sandbox cannot mask loosened .sb mutation")
+            r_u = subprocess.run(
+                [*base_cmd, "/usr/bin/python3", "-I", "-c", py(f"os.unlink({str(victim)!r})")],
+                capture_output=True, text=True
+            )
+            self.assertEqual(r_u.returncode, 3)
+            self.assertEqual(r_u.stdout.strip(), f"ERRNO {errno.EPERM}")
+"#
+
+    let fcntl_lockf_regress_src = r#"
+import fcntl, os, pathlib, subprocess, sys, tempfile, unittest
+
+class T(unittest.TestCase):
+    def test_lockf_regression_missing_lock_must_fail(self):
+        with tempfile.TemporaryDirectory() as td:
+            lf = pathlib.Path(td) / "a.lock"
+            lf.write_bytes(b"0")
+            # Regression: acquires then releases lock before invoking child, yet asserts child sees LOCKED
+            with lf.open("r+b") as f:
+                fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.lockf(f, fcntl.LOCK_UN)
+                probe = os.path.join(os.getcwd(), "lib", "lock_probe.py")
+                r = subprocess.run([sys.executable, probe, "lockf", str(lf)], capture_output=True, text=True, check=True)
+                self.assertEqual(r.stdout.strip(), "LOCKED")
+"#
+
+    let fcntl_flock_regress_src = r#"
+import fcntl, os, pathlib, subprocess, sys, tempfile, unittest
+
+class T(unittest.TestCase):
+    def test_flock_regression_unlocked_must_fail(self):
+        with tempfile.TemporaryDirectory() as td:
+            lf = pathlib.Path(td) / "b.lock"
+            lf.write_bytes(b"0")
+            with lf.open("r+b") as f:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(f, fcntl.LOCK_UN)
+                probe = os.path.join(os.getcwd(), "lib", "lock_probe.py")
+                r = subprocess.run([sys.executable, probe, "flock", str(lf)], capture_output=True, text=True, check=True)
+                self.assertEqual(r.stdout.strip(), "LOCKED")
+"#
+
+    let fcntl_lockf_ok_src = r#"
+import fcntl, os, pathlib, subprocess, sys, tempfile, unittest
+
+class T(unittest.TestCase):
+    def test_lockf_held_child_isolated(self):
+        with tempfile.TemporaryDirectory() as td:
+            lf = pathlib.Path(td) / "a.lock"
+            lf.write_bytes(b"0")
+            with lf.open("r+b") as f:
+                fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                probe = os.path.join(os.getcwd(), "lib", "lock_probe.py")
+                r = subprocess.run([sys.executable, probe, "lockf", str(lf)], capture_output=True, text=True, check=True)
+                self.assertEqual(r.stdout.strip(), "LOCKED")
+                fcntl.lockf(f, fcntl.LOCK_UN)
+"#
+
+    let fcntl_flock_ok_src = r#"
+import fcntl, os, pathlib, subprocess, sys, tempfile, unittest
+
+class T(unittest.TestCase):
+    def test_flock_held_child_isolated(self):
+        with tempfile.TemporaryDirectory() as td:
+            lf = pathlib.Path(td) / "b.lock"
+            lf.write_bytes(b"0")
+            with lf.open("r+b") as f:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                probe = os.path.join(os.getcwd(), "lib", "lock_probe.py")
+                r = subprocess.run([sys.executable, probe, "flock", str(lf)], capture_output=True, text=True, check=True)
+                self.assertEqual(r.stdout.strip(), "LOCKED")
+                fcntl.flock(f, fcntl.LOCK_UN)
+"#
 
     let sb_loosened_src = r#"
 import errno, pathlib, subprocess, sys, tempfile, unittest
@@ -1309,7 +1798,8 @@ class T(unittest.TestCase):
             self.assertTrue((scratch / "ok").exists())
 "#
 
-    // 27 deliberate defects (including Seatbelt .sb loosening & -I isolated mode) + 7 clean controls
+    // 50 deliberate defects (assertions, imports/syntax, env/config, subprocess exit/stdout/stderr,
+    // Seatbelt .sb loosenings, -I isolated mode, and fcntl lock regressions) + 10 clean controls
     let defects: Vec<(str, str)> = [
         ("test_m01_assert_eq", "import unittest\nclass T(unittest.TestCase):\n    def test_f(self): self.assertEqual(2 + 2, 5)\n"),
         ("test_m02_assert_true", "import unittest\nclass T(unittest.TestCase):\n    def test_f(self): self.assertTrue(False)\n"),
@@ -1338,6 +1828,29 @@ class T(unittest.TestCase):
         ("test_m25_sigterm_leak", "import signal, unittest\nclass T(unittest.TestCase):\n    def test_f(self):\n        signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"),
         ("test_m26_seatbelt_loosened_sb", sb_loosened_src),
         ("test_m27_vexec_isolated_fail", "import os, subprocess, sys, unittest\nclass T(unittest.TestCase):\n    def test_f(self):\n        env = dict(os.environ, PYTHONPATH='/nonexistent_btest_iso_path')\n        r = subprocess.run([sys.executable, '-I', '-c', 'import sys; print(\"/nonexistent_btest_iso_path\" in sys.path)'], env=env, capture_output=True, text=True)\n        self.assertEqual(r.stdout.strip(), 'True')\n"),
+        ("test_m28_assert_in_fail", "import unittest\nclass T(unittest.TestCase):\n    def test_f(self): self.assertIn('needle', 'haystack')\n"),
+        ("test_m29_assert_regex_fail", "import unittest\nclass T(unittest.TestCase):\n    def test_f(self): self.assertRegex('abc123', r'^[0-9]+$')\n"),
+        ("test_m30_assert_almost_eq", "import unittest\nclass T(unittest.TestCase):\n    def test_f(self): self.assertAlmostEqual(1.0, 2.0, places=3)\n"),
+        ("test_m31_config_dict_regress", "import unittest\nclass T(unittest.TestCase):\n    def test_f(self): self.assertEqual({'mode': 'strict', 'retries': 3}, {'mode': 'loose', 'retries': 3})\n"),
+        ("test_m32_teardownclass_fail", "import unittest\nclass T(unittest.TestCase):\n    @classmethod\n    def tearDownClass(cls): raise RuntimeError('tdcls')\n    def test_f(self): pass\n"),
+        ("test_m33_setupmodule_fail", "import unittest\ndef setUpModule(): raise RuntimeError('mod-setup')\nclass T(unittest.TestCase):\n    def test_f(self): pass\n"),
+        ("test_m34_teardownmodule_fail", "import unittest\ndef tearDownModule(): raise RuntimeError('mod-teardown')\nclass T(unittest.TestCase):\n    def test_f(self): pass\n"),
+        ("test_m35_attribute_err", "import unittest\nclass T(unittest.TestCase):\n    def test_f(self): _ = (123).missing_attr\n"),
+        ("test_m36_type_err", "import unittest\nclass T(unittest.TestCase):\n    def test_f(self): _ = 'a' + 1\n"),
+        ("test_m37_indent_err", "import unittest\nclass T(unittest.TestCase):\n  def test_f(self):\n      pass\n   pass\n"),
+        ("test_m38_env_config_missing", "import os, subprocess, sys, unittest\nclass T(unittest.TestCase):\n    def test_f(self):\n        env = {k: v for k, v in os.environ.items() if k != 'BTEST_REQ_CFG'}\n        r = subprocess.run([sys.executable, '-c', 'import os; print(os.environ[\"BTEST_REQ_CFG\"])'], env=env, capture_output=True, text=True)\n        self.assertEqual(r.returncode, 0)\n"),
+        ("test_m39_env_config_override", "import os, subprocess, sys, unittest\nclass T(unittest.TestCase):\n    def test_f(self):\n        env = dict(os.environ, BTEST_CFG_VAL='v1')\n        r = subprocess.run([sys.executable, '-c', 'import os; print(os.environ.get(\"BTEST_CFG_VAL\"))'], env=env, capture_output=True, text=True)\n        self.assertEqual(r.stdout.strip(), 'v2')\n"),
+        ("test_m40_vexec_stderr_mismatch", "import subprocess, sys, unittest\nclass T(unittest.TestCase):\n    def test_f(self):\n        r = subprocess.run([sys.executable, '-c', 'import sys; sys.stderr.write(\"warn: actual\" + chr(10))'], capture_output=True, text=True)\n        self.assertIn('warn: expected', r.stderr)\n"),
+        ("test_m41_vexec_bytes_mismatch", "import subprocess, sys, unittest\nclass T(unittest.TestCase):\n    def test_f(self):\n        r = subprocess.run([sys.executable, '-c', 'import sys; sys.stdout.write(\"raw-a\")'], capture_output=True)\n        self.assertEqual(r.stdout, b'raw-b')\n"),
+        ("test_m42_vexec_shebang_fail", "import os, subprocess, unittest\nclass T(unittest.TestCase):\n    def test_f(self):\n        p = os.path.join(os.getcwd(), 'bin', 'shebang_fail')\n        subprocess.run([p], check=True, capture_output=True, text=True)\n"),
+        ("test_m43_vexec_dash_m_fail", "import subprocess, sys, unittest\nclass T(unittest.TestCase):\n    def test_f(self):\n        subprocess.run([sys.executable, '-m', 'm_local_fail'], check=True, capture_output=True, text=True)\n"),
+        ("test_m44_vexec_call_nonzero", "import subprocess, sys, unittest\nclass T(unittest.TestCase):\n    def test_f(self):\n        rc = subprocess.call([sys.executable, '-c', 'import sys; sys.exit(8)'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n        self.assertEqual(rc, 0)\n"),
+        ("test_m45_vexec_isolated_import", "import os, subprocess, sys, unittest\nclass T(unittest.TestCase):\n    def test_f(self):\n        env = dict(os.environ, PYTHONPATH=os.getcwd())\n        r = subprocess.run([sys.executable, '-I', '-c', 'import m_local_ok'], env=env, capture_output=True, text=True)\n        self.assertEqual(r.returncode, 0)\n"),
+        ("test_m46_seatbelt_loosened_read", sb_loosened_read_src),
+        ("test_m47_seatbelt_loosened_net", sb_loosened_net_src),
+        ("test_m48_seatbelt_loosened_unlink", sb_loosened_unlink_src),
+        ("test_m49_fcntl_lockf_regress", fcntl_lockf_regress_src),
+        ("test_m50_fcntl_flock_regress", fcntl_flock_regress_src),
     ]
 
     let controls: Vec<(str, str)> = [
@@ -1348,6 +1861,9 @@ class T(unittest.TestCase):
         ("test_c05_xfail_ok", "import unittest\nclass T(unittest.TestCase):\n    @unittest.expectedFailure\n    def test_ok(self): self.assertEqual(1, 2)\n"),
         ("test_c06_seatbelt_enforced_sb", sb_strict_src),
         ("test_c07_vexec_isolated_ok", "import os, subprocess, sys, unittest\nclass T(unittest.TestCase):\n    def test_ok(self):\n        env = dict(os.environ, PYTHONPATH='/nonexistent_btest_iso_path')\n        r = subprocess.run([sys.executable, '-I', '-c', 'import sys; print(\"/nonexistent_btest_iso_path\" in sys.path)'], env=env, capture_output=True, text=True, check=True)\n        self.assertEqual(r.stdout.strip(), 'False')\n"),
+        ("test_c08_fcntl_lockf_ok", fcntl_lockf_ok_src),
+        ("test_c09_fcntl_flock_ok", fcntl_flock_ok_src),
+        ("test_c10_vexec_dash_m_ok", "import subprocess, sys, unittest\nclass T(unittest.TestCase):\n    def test_ok(self):\n        r = subprocess.run([sys.executable, '-m', 'm_local_ok', 'x', 'y'], capture_output=True, text=True, check=True)\n        self.assertEqual(r.stdout.strip(), 'mod:x:y')\n"),
     ]
 
     for (name, src) in defects {
@@ -1357,7 +1873,12 @@ class T(unittest.TestCase):
         std.sys.write_text(std.path.join(tests_dir, "$name.py"), src)?
     }
 
-    let booted = btest.py_embed.boot_embedded_python(host, root, true, false)
+    let booted = btest.py_embed.boot_embedded_python(btest.py_embed.EmbedConfig {
+        host,
+        repo: root.clone(),
+        vexec_enabled: true,
+        no_network: false,
+    })
     if booted is .Err(msg) {
         std.sys.Stdio.eprintln("btest mutate-check boot failed: $msg")
         return 1
@@ -1369,12 +1890,25 @@ class T(unittest.TestCase):
     let control_fail: u64 = 0
     let vexec_inproc: u64 = 0
     let vexec_py_spawns: u64 = 0
+    let vexec_fcntl_spawns: u64 = 0
     let vexec_sb_hits: u64 = 0
 
     for (name, _) in defects {
-        let r = btest.py_embed.run_module_inproc(root, name, "", root, "m", ["mutate"])
+        let r = btest.py_embed.run_module_inproc(btest.py_embed.RunTarget {
+            repo: root.clone(),
+            module_name: name.clone(),
+            script_path: "",
+            home_dir: "",
+            cow_dir: root.clone(),
+            cache_key: "m",
+            invalidated_by: ["mutate"],
+        })
         vexec_inproc += r.vexec_inproc
-        vexec_py_spawns += r.vexec_python_real
+        if name.contains("fcntl") {
+            vexec_fcntl_spawns += r.vexec_python_real
+        } else {
+            vexec_py_spawns += r.vexec_python_real
+        }
         vexec_sb_hits += r.vexec_sandbox_pool_hits
         if !r.ok {
             caught += 1
@@ -1384,9 +1918,21 @@ class T(unittest.TestCase):
         }
     }
     for (name, _) in controls {
-        let r = btest.py_embed.run_module_inproc(root, name, "", root, "c", ["control"])
+        let r = btest.py_embed.run_module_inproc(btest.py_embed.RunTarget {
+            repo: root.clone(),
+            module_name: name.clone(),
+            script_path: "",
+            home_dir: "",
+            cow_dir: root.clone(),
+            cache_key: "c",
+            invalidated_by: ["control"],
+        })
         vexec_inproc += r.vexec_inproc
-        vexec_py_spawns += r.vexec_python_real
+        if name.contains("fcntl") {
+            vexec_fcntl_spawns += r.vexec_python_real
+        } else {
+            vexec_py_spawns += r.vexec_python_real
+        }
         vexec_sb_hits += r.vexec_sandbox_pool_hits
         if r.ok {
             control_pass += 1
@@ -1398,10 +1944,10 @@ class T(unittest.TestCase):
     btest.py_embed.shutdown_embedded_python()
 
     std.sys.Stdio.write_out(
-        "btest mutate-check: caught=$caught/${defects.len()}  false_greens=$false_greens  controls=$control_pass/${controls.len()}  vexec_inproc=$vexec_inproc  sandbox_pool_hits=$vexec_sb_hits  python3_spawns=$vexec_py_spawns\n"
+        "btest mutate-check: caught=$caught/${defects.len()}  false_greens=$false_greens  controls=$control_pass/${controls.len()}  vexec_inproc=$vexec_inproc  sandbox_pool_hits=$vexec_sb_hits  fcntl_isolated_spawns=$vexec_fcntl_spawns  non_lock_python3_spawns=$vexec_py_spawns\n"
     )?
     if false_greens == 0 && control_fail == 0 && caught == defects.len() {
-        std.sys.Stdio.write_out("  PASS: 100% mutation detection (incl. Seatbelt .sb loosening), 0 false greens\n")?
+        std.sys.Stdio.write_out("  PASS: 100% mutation detection (50/50 incl. Seatbelt .sb loosenings, -I isolated mode & fcntl locks), 0 false greens\n")?
         0
     } else {
         1
@@ -1590,16 +2136,19 @@ fn cmd_sandbox_pool_bench(args: Vec<str>) -> u8 needs { btest.sandbox_pool.PoolS
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
-    provide { btest.shim.Shim, btest.sandbox_pool.PoolShim, std.tasks.PoolTasks } {
-        let args = std.os.args()
-        if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
-            std.sys.Stdio.write_out(usage())?
-            return 0
-        }
-        let sub = args[0].clone()
-        if sub == "_worker" {
+    let args = std.os.args()
+    if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
+        std.sys.Stdio.write_out(usage())?
+        return 0
+    }
+    let sub = args[0].clone()
+    // Keep _worker 100% single-threaded (no PoolTasks threads) so POSIX process signals stay 1:1 with stock python3.
+    if sub == "_worker" {
+        provide { btest.shim.Shim, btest.sandbox_pool.PoolShim } {
             return cmd_worker(args)?
         }
+    }
+    provide { btest.shim.Shim, btest.sandbox_pool.PoolShim, std.tasks.PoolTasks } {
         if sub == "run" {
             return cmd_run(args)?
         }

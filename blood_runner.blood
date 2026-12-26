@@ -1,0 +1,305 @@
+namespace btest.blood_runner
+
+// Native `blood test` passthrough (Slice 1B):
+// Runs a Blood package (`package.blood`) through `blood test --json` and emits
+// the exact same `RunLedger` schema, `LIVE-FAIL` stream, and timing summary
+// as Python runs.
+
+@derive(std.Json)
+struct BloodObservationJson {
+    engine: str
+    stop: str
+    detail: str
+    stdout: str
+    stderr: str
+}
+
+@derive(std.Json)
+struct BloodChoiceJson {
+    name: str
+    cached: bool
+    refusal: str
+    observation: Option<BloodObservationJson>
+}
+
+@derive(std.Json)
+struct BloodTestReportJson {
+    choices: Vec<BloodChoiceJson>
+    executed: u64
+    cached: u64
+    passed: u64
+    failed: u64
+    skipped: u64
+    refused: u64
+    ok: bool
+    exit_code: i64
+}
+
+pub struct BloodPkgRunSummary {
+    pub results: Vec<btest.py_embed.ModuleRunResult>
+    pub modules_total: u64
+    pub modules_cached: u64
+    pub modules_executed: u64
+    pub tests_passed: u64
+    pub tests_failed: u64
+    pub tests_errors: u64
+    pub tests_skipped: u64
+    pub ok: bool
+    pub blood_version: str
+}
+
+pub struct BloodRunOpts {
+    pub filter: str
+    pub no_cache: bool
+    pub verbose: bool
+    pub as_json: bool
+}
+
+pub fn is_blood_package_dir(dir: str) -> bool needs { std.sys.Fs } {
+    let manifest = std.path.join(dir, "package.blood")
+    std.sys.Fs.exists(manifest) catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+fn module_prefix_of_test(full_name: str) -> str {
+    let n = full_name.len()
+    let i = n
+    while i > 0 {
+        i -= 1
+        if full_name.byte(i) == '.' {
+            return full_name[0..i].clone()
+        }
+    }
+    "blood"
+}
+
+fn find_json_line(raw: str) -> str {
+    let best = ""
+    for line in raw.lines() {
+        let trimmed = line.trim()
+        if trimmed.starts_with("{") && trimmed.ends_with("}") && trimmed.contains("\"choices\"") {
+            best = trimmed.clone()
+        }
+    }
+    if !best.is_empty() {
+        return best
+    }
+    raw.trim().clone()
+}
+
+fn classify_blood_choice(c: BloodChoiceJson) -> (str, str) {
+    if !c.refusal.is_empty() {
+        return ("error", c.refusal.clone())
+    }
+    match c.observation {
+        .Some(obs) => {
+            if obs.stop == "Complete" || obs.stop == "Passed" || obs.stop == "Cached" {
+                ("pass", "")
+            } else if obs.stop == "Skipped" {
+                ("skip", obs.detail.clone())
+            } else {
+                let parts: Vec<str> = []
+                if !obs.stop.is_empty() { parts.push("stop=${obs.stop}") }
+                if !obs.detail.is_empty() { parts.push(obs.detail.clone()) }
+                if !obs.stderr.is_empty() { parts.push(obs.stderr.clone()) }
+                if !obs.stdout.is_empty() { parts.push(obs.stdout.clone()) }
+                let det = std.text.join(parts, "\n")
+                ("fail", det)
+            }
+        }
+        .None => if c.cached { ("pass", "") } else { ("skip", "no observation") },
+    }
+}
+
+pub fn parse_blood_test_json(raw: str, duration_us: u64) -> Result<BloodPkgRunSummary, str> {
+    let json_line = find_json_line(raw)
+    let report = std.json.decode<BloodTestReportJson>(json_line) catch {
+        std.json.Bad { .. } => return .Err("failed to decode `blood test --json` output")
+    }
+
+    let mod_order: Vec<str> = []
+    let mod_tests = Map.new<str, Vec<btest.py_embed.TestCaseOutcome>>()
+    let mod_cached = Map.new<str, bool>()
+
+    for c in report.choices {
+        let prefix = module_prefix_of_test(c.name)
+        let (status, detail) = classify_blood_choice(c)
+        let tc = btest.py_embed.TestCaseOutcome {
+            id: c.name.clone(),
+            status,
+            duration_us: 0,
+            detail,
+        }
+        if mod_tests.lookup(prefix) is .Some(existing) {
+            let list = existing
+            list.push(tc)
+            mod_tests.insert(prefix.clone(), list)
+            let prev_c = mod_cached.lookup(prefix) ?? true
+            mod_cached.insert(prefix.clone(), prev_c && c.cached)
+        } else {
+            mod_order.push(prefix.clone())
+            mod_tests.insert(prefix.clone(), [tc])
+            mod_cached.insert(prefix.clone(), c.cached)
+        }
+    }
+
+    let results: Vec<btest.py_embed.ModuleRunResult> = []
+    let modules_cached: u64 = 0
+    let modules_executed: u64 = 0
+    let per_mod_us: u64 = if mod_order.is_empty() { 0 } else { duration_us / mod_order.len() }
+
+    for mname in mod_order {
+        let tests = mod_tests.remove(mname) ?? []
+        let all_cached = mod_cached.lookup(mname) ?? false
+        let passed: u64 = 0
+        let failed: u64 = 0
+        let errors: u64 = 0
+        let skipped: u64 = 0
+        for tc in tests {
+            if tc.status == "pass" { passed += 1 }
+            else if tc.status == "fail" { failed += 1 }
+            else if tc.status == "error" { errors += 1 }
+            else if tc.status == "skip" { skipped += 1 }
+        }
+        if all_cached {
+            modules_cached += 1
+        } else {
+            modules_executed += 1
+        }
+        results.push(btest.py_embed.ModuleRunResult {
+            module: mname.clone(),
+            ok: failed == 0 && errors == 0,
+            passed,
+            failed,
+            errors,
+            skipped,
+            duration_us: per_mod_us,
+            path_mutated: false,
+            sigaction_leaked: false,
+            vexec_inproc: 0,
+            vexec_real: 0,
+            vexec_python_real: 0,
+            vexec_sandbox_pool_hits: 0,
+            cached_pass: all_cached,
+            cache_key: "blood-verdict-cache",
+            invalidated_by: [],
+            tests,
+        })
+    }
+
+    .Ok(BloodPkgRunSummary {
+        results,
+        modules_total: mod_order.len(),
+        modules_cached,
+        modules_executed,
+        tests_passed: report.passed,
+        tests_failed: report.failed,
+        tests_errors: report.refused,
+        tests_skipped: report.skipped,
+        ok: report.ok && report.exit_code == 0,
+        blood_version: "blood",
+    })
+}
+
+fn detect_blood_version() -> str needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(["blood", "--version"])
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { .. } => return "blood"
+        std.sys.IoError { .. } => return "blood"
+    }
+    let trimmed = out.stdout.trim()
+    if trimmed.is_empty() { "blood" } else { trimmed.clone() }
+}
+
+pub fn run_blood_package(
+    pkg_dir: str,
+    opts: BloodRunOpts,
+) -> Result<(BloodPkgRunSummary, u64), str> needs { btest.shim.Shim, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    if !is_blood_package_dir(pkg_dir) {
+        return .Err("no package.blood found in '$pkg_dir'")
+    }
+    let ver = detect_blood_version()
+    let argv: Vec<str> = if opts.no_cache {
+        ["/usr/bin/env", "BLOOD_NO_VERDICT_CACHE=1", "blood", "test", "--json", "--no-color"]
+    } else {
+        ["blood", "test", "--json", "--no-color"]
+    }
+    if !opts.filter.is_empty() {
+        argv.push("-k")
+        argv.push(opts.filter.clone())
+    }
+    let cmd = std.sys.argv_command(argv)
+    cmd.cwd = pkg_dir.clone()
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+
+    let t0 = btest.shim.Shim.now_ns()
+    let out = std.sys.Process.run_status(cmd)?
+    let exec_us: u64 = if btest.shim.Shim.now_ns() > t0 {
+        ((btest.shim.Shim.now_ns() - t0) / 1000).to_u64()
+    } else {
+        0
+    }
+
+    let parsed = parse_blood_test_json(out.stdout, exec_us)
+    match parsed {
+        .Ok(summary) => {
+            summary.blood_version = ver
+            if !opts.as_json {
+                for r in summary.results {
+                    if !r.ok {
+                        for tc in r.tests {
+                            if tc.status == "fail" || tc.status == "error" {
+                                std.sys.Stdio.eprintln("LIVE-FAIL ${r.module} ${tc.id}")
+                                if !tc.detail.is_empty() {
+                                    std.sys.Stdio.eprintln(tc.detail)
+                                }
+                            }
+                        }
+                    }
+                    if opts.verbose {
+                        let st_label = if r.ok { "PASS" } else { "FAIL" }
+                        std.sys.Stdio.write_out(
+                            "  [blood] $st_label ${r.module} (${r.passed}p/${r.failed}f/${r.errors}e, cached=${r.cached_pass})\n"
+                        )?
+                    }
+                }
+            }
+            .Ok((summary, exec_us))
+        }
+        .Err(msg) => {
+            let err_tail = out.stderr.trim()
+            if err_tail.is_empty() {
+                .Err(msg)
+            } else {
+                .Err("$msg: $err_tail")
+            }
+        }
+    }
+}
+
+test "parses blood test --json output into btest ledger results" {
+    let sample = """
+{"route":"query-v2","choices":[{"name":"demo.math.adds two numbers","cached":false,"refusal":"","observation":{"engine":"native","stop":"Complete","detail":"","stdout":"","stderr":""}},{"name":"demo.math.fails on bad sum","cached":false,"refusal":"","observation":{"engine":"native","stop":"Failed","detail":"assertion failed","stdout":"","stderr":"boom"}},{"name":"demo.str.trims whitespace","cached":true,"refusal":"","observation":{"engine":"native","stop":"Complete","detail":"","stdout":"","stderr":""}}],"executed":2,"cached":1,"passed":2,"failed":1,"skipped":0,"refused":0,"ok":false,"exit_code":1}
+"""
+    let parsed = parse_blood_test_json(sample, 4000)
+    assert parsed.is_ok()
+    let .Ok(s) = parsed else { return () }
+    assert !s.ok
+    assert s.modules_total == 2
+    assert s.modules_cached == 1
+    assert s.modules_executed == 1
+    assert s.tests_passed == 2
+    assert s.tests_failed == 1
+    assert s.tests_errors == 0
+    assert s.results[0].module == "demo.math"
+    assert !s.results[0].ok
+    assert s.results[0].passed == 1
+    assert s.results[0].failed == 1
+    assert s.results[1].module == "demo.str"
+    assert s.results[1].ok
+    assert s.results[1].cached_pass
+}

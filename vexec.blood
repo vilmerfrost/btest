@@ -1,6 +1,6 @@
 namespace btest.vexec
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 pub struct VExecStats {
     pub inproc_calls: u64
     pub real_spawns: u64
@@ -81,6 +81,8 @@ _ORIG_OS_OPEN = os.open
 _ORIG_OS_UNLINK = os.unlink
 _ORIG_OS_RENAME = os.rename
 _ORIG_OS_CHMOD = os.chmod
+_ORIG_OS_GETCWD = os.getcwd
+_ORIG_OS_CHDIR = os.chdir
 _ORIG_PATH_MKDIR = pathlib.Path.mkdir
 
 
@@ -103,9 +105,27 @@ _UNSAFE_TOKENS = (
     "os.getpid(",
     "os.getppid(",
     "os.kill(",
+    "os.killpg(",
     "os.waitpid(",
+    "os.setpgrp",
+    "os.setpgid",
     "start_new_session",
     "os.umask(",
+    "fileno",
+    "sys.stdin.buffer",
+    "sys.stdout.buffer",
+    "sys.stderr.buffer",
+    "stdin=sys.stdin",
+    "stdout=sys.stdout",
+    "stderr=sys.stderr",
+    "select.",
+    "selectors",
+    "termios",
+    "tty.",
+    "pthread_sigmask",
+    "SIGUSR1",
+    "SIGUSR2",
+    "SIGALRM",
     "fcntl.",
     "import fcntl",
     "from fcntl ",
@@ -129,10 +149,15 @@ _UNSAFE_TOKENS = (
     "sandbox_init",
     "ctypes",
     "sys.flags",
+    "sys.modules",
     "builtins.",
     "Path.write_text =",
     "Path.read_text =",
     "Path.open =",
+    "time.sleep(",
+    "subprocess.Popen",
+    "subprocess.run=",
+    "subprocess.run =",
     "unittest.mock",
     "monkeypatch",
 )
@@ -260,7 +285,7 @@ _SB_POOL = _SeatbeltPool(max_workers=32)
 def _abs_for_cwd(path_str, cwd):
     if os.path.isabs(path_str):
         return path_str
-    base = os.fspath(cwd) if cwd else os.getcwd()
+    base = os.fspath(cwd) if cwd else _ORIG_OS_GETCWD()
     return os.path.join(base, path_str)
 
 
@@ -1153,9 +1178,14 @@ def _parse_python_invocation(cmd, cwd, env=None):
         isolated = False
         ignore_env = False
         no_user_site = False
+        no_bytecode = False
         while i < len(argv):
             a = argv[i]
-            if a in ("-u", "-B", "-q"):
+            if a in ("-u", "-q"):
+                i += 1
+                continue
+            if a == "-B":
+                no_bytecode = True
                 i += 1
                 continue
             if a == "-I":
@@ -1181,9 +1211,9 @@ def _parse_python_invocation(cmd, cwd, env=None):
                 if not isolated:
                     if not ignore_env and _has_sitecustomize_in_pythonpath(env):
                         return None
-                    if _has_shadow_in_dir(cwd if cwd else os.getcwd()):
+                    if _has_shadow_in_dir(cwd if cwd else _ORIG_OS_GETCWD()):
                         return None
-                return ("code", code, ["-c"] + argv[i + 2:], isolated, ignore_env, no_user_site)
+                return ("code", code, ["-c"] + argv[i + 2:], isolated, ignore_env, no_user_site, no_bytecode)
             if a == "-m":
                 if i + 1 >= len(argv):
                     return None
@@ -1193,14 +1223,14 @@ def _parse_python_invocation(cmd, cwd, env=None):
                 if not isolated:
                     if not ignore_env and _has_sitecustomize_in_pythonpath(env):
                         return None
-                    if _has_shadow_in_dir(cwd if cwd else os.getcwd()):
+                    if _has_shadow_in_dir(cwd if cwd else _ORIG_OS_GETCWD()):
                         return None
-                return ("module", mod, [mod] + argv[i + 2:], isolated, ignore_env, no_user_site)
+                return ("module", mod, [mod] + argv[i + 2:], isolated, ignore_env, no_user_site, no_bytecode)
             if a.startswith("-"):
                 return None
             script = a
             if not os.path.isabs(script):
-                base = cwd if cwd else os.getcwd()
+                base = cwd if cwd else _ORIG_OS_GETCWD()
                 script = os.path.join(base, script)
             if not os.path.isfile(script):
                 return None
@@ -1216,13 +1246,13 @@ def _parse_python_invocation(cmd, cwd, env=None):
                     return None
                 if _has_shadow_in_dir(os.path.dirname(os.path.abspath(script))):
                     return None
-            return ("script", script, [a] + argv[i + 1:], isolated, ignore_env, no_user_site)
+            return ("script", script, [a] + argv[i + 1:], isolated, ignore_env, no_user_site, no_bytecode)
         return None
 
     # Direct executable Python script via shebang (absolute, cwd-relative, or resolved via PATH)
     cand = argv[0]
     if not os.path.isabs(cand):
-        base = cwd if cwd else os.getcwd()
+        base = cwd if cwd else _ORIG_OS_GETCWD()
         joined = os.path.join(base, cand)
         if os.path.isfile(joined):
             cand = joined
@@ -1247,7 +1277,7 @@ def _parse_python_invocation(cmd, cwd, env=None):
                 return None
             if _has_shadow_in_dir(os.path.dirname(os.path.abspath(cand))):
                 return None
-        return ("script", cand, argv, isolated, isolated, isolated)
+        return ("script", cand, argv, isolated, isolated, isolated, False)
     return None
 
 
@@ -1290,7 +1320,7 @@ def _can_vexec_kwargs(kwargs):
 
 
 def _run_vexec_inproc(cmd, parsed, kwargs):
-    kind, target, child_argv, isolated, ignore_env, no_user_site = parsed
+    kind, target, child_argv, isolated, ignore_env, no_user_site, no_bytecode = parsed
     capture_output = bool(kwargs.get("capture_output", False))
     stderr_opt = subprocess.PIPE if capture_output else kwargs.get("stderr", None)
     enc = kwargs.get("encoding") or "utf-8"
@@ -1315,10 +1345,16 @@ def _run_vexec_inproc(cmd, parsed, kwargs):
     saved_stdout = sys.stdout
     saved_stderr = sys.stderr
     saved_path = list(sys.path)
-    saved_cwd = os.getcwd()
+    saved_dont_write_bc = sys.dont_write_bytecode
+    saved_cwd = _ORIG_OS_GETCWD()
     saved_umask = os.umask(0)
     os.umask(saved_umask)
     saved_env = dict(os.environ) if env is not None else None
+    saved_sub_run = subprocess.run
+    saved_sub_popen = subprocess.Popen
+    saved_sub_co = subprocess.check_output
+    saved_sub_cc = subprocess.check_call
+    saved_sub_call = subprocess.call
     saved_mods_keys = set(sys.modules.keys())
     saved_main = sys.modules.get("__main__")
     saved_tempdir = tempfile.tempdir
@@ -1337,28 +1373,39 @@ def _run_vexec_inproc(cmd, parsed, kwargs):
         sys.stdin = cap_in
         sys.stdout = cap_out
         sys.stderr = cap_err
+        subprocess.run = _vexec_run
+        subprocess.Popen = _ORIG_POPEN
+        subprocess.check_output = _vexec_check_output
+        subprocess.check_call = _vexec_check_call
+        subprocess.call = _vexec_call
 
         if env is not None:
             os.environ.clear()
             for k, v in env.items():
                 os.environ[str(k)] = str(v)
 
+        if no_bytecode or (not ignore_env and os.environ.get("PYTHONDONTWRITEBYTECODE")):
+            sys.dont_write_bytecode = True
+
         if cwd is not None:
-            os.chdir(os.fspath(cwd))
+            _ORIG_OS_CHDIR(os.fspath(cwd))
 
         if isolated:
             # Isolated mode (-I): ignore PYTHONPATH, user site, cwd, and script dir
             if _BASE_ISOLATED_SYSPATH is not None:
                 sys.path[:] = list(_BASE_ISOLATED_SYSPATH)
         else:
-            if no_user_site and _BASE_ISOLATED_SYSPATH is not None:
-                user_site = ""
-                try:
-                    user_site = site.getusersitepackages()
-                except Exception:
-                    pass
-                if user_site:
-                    sys.path[:] = [p for p in sys.path if p != user_site]
+            # Start from a clean base sys.path so parent test sys.path mutations never bleed into child VExec calls
+            if _BASE_ISOLATED_SYSPATH is not None:
+                clean_path = list(_BASE_ISOLATED_SYSPATH)
+                if not no_user_site:
+                    try:
+                        user_site = site.getusersitepackages()
+                        if user_site and os.path.isdir(user_site) and user_site not in clean_path:
+                            clean_path.append(user_site)
+                    except Exception:
+                        pass
+                sys.path[:] = clean_path
             if not ignore_env:
                 py_path = os.environ.get("PYTHONPATH")
                 if py_path:
@@ -1374,13 +1421,13 @@ def _run_vexec_inproc(cmd, parsed, kwargs):
             runpy.run_path(target, run_name="__main__")
         elif kind == "module":
             if not isolated:
-                cur = os.getcwd()
+                cur = _ORIG_OS_GETCWD()
                 if cur not in sys.path:
                     sys.path.insert(0, cur)
             runpy.run_module(target, run_name="__main__", alter_sys=True)
         elif kind == "code":
             if not isolated:
-                cur = os.getcwd()
+                cur = _ORIG_OS_GETCWD()
                 if cur not in sys.path:
                     sys.path.insert(0, cur)
             ns = {"__name__": "__main__", "__file__": "<string>", "__builtins__": __builtins__}
@@ -1405,8 +1452,14 @@ def _run_vexec_inproc(cmd, parsed, kwargs):
         sys.stdout = saved_stdout
         sys.stderr = saved_stderr
         sys.path[:] = saved_path
+        sys.dont_write_bytecode = saved_dont_write_bc
+        subprocess.run = saved_sub_run
+        subprocess.Popen = saved_sub_popen
+        subprocess.check_output = saved_sub_co
+        subprocess.check_call = saved_sub_cc
+        subprocess.call = saved_sub_call
         try:
-            os.chdir(saved_cwd)
+            _ORIG_OS_CHDIR(saved_cwd)
         except OSError:
             pass
         os.umask(saved_umask)
@@ -1527,10 +1580,15 @@ def _guarded_fcntl(fd, cmd, *args, **kwargs):
 
 def _install_guards():
     subprocess.run = _vexec_run
+    subprocess.Popen = _ORIG_POPEN
     subprocess.check_output = _vexec_check_output
     subprocess.check_call = _vexec_check_call
     subprocess.call = _vexec_call
+    shutil.which = _ORIG_SHUTIL_WHICH
     socket.socket.connect = _guarded_connect
+    socket.create_connection = _ORIG_CREATE_CONN
+    os.getcwd = _ORIG_OS_GETCWD
+    os.chdir = _ORIG_OS_CHDIR
     if _fcntl is not None:
         if _ORIG_FCNTL_LOCKF is not None:
             _fcntl.lockf = _guarded_lockf
@@ -1688,6 +1746,9 @@ def _capture_isolated_syspath():
 
 def _handle_configure(req):
     _capture_isolated_syspath()
+    # Match macOS Python.app startup normalization of LaunchServices XPC_SERVICE_NAME
+    if sys.platform == "darwin" and os.environ.get("XPC_SERVICE_NAME", "").startswith("application."):
+        os.environ["XPC_SERVICE_NAME"] = "0"
     _BTEST_CFG["repo"] = req.get("repo", "")
     exe = req.get("python_exe", "")
     if exe:
@@ -1705,6 +1766,157 @@ def _handle_configure(req):
     return {"ok": True, "python_version": sys.version.split()[0], "executable": sys.executable}
 
 
+_MODULE_ISOLATE_TOKENS = (
+    "pthread_sigmask",
+    "os.kill(os.getpid(",
+    "os.fork(",
+    "resource.setrlimit",
+    "multiprocessing.set_start_method",
+    "ctypes.pythonapi",
+)
+
+_ISOLATED_MOD_RUNNER = r'''
+import io, json, os, sys, time, traceback, unittest
+repo, m = sys.argv[1], sys.argv[2]
+sys.argv = ["unittest", m]
+os.chdir(repo)
+for p in (os.path.join(repo, "tests"), repo):
+    if os.path.isdir(p) and p not in sys.path:
+        sys.path.insert(0, p)
+
+class R(unittest.TestResult):
+    def __init__(self):
+        super().__init__()
+        self.outcomes = []
+        self._starts = {}
+    def startTest(self, t):
+        super().startTest(t)
+        self._starts[id(t)] = time.monotonic_ns()
+    def _dur(self, t):
+        t0 = self._starts.pop(id(t), None)
+        return 0 if t0 is None else max(0, (time.monotonic_ns() - t0) // 1000)
+    def addSuccess(self, t):
+        super().addSuccess(t)
+        self.outcomes.append({"id": t.id(), "status": "pass", "duration_us": self._dur(t), "detail": ""})
+    def addFailure(self, t, e):
+        super().addFailure(t, e)
+        self.outcomes.append({"id": t.id(), "status": "fail", "duration_us": self._dur(t), "detail": "".join(traceback.format_exception(*e))})
+    def addError(self, t, e):
+        super().addError(t, e)
+        self.outcomes.append({"id": t.id(), "status": "error", "duration_us": self._dur(t), "detail": "".join(traceback.format_exception(*e))})
+    def addSkip(self, t, r):
+        super().addSkip(t, r)
+        self.outcomes.append({"id": t.id(), "status": "skip", "duration_us": self._dur(t), "detail": str(r)})
+    def addExpectedFailure(self, t, e):
+        super().addExpectedFailure(t, e)
+        self.outcomes.append({"id": t.id(), "status": "xfail", "duration_us": self._dur(t), "detail": ""})
+    def addSubTest(self, t, sub, e):
+        super().addSubTest(t, sub, e)
+        if e is not None:
+            st = "fail" if issubclass(e[0], t.failureException) else "error"
+            self.outcomes.append({"id": sub.id(), "status": st, "duration_us": 0, "detail": "".join(traceback.format_exception(*e))})
+    def addUnexpectedSuccess(self, t):
+        super().addUnexpectedSuccess(t)
+        self.outcomes.append({"id": t.id(), "status": "fail", "duration_us": self._dur(t), "detail": "unexpected success"})
+
+t0 = time.monotonic_ns()
+orig_out, orig_err = sys.stdout, sys.stderr
+sys.stdout = io.TextIOWrapper(io.BytesIO(), encoding="utf-8", errors="replace", write_through=True)
+sys.stderr = io.TextIOWrapper(io.BytesIO(), encoding="utf-8", errors="replace", write_through=True)
+p = f = er = sk = 0
+outcomes = []
+try:
+    suite = unittest.TestLoader().loadTestsFromName(m)
+    res = R()
+    suite.run(res)
+    outcomes = res.outcomes
+    for o in outcomes:
+        st = o["status"]
+        if st in ("pass", "xfail"): p += 1
+        elif st == "fail": f += 1
+        elif st == "error": er += 1
+        elif st == "skip": sk += 1
+    if not res.wasSuccessful() and f == 0 and er == 0:
+        er += 1
+except Exception:
+    er += 1
+    outcomes.append({"id": m, "status": "error", "duration_us": 0, "detail": traceback.format_exc()})
+finally:
+    sys.stdout, sys.stderr = orig_out, orig_err
+dur_us = max(0, (time.monotonic_ns() - t0) // 1000)
+print("__BTEST_ISO_MOD__ " + json.dumps({
+    "module": m,
+    "ok": (f == 0 and er == 0),
+    "passed": p,
+    "failed": f,
+    "errors": er,
+    "skipped": sk,
+    "duration_us": dur_us,
+    "path_mutated": False,
+    "sig_leaked": False,
+    "tests": outcomes,
+}))
+'''
+
+
+def _module_needs_isolated_child(repo, mod_name):
+    try:
+        mod_path = os.path.join(repo, "tests", mod_name + ".py")
+        if not os.path.isfile(mod_path):
+            return False
+        with open(mod_path, "r", encoding="utf-8", errors="replace") as fh:
+            src = fh.read()
+        for tok in _MODULE_ISOLATE_TOKENS:
+            if tok in src:
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def _run_module_isolated_child(repo, mod_name, home_dir, cow_dir):
+    t0 = time.monotonic_ns()
+    child_env = dict(os.environ)
+    if home_dir:
+        child_env["HOME"] = home_dir
+    if cow_dir:
+        child_env["BTEST_COW_HOME"] = cow_dir
+    pr = _ORIG_RUN(
+        [_BTEST_CFG["python_exe"], "-c", _ISOLATED_MOD_RUNNER, repo, mod_name],
+        cwd=repo,
+        env=child_env,
+        capture_output=True,
+        text=True,
+    )
+    _BTEST_STATS["real_spawns"] += 1
+    _BTEST_STATS["python_real_spawns"] += 1
+    for line in reversed(pr.stdout.splitlines()):
+        if line.startswith("__BTEST_ISO_MOD__ "):
+            payload = json.loads(line[len("__BTEST_ISO_MOD__ "):])
+            payload["vexec_inproc"] = 0
+            payload["vexec_real"] = 1
+            payload["vexec_python_real"] = 1
+            payload["vexec_sandbox_pool_hits"] = 0
+            return payload
+    dur_us = max(0, (time.monotonic_ns() - t0) // 1000)
+    return {
+        "module": mod_name,
+        "ok": False,
+        "passed": 0,
+        "failed": 0,
+        "errors": 1,
+        "skipped": 0,
+        "duration_us": dur_us,
+        "path_mutated": False,
+        "sig_leaked": False,
+        "vexec_inproc": 0,
+        "vexec_real": 1,
+        "vexec_python_real": 1,
+        "vexec_sandbox_pool_hits": 0,
+        "tests": [{"id": mod_name, "status": "error", "duration_us": dur_us, "detail": (pr.stdout + "\n" + pr.stderr)[-4000:]}],
+    }
+
+
 def _handle_run_module(req):
     global _BTEST_LOCKS_ACTIVE
     _BTEST_LOCKS_ACTIVE = False
@@ -1713,14 +1925,23 @@ def _handle_run_module(req):
     home_dir = req.get("home_dir", "")
     cow_dir = req.get("cow_dir", "")
 
+    if _module_needs_isolated_child(repo, mod_name):
+        return _run_module_isolated_child(repo, mod_name, home_dir, cow_dir)
+
     t0 = time.monotonic_ns()
     stats_before = dict(_BTEST_STATS)
-    saved_cwd = os.getcwd()
+    saved_argv = list(sys.argv)
+    saved_cwd = _ORIG_OS_GETCWD()
     saved_umask = os.umask(0)
     os.umask(saved_umask)
     saved_env = dict(os.environ)
     saved_path_env = os.environ.get("PATH", "")
     saved_sys_path = list(sys.path)
+    saved_meta_path = list(sys.meta_path)
+    saved_path_hooks = list(sys.path_hooks)
+    saved_excepthook = sys.excepthook
+    saved_unraisablehook = getattr(sys, "unraisablehook", None)
+    saved_dont_write_bc = sys.dont_write_bytecode
     saved_mods_keys = set(sys.modules.keys())
     saved_main = sys.modules.get("__main__")
     saved_tempdir = tempfile.tempdir
@@ -1746,11 +1967,12 @@ def _handle_run_module(req):
     skipped = 0
 
     try:
+        sys.argv = ["unittest", mod_name]
         if home_dir:
             os.environ["HOME"] = home_dir
         if cow_dir:
             os.environ["BTEST_COW_HOME"] = cow_dir
-        os.chdir(repo)
+        _ORIG_OS_CHDIR(repo)
         tests_dir = os.path.join(repo, "tests")
         for p in (tests_dir, repo):
             if os.path.isdir(p) and p not in sys.path:
@@ -1798,16 +2020,24 @@ def _handle_run_module(req):
     finally:
         _BTEST_LOCKS_ACTIVE = False
         _SB_POOL.close_all()
+        sys.argv = saved_argv
         sys.stdout = saved_stdout
         sys.stderr = saved_stderr
         try:
-            os.chdir(saved_cwd)
+            _ORIG_OS_CHDIR(saved_cwd)
         except OSError:
             pass
         os.umask(saved_umask)
         os.environ.clear()
         os.environ.update(saved_env)
         sys.path[:] = saved_sys_path
+        sys.meta_path[:] = saved_meta_path
+        sys.path_hooks[:] = saved_path_hooks
+        sys.path_importer_cache.clear()
+        sys.excepthook = saved_excepthook
+        if saved_unraisablehook is not None:
+            sys.unraisablehook = saved_unraisablehook
+        sys.dont_write_bytecode = saved_dont_write_bc
         if sig_leaked:
             try:
                 signal.signal(signal.SIGTERM, saved_sigterm)
@@ -1927,7 +2157,7 @@ def _handle_run_selftest(req):
             os.environ["HOME"] = home_dir
         if cow_dir:
             os.environ["BTEST_COW_HOME"] = cow_dir
-        os.chdir(repo)
+        _ORIG_OS_CHDIR(repo)
         sys.argv = [script_path]
         sys.stdout = cap_out
         sys.stderr = cap_err
@@ -1961,7 +2191,7 @@ def _handle_run_selftest(req):
         sys.stdout = saved_stdout
         sys.stderr = saved_stderr
         try:
-            os.chdir(saved_cwd)
+            _ORIG_OS_CHDIR(saved_cwd)
         except OSError:
             pass
         os.umask(saved_umask)
