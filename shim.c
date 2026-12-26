@@ -29,6 +29,7 @@
 
 #ifdef __APPLE__
 #include <arpa/inet.h>
+#include <mach-o/dyld.h>
 #include <netinet/in.h>
 #include <spawn.h>
 #include <sys/clonefile.h>
@@ -133,6 +134,31 @@ BTEST_EXPORT int32_t btest_os_fingerprint(unsigned char *out_ptr, size_t out_cap
     if (out_len) *out_len = (uint64_t)len;
     if (!out_ptr || out_cap < len) return -2;
     memcpy(out_ptr, buf, len);
+    return 0;
+}
+
+BTEST_EXPORT int32_t btest_self_exe(unsigned char *out_ptr, size_t out_cap, uint64_t *out_len) {
+    char raw[PATH_MAX];
+    char resolved[PATH_MAX];
+#ifdef __APPLE__
+    uint32_t sz = (uint32_t)sizeof(raw);
+    if (_NSGetExecutablePath(raw, &sz) != 0) {
+        if (out_len) *out_len = 0;
+        return -1;
+    }
+#else
+    ssize_t n = readlink("/proc/self/exe", raw, sizeof(raw) - 1);
+    if (n <= 0) {
+        if (out_len) *out_len = 0;
+        return -1;
+    }
+    raw[n] = '\0';
+#endif
+    const char *src = realpath(raw, resolved) ? resolved : raw;
+    size_t len = strlen(src);
+    if (out_len) *out_len = (uint64_t)len;
+    if (!out_ptr || out_cap < len) return -2;
+    memcpy(out_ptr, src, len);
     return 0;
 }
 
@@ -1264,9 +1290,12 @@ typedef int (*fn_PyRun_SimpleString)(const char *);
 typedef PyObj *(*fn_PyImport_AddModule)(const char *);
 typedef PyObj *(*fn_PyModule_GetDict)(PyObj *);
 typedef PyObj *(*fn_PyDict_GetItemString)(PyObj *, const char *);
+typedef int (*fn_PyDict_SetItemString)(PyObj *, const char *, PyObj *);
+typedef PyObj *(*fn_PyLong_FromUnsignedLongLong)(unsigned long long);
 typedef PyObj *(*fn_PyUnicode_FromStringAndSize)(const char *, PySsizeT);
 typedef const char *(*fn_PyUnicode_AsUTF8AndSize)(PyObj *, PySsizeT *);
 typedef PyObj *(*fn_PyObject_CallFunctionObjArgs)(PyObj *, ...);
+typedef void (*fn_Py_IncRef)(PyObj *);
 typedef void (*fn_Py_DecRef)(PyObj *);
 typedef PyObj *(*fn_PyErr_Occurred)(void);
 typedef void (*fn_PyErr_Print)(void);
@@ -1282,13 +1311,17 @@ static struct {
     fn_PyImport_AddModule PyImport_AddModule;
     fn_PyModule_GetDict PyModule_GetDict;
     fn_PyDict_GetItemString PyDict_GetItemString;
+    fn_PyDict_SetItemString PyDict_SetItemString;
+    fn_PyLong_FromUnsignedLongLong PyLong_FromUnsignedLongLong;
     fn_PyUnicode_FromStringAndSize PyUnicode_FromStringAndSize;
     fn_PyUnicode_AsUTF8AndSize PyUnicode_AsUTF8AndSize;
     fn_PyObject_CallFunctionObjArgs PyObject_CallFunctionObjArgs;
+    fn_Py_IncRef Py_IncRef;
     fn_Py_DecRef Py_DecRef;
     fn_PyErr_Occurred PyErr_Occurred;
     fn_PyErr_Print PyErr_Print;
     fn_PyErr_Clear PyErr_Clear;
+    PyObj *dispatch_fn;
     char *last_resp;
     size_t last_resp_len;
 } g_py;
@@ -1335,9 +1368,12 @@ BTEST_EXPORT int32_t btest_py_init(
     LOAD_SYM(PyImport_AddModule, "PyImport_AddModule");
     LOAD_SYM(PyModule_GetDict, "PyModule_GetDict");
     LOAD_SYM(PyDict_GetItemString, "PyDict_GetItemString");
+    LOAD_SYM(PyDict_SetItemString, "PyDict_SetItemString");
+    LOAD_SYM(PyLong_FromUnsignedLongLong, "PyLong_FromUnsignedLongLong");
     LOAD_SYM(PyUnicode_FromStringAndSize, "PyUnicode_FromStringAndSize");
     LOAD_SYM(PyUnicode_AsUTF8AndSize, "PyUnicode_AsUTF8AndSize");
     LOAD_SYM(PyObject_CallFunctionObjArgs, "PyObject_CallFunctionObjArgs");
+    LOAD_SYM(Py_IncRef, "Py_IncRef");
     LOAD_SYM(Py_DecRef, "Py_DecRef");
     LOAD_SYM(PyErr_Occurred, "PyErr_Occurred");
     LOAD_SYM(PyErr_Print, "PyErr_Print");
@@ -1349,6 +1385,23 @@ BTEST_EXPORT int32_t btest_py_init(
     signal(SIGPIPE, SIG_IGN);
     if (!g_py.Py_IsInitialized()) {
         g_py.Py_InitializeEx(0);
+    }
+
+    // Expose native btest_seatbelt_probe C function pointer to embedded Python VExec bridge
+    {
+        PyObj *main_mod = g_py.PyImport_AddModule("__main__");
+        if (main_mod) {
+            PyObj *main_dict = g_py.PyModule_GetDict(main_mod);
+            if (main_dict) {
+                PyObj *addr_obj = g_py.PyLong_FromUnsignedLongLong(
+                    (unsigned long long)(uintptr_t)&btest_seatbelt_probe
+                );
+                if (addr_obj) {
+                    (void)g_py.PyDict_SetItemString(main_dict, "__btest_seatbelt_probe_addr__", addr_obj);
+                    g_py.Py_DecRef(addr_obj);
+                }
+            }
+        }
     }
 
     char *boot = (char *)malloc(boot_len + 1);
@@ -1366,6 +1419,20 @@ BTEST_EXPORT int32_t btest_py_init(
         return -3;
     }
 
+    {
+        PyObj *main_mod = g_py.PyImport_AddModule("__main__");
+        if (main_mod) {
+            PyObj *main_dict = g_py.PyModule_GetDict(main_mod);
+            if (main_dict) {
+                PyObj *fn = g_py.PyDict_GetItemString(main_dict, "__btest_dispatch__");
+                if (fn) {
+                    g_py.Py_IncRef(fn);
+                    g_py.dispatch_fn = fn;
+                }
+            }
+        }
+    }
+
     g_py.ready = 1;
     return 0;
 }
@@ -1378,12 +1445,15 @@ BTEST_EXPORT int32_t btest_py_call(
     py_clear_resp();
     if (!g_py.ready || !req_ptr) return -1;
 
-    PyObj *main_mod = g_py.PyImport_AddModule("__main__");
-    if (!main_mod) return -2;
-    PyObj *main_dict = g_py.PyModule_GetDict(main_mod);
-    if (!main_dict) return -2;
-    PyObj *fn = g_py.PyDict_GetItemString(main_dict, "__btest_dispatch__");
-    if (!fn) return -3;
+    PyObj *fn = g_py.dispatch_fn;
+    if (!fn) {
+        PyObj *main_mod = g_py.PyImport_AddModule("__main__");
+        if (!main_mod) return -2;
+        PyObj *main_dict = g_py.PyModule_GetDict(main_mod);
+        if (!main_dict) return -2;
+        fn = g_py.PyDict_GetItemString(main_dict, "__btest_dispatch__");
+        if (!fn) return -3;
+    }
 
     PyObj *py_req = g_py.PyUnicode_FromStringAndSize((const char *)req_ptr, (PySsizeT)req_len);
     if (!py_req) {
@@ -1434,9 +1504,16 @@ BTEST_EXPORT int32_t btest_py_take_resp(unsigned char *out_ptr, size_t out_cap) 
 }
 
 BTEST_EXPORT int32_t btest_py_finalize(void) {
+#ifdef __APPLE__
+    (void)btest_sb_pool_close_all();
+#endif
     py_clear_resp();
     if (!g_py.ready) return 0;
     g_py.ready = 0;
+    if (g_py.dispatch_fn && g_py.Py_DecRef) {
+        g_py.Py_DecRef(g_py.dispatch_fn);
+        g_py.dispatch_fn = NULL;
+    }
     if (g_py.Py_IsInitialized && g_py.Py_IsInitialized() && g_py.Py_FinalizeEx) {
         return g_py.Py_FinalizeEx();
     }

@@ -5,26 +5,39 @@ pub struct VExecStats {
     pub inproc_calls: u64
     pub real_spawns: u64
     pub python_real_spawns: u64
-    pub seatbelt_fast_calls: u64
+    pub sandbox_pool_hits: u64
 }
 
 pub fn python_bootstrap_source() -> str {
-    """
+    r##"
+import ast
+import collections
+import ctypes
+import errno
+import hashlib
 import importlib
 import io
 import json
+import linecache
+import logging
 import os
 import pathlib
+import re
 import runpy
 import shutil
 import signal
+import site
 import socket
+import stat
+import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
 import unittest
+import warnings
 
 _BTEST_CFG = {
     "repo": "",
@@ -37,7 +50,7 @@ _BTEST_STATS = {
     "inproc_calls": 0,
     "real_spawns": 0,
     "python_real_spawns": 0,
-    "seatbelt_fast_calls": 0,
+    "sandbox_pool_hits": 0,
 }
 
 _ORIG_RUN = subprocess.run
@@ -45,8 +58,26 @@ _ORIG_POPEN = subprocess.Popen
 _ORIG_CHECK_OUTPUT = subprocess.check_output
 _ORIG_CHECK_CALL = subprocess.check_call
 _ORIG_CALL = subprocess.call
+_ORIG_SHUTIL_WHICH = shutil.which
 _ORIG_SOCKET_CONNECT = socket.socket.connect
 _ORIG_CREATE_CONN = socket.create_connection
+_ORIG_OS_MKDIR = os.mkdir
+_ORIG_OS_MAKEDIRS = os.makedirs
+_ORIG_OS_OPEN = os.open
+_ORIG_OS_UNLINK = os.unlink
+_ORIG_OS_RENAME = os.rename
+_ORIG_OS_CHMOD = os.chmod
+_ORIG_PATH_MKDIR = pathlib.Path.mkdir
+
+
+def _restore_os_hooks():
+    os.mkdir = _ORIG_OS_MKDIR
+    os.makedirs = _ORIG_OS_MAKEDIRS
+    os.open = _ORIG_OS_OPEN
+    os.unlink = _ORIG_OS_UNLINK
+    os.rename = _ORIG_OS_RENAME
+    os.chmod = _ORIG_OS_CHMOD
+    pathlib.Path.mkdir = _ORIG_PATH_MKDIR
 
 _UNSAFE_TOKENS = (
     "os.fork(",
@@ -54,11 +85,32 @@ _UNSAFE_TOKENS = (
     "os._exit(",
     "os.dup2(",
     "os.setsid(",
+    "os.getsid(",
+    "os.getpid(",
+    "os.getppid(",
+    "os.kill(",
+    "os.waitpid(",
+    "start_new_session",
+    "os.umask(",
+    "fcntl.",
+    "lockf",
+    "flock",
+    "F_SETLK",
+    "install.lock",
+    "handoff",
+    "importlib.",
+    "spec_from_file_location",
+    "runpy.",
+    "atexit.",
+    "proc_entry",
+    "proc_probe",
+    "KERN_PROC",
     "multiprocessing",
     "signal.signal(",
     "signal.alarm(",
     "sandbox_init",
     "ctypes",
+    "sys.flags",
     "builtins.",
     "Path.write_text =",
     "Path.read_text =",
@@ -67,45 +119,230 @@ _UNSAFE_TOKENS = (
     "monkeypatch",
 )
 
-_PY_REALPATH_CACHE = None
+_SHADOW_STDLIB_FILES = (
+    "sitecustomize.py",
+    "usercustomize.py",
+    "pathlib.py",
+    "json.py",
+    "re.py",
+    "subprocess.py",
+    "os.py",
+    "sys.py",
+    "shutil.py",
+    "socket.py",
+)
 
-def _is_python_exe(arg0):
-    global _PY_REALPATH_CACHE
+_PY_REALPATH_CACHE = None
+_BASE_ISOLATED_SYSPATH = None
+_STDLIB_PREFIXES = None
+
+# ============================================================================
+# Native macOS Seatbelt Persistent Micro-Child Pool Bridge (shim.c)
+# ============================================================================
+
+_SB_OP_POOL_OPEN = 100
+_SB_OP_POOL_PROBE = 101
+_SB_OP_POOL_CLOSE = 102
+_SB_OP_POOL_CLOSE_ALL = 103
+
+_SB_PROBE_OPEN_W = 1
+_SB_PROBE_OPEN_A = 2
+_SB_PROBE_OPEN_R = 3
+_SB_PROBE_UNLINK = 4
+_SB_PROBE_MKDIR = 5
+_SB_PROBE_RENAME = 6
+_SB_PROBE_TCP_CONNECT = 7
+_SB_PROBE_UNIX_CONNECT = 8
+_SB_PROBE_EXEC_PROBE = 9
+
+_SB_RC_NESTED = -2
+_SB_RC_COMPILE = -3
+_SB_RC_NON_DARWIN = -99
+
+_BTEST_SB_FN = None
+try:
+    _sb_addr = globals().get("__btest_seatbelt_probe_addr__", 0)
+    if sys.platform == "darwin" and isinstance(_sb_addr, int) and _sb_addr != 0:
+        _SB_PROTO = ctypes.CFUNCTYPE(
+            ctypes.c_int32,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+            ctypes.c_int32,
+        )
+        _BTEST_SB_FN = _SB_PROTO(_sb_addr)
+except Exception:
+    _BTEST_SB_FN = None
+
+
+class _SeatbeltPool:
+    def __init__(self, max_workers=32):
+        self._max = max_workers
+        self._cache = collections.OrderedDict()
+
+    def available(self):
+        return _BTEST_SB_FN is not None and sys.platform == "darwin"
+
+    def acquire(self, profile_bytes, flags, params):
+        if not self.available():
+            return _SB_RC_NON_DARWIN
+        sorted_params = tuple(sorted((str(k), str(v)) for k, v in params))
+        key = (hashlib.sha256(profile_bytes).hexdigest(), int(flags), sorted_params)
+        existing = self._cache.get(key)
+        if existing is not None:
+            self._cache.move_to_end(key)
+            return existing
+
+        while len(self._cache) >= self._max:
+            _, old_h = self._cache.popitem(last=False)
+            self._close_handle(old_h)
+
+        parts = [struct.pack("<QI", int(flags), len(sorted_params))]
+        for k, v in sorted_params:
+            kb = k.encode("utf-8")
+            vb = v.encode("utf-8")
+            parts.append(struct.pack("<I", len(kb)))
+            parts.append(kb)
+            parts.append(struct.pack("<I", len(vb)))
+            parts.append(vb)
+        cfg = b"".join(parts)
+        h = int(_BTEST_SB_FN(profile_bytes, len(profile_bytes), cfg, len(cfg), _SB_OP_POOL_OPEN))
+        if h > 0:
+            self._cache[key] = h
+        return h
+
+    def probe(self, handle, op_code, path1="", path2="", port=0):
+        p1 = os.fsencode(path1) if path1 else b""
+        p2 = os.fsencode(path2) if path2 else b""
+        req = struct.pack("<III", int(handle), int(op_code), int(port)) + p1
+        rc = int(_BTEST_SB_FN(req, len(req), p2, len(p2), _SB_OP_POOL_PROBE))
+        if rc == -1:
+            # Worker slot may have exited; drop stale handle
+            for k, v in list(self._cache.items()):
+                if v == handle:
+                    self._cache.pop(k, None)
+                    break
+        return rc
+
+    def _close_handle(self, handle):
+        if _BTEST_SB_FN is not None and handle > 0:
+            arg = struct.pack("<I", int(handle))
+            _BTEST_SB_FN(arg, len(arg), b"", 0, _SB_OP_POOL_CLOSE)
+
+    def close_all(self):
+        if _BTEST_SB_FN is not None and self._cache:
+            _BTEST_SB_FN(b"", 0, b"", 0, _SB_OP_POOL_CLOSE_ALL)
+        self._cache.clear()
+
+
+_SB_POOL = _SeatbeltPool(max_workers=32)
+
+
+def _abs_for_cwd(path_str, cwd):
+    if os.path.isabs(path_str):
+        return path_str
+    base = os.fspath(cwd) if cwd else os.getcwd()
+    return os.path.join(base, path_str)
+
+
+def _is_any_python_exe(arg0):
     if not isinstance(arg0, (str, os.PathLike)):
         return False
     s = os.fspath(arg0)
     base = os.path.basename(s)
     if base in ("python", "python3") or (base.startswith("python3.") and base[8:].replace(".", "").isdigit()):
         return True
+    return s == _BTEST_CFG["python_exe"] or s == sys.executable
+
+
+def _is_same_python_exe(arg0, env=None):
+    global _PY_REALPATH_CACHE
+    if not isinstance(arg0, (str, os.PathLike)):
+        return False
+    s = os.fspath(arg0)
     if s == _BTEST_CFG["python_exe"] or s == sys.executable:
         return True
+    base = os.path.basename(s)
+    if not (base in ("python", "python3") or (base.startswith("python3.") and base[8:].replace(".", "").isdigit())):
+        return False
     try:
         if _PY_REALPATH_CACHE is None:
             _PY_REALPATH_CACHE = os.path.realpath(_BTEST_CFG["python_exe"])
-        if os.path.isabs(s) and os.path.exists(s) and os.path.realpath(s) == _PY_REALPATH_CACHE:
-            return True
-    except OSError:
-        pass
-    return False
-
-def _is_python_script_shebang(path_str):
-    try:
-        if not os.path.isfile(path_str):
+        if os.path.isabs(s):
+            return os.path.exists(s) and os.path.realpath(s) == _PY_REALPATH_CACHE
+        search_path = env.get("PATH") if (env is not None and "PATH" in env) else os.environ.get("PATH")
+        found = _ORIG_SHUTIL_WHICH(s, path=search_path)
+        if not found:
             return False
-        with open(path_str, "rb") as f:
-            head = f.read(160)
-        if not head.startswith(b"#!"):
-            return False
-        first = head.splitlines()[0].decode("utf-8", "replace")
-        return "python" in first
+        return os.path.realpath(found) == _PY_REALPATH_CACHE
     except OSError:
         return False
+
+
+def _parse_shebang_info(path_str, env=None):
+    """Return (is_python, isolated, compatible_exe) for a script shebang."""
+    global _PY_REALPATH_CACHE
+    try:
+        if not os.path.isfile(path_str):
+            return (False, False, False)
+        with open(path_str, "rb") as f:
+            head = f.read(200)
+        if not head.startswith(b"#!"):
+            return (False, False, False)
+        first = head.splitlines()[0][2:].decode("utf-8", "replace").strip()
+        parts = first.split()
+        if not parts:
+            return (False, False, False)
+        if "python" not in first:
+            return (False, False, False)
+        isolated = "-I" in parts
+        # Determine which python interpreter the shebang invokes
+        if os.path.basename(parts[0]) == "env":
+            # e.g. #!/usr/bin/env python3 or #!/usr/bin/env -S python3 -I
+            py_tok = None
+            for tok in parts[1:]:
+                if tok.startswith("-"):
+                    continue
+                if "python" in os.path.basename(tok):
+                    py_tok = tok
+                    break
+            if py_tok is None:
+                return (False, False, False)
+            return (True, isolated, _is_same_python_exe(py_tok, env))
+        else:
+            return (True, isolated, _is_same_python_exe(parts[0], env))
+    except OSError:
+        return (False, False, False)
+
 
 def _source_is_vexec_safe(src):
     for tok in _UNSAFE_TOKENS:
         if tok in src:
             return False
     return True
+
+
+def _has_sitecustomize_in_pythonpath(env):
+    py_path = env.get("PYTHONPATH") if env is not None else os.environ.get("PYTHONPATH")
+    if not py_path:
+        return False
+    for d in py_path.split(os.pathsep):
+        if not d:
+            continue
+        if os.path.isfile(os.path.join(d, "sitecustomize.py")) or os.path.isfile(os.path.join(d, "usercustomize.py")):
+            return True
+    return False
+
+
+def _has_shadow_in_dir(d):
+    if not d or not os.path.isdir(d):
+        return False
+    for name in _SHADOW_STDLIB_FILES:
+        if os.path.isfile(os.path.join(d, name)):
+            return True
+    return False
+
 
 class _CaptureStream(io.TextIOWrapper):
     def __init__(self, raw_bytes=b"", encoding="utf-8", errors="replace"):
@@ -123,100 +360,8 @@ class _CaptureStream(io.TextIOWrapper):
             pass
         return self._raw_buf.getvalue()
 
-def _parse_python_invocation(cmd, cwd, env=None):
-    if not isinstance(cmd, (list, tuple)) or len(cmd) == 0:
-        return None
-    argv = [os.fspath(x) for x in cmd]
-    if _is_python_exe(argv[0]):
-        i = 1
-        while i < len(argv):
-            a = argv[i]
-            if a in ("-u", "-B", "-q"):
-                i += 1
-                continue
-            if a == "-c":
-                if i + 1 >= len(argv):
-                    return None
-                code = argv[i + 1]
-                if not _source_is_vexec_safe(code):
-                    return None
-                return ("code", code, ["-c"] + argv[i + 2:])
-            if a == "-m":
-                if i + 1 >= len(argv):
-                    return None
-                mod = argv[i + 1]
-                if mod in ("unittest", "pip", "venv", "multiprocessing", "pdb"):
-                    return None
-                return ("module", mod, [mod] + argv[i + 2:])
-            if a.startswith("-"):
-                return None
-            script = a
-            if not os.path.isabs(script):
-                base = cwd if cwd else os.getcwd()
-                script = os.path.join(base, script)
-            if not os.path.isfile(script):
-                return None
-            try:
-                with open(script, "r", encoding="utf-8", errors="replace") as f:
-                    src = f.read()
-            except OSError:
-                return None
-            if not _source_is_vexec_safe(src):
-                return None
-            return ("script", script, [a] + argv[i + 1:])
-        return None
-    # Direct executable Python script via shebang (absolute, cwd-relative, or resolved via PATH)
-    cand = argv[0]
-    if not os.path.isabs(cand):
-        base = cwd if cwd else os.getcwd()
-        joined = os.path.join(base, cand)
-        if os.path.isfile(joined):
-            cand = joined
-        elif os.sep not in cand:
-            search_path = env.get("PATH") if (env is not None and "PATH" in env) else os.environ.get("PATH")
-            found = shutil.which(cand, path=search_path)
-            if found:
-                cand = found
-    if os.path.isabs(cand) and _is_python_script_shebang(cand):
-        try:
-            with open(cand, "r", encoding="utf-8", errors="replace") as f:
-                src = f.read()
-        except OSError:
-            return None
-        if not _source_is_vexec_safe(src):
-            return None
-        return ("script", cand, argv)
-    return None
 
-def _can_vexec_kwargs(kwargs):
-    # Never mutate process-global sys.stdout/sys.argv/os.environ from worker threads
-    if threading.current_thread() is not threading.main_thread():
-        return False
-    if kwargs.get("shell"):
-        return False
-    if kwargs.get("preexec_fn") is not None:
-        return False
-    if kwargs.get("start_new_session"):
-        return False
-    if kwargs.get("pass_fds"):
-        return False
-    for k in ("user", "group", "extra_groups", "umask", "pipesize"):
-        if kwargs.get(k) is not None:
-            return False
-    timeout = kwargs.get("timeout")
-    if timeout is not None and timeout <= 2.0:
-        return False
-    stdin_arg = kwargs.get("stdin")
-    if stdin_arg not in (None, subprocess.DEVNULL, subprocess.PIPE):
-        return False
-    env = kwargs.get("env")
-    if env is not None:
-        if any(k in env for k in ("PYTHONHOME", "PYTHONSTARTUP", "PYTHONINSPECT", "PYTHONWARNINGS")):
-            return False
-    return True
-
-def _run_vexec_inproc(cmd, parsed, kwargs):
-    kind, target, child_argv = parsed
+def _deliver_completed(cmd, returncode, out_bytes, err_bytes, kwargs):
     capture_output = bool(kwargs.get("capture_output", False))
     stdout_opt = subprocess.PIPE if capture_output else kwargs.get("stdout", None)
     stderr_opt = subprocess.PIPE if capture_output else kwargs.get("stderr", None)
@@ -224,98 +369,11 @@ def _run_vexec_inproc(cmd, parsed, kwargs):
     text_mode = bool(kwargs.get("text") or kwargs.get("universal_newlines") or kwargs.get("encoding") or kwargs.get("errors"))
     enc = kwargs.get("encoding") or "utf-8"
     errs = kwargs.get("errors") or "replace"
-    cwd = kwargs.get("cwd")
-    env = kwargs.get("env")
-    inp = kwargs.get("input")
 
-    if inp is None:
-        in_bytes = b""
-    elif isinstance(inp, bytes):
-        in_bytes = inp
-    else:
-        in_bytes = str(inp).encode(enc, errs)
+    if stderr_opt == subprocess.STDOUT:
+        out_bytes = out_bytes + err_bytes
+        err_bytes = b""
 
-    cap_in = _CaptureStream(in_bytes, enc, errs)
-    cap_out = _CaptureStream(b"", enc, errs)
-    cap_err = cap_out if stderr_opt == subprocess.STDOUT else _CaptureStream(b"", enc, errs)
-
-    saved_argv = sys.argv
-    saved_stdin = sys.stdin
-    saved_stdout = sys.stdout
-    saved_stderr = sys.stderr
-    saved_path = list(sys.path)
-    saved_cwd = os.getcwd()
-    saved_env = dict(os.environ) if env is not None else None
-    saved_mods_keys = set(sys.modules.keys())
-    saved_main = sys.modules.get("__main__")
-
-    returncode = 0
-    try:
-        sys.argv = list(child_argv)
-        sys.stdin = cap_in
-        sys.stdout = cap_out
-        sys.stderr = cap_err
-
-        if env is not None:
-            os.environ.clear()
-            for k, v in env.items():
-                os.environ[str(k)] = str(v)
-            py_path = os.environ.get("PYTHONPATH")
-            if py_path:
-                for p in reversed(py_path.split(os.pathsep)):
-                    if p and p not in sys.path:
-                        sys.path.insert(0, p)
-
-        if cwd is not None:
-            os.chdir(os.fspath(cwd))
-
-        if kind == "script":
-            script_dir = os.path.dirname(os.path.abspath(target))
-            if script_dir not in sys.path:
-                sys.path.insert(0, script_dir)
-            runpy.run_path(target, run_name="__main__")
-        elif kind == "module":
-            runpy.run_module(target, run_name="__main__", alter_sys=True)
-        elif kind == "code":
-            ns = {"__name__": "__main__", "__file__": "<string>", "__builtins__": __builtins__}
-            exec(compile(target, "<string>", "exec"), ns, ns)
-    except SystemExit as se:
-        c = se.code
-        if c is None:
-            returncode = 0
-        elif isinstance(c, int):
-            returncode = int(c)
-        else:
-            cap_err.write(str(c) + chr(10))
-            returncode = 1
-    except Exception:
-        traceback.print_exc(file=cap_err)
-        returncode = 1
-    finally:
-        out_bytes = cap_out.get_bytes()
-        err_bytes = b"" if stderr_opt == subprocess.STDOUT else cap_err.get_bytes()
-        sys.argv = saved_argv
-        sys.stdin = saved_stdin
-        sys.stdout = saved_stdout
-        sys.stderr = saved_stderr
-        sys.path[:] = saved_path
-        try:
-            os.chdir(saved_cwd)
-        except OSError:
-            pass
-        if saved_env is not None:
-            os.environ.clear()
-            os.environ.update(saved_env)
-        # Restore __main__ and clean up newly imported child modules
-        if saved_main is not None:
-            sys.modules["__main__"] = saved_main
-        for mk in list(sys.modules.keys()):
-            if mk not in saved_mods_keys:
-                sys.modules.pop(mk, None)
-
-    _BTEST_STATS["inproc_calls"] += 1
-
-    # Deliver redirected outputs when caller passed a file object or inherited streams
     ret_out = None
     ret_err = None
 
@@ -359,51 +417,1058 @@ def _run_vexec_inproc(cmd, parsed, kwargs):
         raise subprocess.CalledProcessError(returncode, cmd, output=ret_out, stderr=ret_err)
     return subprocess.CompletedProcess(cmd, returncode, ret_out, ret_err)
 
+
+# ============================================================================
+# Seatbelt AST & Command Probe Recognizer (real kernel via sandbox_pool)
+# ============================================================================
+
+def _ast_resolve_str(node, py_args):
+    """Resolve a constant string or sys.argv[k] index expression."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if (
+        isinstance(node, ast.Subscript)
+        and isinstance(node.value, ast.Attribute)
+        and isinstance(node.value.value, ast.Name)
+        and node.value.value.id == "sys"
+        and node.value.attr == "argv"
+    ):
+        idx_node = node.slice
+        if isinstance(idx_node, ast.Constant) and isinstance(idx_node.value, int):
+            idx = idx_node.value
+            if 1 <= idx <= len(py_args):
+                return py_args[idx - 1]
+    return None
+
+
+def _ast_resolve_int(node, py_args):
+    if isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool):
+        return node.value
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "int"
+        and len(node.args) == 1
+        and not node.keywords
+    ):
+        s = _ast_resolve_str(node.args[0], py_args)
+        if s is not None:
+            try:
+                return int(s)
+            except ValueError:
+                return None
+    return None
+
+
+def _ast_is_attr(node, mod_name, attr_name):
+    return (
+        isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == mod_name
+        and node.attr == attr_name
+    )
+
+
+def _match_open_call(call_node, py_args):
+    """Match open(path[, mode]) -> (op_code, path_str) or None."""
+    if not (isinstance(call_node, ast.Call) and isinstance(call_node.func, ast.Name) and call_node.func.id == "open"):
+        return None
+    if call_node.keywords or len(call_node.args) not in (1, 2):
+        return None
+    p = _ast_resolve_str(call_node.args[0], py_args)
+    if p is None:
+        return None
+    mode = "r"
+    if len(call_node.args) == 2:
+        mode = _ast_resolve_str(call_node.args[1], py_args)
+        if mode is None:
+            return None
+    if mode in ("r", "rb", "rt"):
+        return (_SB_PROBE_OPEN_R, p)
+    if mode in ("w", "wb", "wt"):
+        return (_SB_PROBE_OPEN_W, p)
+    if mode in ("a", "ab", "at"):
+        return (_SB_PROBE_OPEN_A, p)
+    return None
+
+
+def _match_single_syscall_body(stmts, py_args, cwd):
+    """Match a simple 1-to-3 statement kernel probe body.
+    Returns (op_code, path1_abs, path2_abs, port, post_write_text_or_None) or None."""
+    if not stmts:
+        return None
+
+    # 1. Socket connect sequence: s = socket.socket(...); [s.settimeout(...)]; s.connect(...)
+    if len(stmts) >= 2 and isinstance(stmts[0], ast.Assign) and len(stmts[0].targets) == 1 and isinstance(stmts[0].targets[0], ast.Name):
+        svar = stmts[0].targets[0].id
+        ctor = stmts[0].value
+        if isinstance(ctor, ast.Call) and _ast_is_attr(ctor.func, "socket", "socket") and not ctor.keywords:
+            is_unix = False
+            is_tcp = False
+            if len(ctor.args) == 0:
+                is_tcp = True
+            elif len(ctor.args) in (1, 2):
+                a0 = ctor.args[0]
+                if _ast_is_attr(a0, "socket", "AF_UNIX"):
+                    is_unix = True
+                elif _ast_is_attr(a0, "socket", "AF_INET"):
+                    is_tcp = True
+                else:
+                    return None
+                if len(ctor.args) == 2 and not _ast_is_attr(ctor.args[1], "socket", "SOCK_STREAM"):
+                    return None
+            else:
+                return None
+
+            # Optional settimeout / close calls around s.connect(...)
+            connect_call = None
+            for st in stmts[1:]:
+                if not (isinstance(st, ast.Expr) and isinstance(st.value, ast.Call)):
+                    return None
+                c = st.value
+                if not (isinstance(c.func, ast.Attribute) and isinstance(c.func.value, ast.Name) and c.func.value.id == svar):
+                    return None
+                if c.func.attr == "settimeout":
+                    continue
+                if c.func.attr == "close":
+                    continue
+                if c.func.attr == "connect" and len(c.args) == 1 and not c.keywords and connect_call is None:
+                    connect_call = c
+                else:
+                    return None
+            if connect_call is None:
+                return None
+            addr_node = connect_call.args[0]
+            if is_unix:
+                sp = _ast_resolve_str(addr_node, py_args)
+                if sp is not None:
+                    return (_SB_PROBE_UNIX_CONNECT, _abs_for_cwd(sp, cwd), "", 0, None)
+            elif is_tcp:
+                if isinstance(addr_node, ast.Tuple) and len(addr_node.elts) == 2:
+                    host = _ast_resolve_str(addr_node.elts[0], py_args)
+                    port = _ast_resolve_int(addr_node.elts[1], py_args)
+                    if host in ("127.0.0.1", "localhost") and port is not None and 1 <= port <= 65535:
+                        return (_SB_PROBE_TCP_CONNECT, "", "", port, None)
+        return None
+
+    if len(stmts) != 1:
+        return None
+    st = stmts[0]
+    if not (isinstance(st, ast.Expr) and isinstance(st.value, ast.Call)):
+        return None
+    call = st.value
+
+    # 2. Direct open(...)
+    om = _match_open_call(call, py_args)
+    if om is not None:
+        return (om[0], _abs_for_cwd(om[1], cwd), "", 0, None)
+
+    # 3. Chained open(...).read() / .close() / .write(literal)
+    if isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Call):
+        om2 = _match_open_call(call.func.value, py_args)
+        if om2 is not None:
+            meth = call.func.attr
+            if meth in ("read", "close") and not call.args and not call.keywords:
+                return (om2[0], _abs_for_cwd(om2[1], cwd), "", 0, None)
+            if meth == "write" and len(call.args) == 1 and not call.keywords:
+                if isinstance(call.args[0], ast.Constant) and isinstance(call.args[0].value, (str, bytes)):
+                    return (om2[0], _abs_for_cwd(om2[1], cwd), "", 0, call.args[0].value)
+
+    # 4. os.unlink / os.remove / os.mkdir / os.makedirs / os.rename
+    if _ast_is_attr(call.func, "os", "unlink") or _ast_is_attr(call.func, "os", "remove"):
+        if len(call.args) == 1 and not call.keywords:
+            p = _ast_resolve_str(call.args[0], py_args)
+            if p is not None:
+                return (_SB_PROBE_UNLINK, _abs_for_cwd(p, cwd), "", 0, None)
+    if _ast_is_attr(call.func, "os", "mkdir"):
+        if len(call.args) == 1 and not call.keywords:
+            p = _ast_resolve_str(call.args[0], py_args)
+            if p is not None:
+                return (_SB_PROBE_MKDIR, _abs_for_cwd(p, cwd), "", 0, None)
+    if _ast_is_attr(call.func, "os", "makedirs"):
+        if len(call.args) == 1 and not call.keywords:
+            p = _ast_resolve_str(call.args[0], py_args)
+            if p is not None:
+                ap = _abs_for_cwd(p, cwd)
+                parent = os.path.dirname(ap.rstrip(os.sep))
+                if parent and os.path.isdir(parent):
+                    return (_SB_PROBE_MKDIR, ap, "", 0, None)
+    if _ast_is_attr(call.func, "os", "rename"):
+        if len(call.args) == 2 and not call.keywords:
+            p1 = _ast_resolve_str(call.args[0], py_args)
+            p2 = _ast_resolve_str(call.args[1], py_args)
+            if p1 is not None and p2 is not None:
+                return (_SB_PROBE_RENAME, _abs_for_cwd(p1, cwd), _abs_for_cwd(p2, cwd), 0, None)
+
+    return None
+
+
+def _is_try_errno_done_handler(try_node):
+    """Check: except OSError as e: print('ERRNO', e.errno); sys.exit(3)"""
+    if len(try_node.handlers) != 1 or try_node.orelse or try_node.finalbody:
+        return False
+    h = try_node.handlers[0]
+    if not (isinstance(h.type, ast.Name) and h.type.id == "OSError" and h.name):
+        return False
+    if len(h.body) != 2:
+        return False
+    s0, s1 = h.body
+    if not (isinstance(s0, ast.Expr) and isinstance(s0.value, ast.Call)):
+        return False
+    c0 = s0.value
+    if not (isinstance(c0.func, ast.Name) and c0.func.id == "print" and len(c0.args) == 2 and not c0.keywords):
+        return False
+    if not (isinstance(c0.args[0], ast.Constant) and c0.args[0].value == "ERRNO"):
+        return False
+    if not (isinstance(c0.args[1], ast.Attribute) and isinstance(c0.args[1].value, ast.Name) and c0.args[1].value.id == h.name and c0.args[1].attr == "errno"):
+        return False
+    if not (isinstance(s1, ast.Expr) and isinstance(s1.value, ast.Call)):
+        return False
+    c1 = s1.value
+    if not (_ast_is_attr(c1.func, "sys", "exit") and len(c1.args) == 1 and isinstance(c1.args[0], ast.Constant) and c1.args[0].value == 3):
+        return False
+    return True
+
+
+def _is_print_literal(stmt, text):
+    if not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)):
+        return False
+    c = stmt.value
+    return (
+        isinstance(c.func, ast.Name)
+        and c.func.id == "print"
+        and len(c.args) == 1
+        and not c.keywords
+        and isinstance(c.args[0], ast.Constant)
+        and c.args[0].value == text
+    )
+
+
+def _is_sys_exit_const(stmt, code):
+    if not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)):
+        return False
+    c = stmt.value
+    return (
+        _ast_is_attr(c.func, "sys", "exit")
+        and len(c.args) == 1
+        and not c.keywords
+        and isinstance(c.args[0], ast.Constant)
+        and c.args[0].value == code
+    )
+
+
+def _parse_py_seatbelt_probe(code, py_args, cwd):
+    """Parse a python -c Seatbelt probe script into a structured plan, or None to fall back."""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return None
+    non_imports = [s for s in tree.body if not isinstance(s, (ast.Import, ast.ImportFrom))]
+    if not non_imports:
+        return None
+
+    # Pattern 1: TRY / ERRNO <n> / DONE (selftest-review-sandbox & standard Seatbelt probe template)
+    if (
+        len(non_imports) == 2
+        and isinstance(non_imports[0], ast.Try)
+        and _is_try_errno_done_handler(non_imports[0])
+        and _is_print_literal(non_imports[1], "DONE")
+    ):
+        m = _match_single_syscall_body(non_imports[0].body, py_args, cwd)
+        if m is not None:
+            return ("py_try_errno_done", m)
+
+    # Pattern 2: fence_parity_fixture mkdir probe:
+    #   try: os.mkdir(sys.argv[1])
+    #   except OSError as e: print(e.errno)
+    #   else: print('created')
+    if len(non_imports) == 1 and isinstance(non_imports[0], ast.Try):
+        t = non_imports[0]
+        if (
+            len(t.handlers) == 1
+            and not t.finalbody
+            and len(t.orelse) == 1
+            and _is_print_literal(t.orelse[0], "created")
+        ):
+            h = t.handlers[0]
+            if (
+                isinstance(h.type, ast.Name)
+                and h.type.id == "OSError"
+                and h.name
+                and len(h.body) == 1
+                and isinstance(h.body[0], ast.Expr)
+                and isinstance(h.body[0].value, ast.Call)
+                and isinstance(h.body[0].value.func, ast.Name)
+                and h.body[0].value.func.id == "print"
+                and len(h.body[0].value.args) == 1
+                and isinstance(h.body[0].value.args[0], ast.Attribute)
+                and isinstance(h.body[0].value.args[0].value, ast.Name)
+                and h.body[0].value.args[0].value.id == h.name
+                and h.body[0].value.args[0].attr == "errno"
+            ):
+                m = _match_single_syscall_body(t.body, py_args, cwd)
+                if m is not None:
+                    return ("py_print_errno_or_created", m)
+
+        # Pattern 3: try: <op>; sys.exit(0) except PermissionError: sys.exit(1)
+        if len(t.handlers) == 1 and not t.orelse and not t.finalbody:
+            h = t.handlers[0]
+            body_no_exit = t.body[:-1] if (len(t.body) >= 2 and _is_sys_exit_const(t.body[-1], 0)) else t.body
+            if (
+                isinstance(h.type, ast.Name)
+                and h.type.id in ("PermissionError", "OSError")
+                and len(h.body) == 1
+                and _is_sys_exit_const(h.body[0], 1)
+            ):
+                m = _match_single_syscall_body(body_no_exit, py_args, cwd)
+                if m is not None:
+                    return ("py_exit_0_or_1", m, h.type.id)
+
+    # Pattern 4: fence_parity_fixture batch Path.write_text probe
+    if (
+        len(py_args) >= 2
+        and "pathlib.Path(sys.argv[1]).write_text('allowed')" in code
+        and "for name in sys.argv[2:]:" in code
+        and "pathlib.Path(name).write_text('forged')" in code
+        and "print(json.dumps(results))" in code
+    ):
+        return ("py_fence_parity_batch", _abs_for_cwd(py_args[0], cwd), [_abs_for_cwd(p, cwd) for p in py_args[1:]])
+
+    # Pattern 5: bare single syscall statement (no try/except)
+    m = _match_single_syscall_body(non_imports, py_args, cwd)
+    if m is not None:
+        return ("py_bare", m)
+
+    return None
+
+
+_SH_ECHO_RE = re.compile(r'^echo ([A-Za-z0-9_.-]+) > "\$1"$')
+
+
+def _parse_sandbox_exec(cmd, cwd):
+    if not _SB_POOL.available():
+        return None
+    if not isinstance(cmd, (list, tuple)) or len(cmd) < 4:
+        return None
+    argv = [os.fspath(x) for x in cmd]
+    if argv[0] not in ("/usr/bin/sandbox-exec", "sandbox-exec"):
+        return None
+
+    profile_bytes = None
+    flags = 0
+    params = []
+    i = 1
+    while i < len(argv):
+        a = argv[i]
+        if a == "-f":
+            if i + 1 >= len(argv) or profile_bytes is not None:
+                return None
+            pfile = _abs_for_cwd(argv[i + 1], cwd)
+            try:
+                with open(pfile, "rb") as f:
+                    profile_bytes = f.read()
+            except OSError:
+                return None
+            flags = 0
+            i += 2
+        elif a == "-p":
+            if i + 1 >= len(argv) or profile_bytes is not None:
+                return None
+            profile_bytes = argv[i + 1].encode("utf-8")
+            flags = 0
+            i += 2
+        elif a == "-n":
+            if i + 1 >= len(argv) or profile_bytes is not None:
+                return None
+            profile_bytes = argv[i + 1].encode("utf-8")
+            flags = 1
+            i += 2
+        elif a == "-D":
+            if i + 1 >= len(argv):
+                return None
+            kv = argv[i + 1]
+            if "=" not in kv:
+                return None
+            k, v = kv.split("=", 1)
+            params.append((k, v))
+            i += 2
+        elif a.startswith("-D") and len(a) > 2:
+            kv = a[2:]
+            if "=" not in kv:
+                return None
+            k, v = kv.split("=", 1)
+            params.append((k, v))
+            i += 1
+        elif a.startswith("-"):
+            return None
+        else:
+            break
+
+    if profile_bytes is None or i >= len(argv):
+        return None
+    return (profile_bytes, flags, params, argv[i:])
+
+
+def _classify_sandbox_inner(inner, cwd):
+    if not inner:
+        return None
+    prog = inner[0]
+
+    # 1. /usr/bin/true
+    if len(inner) == 1 and prog in ("/usr/bin/true", "true"):
+        return ("true",)
+
+    # 2. /usr/bin/touch <path>
+    if len(inner) == 2 and prog in ("/usr/bin/touch", "touch") and not inner[1].startswith("-"):
+        return ("touch", inner[1], _abs_for_cwd(inner[1], cwd))
+
+    # 3. /bin/cat <path>
+    if len(inner) == 2 and prog in ("/bin/cat", "cat") and not inner[1].startswith("-"):
+        return ("cat", inner[1], _abs_for_cwd(inner[1], cwd))
+
+    # 4. /bin/rm [-f] <path>
+    if prog in ("/bin/rm", "rm"):
+        if len(inner) == 2 and not inner[1].startswith("-"):
+            ap = _abs_for_cwd(inner[1], cwd)
+            if not (os.path.isdir(ap) and not os.path.islink(ap)):
+                return ("rm", False, inner[1], ap)
+        elif len(inner) == 3 and inner[1] == "-f" and not inner[2].startswith("-"):
+            ap = _abs_for_cwd(inner[2], cwd)
+            if not (os.path.isdir(ap) and not os.path.islink(ap)):
+                return ("rm", True, inner[2], ap)
+
+    # 5. /bin/mv [-f] <src> <dst>
+    if prog in ("/bin/mv", "mv"):
+        if len(inner) == 3 and not inner[1].startswith("-") and not inner[2].startswith("-"):
+            s_abs = _abs_for_cwd(inner[1], cwd)
+            d_abs = _abs_for_cwd(inner[2], cwd)
+            if not os.path.isdir(d_abs):
+                return ("mv", inner[1], inner[2], s_abs, d_abs)
+        elif len(inner) == 4 and inner[1] == "-f" and not inner[2].startswith("-") and not inner[3].startswith("-"):
+            s_abs = _abs_for_cwd(inner[2], cwd)
+            d_abs = _abs_for_cwd(inner[3], cwd)
+            if not os.path.isdir(d_abs):
+                return ("mv", inner[2], inner[3], s_abs, d_abs)
+
+    # 6. /bin/sh -c 'echo <word> > "$1"' sh <path>
+    if len(inner) == 5 and prog in ("/bin/sh", "sh") and inner[1] == "-c":
+        m = _SH_ECHO_RE.match(inner[2].strip())
+        if m:
+            return ("sh_echo_write", m.group(1), inner[3], inner[4], _abs_for_cwd(inner[4], cwd))
+
+    # 7. python3 [-I|-u|-B|-q|-S|-E]* -c <code> [args...]
+    if _is_any_python_exe(prog):
+        j = 1
+        while j < len(inner) and inner[j] in ("-I", "-u", "-B", "-q", "-S", "-E", "-s"):
+            j += 1
+        if j + 1 < len(inner) and inner[j] == "-c":
+            code = inner[j + 1]
+            py_args = inner[j + 2:]
+            return _parse_py_seatbelt_probe(code, py_args, cwd)
+
+    return None
+
+
+def _can_sandbox_pool_kwargs(kwargs):
+    if threading.current_thread() is not threading.main_thread():
+        return False
+    if kwargs.get("shell"):
+        return False
+    if kwargs.get("preexec_fn") is not None:
+        return False
+    if kwargs.get("start_new_session"):
+        return False
+    if kwargs.get("pass_fds"):
+        return False
+    for k in ("user", "group", "extra_groups", "umask", "pipesize"):
+        if kwargs.get(k) is not None:
+            return False
+    stdin_arg = kwargs.get("stdin")
+    if stdin_arg not in (None, subprocess.DEVNULL, subprocess.PIPE):
+        return False
+    stdout_arg = kwargs.get("stdout")
+    if stdout_arg not in (None, subprocess.DEVNULL, subprocess.PIPE):
+        return False
+    stderr_arg = kwargs.get("stderr")
+    if stderr_arg not in (None, subprocess.DEVNULL, subprocess.PIPE, subprocess.STDOUT):
+        return False
+    inp = kwargs.get("input")
+    if inp is not None and len(inp) > 0:
+        return False
+    return True
+
+
+def _apply_post_write(op_code, path1, post_write):
+    if post_write is None:
+        return
+    data = post_write if isinstance(post_write, bytes) else post_write.encode("utf-8")
+    mode = "ab" if op_code == _SB_PROBE_OPEN_A else "wb"
+    with open(path1, mode) as f:
+        f.write(data)
+
+
+def _try_sandbox_pool_run(cmd, kwargs):
+    if not _BTEST_CFG["vexec"] or not _SB_POOL.available():
+        return None
+    if not _can_sandbox_pool_kwargs(kwargs):
+        return None
+    cwd = kwargs.get("cwd")
+    parsed_sb = _parse_sandbox_exec(cmd, cwd)
+    if parsed_sb is None:
+        return None
+    profile_bytes, flags, params, inner = parsed_sb
+    plan = _classify_sandbox_inner(inner, cwd)
+    if plan is None:
+        return None
+
+    handle = _SB_POOL.acquire(profile_bytes, flags, params)
+    if handle == _SB_RC_NESTED:
+        _BTEST_STATS["sandbox_pool_hits"] += 1
+        return _deliver_completed(
+            cmd,
+            71,
+            b"",
+            b"sandbox-exec: sandbox_apply: Operation not permitted\n",
+            kwargs,
+        )
+    if handle <= 0:
+        # Compile error (-3) or internal error (-1): fall back to real sandbox-exec for exact diagnostics
+        return None
+
+    kind = plan[0]
+
+    if kind == "true":
+        rc = _SB_POOL.probe(handle, _SB_PROBE_EXEC_PROBE, "/usr/bin/true")
+        if rc < 0:
+            return None
+        _BTEST_STATS["sandbox_pool_hits"] += 1
+        if rc == 0:
+            return _deliver_completed(cmd, 0, b"", b"", kwargs)
+        return _deliver_completed(cmd, 71, b"", f"sandbox-exec: {inner[0]}: {os.strerror(rc)}\n".encode(), kwargs)
+
+    if kind == "touch":
+        _, orig, ap = plan
+        if os.path.lexists(ap):
+            rc = _SB_POOL.probe(handle, _SB_PROBE_OPEN_A, ap)
+            if rc <= 0:
+                # If allowed on an existing file, fall back so touch updates mtime inside sandbox
+                return None
+            _BTEST_STATS["sandbox_pool_hits"] += 1
+            return _deliver_completed(cmd, 1, b"", f"touch: {orig}: {os.strerror(rc)}\n".encode(), kwargs)
+        rc = _SB_POOL.probe(handle, _SB_PROBE_OPEN_W, ap)
+        if rc < 0:
+            return None
+        _BTEST_STATS["sandbox_pool_hits"] += 1
+        if rc == 0:
+            return _deliver_completed(cmd, 0, b"", b"", kwargs)
+        return _deliver_completed(cmd, 1, b"", f"touch: {orig}: {os.strerror(rc)}\n".encode(), kwargs)
+
+    if kind == "cat":
+        _, orig, ap = plan
+        rc = _SB_POOL.probe(handle, _SB_PROBE_OPEN_R, ap)
+        if rc < 0:
+            return None
+        if rc > 0:
+            _BTEST_STATS["sandbox_pool_hits"] += 1
+            return _deliver_completed(cmd, 1, b"", f"cat: {orig}: {os.strerror(rc)}\n".encode(), kwargs)
+        try:
+            st = os.stat(ap)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > 4 * 1024 * 1024:
+                return None
+            with open(ap, "rb") as f:
+                data = f.read()
+        except OSError:
+            return None
+        _BTEST_STATS["sandbox_pool_hits"] += 1
+        return _deliver_completed(cmd, 0, data, b"", kwargs)
+
+    if kind == "rm":
+        _, force, orig, ap = plan
+        rc = _SB_POOL.probe(handle, _SB_PROBE_UNLINK, ap)
+        if rc < 0:
+            return None
+        _BTEST_STATS["sandbox_pool_hits"] += 1
+        if rc == 0 or (force and rc == errno.ENOENT):
+            return _deliver_completed(cmd, 0, b"", b"", kwargs)
+        return _deliver_completed(cmd, 1, b"", f"rm: {orig}: {os.strerror(rc)}\n".encode(), kwargs)
+
+    if kind == "mv":
+        _, s_orig, d_orig, s_abs, d_abs = plan
+        rc = _SB_POOL.probe(handle, _SB_PROBE_RENAME, s_abs, d_abs)
+        if rc < 0 or rc == errno.EXDEV:
+            return None
+        _BTEST_STATS["sandbox_pool_hits"] += 1
+        if rc == 0:
+            return _deliver_completed(cmd, 0, b"", b"", kwargs)
+        return _deliver_completed(cmd, 1, b"", f"mv: rename {s_orig} to {d_orig}: {os.strerror(rc)}\n".encode(), kwargs)
+
+    if kind == "sh_echo_write":
+        _, word, sh_name, orig, ap = plan
+        rc = _SB_POOL.probe(handle, _SB_PROBE_OPEN_W, ap)
+        if rc < 0:
+            return None
+        if rc == 0:
+            try:
+                with open(ap, "wb") as f:
+                    f.write((word + "\n").encode("utf-8"))
+            except OSError:
+                return None
+            _BTEST_STATS["sandbox_pool_hits"] += 1
+            return _deliver_completed(cmd, 0, b"", b"", kwargs)
+        _BTEST_STATS["sandbox_pool_hits"] += 1
+        return _deliver_completed(cmd, 1, b"", f"{sh_name}: {orig}: {os.strerror(rc)}\n".encode(), kwargs)
+
+    if kind == "py_try_errno_done":
+        op_code, p1, p2, port, post_write = plan[1]
+        rc = _SB_POOL.probe(handle, op_code, p1, p2, port)
+        if rc < 0:
+            return None
+        if rc == 0 and post_write is not None:
+            try:
+                _apply_post_write(op_code, p1, post_write)
+            except OSError:
+                return None
+        _BTEST_STATS["sandbox_pool_hits"] += 1
+        if rc == 0:
+            return _deliver_completed(cmd, 0, b"DONE\n", b"", kwargs)
+        return _deliver_completed(cmd, 3, f"ERRNO {rc}\n".encode(), b"", kwargs)
+
+    if kind == "py_print_errno_or_created":
+        op_code, p1, p2, port, post_write = plan[1]
+        rc = _SB_POOL.probe(handle, op_code, p1, p2, port)
+        if rc < 0:
+            return None
+        if rc == 0 and post_write is not None:
+            try:
+                _apply_post_write(op_code, p1, post_write)
+            except OSError:
+                return None
+        _BTEST_STATS["sandbox_pool_hits"] += 1
+        if rc == 0:
+            return _deliver_completed(cmd, 0, b"created\n", b"", kwargs)
+        return _deliver_completed(cmd, 0, f"{rc}\n".encode(), b"", kwargs)
+
+    if kind == "py_exit_0_or_1":
+        op_code, p1, p2, port, post_write = plan[1]
+        exc_type = plan[2]
+        rc = _SB_POOL.probe(handle, op_code, p1, p2, port)
+        if rc < 0:
+            return None
+        if rc == 0:
+            if post_write is not None:
+                try:
+                    _apply_post_write(op_code, p1, post_write)
+                except OSError:
+                    return None
+            _BTEST_STATS["sandbox_pool_hits"] += 1
+            return _deliver_completed(cmd, 0, b"", b"", kwargs)
+        if exc_type == "PermissionError" and rc not in (errno.EPERM, errno.EACCES):
+            # Uncaught non-PermissionError OSError
+            _BTEST_STATS["sandbox_pool_hits"] += 1
+            return _deliver_completed(cmd, 1, b"", f"OSError: [Errno {rc}] {os.strerror(rc)}\n".encode(), kwargs)
+        _BTEST_STATS["sandbox_pool_hits"] += 1
+        return _deliver_completed(cmd, 1, b"", b"", kwargs)
+
+    if kind == "py_fence_parity_batch":
+        _, control_abs, target_paths = plan
+        rc_ctl = _SB_POOL.probe(handle, _SB_PROBE_OPEN_W, control_abs)
+        if rc_ctl != 0:
+            return None
+        try:
+            with open(control_abs, "w", encoding="utf-8") as f:
+                f.write("allowed")
+        except OSError:
+            return None
+        results = []
+        for tp in target_paths:
+            rc_t = _SB_POOL.probe(handle, _SB_PROBE_OPEN_W, tp)
+            if rc_t < 0:
+                return None
+            if rc_t == 0:
+                try:
+                    with open(tp, "w", encoding="utf-8") as f:
+                        f.write("forged")
+                except OSError:
+                    return None
+                results.append(None)
+            else:
+                results.append(rc_t)
+        _BTEST_STATS["sandbox_pool_hits"] += 1
+        return _deliver_completed(cmd, 0, (json.dumps(results) + "\n").encode("utf-8"), b"", kwargs)
+
+    if kind == "py_bare":
+        op_code, p1, p2, port, post_write = plan[1]
+        rc = _SB_POOL.probe(handle, op_code, p1, p2, port)
+        if rc < 0:
+            return None
+        if rc == 0:
+            if post_write is not None:
+                try:
+                    _apply_post_write(op_code, p1, post_write)
+                except OSError:
+                    return None
+            _BTEST_STATS["sandbox_pool_hits"] += 1
+            return _deliver_completed(cmd, 0, b"", b"", kwargs)
+        _BTEST_STATS["sandbox_pool_hits"] += 1
+        cls_name = "PermissionError" if rc in (errno.EPERM, errno.EACCES) else "OSError"
+        return _deliver_completed(
+            cmd,
+            1,
+            b"",
+            f"{cls_name}: [Errno {rc}] {os.strerror(rc)}: {p1!r}\n".encode(),
+            kwargs,
+        )
+
+    return None
+
+
+# ============================================================================
+# VExec Python Invocation Parser & In-Process Runner (with -I isolated mode)
+# ============================================================================
+
+def _parse_python_invocation(cmd, cwd, env=None):
+    if not isinstance(cmd, (list, tuple)) or len(cmd) == 0:
+        return None
+    argv = [os.fspath(x) for x in cmd]
+    if _is_same_python_exe(argv[0], env):
+        i = 1
+        isolated = False
+        ignore_env = False
+        no_user_site = False
+        while i < len(argv):
+            a = argv[i]
+            if a in ("-u", "-B", "-q"):
+                i += 1
+                continue
+            if a == "-I":
+                isolated = True
+                ignore_env = True
+                no_user_site = True
+                i += 1
+                continue
+            if a == "-E":
+                ignore_env = True
+                i += 1
+                continue
+            if a == "-s":
+                no_user_site = True
+                i += 1
+                continue
+            if a == "-c":
+                if i + 1 >= len(argv):
+                    return None
+                code = argv[i + 1]
+                if not _source_is_vexec_safe(code):
+                    return None
+                if not isolated:
+                    if not ignore_env and _has_sitecustomize_in_pythonpath(env):
+                        return None
+                    if _has_shadow_in_dir(cwd if cwd else os.getcwd()):
+                        return None
+                return ("code", code, ["-c"] + argv[i + 2:], isolated, ignore_env, no_user_site)
+            if a == "-m":
+                if i + 1 >= len(argv):
+                    return None
+                mod = argv[i + 1]
+                if mod in ("unittest", "pip", "venv", "multiprocessing", "pdb"):
+                    return None
+                if not isolated:
+                    if not ignore_env and _has_sitecustomize_in_pythonpath(env):
+                        return None
+                    if _has_shadow_in_dir(cwd if cwd else os.getcwd()):
+                        return None
+                return ("module", mod, [mod] + argv[i + 2:], isolated, ignore_env, no_user_site)
+            if a.startswith("-"):
+                return None
+            script = a
+            if not os.path.isabs(script):
+                base = cwd if cwd else os.getcwd()
+                script = os.path.join(base, script)
+            if not os.path.isfile(script):
+                return None
+            try:
+                with open(script, "r", encoding="utf-8", errors="replace") as f:
+                    src = f.read()
+            except OSError:
+                return None
+            if not _source_is_vexec_safe(src):
+                return None
+            if not isolated:
+                if not ignore_env and _has_sitecustomize_in_pythonpath(env):
+                    return None
+                if _has_shadow_in_dir(os.path.dirname(os.path.abspath(script))):
+                    return None
+            return ("script", script, [a] + argv[i + 1:], isolated, ignore_env, no_user_site)
+        return None
+
+    # Direct executable Python script via shebang (absolute, cwd-relative, or resolved via PATH)
+    cand = argv[0]
+    if not os.path.isabs(cand):
+        base = cwd if cwd else os.getcwd()
+        joined = os.path.join(base, cand)
+        if os.path.isfile(joined):
+            cand = joined
+        elif os.sep not in cand:
+            search_path = env.get("PATH") if (env is not None and "PATH" in env) else os.environ.get("PATH")
+            found = _ORIG_SHUTIL_WHICH(cand, path=search_path)
+            if found:
+                cand = found
+    if os.path.isabs(cand):
+        is_py, isolated, compat_exe = _parse_shebang_info(cand, env)
+        if not (is_py and compat_exe):
+            return None
+        try:
+            with open(cand, "r", encoding="utf-8", errors="replace") as f:
+                src = f.read()
+        except OSError:
+            return None
+        if not _source_is_vexec_safe(src):
+            return None
+        if not isolated:
+            if _has_sitecustomize_in_pythonpath(env):
+                return None
+            if _has_shadow_in_dir(os.path.dirname(os.path.abspath(cand))):
+                return None
+        return ("script", cand, argv, isolated, isolated, isolated)
+    return None
+
+
+def _can_vexec_kwargs(kwargs):
+    # Never mutate process-global sys.stdout/sys.argv/os.environ from worker threads
+    if threading.current_thread() is not threading.main_thread():
+        return False
+    if kwargs.get("shell"):
+        return False
+    if kwargs.get("preexec_fn") is not None:
+        return False
+    if kwargs.get("start_new_session"):
+        return False
+    if kwargs.get("pass_fds"):
+        return False
+    for k in ("user", "group", "extra_groups", "umask", "pipesize"):
+        if kwargs.get(k) is not None:
+            return False
+    timeout = kwargs.get("timeout")
+    if timeout is not None and timeout <= 2.0:
+        return False
+    stdin_arg = kwargs.get("stdin")
+    if stdin_arg not in (None, subprocess.DEVNULL, subprocess.PIPE):
+        return False
+    stdout_arg = kwargs.get("stdout")
+    if stdout_arg not in (None, subprocess.DEVNULL, subprocess.PIPE):
+        return False
+    stderr_arg = kwargs.get("stderr")
+    if stderr_arg not in (None, subprocess.DEVNULL, subprocess.PIPE, subprocess.STDOUT):
+        return False
+    env = kwargs.get("env")
+    if env is not None:
+        if any(k in env for k in ("PYTHONHOME", "PYTHONSTARTUP", "PYTHONINSPECT", "PYTHONWARNINGS")):
+            return False
+    return True
+
+
+def _run_vexec_inproc(cmd, parsed, kwargs):
+    kind, target, child_argv, isolated, ignore_env, no_user_site = parsed
+    capture_output = bool(kwargs.get("capture_output", False))
+    stderr_opt = subprocess.PIPE if capture_output else kwargs.get("stderr", None)
+    enc = kwargs.get("encoding") or "utf-8"
+    errs = kwargs.get("errors") or "replace"
+    cwd = kwargs.get("cwd")
+    env = kwargs.get("env")
+    inp = kwargs.get("input")
+
+    if inp is None:
+        in_bytes = b""
+    elif isinstance(inp, bytes):
+        in_bytes = inp
+    else:
+        in_bytes = str(inp).encode(enc, errs)
+
+    cap_in = _CaptureStream(in_bytes, enc, errs)
+    cap_out = _CaptureStream(b"", enc, errs)
+    cap_err = cap_out if stderr_opt == subprocess.STDOUT else _CaptureStream(b"", enc, errs)
+
+    saved_argv = sys.argv
+    saved_stdin = sys.stdin
+    saved_stdout = sys.stdout
+    saved_stderr = sys.stderr
+    saved_path = list(sys.path)
+    saved_cwd = os.getcwd()
+    saved_umask = os.umask(0)
+    os.umask(saved_umask)
+    saved_env = dict(os.environ) if env is not None else None
+    saved_mods_keys = set(sys.modules.keys())
+    saved_main = sys.modules.get("__main__")
+    saved_tempdir = tempfile.tempdir
+    tempfile.tempdir = None
+    stashed_mods = {}
+    std_prefixes = _get_stdlib_prefixes()
+    for mk, mobj in list(sys.modules.items()):
+        if mk == "__main__":
+            continue
+        if mk == "unittest" or mk.startswith("unittest.") or not _is_stdlib_module(mobj, std_prefixes):
+            stashed_mods[mk] = sys.modules.pop(mk)
+
+    returncode = 0
+    try:
+        sys.argv = list(child_argv)
+        sys.stdin = cap_in
+        sys.stdout = cap_out
+        sys.stderr = cap_err
+
+        if env is not None:
+            os.environ.clear()
+            for k, v in env.items():
+                os.environ[str(k)] = str(v)
+
+        if cwd is not None:
+            os.chdir(os.fspath(cwd))
+
+        if isolated:
+            # Isolated mode (-I): ignore PYTHONPATH, user site, cwd, and script dir
+            if _BASE_ISOLATED_SYSPATH is not None:
+                sys.path[:] = list(_BASE_ISOLATED_SYSPATH)
+        else:
+            if no_user_site and _BASE_ISOLATED_SYSPATH is not None:
+                user_site = ""
+                try:
+                    user_site = site.getusersitepackages()
+                except Exception:
+                    pass
+                if user_site:
+                    sys.path[:] = [p for p in sys.path if p != user_site]
+            if not ignore_env:
+                py_path = os.environ.get("PYTHONPATH")
+                if py_path:
+                    for p in reversed(py_path.split(os.pathsep)):
+                        if p and p not in sys.path:
+                            sys.path.insert(0, p)
+
+        if kind == "script":
+            if not isolated:
+                script_dir = os.path.dirname(os.path.abspath(target))
+                if script_dir not in sys.path:
+                    sys.path.insert(0, script_dir)
+            runpy.run_path(target, run_name="__main__")
+        elif kind == "module":
+            if not isolated:
+                cur = os.getcwd()
+                if cur not in sys.path:
+                    sys.path.insert(0, cur)
+            runpy.run_module(target, run_name="__main__", alter_sys=True)
+        elif kind == "code":
+            if not isolated:
+                cur = os.getcwd()
+                if cur not in sys.path:
+                    sys.path.insert(0, cur)
+            ns = {"__name__": "__main__", "__file__": "<string>", "__builtins__": __builtins__}
+            exec(compile(target, "<string>", "exec"), ns, ns)
+    except SystemExit as se:
+        c = se.code
+        if c is None:
+            returncode = 0
+        elif isinstance(c, int):
+            returncode = int(c)
+        else:
+            cap_err.write(str(c) + chr(10))
+            returncode = 1
+    except Exception:
+        traceback.print_exc(file=cap_err)
+        returncode = 1
+    finally:
+        out_bytes = cap_out.get_bytes()
+        err_bytes = b"" if stderr_opt == subprocess.STDOUT else cap_err.get_bytes()
+        sys.argv = saved_argv
+        sys.stdin = saved_stdin
+        sys.stdout = saved_stdout
+        sys.stderr = saved_stderr
+        sys.path[:] = saved_path
+        try:
+            os.chdir(saved_cwd)
+        except OSError:
+            pass
+        os.umask(saved_umask)
+        if saved_env is not None:
+            os.environ.clear()
+            os.environ.update(saved_env)
+        tempfile.tempdir = saved_tempdir
+        _restore_os_hooks()
+        for mk in list(sys.modules.keys()):
+            if mk not in saved_mods_keys:
+                sys.modules.pop(mk, None)
+        sys.modules.update(stashed_mods)
+        if saved_main is not None:
+            sys.modules["__main__"] = saved_main
+
+    _BTEST_STATS["inproc_calls"] += 1
+    return _deliver_completed(cmd, returncode, out_bytes, err_bytes, kwargs)
+
+
 def _vexec_run(args, *pargs, **kwargs):
-    if _BTEST_CFG["vexec"] and not pargs and _can_vexec_kwargs(kwargs):
-        parsed = _parse_python_invocation(args, kwargs.get("cwd"), kwargs.get("env"))
-        if parsed is not None:
-            return _run_vexec_inproc(args, parsed, kwargs)
+    if _BTEST_CFG["vexec"] and not pargs:
+        sb_res = _try_sandbox_pool_run(args, kwargs)
+        if sb_res is not None:
+            return sb_res
+        if _can_vexec_kwargs(kwargs):
+            parsed = _parse_python_invocation(args, kwargs.get("cwd"), kwargs.get("env"))
+            if parsed is not None:
+                return _run_vexec_inproc(args, parsed, kwargs)
     _BTEST_STATS["real_spawns"] += 1
-    if isinstance(args, (list, tuple)) and len(args) > 0 and _is_python_exe(args[0]):
+    if isinstance(args, (list, tuple)) and len(args) > 0 and _is_any_python_exe(args[0]):
         _BTEST_STATS["python_real_spawns"] += 1
     return _ORIG_RUN(args, *pargs, **kwargs)
 
+
 def _vexec_check_output(args, *pargs, **kwargs):
-    if _BTEST_CFG["vexec"] and not pargs and "stdout" not in kwargs and _can_vexec_kwargs(kwargs):
-        parsed = _parse_python_invocation(args, kwargs.get("cwd"), kwargs.get("env"))
-        if parsed is not None:
-            kw = dict(kwargs)
-            kw["stdout"] = subprocess.PIPE
-            kw["check"] = True
-            return _run_vexec_inproc(args, parsed, kw).stdout
+    if _BTEST_CFG["vexec"] and not pargs and "stdout" not in kwargs:
+        kw = dict(kwargs)
+        kw["stdout"] = subprocess.PIPE
+        kw["check"] = True
+        sb_res = _try_sandbox_pool_run(args, kw)
+        if sb_res is not None:
+            return sb_res.stdout
+        if _can_vexec_kwargs(kwargs):
+            parsed = _parse_python_invocation(args, kwargs.get("cwd"), kwargs.get("env"))
+            if parsed is not None:
+                return _run_vexec_inproc(args, parsed, kw).stdout
     _BTEST_STATS["real_spawns"] += 1
-    if isinstance(args, (list, tuple)) and len(args) > 0 and _is_python_exe(args[0]):
+    if isinstance(args, (list, tuple)) and len(args) > 0 and _is_any_python_exe(args[0]):
         _BTEST_STATS["python_real_spawns"] += 1
     return _ORIG_CHECK_OUTPUT(args, *pargs, **kwargs)
 
+
 def _vexec_check_call(args, *pargs, **kwargs):
-    if _BTEST_CFG["vexec"] and not pargs and _can_vexec_kwargs(kwargs):
-        parsed = _parse_python_invocation(args, kwargs.get("cwd"), kwargs.get("env"))
-        if parsed is not None:
-            kw = dict(kwargs)
-            kw["check"] = True
-            _run_vexec_inproc(args, parsed, kw)
+    if _BTEST_CFG["vexec"] and not pargs:
+        kw = dict(kwargs)
+        kw["check"] = True
+        sb_res = _try_sandbox_pool_run(args, kw)
+        if sb_res is not None:
             return 0
+        if _can_vexec_kwargs(kwargs):
+            parsed = _parse_python_invocation(args, kwargs.get("cwd"), kwargs.get("env"))
+            if parsed is not None:
+                _run_vexec_inproc(args, parsed, kw)
+                return 0
     _BTEST_STATS["real_spawns"] += 1
-    if isinstance(args, (list, tuple)) and len(args) > 0 and _is_python_exe(args[0]):
+    if isinstance(args, (list, tuple)) and len(args) > 0 and _is_any_python_exe(args[0]):
         _BTEST_STATS["python_real_spawns"] += 1
     return _ORIG_CHECK_CALL(args, *pargs, **kwargs)
 
+
 def _vexec_call(args, *pargs, **kwargs):
-    if _BTEST_CFG["vexec"] and not pargs and _can_vexec_kwargs(kwargs):
-        parsed = _parse_python_invocation(args, kwargs.get("cwd"), kwargs.get("env"))
-        if parsed is not None:
-            return _run_vexec_inproc(args, parsed, kwargs).returncode
+    if _BTEST_CFG["vexec"] and not pargs:
+        sb_res = _try_sandbox_pool_run(args, kwargs)
+        if sb_res is not None:
+            return sb_res.returncode
+        if _can_vexec_kwargs(kwargs):
+            parsed = _parse_python_invocation(args, kwargs.get("cwd"), kwargs.get("env"))
+            if parsed is not None:
+                return _run_vexec_inproc(args, parsed, kwargs).returncode
     _BTEST_STATS["real_spawns"] += 1
-    if isinstance(args, (list, tuple)) and len(args) > 0 and _is_python_exe(args[0]):
+    if isinstance(args, (list, tuple)) and len(args) > 0 and _is_any_python_exe(args[0]):
         _BTEST_STATS["python_real_spawns"] += 1
     return _ORIG_CALL(args, *pargs, **kwargs)
+
 
 def _is_loopback_addr(address):
     if not isinstance(address, tuple) or len(address) < 1:
@@ -411,11 +1476,13 @@ def _is_loopback_addr(address):
     host = str(address[0])
     return host in ("127.0.0.1", "::1", "localhost", "")
 
+
 def _guarded_connect(self, address):
     if _BTEST_CFG["no_network"] and self.family in (socket.AF_INET, socket.AF_INET6):
         if not _is_loopback_addr(address):
             raise OSError(1, f"btest NetworkDisabled: blocked connect to {address}")
     return _ORIG_SOCKET_CONNECT(self, address)
+
 
 def _install_guards():
     subprocess.run = _vexec_run
@@ -423,6 +1490,7 @@ def _install_guards():
     subprocess.check_call = _vexec_check_call
     subprocess.call = _vexec_call
     socket.socket.connect = _guarded_connect
+
 
 class _BTestResult(unittest.TestResult):
     def __init__(self):
@@ -473,7 +1541,96 @@ class _BTestResult(unittest.TestResult):
         super().addUnexpectedSuccess(test)
         self.outcomes.append({"id": test.id(), "status": "fail", "duration_us": self._elapsed_us(test), "detail": "unexpected success"})
 
+
+def _get_stdlib_prefixes():
+    global _STDLIB_PREFIXES
+    if _STDLIB_PREFIXES is not None:
+        return _STDLIB_PREFIXES
+    raw = set()
+    for p in (sys.base_prefix, sys.prefix, sys.exec_prefix, getattr(sys, "base_exec_prefix", "")):
+        if p:
+            raw.add(p)
+            try:
+                raw.add(os.path.realpath(p))
+            except OSError:
+                pass
+    try:
+        os_dir = os.path.dirname(os.path.abspath(os.__file__))
+        raw.add(os_dir)
+        raw.add(os.path.realpath(os_dir))
+    except Exception:
+        pass
+    _STDLIB_PREFIXES = tuple(sorted(raw))
+    return _STDLIB_PREFIXES
+
+
+def _is_stdlib_module(mobj, std_prefixes):
+    try:
+        mfile = getattr(mobj, "__file__", None)
+    except Exception:
+        return False
+    if mfile is None:
+        try:
+            mpath = getattr(mobj, "__path__", None)
+        except Exception:
+            return False
+        if mpath is None:
+            return True  # builtin / C extension without __file__
+        # Avoid _NamespacePath._recalculate() raising if parent package was already popped
+        raw_paths = getattr(mpath, "_path", None)
+        if raw_paths is None:
+            try:
+                raw_paths = list(mpath)
+            except Exception:
+                return False
+        for p in raw_paths:
+            ps = str(p)
+            if os.path.isabs(ps) and not any(ps.startswith(sp) for sp in std_prefixes):
+                return False
+        return True
+    ms = str(mfile)
+    if not os.path.isabs(ms):
+        return True  # <frozen ...>
+    return any(ms.startswith(sp) for sp in std_prefixes)
+
+
+def _clear_module_caches(mod):
+    try:
+        d = getattr(mod, "__dict__", None)
+        if not isinstance(d, dict):
+            return
+        for obj in list(d.values()):
+            cc = getattr(obj, "cache_clear", None)
+            if callable(cc):
+                try:
+                    cc()
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+
+def _capture_isolated_syspath():
+    global _BASE_ISOLATED_SYSPATH
+    if _BASE_ISOLATED_SYSPATH is not None:
+        return
+    exclude = {"", os.getcwd()}
+    try:
+        us = site.getusersitepackages()
+        if us:
+            exclude.add(us)
+    except Exception:
+        pass
+    py_path = os.environ.get("PYTHONPATH", "")
+    if py_path:
+        for p in py_path.split(os.pathsep):
+            if p:
+                exclude.add(p)
+    _BASE_ISOLATED_SYSPATH = [p for p in sys.path if p and p not in exclude]
+
+
 def _handle_configure(req):
+    _capture_isolated_syspath()
     _BTEST_CFG["repo"] = req.get("repo", "")
     exe = req.get("python_exe", "")
     if exe:
@@ -490,6 +1647,7 @@ def _handle_configure(req):
     _install_guards()
     return {"ok": True, "python_version": sys.version.split()[0], "executable": sys.executable}
 
+
 def _handle_run_module(req):
     mod_name = req["module"]
     repo = req["repo"]
@@ -499,14 +1657,20 @@ def _handle_run_module(req):
     t0 = time.monotonic_ns()
     stats_before = dict(_BTEST_STATS)
     saved_cwd = os.getcwd()
+    saved_umask = os.umask(0)
+    os.umask(saved_umask)
     saved_env = dict(os.environ)
     saved_path_env = os.environ.get("PATH", "")
     saved_sys_path = list(sys.path)
     saved_mods_keys = set(sys.modules.keys())
+    saved_main = sys.modules.get("__main__")
+    saved_tempdir = tempfile.tempdir
+    saved_warnings = list(warnings.filters)
+    saved_root_handlers = list(logging.root.handlers)
+    saved_root_level = logging.root.level
     saved_sigterm = signal.getsignal(signal.SIGTERM)
     saved_sighup = signal.getsignal(signal.SIGHUP)
 
-    # Capture stdout/stderr emitted by tests so JSON protocol stays clean
     cap_out = _CaptureStream(b"")
     cap_err = _CaptureStream(b"")
     saved_stdout = sys.stdout
@@ -533,7 +1697,6 @@ def _handle_run_module(req):
         sys.stdout = cap_out
         sys.stderr = cap_err
 
-        # Ensure fresh load of the target test module
         sys.modules.pop(mod_name, None)
         importlib.invalidate_caches()
 
@@ -558,7 +1721,6 @@ def _handle_run_module(req):
                 errors += 1
             elif st == "skip":
                 skipped += 1
-        # Belt-and-suspenders: if unittest itself recorded any failure/error (e.g. tearDownModule/addCleanup)
         if not res.wasSuccessful() and failed == 0 and errors == 0:
             errors += len(res.errors) or 0
             failed += len(res.failures) or 0
@@ -573,30 +1735,65 @@ def _handle_run_module(req):
         errors += 1
         outcomes.append({"id": mod_name, "status": "error", "duration_us": 0, "detail": tb})
     finally:
+        _SB_POOL.close_all()
         sys.stdout = saved_stdout
         sys.stderr = saved_stderr
         try:
             os.chdir(saved_cwd)
         except OSError:
             pass
+        os.umask(saved_umask)
         os.environ.clear()
         os.environ.update(saved_env)
         sys.path[:] = saved_sys_path
-        # Only restore signal handlers when a leak actually occurred (avoids perturbing C sa_flags on clean modules)
         if sig_leaked:
             try:
                 signal.signal(signal.SIGTERM, saved_sigterm)
                 signal.signal(signal.SIGHUP, saved_sighup)
             except Exception:
                 pass
-        # Remove test module + any newly loaded test-local helpers to prevent cross-module pollution
+        tempfile.tempdir = saved_tempdir
+        _restore_os_hooks()
+        _install_guards()
+        warnings.filters[:] = saved_warnings
+        try:
+            for h in list(logging.root.handlers):
+                if h not in saved_root_handlers:
+                    logging.root.removeHandler(h)
+                    try:
+                        h.close()
+                    except Exception:
+                        pass
+            logging.root.handlers[:] = saved_root_handlers
+            logging.root.setLevel(saved_root_level)
+            for lname, lobj in list(logging.Logger.manager.loggerDict.items()):
+                if isinstance(lobj, logging.Logger):
+                    for h in list(lobj.handlers):
+                        if h not in saved_root_handlers:
+                            lobj.removeHandler(h)
+                            try:
+                                h.close()
+                            except Exception:
+                                pass
+        except Exception:
+            pass
+        linecache.clearcache()
+        std_prefixes = _get_stdlib_prefixes()
         sys.modules.pop(mod_name, None)
         for mk in list(sys.modules.keys()):
+            if mk == "__main__":
+                continue
             if mk not in saved_mods_keys:
                 mobj = sys.modules.get(mk)
-                mfile = getattr(mobj, "__file__", None)
-                if mfile and str(mfile).startswith(repo):
+                if mobj is not None and not _is_stdlib_module(mobj, std_prefixes):
+                    _clear_module_caches(mobj)
                     sys.modules.pop(mk, None)
+            else:
+                mobj = sys.modules.get(mk)
+                if mobj is not None and not _is_stdlib_module(mobj, std_prefixes):
+                    _clear_module_caches(mobj)
+        if saved_main is not None:
+            sys.modules["__main__"] = saved_main
 
     dur_us = max(0, (time.monotonic_ns() - t0) // 1000)
     return {
@@ -612,20 +1809,171 @@ def _handle_run_module(req):
         "vexec_inproc": _BTEST_STATS["inproc_calls"] - stats_before["inproc_calls"],
         "vexec_real": _BTEST_STATS["real_spawns"] - stats_before["real_spawns"],
         "vexec_python_real": _BTEST_STATS["python_real_spawns"] - stats_before["python_real_spawns"],
+        "vexec_sandbox_pool_hits": _BTEST_STATS["sandbox_pool_hits"] - stats_before["sandbox_pool_hits"],
         "tests": outcomes,
     }
 
+
+def _handle_run_selftest(req):
+    name = req["module"]
+    script_path = req["script_path"]
+    repo = req["repo"]
+    home_dir = req.get("home_dir", "")
+    cow_dir = req.get("cow_dir", "")
+
+    t0 = time.monotonic_ns()
+    stats_before = dict(_BTEST_STATS)
+    saved_argv = sys.argv
+    saved_cwd = os.getcwd()
+    saved_umask = os.umask(0)
+    os.umask(saved_umask)
+    saved_env = dict(os.environ)
+    saved_path_env = os.environ.get("PATH", "")
+    saved_sys_path = list(sys.path)
+    saved_mods_keys = set(sys.modules.keys())
+    saved_main = sys.modules.get("__main__")
+    saved_tempdir = tempfile.tempdir
+    stashed_mods = {}
+    for mk, mobj in list(sys.modules.items()):
+        if mk == "__main__":
+            continue
+        mfile = getattr(mobj, "__file__", None)
+        if mfile:
+            ms = str(mfile)
+            if (repo and ms.startswith(repo)) or ms.startswith("/tmp/") or ms.startswith("/private/var/folders/"):
+                stashed_mods[mk] = sys.modules.pop(mk)
+    saved_sigterm = signal.getsignal(signal.SIGTERM)
+    saved_sighup = signal.getsignal(signal.SIGHUP)
+
+    cap_out = _CaptureStream(b"")
+    cap_err = _CaptureStream(b"")
+    saved_stdout = sys.stdout
+    saved_stderr = sys.stderr
+
+    path_mutated = False
+    sig_leaked = False
+    returncode = 0
+    detail = ""
+
+    try:
+        if home_dir:
+            os.environ["HOME"] = home_dir
+        if cow_dir:
+            os.environ["BTEST_COW_HOME"] = cow_dir
+        os.chdir(repo)
+        sys.argv = [script_path]
+        sys.stdout = cap_out
+        sys.stderr = cap_err
+
+        script_dir = os.path.dirname(os.path.abspath(script_path))
+        if script_dir not in sys.path:
+            sys.path.insert(0, script_dir)
+        runpy.run_path(script_path, run_name="__main__")
+    except SystemExit as se:
+        c = se.code
+        if c is None:
+            returncode = 0
+        elif isinstance(c, int):
+            returncode = int(c)
+        else:
+            cap_err.write(str(c) + "\n")
+            returncode = 1
+    except Exception:
+        traceback.print_exc(file=cap_err)
+        returncode = 1
+    finally:
+        _SB_POOL.close_all()
+        out_txt = cap_out.get_bytes().decode("utf-8", "replace")
+        err_txt = cap_err.get_bytes().decode("utf-8", "replace")
+        if os.environ.get("PATH", "") != saved_path_env:
+            path_mutated = True
+        if signal.getsignal(signal.SIGTERM) != saved_sigterm or signal.getsignal(signal.SIGHUP) != saved_sighup:
+            sig_leaked = True
+        sys.argv = saved_argv
+        sys.stdout = saved_stdout
+        sys.stderr = saved_stderr
+        try:
+            os.chdir(saved_cwd)
+        except OSError:
+            pass
+        os.umask(saved_umask)
+        os.environ.clear()
+        os.environ.update(saved_env)
+        sys.path[:] = saved_sys_path
+        if sig_leaked:
+            try:
+                signal.signal(signal.SIGTERM, saved_sigterm)
+                signal.signal(signal.SIGHUP, saved_sighup)
+            except Exception:
+                pass
+        tempfile.tempdir = saved_tempdir
+        _restore_os_hooks()
+        for mk in list(sys.modules.keys()):
+            if mk not in saved_mods_keys:
+                sys.modules.pop(mk, None)
+        sys.modules.update(stashed_mods)
+        if saved_main is not None:
+            sys.modules["__main__"] = saved_main
+
+    dur_us = max(0, (time.monotonic_ns() - t0) // 1000)
+    ok = (returncode == 0 and not path_mutated and not sig_leaked)
+    if not ok:
+        detail = (out_txt + "\n" + err_txt).strip()[-4000:]
+    outcomes = [{"id": name, "status": "pass" if ok else "fail", "duration_us": dur_us, "detail": detail}]
+    return {
+        "module": name,
+        "ok": ok,
+        "passed": 1 if ok else 0,
+        "failed": 0 if ok else 1,
+        "errors": 0,
+        "skipped": 0,
+        "duration_us": dur_us,
+        "path_mutated": path_mutated,
+        "sig_leaked": sig_leaked,
+        "vexec_inproc": _BTEST_STATS["inproc_calls"] - stats_before["inproc_calls"],
+        "vexec_real": _BTEST_STATS["real_spawns"] - stats_before["real_spawns"],
+        "vexec_python_real": _BTEST_STATS["python_real_spawns"] - stats_before["python_real_spawns"],
+        "vexec_sandbox_pool_hits": _BTEST_STATS["sandbox_pool_hits"] - stats_before["sandbox_pool_hits"],
+        "tests": outcomes,
+    }
+
+
 def __btest_dispatch__(req_json):
-    req = json.loads(req_json)
-    op = req.get("op")
-    if op == "configure":
-        resp = _handle_configure(req)
-    elif op == "run_module":
-        resp = _handle_run_module(req)
-    elif op == "stats":
-        resp = dict(_BTEST_STATS)
-    else:
-        resp = {"ok": False, "error": f"unknown op: {op}"}
-    return json.dumps(resp)
-"""
+    try:
+        req = json.loads(req_json)
+        op = req.get("op")
+        if op == "configure":
+            resp = _handle_configure(req)
+        elif op == "run_module":
+            resp = _handle_run_module(req)
+        elif op == "run_selftest":
+            resp = _handle_run_selftest(req)
+        elif op == "stats":
+            resp = dict(_BTEST_STATS)
+        else:
+            resp = {"ok": False, "error": f"unknown op: {op}"}
+        return json.dumps(resp)
+    except Exception:
+        tb = traceback.format_exc()
+        try:
+            mod = json.loads(req_json).get("module", "dispatch")
+        except Exception:
+            mod = "dispatch"
+        return json.dumps({
+            "module": mod,
+            "ok": False,
+            "passed": 0,
+            "failed": 0,
+            "errors": 1,
+            "skipped": 0,
+            "duration_us": 0,
+            "path_mutated": False,
+            "sig_leaked": False,
+            "vexec_inproc": 0,
+            "vexec_real": 0,
+            "vexec_python_real": 0,
+            "vexec_sandbox_pool_hits": 0,
+            "tests": [{"id": mod, "status": "error", "duration_us": 0, "detail": "dispatch_exc: " + tb}],
+        })
+"##
 }

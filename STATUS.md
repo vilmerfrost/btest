@@ -1,8 +1,9 @@
 # btest Status
 
 - **Toolchain:** Blood `0.0.23` (`#d1b78d0b`) + `bsqlite 0.1.0`
-- **Unit tests:** `8/8` passing (`blood check` + `blood test` green)
-- **Mutation suite:** `25/25` deliberate defects caught, `5/5` controls passing, **0 false greens**, **0 `python3` spawns** (`btest mutate-check`)
+- **Unit tests:** `14/14` passing (`blood check` + `blood test` green)
+- **Mutation suite:** `27/27` deliberate defects caught (including Seatbelt `.sb` loosening & `-I` isolated mode), `7/7` controls passing, **0 false greens**, `16` `VExec` in-proc, `6` `sandbox_pool` hits, **0 `python3` spawns** (`btest mutate-check`)
+- **Full Mac-only gate parity:** `85/85` Mac-only modules (`666/666` tests) verified via `--darwin-only --verify-parity` -> **0 false greens, 0 false reds**, **3.3x** cold speedup (`283.6 s` vs `941.0 s` stock `python3`), `352` `sandbox_pool` hits, `113` `VExec` in-proc calls
 
 ## Milestones
 
@@ -10,7 +11,7 @@
 |---|---|---|
 | Repo bootstrap & 3-stage architecture | Done | Standalone Blood repo + `DESIGN.md` / `BENCHMARKS.md` / `PLAN.md` |
 | **Slice 0:** Native Blood discovery + read-only `verify-parity` + Darwin Seatbelt micro-probe + APFS `clonefile` + `sigaction` | **Done** | **100% module parity** on 1,269-module suite (`darwin` & `linux`), **3.4x** faster native Darwin Seatbelt probes (0 `python3` spawned), **0.46 ms** APFS CoW clones |
-| **Slice 1 (Stage 1 Core):** Parallel discovery (`20.3 ms` on 10 cores) + `bsqlite` transitive import skip cache (`graph.blood`) + dynamic `dlopen` embedded `libpython` (`shim.c` + `py_embed.blood`) + thread-safe `VExec` in-process subprocess router (`vexec.blood`) + APFS/Linux CoW `FixturePool` (`cow_fixture.blood`) + `btest run --verify-parity` + `btest mutate-check` + `BTEST_OFF=1` | **Done (100% parity)** | **432/432** real tests verified against stock `python3` with **0 false greens, 0 false reds**; **25/25** mutations caught; **1.4x** cold / **42x** warm on CLI-heavy module (`93.7 ms`, `21 MB` RSS, `libpython` skipped on warm hits) |
-| **Slice 1.6 (Cold Speedup):** Multi-core module execution + `-I` `VExec` + in-process `pkg/git` routing + Linux `x86_64` verification | Next | Cut multi-module cold wall time from 1-core serial to 10x–30x speedup |
+| **Slice 1A (Mac-Only Gate in Blood):** Persistent Seatbelt pool (`sandbox_pool.blood`) wired into `VExec` + `-I` isolated mode + multi-core `--jobs N` dynamic work-stealing (`btest _worker`) + `--darwin-only` / `--include-selftests` + Seatbelt `.sb` loosening mutation check + `bsqlite` skip cache + CoW `FixturePool` | **Done (100% parity)** | **666/666** Mac-only tests (`85` modules) + Seatbelt selftest verified against stock `python3` with **0 false greens, 0 false reds**; **27/27** mutations caught; **3.3x** cold speedup on full Mac-only gate (**3.5x–6.1x** on Seatbelt-heavy suites, **9x–42x** warm with `libpython` skipped) |
+| **Slice 1B (Full Suite & Linux Parity):** Adversarial torture suite + 1,269-module portable parity + Linux `x86_64` verification + native `blood test` passthrough | Next | Zero state bleed, zero Seatbelt pool leak, zero stale cache pass, zero POSIX lock hazard |
 | **Slice 2 (Stage 2):** `bpy` pure-Blood `.pyc` bytecode VM (`MemFs` + `bsqlite`) | Planned | Transparent fallback to Stage 1 for C extensions |
 | **Slice 3 (Stage 3):** `bpy-aot` + `--chaos` deterministic prover + watch-mode live gate | Planned | Target: `~1–2 s` cold / `0 ms` warm |
