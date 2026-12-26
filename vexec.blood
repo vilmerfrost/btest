@@ -14,6 +14,10 @@ import ast
 import collections
 import ctypes
 import errno
+try:
+    import fcntl as _fcntl
+except ImportError:
+    _fcntl = None
 import hashlib
 import importlib
 import io
@@ -52,6 +56,16 @@ _BTEST_STATS = {
     "python_real_spawns": 0,
     "sandbox_pool_hits": 0,
 }
+
+_BTEST_LOCKS_ACTIVE = False
+_ORIG_FCNTL_LOCKF = getattr(_fcntl, "lockf", None) if _fcntl is not None else None
+_ORIG_FCNTL_FLOCK = getattr(_fcntl, "flock", None) if _fcntl is not None else None
+_ORIG_FCNTL_FCNTL = getattr(_fcntl, "fcntl", None) if _fcntl is not None else None
+_LOCK_FCNTL_CMDS = frozenset(
+    getattr(_fcntl, name)
+    for name in ("F_SETLK", "F_SETLKW", "F_GETLK", "F_OFD_SETLK", "F_OFD_SETLKW", "F_OFD_GETLK")
+    if _fcntl is not None and hasattr(_fcntl, name)
+)
 
 _ORIG_RUN = subprocess.run
 _ORIG_POPEN = subprocess.Popen
@@ -93,9 +107,13 @@ _UNSAFE_TOKENS = (
     "start_new_session",
     "os.umask(",
     "fcntl.",
+    "import fcntl",
+    "from fcntl ",
     "lockf",
     "flock",
     "F_SETLK",
+    "F_SETLKW",
+    "F_GETLK",
     "install.lock",
     "handoff",
     "importlib.",
@@ -1234,6 +1252,10 @@ def _parse_python_invocation(cmd, cwd, env=None):
 
 
 def _can_vexec_kwargs(kwargs):
+    # Never run in-process once the test has acquired POSIX/BSD file locks (closing any FD to the same
+    # inode in the same process drops fcntl.lockf locks held by another FD!).
+    if _BTEST_LOCKS_ACTIVE:
+        return False
     # Never mutate process-global sys.stdout/sys.argv/os.environ from worker threads
     if threading.current_thread() is not threading.main_thread():
         return False
@@ -1484,12 +1506,38 @@ def _guarded_connect(self, address):
     return _ORIG_SOCKET_CONNECT(self, address)
 
 
+def _guarded_lockf(fd, cmd, *args, **kwargs):
+    global _BTEST_LOCKS_ACTIVE
+    _BTEST_LOCKS_ACTIVE = True
+    return _ORIG_FCNTL_LOCKF(fd, cmd, *args, **kwargs)
+
+
+def _guarded_flock(fd, operation):
+    global _BTEST_LOCKS_ACTIVE
+    _BTEST_LOCKS_ACTIVE = True
+    return _ORIG_FCNTL_FLOCK(fd, operation)
+
+
+def _guarded_fcntl(fd, cmd, *args, **kwargs):
+    global _BTEST_LOCKS_ACTIVE
+    if cmd in _LOCK_FCNTL_CMDS:
+        _BTEST_LOCKS_ACTIVE = True
+    return _ORIG_FCNTL_FCNTL(fd, cmd, *args, **kwargs)
+
+
 def _install_guards():
     subprocess.run = _vexec_run
     subprocess.check_output = _vexec_check_output
     subprocess.check_call = _vexec_check_call
     subprocess.call = _vexec_call
     socket.socket.connect = _guarded_connect
+    if _fcntl is not None:
+        if _ORIG_FCNTL_LOCKF is not None:
+            _fcntl.lockf = _guarded_lockf
+        if _ORIG_FCNTL_FLOCK is not None:
+            _fcntl.flock = _guarded_flock
+        if _ORIG_FCNTL_FCNTL is not None:
+            _fcntl.fcntl = _guarded_fcntl
 
 
 class _BTestResult(unittest.TestResult):
@@ -1606,6 +1654,15 @@ def _clear_module_caches(mod):
                     cc()
                 except Exception:
                     pass
+            elif isinstance(obj, type):
+                for attr in list(getattr(obj, "__dict__", {}).values()):
+                    raw = getattr(attr, "__func__", attr)
+                    cc2 = getattr(raw, "cache_clear", None)
+                    if callable(cc2):
+                        try:
+                            cc2()
+                        except Exception:
+                            pass
     except Exception:
         pass
 
@@ -1649,6 +1706,8 @@ def _handle_configure(req):
 
 
 def _handle_run_module(req):
+    global _BTEST_LOCKS_ACTIVE
+    _BTEST_LOCKS_ACTIVE = False
     mod_name = req["module"]
     repo = req["repo"]
     home_dir = req.get("home_dir", "")
@@ -1668,6 +1727,8 @@ def _handle_run_module(req):
     saved_warnings = list(warnings.filters)
     saved_root_handlers = list(logging.root.handlers)
     saved_root_level = logging.root.level
+    saved_disable_level = logging.root.manager.disable
+    saved_logger_keys = set(logging.Logger.manager.loggerDict.keys())
     saved_sigterm = signal.getsignal(signal.SIGTERM)
     saved_sighup = signal.getsignal(signal.SIGHUP)
 
@@ -1735,6 +1796,7 @@ def _handle_run_module(req):
         errors += 1
         outcomes.append({"id": mod_name, "status": "error", "duration_us": 0, "detail": tb})
     finally:
+        _BTEST_LOCKS_ACTIVE = False
         _SB_POOL.close_all()
         sys.stdout = saved_stdout
         sys.stderr = saved_stderr
@@ -1766,6 +1828,7 @@ def _handle_run_module(req):
                         pass
             logging.root.handlers[:] = saved_root_handlers
             logging.root.setLevel(saved_root_level)
+            logging.disable(saved_disable_level)
             for lname, lobj in list(logging.Logger.manager.loggerDict.items()):
                 if isinstance(lobj, logging.Logger):
                     for h in list(lobj.handlers):
@@ -1775,6 +1838,8 @@ def _handle_run_module(req):
                                 h.close()
                             except Exception:
                                 pass
+                if lname not in saved_logger_keys:
+                    logging.Logger.manager.loggerDict.pop(lname, None)
         except Exception:
             pass
         linecache.clearcache()
@@ -1815,6 +1880,8 @@ def _handle_run_module(req):
 
 
 def _handle_run_selftest(req):
+    global _BTEST_LOCKS_ACTIVE
+    _BTEST_LOCKS_ACTIVE = False
     name = req["module"]
     script_path = req["script_path"]
     repo = req["repo"]
@@ -1882,6 +1949,7 @@ def _handle_run_selftest(req):
         traceback.print_exc(file=cap_err)
         returncode = 1
     finally:
+        _BTEST_LOCKS_ACTIVE = False
         _SB_POOL.close_all()
         out_txt = cap_out.get_bytes().decode("utf-8", "replace")
         err_txt = cap_err.get_bytes().decode("utf-8", "replace")

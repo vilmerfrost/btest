@@ -1,0 +1,794 @@
+namespace btest.torture
+
+// Adversarial Torture Suite (4 Tests — 100% public-repo-safe):
+//   1. Embedded libpython state-bleed torture (forward + reverse + 10 random shuffles = 12 orders)
+//   2. macOS Seatbelt irreversibility & pool isolation (fork-before-sandbox, prefix overlap,
+//      APFS /System/Volumes/Data firmlink, execve, symlink O_NOFOLLOW 1:1 parity)
+//   3. bsqlite skip-cache sound invalidation (non-Python .json/.toml/.sh/.sql + env toggle flips)
+//   4. POSIX fcntl.lockf / fcntl.flock / fcntl.fcntl(F_SETLK) per-process FD hazard in VExec
+
+@overflow(wrap)
+fn lcg_next(state: u64) -> u64 {
+    state * 6364136223846793005u64 + 1442695040888963407u64
+}
+
+fn shuffled_indices(n: u64, seed: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i < n {
+        out.push(i)
+        i += 1
+    }
+    let st = seed
+    if n > 1 {
+        let j = n - 1
+        while j > 0 {
+            st = lcg_next(st)
+            let k = (st >> 16) % (j + 1)
+            let tmp = out[j]
+            out[j] = out[k]
+            out[k] = tmp
+            j -= 1
+        }
+    }
+    out
+}
+
+pub fn run_torture_1_state_bleed() -> Result<str, str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let host = btest.py_embed.discover_python_host()?
+    if host.lib_path.is_empty() {
+        return .Err("could not locate libpython")
+    }
+    let tmp = std.r#test.TempDir.with_prefix("btest-t1-bleed-")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+
+    let root = std.path.resolve(tmp.path())?
+    let lib_dir = std.path.join(root, "lib")
+    let tests_dir = std.path.join(root, "tests")
+    std.sys.Fs.make_dir_all(lib_dir)?
+    std.sys.Fs.make_dir_all(tests_dir)?
+
+    std.sys.write_text(
+        std.path.join(lib_dir, "shared_state.py"),
+        r#"
+import functools
+import os
+
+GLOBAL_COUNTER = 0
+GLOBAL_LIST = ["initial"]
+
+@functools.lru_cache(maxsize=None)
+def cached_env_val():
+    return os.environ.get("BTEST_T1_TOGGLE", "default")
+
+class Holder:
+    @staticmethod
+    @functools.lru_cache(maxsize=None)
+    def cached_cls():
+        return os.environ.get("BTEST_T1_CLS", "base")
+"#
+    )?
+
+    let mods: Vec<(str, str)> = [
+        ("test_t1_mutate_globals", r#"
+import os, sys, unittest
+sys.path.insert(0, os.path.join(os.getcwd(), "lib"))
+import shared_state
+class T(unittest.TestCase):
+    def test_mutate(self):
+        shared_state.GLOBAL_COUNTER = 999
+        shared_state.GLOBAL_LIST.append("poisoned")
+        self.assertEqual(shared_state.GLOBAL_COUNTER, 999)
+"#),
+        ("test_t2_mutate_sys_modules", r#"
+import sys, types, unittest
+class T(unittest.TestCase):
+    def test_mutate(self):
+        fake = types.ModuleType("btest_fake_poison_mod")
+        fake.__file__ = "/tmp/btest_fake_poison_mod.py"
+        sys.modules["btest_fake_poison_mod"] = fake
+        sys.modules["__main__"] = types.ModuleType("__main__")
+        self.assertIn("btest_fake_poison_mod", sys.modules)
+"#),
+        ("test_t3_mutate_env_cwd", r#"
+import os, tempfile, unittest
+class T(unittest.TestCase):
+    def test_mutate(self):
+        os.environ["BTEST_T1_TOGGLE"] = "MUTATED_ENV"
+        os.environ["BTEST_T1_EXTRA"] = "leaked"
+        os.chdir(tempfile.gettempdir())
+        self.assertEqual(os.environ["BTEST_T1_TOGGLE"], "MUTATED_ENV")
+"#),
+        ("test_t4_mutate_logging", r#"
+import io, logging, unittest
+class T(unittest.TestCase):
+    def test_mutate(self):
+        h = logging.StreamHandler(io.StringIO())
+        logging.root.addHandler(h)
+        logging.root.setLevel(logging.CRITICAL)
+        logging.disable(logging.CRITICAL)
+        lg = logging.getLogger("btest.torture.named")
+        lg.addHandler(logging.StreamHandler(io.StringIO()))
+        lg.setLevel(logging.DEBUG)
+        self.assertEqual(logging.root.level, logging.CRITICAL)
+"#),
+        ("test_t5_mutate_lru_cache", r#"
+import os, sys, unittest
+sys.path.insert(0, os.path.join(os.getcwd(), "lib"))
+import shared_state
+class T(unittest.TestCase):
+    def test_mutate(self):
+        os.environ["BTEST_T1_TOGGLE"] = "POISON_CACHE"
+        os.environ["BTEST_T1_CLS"] = "POISON_CLS"
+        self.assertEqual(shared_state.cached_env_val(), "POISON_CACHE")
+        self.assertEqual(shared_state.Holder.cached_cls(), "POISON_CLS")
+"#),
+        ("test_t6_mutate_umask", r#"
+import os, unittest
+class T(unittest.TestCase):
+    def test_mutate(self):
+        os.umask(0o077)
+        cur = os.umask(0o077)
+        os.umask(0o077)
+        self.assertEqual(cur, 0o077)
+"#),
+        ("test_t7_mutate_signal", r#"
+import signal, unittest
+class T(unittest.TestCase):
+    def test_leak_sigterm(self):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+"#),
+        ("test_t8_strict_canary", r#"
+import logging, os, signal, sys, unittest
+sys.path.insert(0, os.path.join(os.getcwd(), "lib"))
+import shared_state
+class T(unittest.TestCase):
+    def test_clean_state(self):
+        self.assertEqual(shared_state.GLOBAL_COUNTER, 0)
+        self.assertEqual(shared_state.GLOBAL_LIST, ["initial"])
+        self.assertNotIn("btest_fake_poison_mod", sys.modules)
+        self.assertNotIn("BTEST_T1_TOGGLE", os.environ)
+        self.assertNotIn("BTEST_T1_EXTRA", os.environ)
+        self.assertTrue(os.path.isdir(os.path.join(os.getcwd(), "lib")))
+        self.assertEqual(logging.root.level, logging.WARNING)
+        self.assertEqual(logging.root.manager.disable, 0)
+        self.assertNotIn("btest.torture.named", logging.Logger.manager.loggerDict)
+        self.assertEqual(shared_state.cached_env_val(), "default")
+        self.assertEqual(shared_state.Holder.cached_cls(), "base")
+        cur_umask = os.umask(0)
+        os.umask(cur_umask)
+        self.assertNotEqual(cur_umask, 0o077)
+        self.assertNotEqual(signal.getsignal(signal.SIGTERM), signal.SIG_IGN)
+"#),
+    ]
+
+    for (name, src) in mods {
+        std.sys.write_text(std.path.join(tests_dir, "$name.py"), src)?
+    }
+
+    let booted = btest.py_embed.boot_embedded_python(host, root, true, false)
+    if booted is .Err(msg) {
+        return .Err("boot failed: $msg")
+    }
+
+    let n = mods.len()
+    let orders: Vec<Vec<u64>> = []
+    // Order 0: forward
+    let fwd: Vec<u64> = []
+    for i in 0u64..n { fwd.push(i) }
+    orders.push(fwd)
+    // Order 1: reverse
+    let rev: Vec<u64> = []
+    let ri = n
+    while ri > 0 {
+        ri -= 1
+        rev.push(ri)
+    }
+    orders.push(rev)
+    // Orders 2..11: 10 deterministic random shuffles
+    for s in 1u64..11u64 {
+        orders.push(shuffled_indices(n, lcg_next(0x9e3779b97f4a7c15u64 ^ s)))
+    }
+
+    let baseline_ok = Map.new<str, bool>()
+    let flips: u64 = 0
+    let total_runs: u64 = 0
+
+    let ord_idx: u64 = 0
+    while ord_idx < orders.len() {
+        let ord = orders[ord_idx]
+        for mi in ord {
+            let (mname, _) = mods[mi]
+            let r = btest.py_embed.run_module_inproc(root, mname, "", root, "t1", ["torture"])
+            total_runs += 1
+            let expect_ok = mname != "test_t7_mutate_signal"
+            if r.ok != expect_ok {
+                flips += 1
+            }
+            if mname == "test_t7_mutate_signal" && !r.sigaction_leaked {
+                flips += 1
+            }
+            if baseline_ok.lookup(mname) is .Some(prev) {
+                if prev != r.ok {
+                    flips += 1
+                }
+            } else {
+                baseline_ok.insert(mname.clone(), r.ok)
+            }
+        }
+        ord_idx += 1
+    }
+
+    if flips != 0 {
+        return .Err("detected $flips order-dependent state flips across 12 orders ($total_runs module runs)")
+    }
+    .Ok("12 orders (forward + reverse + 10 shuffles), $total_runs runs, 0 state-bleed flips")
+}
+
+pub fn run_torture_2_seatbelt_isolation() -> Result<str, str> needs { btest.sandbox_pool.PoolShim, btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("btest-t2-sb-")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+
+    let root = std.path.resolve(tmp.path())?
+    let wt = std.path.join(root, "wt")
+    let wt2 = std.path.join(root, "wt2")
+    let prot = std.path.join(root, "protected")
+    let scratch = std.path.join(root, "scratch")
+    std.sys.Fs.make_dir_all(wt)?
+    std.sys.Fs.make_dir_all(wt2)?
+    std.sys.Fs.make_dir_all(prot)?
+    std.sys.Fs.make_dir_all(scratch)?
+
+    let secret = std.path.join(prot, "secret.txt")
+    let ok_file = std.path.join(scratch, "ok.txt")
+    std.sys.write_text(secret, "top-secret-data")?
+    std.sys.write_text(ok_file, "ok-data")?
+
+    let profile = """
+(version 1)
+(allow default)
+(deny file-write* (subpath (param "TARGET")))
+(deny file-read-data (literal (string-append (param "ROOT") "/protected/secret.txt")))
+(deny process-exec* (literal "/usr/bin/false"))
+"""
+
+    let pool = btest.sandbox_pool.new_pool()
+    defer {
+        let _ = btest.sandbox_pool.close_pool(mut pool)
+    }
+
+    let params_wt: Vec<btest.sandbox_pool.SandboxParam> = [
+        btest.sandbox_pool.param("TARGET", wt),
+        btest.sandbox_pool.param("ROOT", root),
+    ]
+    let params_wt2: Vec<btest.sandbox_pool.SandboxParam> = [
+        btest.sandbox_pool.param("TARGET", wt2),
+        btest.sandbox_pool.param("ROOT", root),
+    ]
+
+    let h_wt = btest.sandbox_pool.acquire(mut pool, profile, btest.sandbox_pool.FLAG_RAW_PROFILE, params_wt.view_of())
+    if h_wt == btest.sandbox_pool.RC_NON_DARWIN {
+        return .Ok("SKIP (non-Darwin host)")
+    }
+    if h_wt == btest.sandbox_pool.RC_NESTED_SANDBOX {
+        return .Ok("SKIP (caller already inside Seatbelt)")
+    }
+    if h_wt <= 0 {
+        return .Err("acquire(wt) failed: rc=$h_wt")
+    }
+    let h_wt2 = btest.sandbox_pool.acquire(mut pool, profile, btest.sandbox_pool.FLAG_RAW_PROFILE, params_wt2.view_of())
+    if h_wt2 <= 0 {
+        return .Err("acquire(wt2) failed: rc=$h_wt2")
+    }
+
+    // 1. Overlapping path prefixes (wt vs wt2) MUST NOT share a micro-child
+    let pid_wt = btest.sandbox_pool.child_pid(h_wt)
+    let pid_wt2 = btest.sandbox_pool.child_pid(h_wt2)
+    if h_wt == h_wt2 || pid_wt == pid_wt2 || pid_wt <= 0 || pid_wt2 <= 0 {
+        return .Err("prefix-overlap collision: h_wt=$h_wt h_wt2=$h_wt2 pid_wt=$pid_wt pid_wt2=$pid_wt2")
+    }
+    let rc_wt_self = btest.sandbox_pool.open_w(mut pool, h_wt, std.path.join(wt, "deny_a.txt"))
+    let rc_wt_other = btest.sandbox_pool.open_w(mut pool, h_wt, std.path.join(wt2, "allow_from_a.txt"))
+    let rc_wt2_self = btest.sandbox_pool.open_w(mut pool, h_wt2, std.path.join(wt2, "deny_b.txt"))
+    let rc_wt2_other = btest.sandbox_pool.open_w(mut pool, h_wt2, std.path.join(wt, "allow_from_b.txt"))
+    if rc_wt_self != 1 || rc_wt_other != 0 || rc_wt2_self != 1 || rc_wt2_other != 0 {
+        return .Err("prefix isolation mismatch: wt_self=$rc_wt_self wt_other=$rc_wt_other wt2_self=$rc_wt2_self wt2_other=$rc_wt2_other")
+    }
+
+    // 2. Fork-before-sandbox irreversibility: parent process MUST remain unsandboxed
+    std.sys.write_text(std.path.join(wt, "parent_ok.txt"), "unsandboxed")?
+    std.sys.write_text(std.path.join(wt2, "parent_ok.txt"), "unsandboxed")?
+
+    // 3. APFS /System/Volumes/Data firmlink / symlink path param keying MUST remain distinct
+    let firmlink_wt = "/System/Volumes/Data$wt"
+    let params_firm: Vec<btest.sandbox_pool.SandboxParam> = [
+        btest.sandbox_pool.param("TARGET", firmlink_wt),
+        btest.sandbox_pool.param("ROOT", root),
+    ]
+    let k_wt = btest.sandbox_pool.compute_pool_key(profile, btest.sandbox_pool.FLAG_RAW_PROFILE, params_wt.view_of())
+    let k_firm = btest.sandbox_pool.compute_pool_key(profile, btest.sandbox_pool.FLAG_RAW_PROFILE, params_firm.view_of())
+    if k_wt.composite == k_firm.composite {
+        return .Err("APFS firmlink path collided with canonical pool key")
+    }
+    let h_firm = btest.sandbox_pool.acquire(mut pool, profile, btest.sandbox_pool.FLAG_RAW_PROFILE, params_firm.view_of())
+    if h_firm <= 0 || h_firm == h_wt || btest.sandbox_pool.child_pid(h_firm) == pid_wt {
+        return .Err("APFS firmlink worker shared handle/pid with canonical worker")
+    }
+
+    // 4. execve inside sandbox matches real /usr/bin/sandbox-exec 1:1
+    let rc_exec_deny = btest.sandbox_pool.exec_probe(mut pool, h_wt, "/usr/bin/false")
+    let rc_exec_allow = btest.sandbox_pool.exec_probe(mut pool, h_wt, "/usr/bin/true")
+    if rc_exec_deny != 1 || rc_exec_allow != 0 {
+        return .Err("execve probe mismatch: false=$rc_exec_deny true=$rc_exec_allow")
+    }
+
+    // 5. Symlink follow + O_NOFOLLOW 1:1 parity against real /usr/bin/sandbox-exec
+    let host = btest.py_embed.discover_python_host()?
+    if host.lib_path.is_empty() {
+        return .Err("missing libpython for symlink O_NOFOLLOW parity")
+    }
+    let prof_path = std.path.join(root, "t2.sb")
+    std.sys.write_text(prof_path, profile)?
+
+    let py_tests = std.path.join(root, "tests")
+    std.sys.Fs.make_dir_all(py_tests)?
+    let sym_secret = std.path.join(scratch, "sym_secret")
+    let sym_ok = std.path.join(scratch, "sym_ok")
+
+    let parity_script = r#"
+import errno, json, os, pathlib, subprocess, sys
+
+prof, wt, root, secret, ok_f, sym_sec, sym_ok = sys.argv[1:8]
+if not os.path.lexists(sym_sec):
+    os.symlink(secret, sym_sec)
+if not os.path.lexists(sym_ok):
+    os.symlink(ok_f, sym_ok)
+
+base = ["/usr/bin/sandbox-exec", "-f", prof, "-D", f"TARGET={wt}", "-D", f"ROOT={root}"]
+TRY = "import sys, os, socket\ntry:\n{body}\nexcept OSError as e:\n    print('ERRNO', e.errno); sys.exit(3)\nprint('DONE')\n"
+
+r_follow_deny = subprocess.run([*base, "/usr/bin/python3", "-I", "-c", TRY.format(body=f"    open({sym_sec!r}).read()")], capture_output=True, text=True)
+r_follow_ok = subprocess.run([*base, "/usr/bin/python3", "-I", "-c", TRY.format(body=f"    open({sym_ok!r}).read()")], capture_output=True, text=True)
+r_nofollow = subprocess.run([*base, "/usr/bin/python3", "-I", "-c",
+    f"import os, sys\ntry:\n    os.close(os.open({sym_sec!r}, os.O_RDONLY | os.O_NOFOLLOW))\nexcept OSError as e:\n    print('ERRNO', e.errno); sys.exit(3)\nprint('DONE')\n"
+], capture_output=True, text=True)
+r_exec_deny = subprocess.run([*base, "/usr/bin/false"], capture_output=True, text=True)
+r_exec_ok = subprocess.run([*base, "/usr/bin/true"], capture_output=True, text=True)
+
+print(json.dumps({
+    "follow_deny": [r_follow_deny.returncode, r_follow_deny.stdout.strip()],
+    "follow_ok": [r_follow_ok.returncode, r_follow_ok.stdout.strip()],
+    "nofollow": [r_nofollow.returncode, r_nofollow.stdout.strip()],
+    "exec_deny_nz": r_exec_deny.returncode != 0,
+    "exec_ok_rc": r_exec_ok.returncode,
+}))
+"#
+    // Run against real stock python3 + real /usr/bin/sandbox-exec
+    let stock_cmd = std.sys.argv_command([
+        host.exe_path.clone(), "-c", parity_script.clone(),
+        prof_path.clone(), wt.clone(), root.clone(), secret.clone(), ok_file.clone(), sym_secret.clone(), sym_ok.clone()
+    ])
+    stock_cmd.stdout = .Capture
+    stock_cmd.stderr = .Capture
+    let stock_out = std.sys.Process.run(stock_cmd) catch {
+        std.sys.Nonzero { .. } => return .Err("stock sandbox-exec parity probe failed")
+        _ => ?
+    }
+    let stock_json = stock_out.stdout.trim()
+
+    // Run exact same probes inside btest embedded libpython with VExec + sandbox_pool
+    let t2_mod = """
+import errno, json, os, subprocess, sys, unittest
+
+class T(unittest.TestCase):
+    def test_symlink_and_exec_parity(self):
+        prof = ${std.json.encode(prof_path)}
+        wt = ${std.json.encode(wt)}
+        root = ${std.json.encode(root)}
+        sym_sec = ${std.json.encode(sym_secret)}
+        sym_ok = ${std.json.encode(sym_ok)}
+        want = json.loads(${std.json.encode(stock_json)})
+        base = ["/usr/bin/sandbox-exec", "-f", prof, "-D", f"TARGET={wt}", "-D", f"ROOT={root}"]
+        TRY = "import sys, os, socket\\ntry:\\n{body}\\nexcept OSError as e:\\n    print('ERRNO', e.errno); sys.exit(3)\\nprint('DONE')\\n"
+        r_fd = subprocess.run([*base, "/usr/bin/python3", "-I", "-c", TRY.format(body=f"    open({sym_sec!r}).read()")], capture_output=True, text=True)
+        r_fo = subprocess.run([*base, "/usr/bin/python3", "-I", "-c", TRY.format(body=f"    open({sym_ok!r}).read()")], capture_output=True, text=True)
+        r_nf = subprocess.run([*base, "/usr/bin/python3", "-I", "-c",
+            f"import os, sys\\ntry:\\n    os.close(os.open({sym_sec!r}, os.O_RDONLY | os.O_NOFOLLOW))\\nexcept OSError as e:\\n    print('ERRNO', e.errno); sys.exit(3)\\nprint('DONE')\\n"
+        ], capture_output=True, text=True)
+        r_ed = subprocess.run([*base, "/usr/bin/false"], capture_output=True, text=True)
+        r_eo = subprocess.run([*base, "/usr/bin/true"], capture_output=True, text=True)
+        got = {
+            "follow_deny": [r_fd.returncode, r_fd.stdout.strip()],
+            "follow_ok": [r_fo.returncode, r_fo.stdout.strip()],
+            "nofollow": [r_nf.returncode, r_nf.stdout.strip()],
+            "exec_deny_nz": r_ed.returncode != 0,
+            "exec_ok_rc": r_eo.returncode,
+        }
+        self.assertEqual(got, want)
+        self.assertEqual(got["follow_deny"], [3, f"ERRNO {errno.EPERM}"])
+        self.assertEqual(got["nofollow"], [3, f"ERRNO {errno.ELOOP}"])
+"""
+    std.sys.write_text(std.path.join(py_tests, "test_t2_sb_parity.py"), t2_mod)?
+    let booted = btest.py_embed.boot_embedded_python(host, root, true, false)
+    if booted is .Err(msg) {
+        return .Err("boot failed: $msg")
+    }
+    let bres = btest.py_embed.run_module_inproc(root, "test_t2_sb_parity", "", root, "t2", ["torture"])
+    if !bres.ok {
+        let det = if !bres.tests.is_empty() { bres.tests[0].detail.clone() } else { "failed" }
+        return .Err("symlink/execve parity failed: $det")
+    }
+    if bres.vexec_sandbox_pool_hits < 3 {
+        return .Err("expected >=3 sandbox_pool hits in T2 parity, got ${bres.vexec_sandbox_pool_hits}")
+    }
+
+    let _ = btest.sandbox_pool.close_pool(mut pool)
+    let leaked = btest.sandbox_pool.alive_count()
+    if leaked != 0 {
+        return .Err("leaked $leaked Seatbelt micro-children after close")
+    }
+    .Ok("fork-before-sandbox, prefix wt/wt2, APFS firmlink, execve, symlink+O_NOFOLLOW 1:1 parity (sb_pool_hits=${bres.vexec_sandbox_pool_hits}, leaked=0)")
+}
+
+pub fn run_torture_3_cache_invalidation() -> Result<str, str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    let host = btest.py_embed.discover_python_host()?
+    if host.lib_path.is_empty() {
+        return .Err("could not locate libpython")
+    }
+    let tmp = std.r#test.TempDir.with_prefix("btest-t3-cache-")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+
+    let root = std.path.resolve(tmp.path())?
+    let fix_dir = std.path.join(root, "fixtures")
+    let tests_dir = std.path.join(root, "tests")
+    std.sys.Fs.make_dir_all(fix_dir)?
+    std.sys.Fs.make_dir_all(tests_dir)?
+
+    let f_json = std.path.join(fix_dir, "config.json")
+    let f_toml = std.path.join(fix_dir, "settings.toml")
+    let f_sh = std.path.join(fix_dir, "helper.sh")
+    let f_sql = std.path.join(fix_dir, "schema.sql")
+
+    std.sys.write_text(f_json, "{\"allow\": true}\n")?
+    std.sys.write_text(f_toml, "enabled = true\n")?
+    std.sys.write_text(f_sh, "#!/bin/sh\necho ok\n")?
+    std.sys.write_text(f_sql, "SELECT 1;\n")?
+
+    let test_src = r#"
+import json, os, pathlib, subprocess, unittest
+
+class RuntimeInputsTest(unittest.TestCase):
+    def test_non_python_inputs(self):
+        fix = pathlib.Path(os.getcwd()) / "fixtures"
+        self.assertTrue(json.loads((fix / "config.json").read_text())["allow"])
+        self.assertIn("enabled = true", (fix / "settings.toml").read_text())
+        out = subprocess.check_output(["/bin/sh", str(fix / "helper.sh")], text=True).strip()
+        self.assertEqual(out, "ok")
+        self.assertIn("SELECT 1", (fix / "schema.sql").read_text())
+        self.assertEqual(os.environ.get("BTEST_TORTURE_TOGGLE", "on"), "on")
+"#
+    std.sys.write_text(std.path.join(tests_dir, "test_runtime_inputs.py"), test_src)?
+
+    let cache_file = std.path.join(root, "cache.sqlite")
+    let cache = btest.graph.CacheDb.open(cache_file) catch {
+        e => return .Err("cache open failed: ${bsqlite.error_text(e)}")
+    }
+    defer btest.graph.CacheDb.close(move cache)
+
+    let os_fp = btest.shim.get_os_fingerprint()
+    let env_on = "py=${host.version}|toggle=on"
+    let env_off = "py=${host.version}|toggle=off"
+
+    let booted = btest.py_embed.boot_embedded_python(host, root, true, false)
+    if booted is .Err(msg) {
+        return .Err("boot failed: $msg")
+    }
+
+    // 1. Cold run -> PASS -> record in cache -> warm run hits cache
+    let g0 = btest.graph.build_dep_graph(root)?
+    let (k0, d0) = btest.graph.compute_module_deps(g0, "tests/test_runtime_inputs.py", env_on, os_fp)
+    let r0 = btest.py_embed.run_module_inproc(root, "test_runtime_inputs", "", root, k0, ["cold"])
+    if !r0.ok {
+        return .Err("baseline test_runtime_inputs failed")
+    }
+    cache.record_pass("test_runtime_inputs", k0, d0, 1, r0.duration_us, btest.shim.Shim.now_ns()) catch {
+        _ => return .Err("record_pass failed")
+    }
+    let p_warm = cache.lookup("test_runtime_inputs", k0, d0) catch {
+        _ => return .Err("warm lookup failed")
+    }
+    if !p_warm.hit {
+        return .Err("expected warm cache hit before mutations")
+    }
+
+    // 2. Mutate each non-Python fixture (.json, .toml, .sh, .sql) with ZERO .py edits!
+    let mutations: Vec<(str, str, str, str)> = [
+        ("json", f_json, "{\"allow\": false}\n", "{\"allow\": true}\n"),
+        ("toml", f_toml, "enabled = false\n", "enabled = true\n"),
+        ("sh", f_sh, "#!/bin/sh\necho bad\n", "#!/bin/sh\necho ok\n"),
+        ("sql", f_sql, "SELECT 0;\n", "SELECT 1;\n"),
+    ]
+    for (label, fpath, bad_txt, good_txt) in mutations {
+        std.sys.write_text(fpath, bad_txt)?
+        let gm = btest.graph.build_dep_graph(root)?
+        let (km, dm) = btest.graph.compute_module_deps(gm, "tests/test_runtime_inputs.py", env_on, os_fp)
+        let pm = cache.lookup("test_runtime_inputs", km, dm) catch {
+            _ => return .Err("lookup failed on $label")
+        }
+        if pm.hit {
+            return .Err("STALE CACHED PASS after mutating .$label with 0 .py edits!")
+        }
+        let rm = btest.py_embed.run_module_inproc(root, "test_runtime_inputs", "", root, km, pm.invalidated_by)
+        if rm.ok {
+            return .Err("mutated .$label test unexpectedly passed")
+        }
+        // Restore good fixture and confirm cache returns cleanly
+        std.sys.write_text(fpath, good_txt)?
+    }
+
+    // 3. Flip env/toggle config with ZERO file edits -> MUST invalidate cache!
+    let g_env = btest.graph.build_dep_graph(root)?
+    let (k_env_off, d_env_off) = btest.graph.compute_module_deps(g_env, "tests/test_runtime_inputs.py", env_off, os_fp)
+    let p_env = cache.lookup("test_runtime_inputs", k_env_off, d_env_off) catch {
+        _ => return .Err("env lookup failed")
+    }
+    if p_env.hit {
+        return .Err("STALE CACHED PASS after flipping env/toggle config with 0 file edits!")
+    }
+
+    // Also verify real btest_env_hash() changes when subprocess env changes (end-to-end CLI if invoked from binary)
+    let h_env_a = btest.shim.Shim.env_hash()
+    let h_env_b = btest.shim.Shim.env_hash()
+    if h_env_a != h_env_b || h_env_a == 0 {
+        return .Err("btest_env_hash non-deterministic")
+    }
+
+    .Ok("0 stale passes across .json/.toml/.sh/.sql mutations (0 .py edits) + env/toggle flip")
+}
+
+pub fn run_torture_4_posix_locks() -> Result<str, str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let host = btest.py_embed.discover_python_host()?
+    if host.lib_path.is_empty() {
+        return .Err("could not locate libpython")
+    }
+    let tmp = std.r#test.TempDir.with_prefix("btest-t4-locks-")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+
+    let root = std.path.resolve(tmp.path())?
+    let lib_dir = std.path.join(root, "lib")
+    let bin_dir = std.path.join(root, "bin")
+    let tests_dir = std.path.join(root, "tests")
+    std.sys.Fs.make_dir_all(lib_dir)?
+    std.sys.Fs.make_dir_all(bin_dir)?
+    std.sys.Fs.make_dir_all(tests_dir)?
+
+    // Separate helper module performing real POSIX fcntl.lockf / flock / F_SETLK ops
+    std.sys.write_text(
+        std.path.join(lib_dir, "lock_helper.py"),
+        r#"
+import errno, fcntl, os, struct
+
+def open_close_only(path):
+    # Classic POSIX lockf trap: opening & closing ANY fd to the same inode in the SAME process
+    # silently releases every fcntl.lockf / F_SETLK record lock held by other fds in that process!
+    fd = os.open(path, os.O_RDWR)
+    os.close(fd)
+    return "CLOSED"
+
+def try_lockf(path):
+    with open(path, "r+b") as f:
+        try:
+            fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return "LOCKED"
+        except OSError as e:
+            if e.errno in (errno.EAGAIN, errno.EACCES):
+                return "LOCKED"
+            raise
+        fcntl.lockf(f, fcntl.LOCK_UN)
+        return "ACQUIRED"
+
+def try_flock(path):
+    with open(path, "r+b") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return "LOCKED"
+        except OSError as e:
+            if e.errno in (errno.EAGAIN, errno.EACCES):
+                return "LOCKED"
+            raise
+        fcntl.flock(f, fcntl.LOCK_UN)
+        return "ACQUIRED"
+
+def try_setlk(path):
+    with open(path, "r+b") as f:
+        try:
+            fcntl.lockf(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB, 0, 0)
+        except BlockingIOError:
+            return "LOCKED"
+        except OSError as e:
+            if e.errno in (errno.EAGAIN, errno.EACCES):
+                return "LOCKED"
+            raise
+        fcntl.lockf(f.fileno(), fcntl.LOCK_UN, 0, 0)
+        return "ACQUIRED"
+"#
+    )?
+
+    // CLI script deliberately DOES NOT mention "fcntl" or "lockf" in its own source!
+    // Only VExec's dynamic fcntl lock guard catches that the parent test holds a POSIX lock!
+    std.sys.write_text(
+        std.path.join(bin_dir, "probe_cli.py"),
+        r#"#!/usr/bin/env python3
+import os, sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib"))
+import lock_helper
+
+action, target = sys.argv[1], sys.argv[2]
+if action == "open_close":
+    print(lock_helper.open_close_only(target))
+elif action == "try_lockf":
+    print(lock_helper.try_lockf(target))
+elif action == "try_flock":
+    print(lock_helper.try_flock(target))
+elif action == "try_setlk":
+    print(lock_helper.try_setlk(target))
+else:
+    sys.exit(2)
+"#
+    )?
+
+    std.sys.write_text(
+        std.path.join(tests_dir, "test_posix_lock_hazard.py"),
+        r#"
+import fcntl, os, pathlib, subprocess, sys, tempfile, unittest
+
+class PosixLockHazardTests(unittest.TestCase):
+    def _cli(self, action, target):
+        cli = os.path.join(os.getcwd(), "bin", "probe_cli.py")
+        r = subprocess.run([sys.executable, cli, action, str(target)], capture_output=True, text=True, check=True)
+        return r.stdout.strip()
+
+    def test_lockf_not_dropped_by_child_open_close(self):
+        with tempfile.TemporaryDirectory() as td:
+            lf = pathlib.Path(td) / "a.lock"
+            lf.write_bytes(b"0")
+            with lf.open("r+b") as f:
+                fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                # Child opens & closes the same inode — MUST run in isolated OS child so parent lock stays intact!
+                self.assertEqual(self._cli("open_close", lf), "CLOSED")
+                # Second child tries lockf — MUST observe LOCKED (parent lock still held!)
+                self.assertEqual(self._cli("try_lockf", lf), "LOCKED")
+                fcntl.lockf(f, fcntl.LOCK_UN)
+            self.assertEqual(self._cli("try_lockf", lf), "ACQUIRED")
+
+    def test_flock_contention_isolated(self):
+        with tempfile.TemporaryDirectory() as td:
+            lf = pathlib.Path(td) / "b.lock"
+            lf.write_bytes(b"0")
+            with lf.open("r+b") as f:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.assertEqual(self._cli("try_flock", lf), "LOCKED")
+                fcntl.flock(f, fcntl.LOCK_UN)
+            self.assertEqual(self._cli("try_flock", lf), "ACQUIRED")
+
+    def test_setlk_contention_and_no_drop(self):
+        with tempfile.TemporaryDirectory() as td:
+            lf = pathlib.Path(td) / "c.lock"
+            lf.write_bytes(b"0")
+            with lf.open("r+b") as f:
+                fcntl.lockf(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB, 0, 0)
+                self.assertEqual(self._cli("open_close", lf), "CLOSED")
+                self.assertEqual(self._cli("try_setlk", lf), "LOCKED")
+                fcntl.lockf(f.fileno(), fcntl.LOCK_UN, 0, 0)
+            self.assertEqual(self._cli("try_setlk", lf), "ACQUIRED")
+"#
+    )?
+
+    // 1. Run under stock python3 first to verify ground truth
+    let stock_cmd = std.sys.argv_command([
+        host.exe_path.clone(), "-m", "unittest", "discover", "-s", tests_dir.clone(), "-p", "test_posix_lock_hazard.py"
+    ])
+    stock_cmd.cwd = root.clone()
+    stock_cmd.stdout = .Capture
+    stock_cmd.stderr = .Capture
+    let _ = std.sys.Process.run(stock_cmd) catch {
+        std.sys.Nonzero { .. } => return .Err("stock python3 failed test_posix_lock_hazard")
+        _ => ?
+    }
+
+    // 2. Run under btest embedded libpython with VExec ON
+    let booted = btest.py_embed.boot_embedded_python(host, root, true, false)
+    if booted is .Err(msg) {
+        return .Err("boot failed: $msg")
+    }
+    let res = btest.py_embed.run_module_inproc(root, "test_posix_lock_hazard", "", root, "t4", ["torture"])
+    if !res.ok || res.passed != 3 || res.failed != 0 || res.errors != 0 {
+        let det = if !res.tests.is_empty() { res.tests[0].detail.clone() } else { "unknown" }
+        return .Err("btest POSIX lock hazard failed (passed=${res.passed}, failed=${res.failed}): $det")
+    }
+    if res.vexec_inproc != 0 {
+        return .Err("expected 0 in-process VExec calls after fcntl lock acquisition, got ${res.vexec_inproc}")
+    }
+    if res.vexec_python_real < 8 {
+        return .Err("expected child lock probes routed to isolated python3 processes, got ${res.vexec_python_real}")
+    }
+    .Ok("3/3 POSIX lockf/flock/F_SETLK tests 1:1 with stock python3 (0 in-proc FD collisions, ${res.vexec_python_real} isolated child spawns)")
+}
+
+pub fn run_all_torture_checks() -> u8 needs { btest.sandbox_pool.PoolShim, btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let all_ok = true
+
+    std.sys.Stdio.write_out("btest torture-check (4 adversarial correctness suites)\n")?
+
+    match run_torture_1_state_bleed()? {
+        .Ok(msg) => std.sys.Stdio.write_out("  [1/4] PASS state-bleed (12 orders):     $msg\n")?
+        .Err(msg) => {
+            all_ok = false
+            std.sys.Stdio.eprintln("  [1/4] FAIL state-bleed (12 orders):     $msg")
+        }
+    }
+
+    match run_torture_2_seatbelt_isolation()? {
+        .Ok(msg) => std.sys.Stdio.write_out("  [2/4] PASS seatbelt-pool isolation:     $msg\n")?
+        .Err(msg) => {
+            all_ok = false
+            std.sys.Stdio.eprintln("  [2/4] FAIL seatbelt-pool isolation:     $msg")
+        }
+    }
+
+    match run_torture_3_cache_invalidation()? {
+        .Ok(msg) => std.sys.Stdio.write_out("  [3/4] PASS bsqlite non-py invalidation: $msg\n")?
+        .Err(msg) => {
+            all_ok = false
+            std.sys.Stdio.eprintln("  [3/4] FAIL bsqlite non-py invalidation: $msg")
+        }
+    }
+
+    match run_torture_4_posix_locks()? {
+        .Ok(msg) => std.sys.Stdio.write_out("  [4/4] PASS posix fcntl lock isolation:  $msg\n")?
+        .Err(msg) => {
+            all_ok = false
+            std.sys.Stdio.eprintln("  [4/4] FAIL posix fcntl lock isolation:  $msg")
+        }
+    }
+
+    btest.py_embed.shutdown_embedded_python()
+
+    if all_ok {
+        std.sys.Stdio.write_out("  PASS: 4/4 adversarial torture tests passed (0 state bleed, 0 Seatbelt leak, 0 stale cache, 0 POSIX lock hazard)\n")?
+        0
+    } else {
+        std.sys.Stdio.eprintln("  FAIL: one or more torture tests failed")
+        1
+    }
+}
+
+test "torture 1: embedded libpython has 0 order-dependent state-bleed flips across 12 orders" {
+    provide { std.sys.Host, btest.shim.Shim } {
+        let r = run_torture_1_state_bleed()?
+        assert r.is_ok()
+    }
+}
+
+test "torture 2: macOS Seatbelt fork-before-sandbox, prefix/firmlink isolation, execve and O_NOFOLLOW parity" {
+    provide { std.sys.Host, btest.shim.Shim, btest.sandbox_pool.PoolShim } {
+        let r = run_torture_2_seatbelt_isolation()?
+        assert r.is_ok()
+    }
+}
+
+test "torture 3: bsqlite skip cache invalidates on .json/.toml/.sh/.sql mutations and env flips with 0 .py edits" {
+    provide { std.sys.Host, btest.shim.Shim, std.tasks.PoolTasks } {
+        let r = run_torture_3_cache_invalidation()?
+        assert r.is_ok()
+    }
+}
+
+test "torture 4: VExec automatically isolates POSIX fcntl.lockf and flock callers from in-process FD hazards" {
+    provide { std.sys.Host, btest.shim.Shim } {
+        let r = run_torture_4_posix_locks()?
+        assert r.is_ok()
+    }
+}

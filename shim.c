@@ -27,6 +27,8 @@
 #include <time.h>
 #include <unistd.h>
 
+extern char **environ;
+
 #ifdef __APPLE__
 #include <arpa/inet.h>
 #include <mach-o/dyld.h>
@@ -35,8 +37,6 @@
 #include <sys/clonefile.h>
 #include <sys/socket.h>
 #include <sys/un.h>
-
-extern char **environ;
 
 // Private libSystem entry points invoked by /usr/bin/sandbox-exec.
 extern int sandbox_init(const char *profile, uint64_t flags, char **errorbuf);
@@ -160,6 +160,51 @@ BTEST_EXPORT int32_t btest_self_exe(unsigned char *out_ptr, size_t out_cap, uint
     if (!out_ptr || out_cap < len) return -2;
     memcpy(out_ptr, src, len);
     return 0;
+}
+
+static int btest_env_is_volatile(const char *entry) {
+    static const char *const kSkip[] = {
+        "_=", "SHLVL=", "OLDPWD=", "PWD=", "RANDOM=", "BTEST_CACHE_DIR=", NULL
+    };
+    for (int i = 0; kSkip[i] != NULL; i++) {
+        size_t n = strlen(kSkip[i]);
+        if (strncmp(entry, kSkip[i], n) == 0) return 1;
+    }
+    return 0;
+}
+
+static int btest_cmp_cstr(const void *a, const void *b) {
+    const char *sa = *(const char *const *)a;
+    const char *sb = *(const char *const *)b;
+    return strcmp(sa, sb);
+}
+
+BTEST_EXPORT uint64_t btest_env_hash(void) {
+    uint64_t h = 14695981039346656037ULL;
+    if (!environ) return h;
+    size_t count = 0;
+    for (char **ep = environ; *ep != NULL; ep++) {
+        if (!btest_env_is_volatile(*ep)) count++;
+    }
+    if (count == 0) return h;
+    const char **ptrs = (const char **)malloc(count * sizeof(const char *));
+    if (!ptrs) return h;
+    size_t idx = 0;
+    for (char **ep = environ; *ep != NULL; ep++) {
+        if (!btest_env_is_volatile(*ep)) ptrs[idx++] = *ep;
+    }
+    qsort(ptrs, count, sizeof(const char *), btest_cmp_cstr);
+    for (size_t i = 0; i < count; i++) {
+        const unsigned char *p = (const unsigned char *)ptrs[i];
+        while (*p) {
+            h ^= (uint64_t)(*p++);
+            h *= 1099511628211ULL;
+        }
+        h ^= 0xffULL;
+        h *= 1099511628211ULL;
+    }
+    free(ptrs);
+    return h;
 }
 
 BTEST_EXPORT uint64_t btest_sigaction_hash(void) {
