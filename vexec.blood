@@ -1,0 +1,631 @@
+namespace btest.vexec
+
+@derive(std.Json)
+pub struct VExecStats {
+    pub inproc_calls: u64
+    pub real_spawns: u64
+    pub python_real_spawns: u64
+    pub seatbelt_fast_calls: u64
+}
+
+pub fn python_bootstrap_source() -> str {
+    """
+import importlib
+import io
+import json
+import os
+import pathlib
+import runpy
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import unittest
+
+_BTEST_CFG = {
+    "repo": "",
+    "python_exe": sys.executable,
+    "vexec": True,
+    "no_network": False,
+}
+
+_BTEST_STATS = {
+    "inproc_calls": 0,
+    "real_spawns": 0,
+    "python_real_spawns": 0,
+    "seatbelt_fast_calls": 0,
+}
+
+_ORIG_RUN = subprocess.run
+_ORIG_POPEN = subprocess.Popen
+_ORIG_CHECK_OUTPUT = subprocess.check_output
+_ORIG_CHECK_CALL = subprocess.check_call
+_ORIG_CALL = subprocess.call
+_ORIG_SOCKET_CONNECT = socket.socket.connect
+_ORIG_CREATE_CONN = socket.create_connection
+
+_UNSAFE_TOKENS = (
+    "os.fork(",
+    "os.exec",
+    "os._exit(",
+    "os.dup2(",
+    "os.setsid(",
+    "multiprocessing",
+    "signal.signal(",
+    "signal.alarm(",
+    "sandbox_init",
+    "ctypes",
+    "builtins.",
+    "Path.write_text =",
+    "Path.read_text =",
+    "Path.open =",
+    "unittest.mock",
+    "monkeypatch",
+)
+
+_PY_REALPATH_CACHE = None
+
+def _is_python_exe(arg0):
+    global _PY_REALPATH_CACHE
+    if not isinstance(arg0, (str, os.PathLike)):
+        return False
+    s = os.fspath(arg0)
+    base = os.path.basename(s)
+    if base in ("python", "python3") or (base.startswith("python3.") and base[8:].replace(".", "").isdigit()):
+        return True
+    if s == _BTEST_CFG["python_exe"] or s == sys.executable:
+        return True
+    try:
+        if _PY_REALPATH_CACHE is None:
+            _PY_REALPATH_CACHE = os.path.realpath(_BTEST_CFG["python_exe"])
+        if os.path.isabs(s) and os.path.exists(s) and os.path.realpath(s) == _PY_REALPATH_CACHE:
+            return True
+    except OSError:
+        pass
+    return False
+
+def _is_python_script_shebang(path_str):
+    try:
+        if not os.path.isfile(path_str):
+            return False
+        with open(path_str, "rb") as f:
+            head = f.read(160)
+        if not head.startswith(b"#!"):
+            return False
+        first = head.splitlines()[0].decode("utf-8", "replace")
+        return "python" in first
+    except OSError:
+        return False
+
+def _source_is_vexec_safe(src):
+    for tok in _UNSAFE_TOKENS:
+        if tok in src:
+            return False
+    return True
+
+class _CaptureStream(io.TextIOWrapper):
+    def __init__(self, raw_bytes=b"", encoding="utf-8", errors="replace"):
+        buf = io.BytesIO(raw_bytes)
+        super().__init__(buf, encoding=encoding, errors=errors, newline="", write_through=True)
+        self._raw_buf = buf
+
+    def isatty(self):
+        return False
+
+    def get_bytes(self):
+        try:
+            self.flush()
+        except Exception:
+            pass
+        return self._raw_buf.getvalue()
+
+def _parse_python_invocation(cmd, cwd, env=None):
+    if not isinstance(cmd, (list, tuple)) or len(cmd) == 0:
+        return None
+    argv = [os.fspath(x) for x in cmd]
+    if _is_python_exe(argv[0]):
+        i = 1
+        while i < len(argv):
+            a = argv[i]
+            if a in ("-u", "-B", "-q"):
+                i += 1
+                continue
+            if a == "-c":
+                if i + 1 >= len(argv):
+                    return None
+                code = argv[i + 1]
+                if not _source_is_vexec_safe(code):
+                    return None
+                return ("code", code, ["-c"] + argv[i + 2:])
+            if a == "-m":
+                if i + 1 >= len(argv):
+                    return None
+                mod = argv[i + 1]
+                if mod in ("unittest", "pip", "venv", "multiprocessing", "pdb"):
+                    return None
+                return ("module", mod, [mod] + argv[i + 2:])
+            if a.startswith("-"):
+                return None
+            script = a
+            if not os.path.isabs(script):
+                base = cwd if cwd else os.getcwd()
+                script = os.path.join(base, script)
+            if not os.path.isfile(script):
+                return None
+            try:
+                with open(script, "r", encoding="utf-8", errors="replace") as f:
+                    src = f.read()
+            except OSError:
+                return None
+            if not _source_is_vexec_safe(src):
+                return None
+            return ("script", script, [a] + argv[i + 1:])
+        return None
+    # Direct executable Python script via shebang (absolute, cwd-relative, or resolved via PATH)
+    cand = argv[0]
+    if not os.path.isabs(cand):
+        base = cwd if cwd else os.getcwd()
+        joined = os.path.join(base, cand)
+        if os.path.isfile(joined):
+            cand = joined
+        elif os.sep not in cand:
+            search_path = env.get("PATH") if (env is not None and "PATH" in env) else os.environ.get("PATH")
+            found = shutil.which(cand, path=search_path)
+            if found:
+                cand = found
+    if os.path.isabs(cand) and _is_python_script_shebang(cand):
+        try:
+            with open(cand, "r", encoding="utf-8", errors="replace") as f:
+                src = f.read()
+        except OSError:
+            return None
+        if not _source_is_vexec_safe(src):
+            return None
+        return ("script", cand, argv)
+    return None
+
+def _can_vexec_kwargs(kwargs):
+    # Never mutate process-global sys.stdout/sys.argv/os.environ from worker threads
+    if threading.current_thread() is not threading.main_thread():
+        return False
+    if kwargs.get("shell"):
+        return False
+    if kwargs.get("preexec_fn") is not None:
+        return False
+    if kwargs.get("start_new_session"):
+        return False
+    if kwargs.get("pass_fds"):
+        return False
+    for k in ("user", "group", "extra_groups", "umask", "pipesize"):
+        if kwargs.get(k) is not None:
+            return False
+    timeout = kwargs.get("timeout")
+    if timeout is not None and timeout <= 2.0:
+        return False
+    stdin_arg = kwargs.get("stdin")
+    if stdin_arg not in (None, subprocess.DEVNULL, subprocess.PIPE):
+        return False
+    env = kwargs.get("env")
+    if env is not None:
+        if any(k in env for k in ("PYTHONHOME", "PYTHONSTARTUP", "PYTHONINSPECT", "PYTHONWARNINGS")):
+            return False
+    return True
+
+def _run_vexec_inproc(cmd, parsed, kwargs):
+    kind, target, child_argv = parsed
+    capture_output = bool(kwargs.get("capture_output", False))
+    stdout_opt = subprocess.PIPE if capture_output else kwargs.get("stdout", None)
+    stderr_opt = subprocess.PIPE if capture_output else kwargs.get("stderr", None)
+    check = bool(kwargs.get("check", False))
+    text_mode = bool(kwargs.get("text") or kwargs.get("universal_newlines") or kwargs.get("encoding") or kwargs.get("errors"))
+    enc = kwargs.get("encoding") or "utf-8"
+    errs = kwargs.get("errors") or "replace"
+    cwd = kwargs.get("cwd")
+    env = kwargs.get("env")
+    inp = kwargs.get("input")
+
+    if inp is None:
+        in_bytes = b""
+    elif isinstance(inp, bytes):
+        in_bytes = inp
+    else:
+        in_bytes = str(inp).encode(enc, errs)
+
+    cap_in = _CaptureStream(in_bytes, enc, errs)
+    cap_out = _CaptureStream(b"", enc, errs)
+    cap_err = cap_out if stderr_opt == subprocess.STDOUT else _CaptureStream(b"", enc, errs)
+
+    saved_argv = sys.argv
+    saved_stdin = sys.stdin
+    saved_stdout = sys.stdout
+    saved_stderr = sys.stderr
+    saved_path = list(sys.path)
+    saved_cwd = os.getcwd()
+    saved_env = dict(os.environ) if env is not None else None
+    saved_mods_keys = set(sys.modules.keys())
+    saved_main = sys.modules.get("__main__")
+
+    returncode = 0
+    try:
+        sys.argv = list(child_argv)
+        sys.stdin = cap_in
+        sys.stdout = cap_out
+        sys.stderr = cap_err
+
+        if env is not None:
+            os.environ.clear()
+            for k, v in env.items():
+                os.environ[str(k)] = str(v)
+            py_path = os.environ.get("PYTHONPATH")
+            if py_path:
+                for p in reversed(py_path.split(os.pathsep)):
+                    if p and p not in sys.path:
+                        sys.path.insert(0, p)
+
+        if cwd is not None:
+            os.chdir(os.fspath(cwd))
+
+        if kind == "script":
+            script_dir = os.path.dirname(os.path.abspath(target))
+            if script_dir not in sys.path:
+                sys.path.insert(0, script_dir)
+            runpy.run_path(target, run_name="__main__")
+        elif kind == "module":
+            runpy.run_module(target, run_name="__main__", alter_sys=True)
+        elif kind == "code":
+            ns = {"__name__": "__main__", "__file__": "<string>", "__builtins__": __builtins__}
+            exec(compile(target, "<string>", "exec"), ns, ns)
+    except SystemExit as se:
+        c = se.code
+        if c is None:
+            returncode = 0
+        elif isinstance(c, int):
+            returncode = int(c)
+        else:
+            cap_err.write(str(c) + chr(10))
+            returncode = 1
+    except Exception:
+        traceback.print_exc(file=cap_err)
+        returncode = 1
+    finally:
+        out_bytes = cap_out.get_bytes()
+        err_bytes = b"" if stderr_opt == subprocess.STDOUT else cap_err.get_bytes()
+        sys.argv = saved_argv
+        sys.stdin = saved_stdin
+        sys.stdout = saved_stdout
+        sys.stderr = saved_stderr
+        sys.path[:] = saved_path
+        try:
+            os.chdir(saved_cwd)
+        except OSError:
+            pass
+        if saved_env is not None:
+            os.environ.clear()
+            os.environ.update(saved_env)
+        # Restore __main__ and clean up newly imported child modules
+        if saved_main is not None:
+            sys.modules["__main__"] = saved_main
+        for mk in list(sys.modules.keys()):
+            if mk not in saved_mods_keys:
+                sys.modules.pop(mk, None)
+
+    _BTEST_STATS["inproc_calls"] += 1
+
+    # Deliver redirected outputs when caller passed a file object or inherited streams
+    ret_out = None
+    ret_err = None
+
+    if stdout_opt == subprocess.PIPE:
+        ret_out = out_bytes.decode(enc, errs) if text_mode else out_bytes
+    elif stdout_opt == subprocess.DEVNULL:
+        ret_out = None
+    elif stdout_opt is None:
+        if out_bytes:
+            try:
+                sys.stdout.buffer.write(out_bytes)
+                sys.stdout.buffer.flush()
+            except Exception:
+                sys.stdout.write(out_bytes.decode(enc, errs))
+    elif hasattr(stdout_opt, "write"):
+        try:
+            stdout_opt.write(out_bytes if "b" in getattr(stdout_opt, "mode", "b") else out_bytes.decode(enc, errs))
+            stdout_opt.flush()
+        except Exception:
+            pass
+
+    if stderr_opt == subprocess.PIPE:
+        ret_err = err_bytes.decode(enc, errs) if text_mode else err_bytes
+    elif stderr_opt in (subprocess.DEVNULL, subprocess.STDOUT):
+        ret_err = None
+    elif stderr_opt is None:
+        if err_bytes:
+            try:
+                sys.stderr.buffer.write(err_bytes)
+                sys.stderr.buffer.flush()
+            except Exception:
+                sys.stderr.write(err_bytes.decode(enc, errs))
+    elif hasattr(stderr_opt, "write"):
+        try:
+            stderr_opt.write(err_bytes if "b" in getattr(stderr_opt, "mode", "b") else err_bytes.decode(enc, errs))
+            stderr_opt.flush()
+        except Exception:
+            pass
+
+    if check and returncode != 0:
+        raise subprocess.CalledProcessError(returncode, cmd, output=ret_out, stderr=ret_err)
+    return subprocess.CompletedProcess(cmd, returncode, ret_out, ret_err)
+
+def _vexec_run(args, *pargs, **kwargs):
+    if _BTEST_CFG["vexec"] and not pargs and _can_vexec_kwargs(kwargs):
+        parsed = _parse_python_invocation(args, kwargs.get("cwd"), kwargs.get("env"))
+        if parsed is not None:
+            return _run_vexec_inproc(args, parsed, kwargs)
+    _BTEST_STATS["real_spawns"] += 1
+    if isinstance(args, (list, tuple)) and len(args) > 0 and _is_python_exe(args[0]):
+        _BTEST_STATS["python_real_spawns"] += 1
+    return _ORIG_RUN(args, *pargs, **kwargs)
+
+def _vexec_check_output(args, *pargs, **kwargs):
+    if _BTEST_CFG["vexec"] and not pargs and "stdout" not in kwargs and _can_vexec_kwargs(kwargs):
+        parsed = _parse_python_invocation(args, kwargs.get("cwd"), kwargs.get("env"))
+        if parsed is not None:
+            kw = dict(kwargs)
+            kw["stdout"] = subprocess.PIPE
+            kw["check"] = True
+            return _run_vexec_inproc(args, parsed, kw).stdout
+    _BTEST_STATS["real_spawns"] += 1
+    if isinstance(args, (list, tuple)) and len(args) > 0 and _is_python_exe(args[0]):
+        _BTEST_STATS["python_real_spawns"] += 1
+    return _ORIG_CHECK_OUTPUT(args, *pargs, **kwargs)
+
+def _vexec_check_call(args, *pargs, **kwargs):
+    if _BTEST_CFG["vexec"] and not pargs and _can_vexec_kwargs(kwargs):
+        parsed = _parse_python_invocation(args, kwargs.get("cwd"), kwargs.get("env"))
+        if parsed is not None:
+            kw = dict(kwargs)
+            kw["check"] = True
+            _run_vexec_inproc(args, parsed, kw)
+            return 0
+    _BTEST_STATS["real_spawns"] += 1
+    if isinstance(args, (list, tuple)) and len(args) > 0 and _is_python_exe(args[0]):
+        _BTEST_STATS["python_real_spawns"] += 1
+    return _ORIG_CHECK_CALL(args, *pargs, **kwargs)
+
+def _vexec_call(args, *pargs, **kwargs):
+    if _BTEST_CFG["vexec"] and not pargs and _can_vexec_kwargs(kwargs):
+        parsed = _parse_python_invocation(args, kwargs.get("cwd"), kwargs.get("env"))
+        if parsed is not None:
+            return _run_vexec_inproc(args, parsed, kwargs).returncode
+    _BTEST_STATS["real_spawns"] += 1
+    if isinstance(args, (list, tuple)) and len(args) > 0 and _is_python_exe(args[0]):
+        _BTEST_STATS["python_real_spawns"] += 1
+    return _ORIG_CALL(args, *pargs, **kwargs)
+
+def _is_loopback_addr(address):
+    if not isinstance(address, tuple) or len(address) < 1:
+        return True
+    host = str(address[0])
+    return host in ("127.0.0.1", "::1", "localhost", "")
+
+def _guarded_connect(self, address):
+    if _BTEST_CFG["no_network"] and self.family in (socket.AF_INET, socket.AF_INET6):
+        if not _is_loopback_addr(address):
+            raise OSError(1, f"btest NetworkDisabled: blocked connect to {address}")
+    return _ORIG_SOCKET_CONNECT(self, address)
+
+def _install_guards():
+    subprocess.run = _vexec_run
+    subprocess.check_output = _vexec_check_output
+    subprocess.check_call = _vexec_check_call
+    subprocess.call = _vexec_call
+    socket.socket.connect = _guarded_connect
+
+class _BTestResult(unittest.TestResult):
+    def __init__(self):
+        super().__init__()
+        self.outcomes = []
+        self._starts = {}
+
+    def startTest(self, test):
+        super().startTest(test)
+        self._starts[id(test)] = time.monotonic_ns()
+
+    def _elapsed_us(self, test):
+        t0 = self._starts.pop(id(test), None)
+        if t0 is None:
+            return 0
+        return max(0, (time.monotonic_ns() - t0) // 1000)
+
+    def addSuccess(self, test):
+        super().addSuccess(test)
+        self.outcomes.append({"id": test.id(), "status": "pass", "duration_us": self._elapsed_us(test), "detail": ""})
+
+    def addFailure(self, test, err):
+        super().addFailure(test, err)
+        tb = "".join(traceback.format_exception(*err))
+        self.outcomes.append({"id": test.id(), "status": "fail", "duration_us": self._elapsed_us(test), "detail": tb})
+
+    def addError(self, test, err):
+        super().addError(test, err)
+        tb = "".join(traceback.format_exception(*err))
+        self.outcomes.append({"id": test.id(), "status": "error", "duration_us": self._elapsed_us(test), "detail": tb})
+
+    def addSkip(self, test, reason):
+        super().addSkip(test, reason)
+        self.outcomes.append({"id": test.id(), "status": "skip", "duration_us": self._elapsed_us(test), "detail": str(reason)})
+
+    def addExpectedFailure(self, test, err):
+        super().addExpectedFailure(test, err)
+        self.outcomes.append({"id": test.id(), "status": "xfail", "duration_us": self._elapsed_us(test), "detail": ""})
+
+    def addSubTest(self, test, subtest, err):
+        super().addSubTest(test, subtest, err)
+        if err is not None:
+            tb = "".join(traceback.format_exception(*err))
+            st = "fail" if issubclass(err[0], test.failureException) else "error"
+            self.outcomes.append({"id": subtest.id(), "status": st, "duration_us": 0, "detail": tb})
+
+    def addUnexpectedSuccess(self, test):
+        super().addUnexpectedSuccess(test)
+        self.outcomes.append({"id": test.id(), "status": "fail", "duration_us": self._elapsed_us(test), "detail": "unexpected success"})
+
+def _handle_configure(req):
+    _BTEST_CFG["repo"] = req.get("repo", "")
+    exe = req.get("python_exe", "")
+    if exe:
+        _BTEST_CFG["python_exe"] = exe
+        sys.executable = exe
+    _BTEST_CFG["vexec"] = bool(req.get("vexec", True))
+    _BTEST_CFG["no_network"] = bool(req.get("no_network", False))
+    repo = _BTEST_CFG["repo"]
+    if repo:
+        tests_dir = os.path.join(repo, "tests")
+        for p in (tests_dir, repo):
+            if os.path.isdir(p) and p not in sys.path:
+                sys.path.insert(0, p)
+    _install_guards()
+    return {"ok": True, "python_version": sys.version.split()[0], "executable": sys.executable}
+
+def _handle_run_module(req):
+    mod_name = req["module"]
+    repo = req["repo"]
+    home_dir = req.get("home_dir", "")
+    cow_dir = req.get("cow_dir", "")
+
+    t0 = time.monotonic_ns()
+    stats_before = dict(_BTEST_STATS)
+    saved_cwd = os.getcwd()
+    saved_env = dict(os.environ)
+    saved_path_env = os.environ.get("PATH", "")
+    saved_sys_path = list(sys.path)
+    saved_mods_keys = set(sys.modules.keys())
+    saved_sigterm = signal.getsignal(signal.SIGTERM)
+    saved_sighup = signal.getsignal(signal.SIGHUP)
+
+    # Capture stdout/stderr emitted by tests so JSON protocol stays clean
+    cap_out = _CaptureStream(b"")
+    cap_err = _CaptureStream(b"")
+    saved_stdout = sys.stdout
+    saved_stderr = sys.stderr
+
+    path_mutated = False
+    sig_leaked = False
+    outcomes = []
+    passed = 0
+    failed = 0
+    errors = 0
+    skipped = 0
+
+    try:
+        if home_dir:
+            os.environ["HOME"] = home_dir
+        if cow_dir:
+            os.environ["BTEST_COW_HOME"] = cow_dir
+        os.chdir(repo)
+        tests_dir = os.path.join(repo, "tests")
+        for p in (tests_dir, repo):
+            if os.path.isdir(p) and p not in sys.path:
+                sys.path.insert(0, p)
+        sys.stdout = cap_out
+        sys.stderr = cap_err
+
+        # Ensure fresh load of the target test module
+        sys.modules.pop(mod_name, None)
+        importlib.invalidate_caches()
+
+        loader = unittest.TestLoader()
+        suite = loader.loadTestsFromName(mod_name)
+        res = _BTestResult()
+        suite.run(res)
+
+        if os.environ.get("PATH", "") != saved_path_env:
+            path_mutated = True
+        if signal.getsignal(signal.SIGTERM) != saved_sigterm or signal.getsignal(signal.SIGHUP) != saved_sighup:
+            sig_leaked = True
+
+        outcomes = res.outcomes
+        for o in outcomes:
+            st = o["status"]
+            if st in ("pass", "xfail"):
+                passed += 1
+            elif st == "fail":
+                failed += 1
+            elif st == "error":
+                errors += 1
+            elif st == "skip":
+                skipped += 1
+        # Belt-and-suspenders: if unittest itself recorded any failure/error (e.g. tearDownModule/addCleanup)
+        if not res.wasSuccessful() and failed == 0 and errors == 0:
+            errors += len(res.errors) or 0
+            failed += len(res.failures) or 0
+            if failed == 0 and errors == 0:
+                errors += 1
+            for t_obj, tb_str in res.failures:
+                outcomes.append({"id": str(t_obj), "status": "fail", "duration_us": 0, "detail": tb_str})
+            for t_obj, tb_str in res.errors:
+                outcomes.append({"id": str(t_obj), "status": "error", "duration_us": 0, "detail": tb_str})
+    except Exception:
+        tb = traceback.format_exc()
+        errors += 1
+        outcomes.append({"id": mod_name, "status": "error", "duration_us": 0, "detail": tb})
+    finally:
+        sys.stdout = saved_stdout
+        sys.stderr = saved_stderr
+        try:
+            os.chdir(saved_cwd)
+        except OSError:
+            pass
+        os.environ.clear()
+        os.environ.update(saved_env)
+        sys.path[:] = saved_sys_path
+        # Only restore signal handlers when a leak actually occurred (avoids perturbing C sa_flags on clean modules)
+        if sig_leaked:
+            try:
+                signal.signal(signal.SIGTERM, saved_sigterm)
+                signal.signal(signal.SIGHUP, saved_sighup)
+            except Exception:
+                pass
+        # Remove test module + any newly loaded test-local helpers to prevent cross-module pollution
+        sys.modules.pop(mod_name, None)
+        for mk in list(sys.modules.keys()):
+            if mk not in saved_mods_keys:
+                mobj = sys.modules.get(mk)
+                mfile = getattr(mobj, "__file__", None)
+                if mfile and str(mfile).startswith(repo):
+                    sys.modules.pop(mk, None)
+
+    dur_us = max(0, (time.monotonic_ns() - t0) // 1000)
+    return {
+        "module": mod_name,
+        "ok": (failed == 0 and errors == 0 and not path_mutated and not sig_leaked),
+        "passed": passed,
+        "failed": failed,
+        "errors": errors,
+        "skipped": skipped,
+        "duration_us": dur_us,
+        "path_mutated": path_mutated,
+        "sig_leaked": sig_leaked,
+        "vexec_inproc": _BTEST_STATS["inproc_calls"] - stats_before["inproc_calls"],
+        "vexec_real": _BTEST_STATS["real_spawns"] - stats_before["real_spawns"],
+        "vexec_python_real": _BTEST_STATS["python_real_spawns"] - stats_before["python_real_spawns"],
+        "tests": outcomes,
+    }
+
+def __btest_dispatch__(req_json):
+    req = json.loads(req_json)
+    op = req.get("op")
+    if op == "configure":
+        resp = _handle_configure(req)
+    elif op == "run_module":
+        resp = _handle_run_module(req)
+    elif op == "stats":
+        resp = dict(_BTEST_STATS)
+    else:
+        resp = {"ok": False, "error": f"unknown op: {op}"}
+    return json.dumps(resp)
+"""
+}

@@ -5,7 +5,7 @@
 
 btest runs Python and Blood test suites in a single native [Blood](https://blood-lang.org) binary without spawning child `python3` processes, keeping real OS kernel probes (macOS Seatbelt, Linux namespaces/`bwrap`, `sigaction`) and copy-on-write fixtures intact. Set `BTEST_OFF=1` to fall back to stock `python3`.
 
-Early work: discovery, parity checks, macOS Seatbelt micro-probes, APFS `clonefile` fixtures and `sigaction` hashing are in place (Slice 0). The embedded `libpython` zero-spawn runner is next, so keep stock `python3` installed.
+Early work: parallel discovery, transitive `bsqlite` skip caching, dynamic `libpython` embedding, `VExec` in-process Python subprocess routing, macOS Seatbelt micro-probes, APFS `clonefile` fixtures, differential `--verify-parity` and `mutate-check` are in place (Slice 1 core, 100% parity across 432 real tests with 0 false greens). Multi-core module execution and in-process `git` routing are next, so keep stock `python3` installed.
 
 ## Slice 0 numbers
 
@@ -18,16 +18,16 @@ Measured on Apple Silicon macOS with a 640 KB release binary (Blood 0.0.23) agai
 </picture>
 <!-- end picture -->
 
-Full repository scan, 17,041 test-method discovery and FNV-1a content hashing ran in 84 ms warm (219 ms cold, single-threaded) with 100% module parity on macOS (`1269/1269`) and Linux manifest filtering (`1123/1123`, 84 ms). Seatbelt probes were 3.4x faster with zero `python3` spawns and 100% kernel `EPERM`/allow parity; APFS `clonefile` clones took 23 ms for 50 fixtures. End-to-end zero-subprocess test execution is pending Slice 1. [All measurements](BENCHMARKS.md)
+Full repository scan, 17,058 test-method discovery, FNV-1a content hashing and import extraction ran in 20.3 ms warm across 10 cores with 100% module parity (`1269/1269` macOS, `1123/1123` Linux). Seatbelt probes were 3.4x faster with zero `python3` spawns and 100% kernel `EPERM`/allow parity; APFS `clonefile` clones took 23 ms for 50 fixtures. On differential execution parity, `btest` matched stock `python3` on 432 of 432 real tests (0 false greens, 0 false reds) and caught 25 of 25 deliberate defects in `btest mutate-check`, with warm `bsqlite` cache hits finishing a 48-test module in 93.7 ms (`21 MB` RSS) without booting `libpython`. [All measurements](BENCHMARKS.md)
 
 ## Build
 
 ```sh
 blood check && blood test          # needs Blood 0.0.23 and a C compiler for shim.c
-blood build --release -o btest     # builds a ~640 KB native binary
+blood build --release -o btest     # builds the native binary
 ```
 
-Run `btest --help` to list the Slice 0 subcommands (`discover`, `verify-parity`, `probe-darwin`, `clone-bench`, `sig-check`).
+Run `btest --help` to list subcommands (`run`, `discover`, `graph`, `verify-parity`, `mutate-check`, `probe-darwin`, `clone-bench`, `sig-check`).
 
 [Architecture](DESIGN.md) · [Plan](PLAN.md) · [Status](STATUS.md) · [Benchmarks](BENCHMARKS.md)
 

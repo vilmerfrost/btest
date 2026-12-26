@@ -11,6 +11,7 @@ pub struct ModuleInfo {
     pub hash: u64
     pub test_count: u64
     pub tests: Vec<str>
+    pub imports: Vec<str>
 }
 
 @derive(std.Json)
@@ -106,6 +107,107 @@ pub fn is_host_truth_darwin_extra(stem: str) -> bool {
     stem.starts_with("test_host_truth_darwin_")
 }
 
+fn extract_dotted_ident(s: str, start: u64) -> str {
+    let n = s.len()
+    let end = start
+    while end < n {
+        let b = s.byte(end)
+        if is_ident_char(b) || b == '.' {
+            end += 1
+        } else {
+            break
+        }
+    }
+    s[start..end].clone()
+}
+
+fn collect_imports_from_line(trimmed: str, mut seen: Set<str>, mut out: Vec<str>) {
+    if trimmed.starts_with("import ") {
+        let rest = trimmed[7..trimmed.len()].clone()
+        let clean = if (try rest.find("#")) is .Ok(pos) { rest[0..pos].trim() } else { rest.trim() }
+        for item in clean.split(",") {
+            let part = item.trim()
+            if part.is_empty() { continue }
+            let mod_name = extract_dotted_ident(part, 0)
+            if !mod_name.is_empty() && seen.insert(mod_name.clone()) {
+                out.push(mod_name)
+            }
+        }
+    } else if trimmed.starts_with("from ") {
+        let rest = trimmed[5..trimmed.len()].trim()
+        if (try rest.find(" import ")) is .Ok(imp_pos) {
+            let mod_part = rest[0..imp_pos].trim()
+            let rhs = rest[(imp_pos + 8)..rest.len()].trim()
+            let rhs_clean = if (try rhs.find("#")) is .Ok(hp) { rhs[0..hp].trim() } else { rhs }
+            if !mod_part.is_empty() {
+                let stripped = mod_part
+                while stripped.starts_with(".") {
+                    stripped = stripped[1..stripped.len()].clone()
+                }
+                if !stripped.is_empty() {
+                    if seen.insert(stripped.clone()) {
+                        out.push(stripped.clone())
+                    }
+                    let rhs_inner = rhs_clean.replace("(", "").replace(")", "")
+                    for sym in rhs_inner.split(",") {
+                        let s_ident = extract_ident(sym.trim(), 0)
+                        if !s_ident.is_empty() {
+                            let combined = "$stripped.$s_ident"
+                            if seen.insert(combined.clone()) {
+                                out.push(combined)
+                            }
+                        }
+                    }
+                } else {
+                    let rhs_inner = rhs_clean.replace("(", "").replace(")", "")
+                    for sym in rhs_inner.split(",") {
+                        let s_ident = extract_ident(sym.trim(), 0)
+                        if !s_ident.is_empty() && seen.insert(s_ident.clone()) {
+                            out.push(s_ident)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn extract_python_imports(content: str) -> Vec<str> {
+    let seen = Set.new<str>()
+    let out: Vec<str> = []
+    let in_triple_single = false
+    let in_triple_double = false
+
+    for line in content.lines() {
+        let trimmed = line.trim()
+        let has_dq = trimmed.contains("\"\"\"")
+        let has_sq = trimmed.contains("'''")
+        if in_triple_double {
+            if has_dq && count_sub(trimmed, "\"\"\"") % 2 == 1 { in_triple_double = false }
+            continue
+        }
+        if in_triple_single {
+            if has_sq && count_sub(trimmed, "'''") % 2 == 1 { in_triple_single = false }
+            continue
+        }
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            continue
+        }
+        if has_dq && count_sub(trimmed, "\"\"\"") % 2 == 1 {
+            in_triple_double = true
+            continue
+        }
+        if has_sq && count_sub(trimmed, "'''") % 2 == 1 {
+            in_triple_single = true
+            continue
+        }
+        if trimmed.starts_with("import ") || trimmed.starts_with("from ") {
+            collect_imports_from_line(trimmed, mut seen, mut out)
+        }
+    }
+    out
+}
+
 pub fn scan_python_module(stem: str, rel_path: str, content: str, hash: u64, platform_tag: str) -> ModuleInfo {
     let has_module_fixture = false
     let uses_subprocess = content.contains("subprocess.")
@@ -123,6 +225,8 @@ pub fn scan_python_module(stem: str, rel_path: str, content: str, hash: u64, pla
     let _ = known_bases.insert("IsolatedAsyncioTestCase")
 
     let tests: Vec<str> = []
+    let imports: Vec<str> = []
+    let seen_imports = Set.new<str>()
     let in_test_class = false
     let class_indent: u64 = 0
     let current_class = ""
@@ -132,27 +236,31 @@ pub fn scan_python_module(stem: str, rel_path: str, content: str, hash: u64, pla
     for line in content.lines() {
         let trimmed = line.trim()
 
-        // Skip obvious triple-quoted string interiors (e.g. embedded python scripts)
-        let td = count_sub(trimmed, "\"\"\"")
-        let ts = count_sub(trimmed, "'''")
+        // Skip triple-quoted string interiors (fast-path skip when no triple quotes on line)
+        let has_dq = trimmed.contains("\"\"\"")
+        let has_sq = trimmed.contains("'''")
         if in_triple_double {
-            if td % 2 == 1 { in_triple_double = false }
+            if has_dq && count_sub(trimmed, "\"\"\"") % 2 == 1 { in_triple_double = false }
             continue
         }
         if in_triple_single {
-            if ts % 2 == 1 { in_triple_single = false }
+            if has_sq && count_sub(trimmed, "'''") % 2 == 1 { in_triple_single = false }
             continue
         }
         if trimmed.is_empty() || trimmed.starts_with("#") {
             continue
         }
-        if td % 2 == 1 {
+        if has_dq && count_sub(trimmed, "\"\"\"") % 2 == 1 {
             in_triple_double = true
             continue
         }
-        if ts % 2 == 1 {
+        if has_sq && count_sub(trimmed, "'''") % 2 == 1 {
             in_triple_single = true
             continue
+        }
+
+        if trimmed.starts_with("import ") || trimmed.starts_with("from ") {
+            collect_imports_from_line(trimmed, mut seen_imports, mut imports)
         }
 
         let indent = leading_spaces(line)
@@ -203,6 +311,7 @@ pub fn scan_python_module(stem: str, rel_path: str, content: str, hash: u64, pla
         hash,
         test_count: tests.len(),
         tests,
+        imports,
     }
 }
 
@@ -238,6 +347,156 @@ fn class_is_testcase(trimmed: str, known_bases: Set<str>) -> bool {
         }
     }
     false
+}
+
+struct ScanWorkItem {
+    stem: str
+    rel: str
+    full: str
+    tag: str
+}
+
+fn scan_range(items: [ScanWorkItem], start: u64, end: u64) -> Vec<ModuleInfo> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<ModuleInfo> = Vec.with_capacity<ModuleInfo>(end - start)
+    let i = start
+    while i < end {
+        let item = items[i]
+        let bytes = std.sys.Fs.read(item.full)?
+        let hash = fnv1a_bytes(bytes.view_of())
+        let text = std.text.from_utf8_slice(bytes.view_of()) catch {
+            std.Malformed { .. } => ""
+        }
+        let info = scan_python_module(item.stem, item.rel, text, hash, item.tag)
+        out.push(info)
+        i += 1
+    }
+    out
+}
+
+pub fn discover_repo_parallel(repo: str, platform: str) -> DiscoverReport needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let tests_dir = std.path.join(repo, "tests")
+    let entries = std.sys.Fs.list(tests_dir)?
+
+    let stems: Vec<str> = []
+    let ht_darwin_extra: Vec<str> = []
+    for e in entries {
+        if e.name.starts_with("test_") && e.name.ends_with(".py") {
+            let stem = e.name[0..(e.name.len() - 3)].clone()
+            stems.push(stem.clone())
+            if is_host_truth_darwin_extra(stem) {
+                ht_darwin_extra.push(stem)
+            }
+        }
+    }
+    stems.sort()
+    ht_darwin_extra.sort()
+
+    let manifest_path = std.path.join(repo, "ci/darwin-only")
+    let darwin_only = Set.new<str>()
+    if std.sys.Fs.exists(manifest_path)? {
+        let mtxt: Option<str> = try std.sys.Fs.read_text(manifest_path)
+        if mtxt is .Some(t) {
+            darwin_only = parse_darwin_manifest(t, ht_darwin_extra)
+        }
+    }
+
+    let skipped_darwin: u64 = 0
+    let skipped_linux_canary: u64 = 0
+    let is_linux = platform == "linux"
+    let work: Vec<ScanWorkItem> = Vec.with_capacity<ScanWorkItem>(stems.len())
+
+    for stem in stems {
+        let in_darwin_only = darwin_only.contains(stem)
+        if is_linux && in_darwin_only {
+            skipped_darwin += 1
+            continue
+        }
+        if is_linux && is_host_truth_linux(stem) {
+            skipped_linux_canary += 1
+            continue
+        }
+        let rel = "tests/$stem.py"
+        let full = std.path.join(repo, rel)
+        let tag = if in_darwin_only { "darwin-only" } else if is_host_truth_linux(stem) { "linux-canary" } else { "portable" }
+        work.push(ScanWorkItem { stem: stem.clone(), rel, full, tag })
+    }
+
+    let width = std.tasks.Tasks.width()
+    let workers: u64 = if width <= 1 || work.len() < 16 { 1 } else if width > work.len() { work.len() } else { width }
+
+    let modules: Vec<ModuleInfo> = Vec.with_capacity<ModuleInfo>(work.len())
+    if workers <= 1 {
+        modules = scan_range(work.view_of(), 0, work.len())?
+    } else {
+        let total = work.len()
+        let chunk_size = (total + workers - 1) / workers
+        let num_chunks = (total + chunk_size - 1) / chunk_size
+        let work_slice = work.view_of()
+
+        let results: Vec<Vec<ModuleInfo>> = scope {
+            let handles: Vec<std.tasks.Task<Vec<ModuleInfo>, std.sys.IoError>> = []
+            let ci: u64 = 0
+            while ci < num_chunks {
+                let start = ci * chunk_size
+                let end = std.num.min(start + chunk_size, total)
+                let t = fork { scan_range(work_slice, start, end)? }
+                handles.push(move t)
+                ci += 1
+            }
+            let out_chunks: Vec<Vec<ModuleInfo>> = []
+            let first_err: Option<std.sys.IoError> = .None
+            std.Vec.drain_with(move handles) { move h =>
+                let r = std.tasks.Task.join(move h)
+                match r {
+                    .Ok(part) => out_chunks.push(part)
+                    .Err(e) => if first_err is .None { first_err = .Some(e) }
+                }
+            }
+            if first_err is .Some(e) {
+                fail e
+            }
+            out_chunks
+        }
+        for part in results {
+            for info in part {
+                modules.push(ModuleInfo {
+                    name: info.name.clone(),
+                    path: info.path.clone(),
+                    platform_tag: info.platform_tag.clone(),
+                    has_module_fixture: info.has_module_fixture,
+                    uses_subprocess: info.uses_subprocess,
+                    touches_kernel: info.touches_kernel,
+                    hash: info.hash,
+                    test_count: info.test_count,
+                    tests: info.tests.clone(),
+                    imports: info.imports.clone(),
+                })
+            }
+        }
+    }
+
+    let total_tests: u64 = 0
+    let subprocess_modules: u64 = 0
+    let kernel_modules: u64 = 0
+    for info in modules {
+        total_tests += info.test_count
+        if info.uses_subprocess { subprocess_modules += 1 }
+        if info.touches_kernel { kernel_modules += 1 }
+    }
+
+    DiscoverReport {
+        repo: repo.clone(),
+        platform: platform.clone(),
+        total_files: stems.len(),
+        included_modules: modules.len(),
+        skipped_darwin_only: skipped_darwin,
+        skipped_linux_canary,
+        total_tests,
+        subprocess_modules,
+        kernel_modules,
+        elapsed_us: 0,
+        modules,
+    }
 }
 
 pub fn discover_repo(repo: str, platform: str) -> DiscoverReport needs { std.sys.Fs } fails { std.sys.IoError } {

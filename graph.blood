@@ -1,0 +1,473 @@
+namespace btest.graph
+
+@derive(std.Json)
+pub struct DepEntry {
+    pub path: str
+    pub hash: u64
+}
+
+@derive(std.Json)
+pub struct CacheProof {
+    pub module: str
+    pub cache_key: str
+    pub hit: bool
+    pub invalidated_by: Vec<str>
+    pub dep_count: u64
+    pub deps: Vec<DepEntry>
+}
+
+pub struct LocalPyFile {
+    pub rel_path: str
+    pub hash: u64
+    pub imports: Vec<str>
+}
+
+pub struct DepGraph {
+    pub repo: str
+    pub files: Map<str, LocalPyFile>
+    pub by_module: Map<str, Vec<str>>
+}
+
+fn should_skip_dir(name: str) -> bool {
+    name == ".git"
+        || name == ".blood"
+        || name == ".venv"
+        || name == "venv"
+        || name == "__pycache__"
+        || name == "node_modules"
+        || name == ".mypy_cache"
+        || name == ".pytest_cache"
+        || name == ".ruff_cache"
+        || name == "target"
+        || name == "dist"
+        || name == "build"
+        || name.starts_with(".")
+}
+
+fn collect_py_files(repo: str, rel_dir: str, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if depth > 4 {
+        return ()
+    }
+    let full_dir = if rel_dir.is_empty() { repo.clone() } else { std.path.join(repo, rel_dir) }
+    let entries = std.sys.Fs.list(full_dir) catch {
+        std.sys.IoError { .. } => return ()
+    }
+    for e in entries {
+        if e.kind == .Dir {
+            if !should_skip_dir(e.name) {
+                let child = if rel_dir.is_empty() { e.name.clone() } else { "$rel_dir/${e.name}" }
+                collect_py_files(repo, child, depth + 1, mut out)?
+            }
+        } else if e.name.ends_with(".py") {
+            let rel = if rel_dir.is_empty() { e.name.clone() } else { "$rel_dir/${e.name}" }
+            out.push(rel)
+        }
+    }
+}
+
+fn scan_py_range(repo: str, rels: [str], start: u64, end: u64) -> Vec<LocalPyFile> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<LocalPyFile> = Vec.with_capacity<LocalPyFile>(end - start)
+    let i = start
+    while i < end {
+        let rel = rels[i]
+        let full = std.path.join(repo, rel)
+        let bytes = std.sys.Fs.read(full) catch {
+            std.sys.IoError { .. } => {
+                i += 1
+                continue
+            }
+        }
+        let hash = btest.discover.fnv1a_bytes(bytes.view_of())
+        let text = std.text.from_utf8_slice(bytes.view_of()) catch {
+            std.Malformed { .. } => ""
+        }
+        let imports = btest.discover.extract_python_imports(text)
+        out.push(LocalPyFile { rel_path: rel.clone(), hash, imports })
+        i += 1
+    }
+    out
+}
+
+fn add_module_alias(mut by_mod: Map<str, Vec<str>>, key: str, rel_path: str) {
+    if key.is_empty() { return () }
+    if by_mod.lookup(key) is .Some(existing) {
+        let list = existing
+        if !list.contains(rel_path) {
+            list.push(rel_path.clone())
+        }
+        by_mod.insert(key.clone(), list)
+    } else {
+        by_mod.insert(key.clone(), [rel_path.clone()])
+    }
+}
+
+fn register_file_aliases(mut by_mod: Map<str, Vec<str>>, rel_path: str) {
+    // Strip .py
+    let no_ext = if rel_path.ends_with(".py") {
+        rel_path[0..(rel_path.len() - 3)].clone()
+    } else {
+        rel_path.clone()
+    }
+    let dotted = no_ext.replace("/", ".")
+    add_module_alias(mut by_mod, dotted.clone(), rel_path)
+
+    // Handle __init__.py -> package name
+    if dotted.ends_with(".__init__") {
+        let pkg = dotted[0..(dotted.len() - 9)].clone()
+        add_module_alias(mut by_mod, pkg, rel_path)
+    }
+
+    // Handle common sys.path roots (tests/, ci/, lib/, src/, scripts/, bin/)
+    let segs = no_ext.split("/")
+    if segs.len() >= 1 {
+        let last = segs[segs.len() - 1].clone()
+        if last != "__init__" {
+            add_module_alias(mut by_mod, last, rel_path)
+        } else if segs.len() >= 2 {
+            add_module_alias(mut by_mod, segs[segs.len() - 2].clone(), rel_path)
+        }
+    }
+    if segs.len() >= 2 {
+        // Strip first directory component (e.g. src/pkg/mod -> pkg.mod, lib/foo/bar -> foo.bar)
+        let tail: Vec<str> = []
+        let i: u64 = 1
+        while i < segs.len() {
+            if !(i + 1 == segs.len() && segs[i] == "__init__") {
+                tail.push(segs[i].clone())
+            }
+            i += 1
+        }
+        if !tail.is_empty() {
+            add_module_alias(mut by_mod, std.text.join(tail, "."), rel_path)
+        }
+    }
+}
+
+pub fn build_dep_graph(repo: str) -> DepGraph needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let rels: Vec<str> = []
+    collect_py_files(repo, "", 0, mut rels)?
+    rels.sort()
+
+    let width = std.tasks.Tasks.width()
+    let workers: u64 = if width <= 1 || rels.len() < 16 { 1 } else if width > rels.len() { rels.len() } else { width }
+
+    let scanned: Vec<LocalPyFile> = []
+    if workers <= 1 {
+        scanned = scan_py_range(repo, rels.view_of(), 0, rels.len())?
+    } else {
+        let total = rels.len()
+        let chunk_size = (total + workers - 1) / workers
+        let num_chunks = (total + chunk_size - 1) / chunk_size
+        let rels_slice = rels.view_of()
+        let parts: Vec<Vec<LocalPyFile>> = scope {
+            let handles: Vec<std.tasks.Task<Vec<LocalPyFile>, std.sys.IoError>> = []
+            let ci: u64 = 0
+            while ci < num_chunks {
+                let start = ci * chunk_size
+                let end = std.num.min(start + chunk_size, total)
+                let t = fork { scan_py_range(repo, rels_slice, start, end)? }
+                handles.push(move t)
+                ci += 1
+            }
+            let out: Vec<Vec<LocalPyFile>> = []
+            let first_err: Option<std.sys.IoError> = .None
+            std.Vec.drain_with(move handles) { move h =>
+                let r = std.tasks.Task.join(move h)
+                match r {
+                    .Ok(part) => out.push(part)
+                    .Err(e) => if first_err is .None { first_err = .Some(e) }
+                }
+            }
+            if first_err is .Some(e) {
+                fail e
+            }
+            out
+        }
+        for p in parts {
+            for f in p {
+                scanned.push(LocalPyFile {
+                    rel_path: f.rel_path.clone(),
+                    hash: f.hash,
+                    imports: f.imports.clone(),
+                })
+            }
+        }
+    }
+
+    let files = Map.new<str, LocalPyFile>()
+    let by_module = Map.new<str, Vec<str>>()
+    while !scanned.is_empty() {
+        let f = scanned.pop() catch {
+            std.NotFound { .. } => break
+        }
+        let rp = f.rel_path.clone()
+        register_file_aliases(mut by_module, rp)
+        files.insert(rp, move f)
+    }
+
+    DepGraph { repo: repo.clone(), files, by_module }
+}
+
+@overflow(wrap)
+fn fnv1a_mix_u64(h: u64, v: u64) -> u64 {
+    let x = h ^ v
+    x * 1099511628211
+}
+
+@overflow(wrap)
+fn fnv1a_mix_str(h: u64, s: str) -> u64 {
+    let cur = h
+    let i: u64 = 0
+    while i < s.len() {
+        cur ^= s.byte(i).to_u64()
+        cur *= 1099511628211
+        i += 1
+    }
+    cur ^= 0xff
+    cur * 1099511628211
+}
+
+pub fn hex_u64(v: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    let shift: u64 = 60
+    loop {
+        let nib = (v >> shift) & 0xf
+        out.push(digits[nib..(nib + 1)])
+        if shift == 0 { break }
+        shift -= 4
+    }
+    out
+}
+
+pub fn compute_module_deps(
+    graph: DepGraph,
+    entry_rel_path: str,
+    env_contract: str,
+    os_kernel: str
+) -> (str, Vec<DepEntry>) {
+    let visited = Set.new<str>()
+    let queue: Vec<str> = []
+
+    if graph.files.contains(entry_rel_path) {
+        let _ = visited.insert(entry_rel_path.clone())
+        queue.push(entry_rel_path.clone())
+    }
+
+    let q_idx: u64 = 0
+    while q_idx < queue.len() {
+        let cur_path = queue[q_idx].clone()
+        q_idx += 1
+
+        if graph.files.get_view(cur_path) is .Some(file_info) {
+            for imp in file_info.imports.view_of() {
+                // Check full dotted import and its root prefix (e.g. `foo.bar` -> `foo.bar` and `foo`)
+                let candidates: Vec<str> = [imp.clone()]
+                if (try imp.find(".")) is .Ok(dot) {
+                    candidates.push(imp[0..dot].clone())
+                }
+                for cand in candidates {
+                    if graph.by_module.get_view(cand) is .Some(paths) {
+                        for dep_path in paths.view_of() {
+                            if visited.insert(dep_path.clone()) {
+                                queue.push(dep_path.clone())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let dep_paths: Vec<str> = []
+    for p in visited.items_view() {
+        dep_paths.push(p.clone())
+    }
+    dep_paths.sort()
+
+    let deps: Vec<DepEntry> = Vec.with_capacity<DepEntry>(dep_paths.len())
+    let h: u64 = 14695981039346656037
+    h = fnv1a_mix_str(h, "btest-cache-v1")
+    h = fnv1a_mix_str(h, env_contract)
+    h = fnv1a_mix_str(h, os_kernel)
+
+    for p in dep_paths {
+        let fh: u64 = if graph.files.get_view(p) is .Some(fi) { fi.hash } else { 0 }
+        h = fnv1a_mix_str(h, p)
+        h = fnv1a_mix_u64(h, fh)
+        deps.push(DepEntry { path: p.clone(), hash: fh })
+    }
+
+    (hex_u64(h), deps)
+}
+
+pub linear struct CacheDb {
+    db: bsqlite.Database
+}
+
+pub fn CacheDb.open(path: str) -> CacheDb needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    errdefer bsqlite.Database.close(move db)
+    let _ = db.exec(
+        "CREATE TABLE IF NOT EXISTS btest_cache (module TEXT PRIMARY KEY, cache_key TEXT NOT NULL, deps_json TEXT NOT NULL, test_count INTEGER NOT NULL, duration_us INTEGER NOT NULL, passed_at_ns INTEGER NOT NULL)"
+    )?
+    CacheDb { db: move db }
+}
+
+pub fn CacheDb.close(move c: CacheDb) needs { std.sys.Fs } {
+    let CacheDb { db } = move c
+    bsqlite.Database.close(move db)
+}
+
+pub fn CacheDb.lookup(
+    mut c: CacheDb,
+    module: str,
+    current_key: str,
+    current_deps: Vec<DepEntry>
+) -> CacheProof needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = c.db.query_params(
+        "SELECT cache_key, deps_json FROM btest_cache WHERE module = ?",
+        [bsqlite.OwnedVal.text(module)]
+    )?
+    if rows.is_empty() {
+        return CacheProof {
+            module: module.clone(),
+            cache_key: current_key.clone(),
+            hit: false,
+            invalidated_by: ["cold_miss"],
+            dep_count: current_deps.len(),
+            deps: current_deps.clone(),
+        }
+    }
+
+    let stored_key = if rows.cell(0, 0) is .Some(v) { v.as_str() ?? "" } else { "" }
+    if stored_key == current_key {
+        return CacheProof {
+            module: module.clone(),
+            cache_key: current_key.clone(),
+            hit: true,
+            invalidated_by: [],
+            dep_count: current_deps.len(),
+            deps: current_deps.clone(),
+        }
+    }
+
+    // Compute exact invalidation causes by diffing stored dep hashes vs current dep hashes
+    let stored_deps_json = if rows.cell(0, 1) is .Some(v) { v.as_str() ?? "[]" } else { "[]" }
+    let prev_deps = std.json.decode<Vec<DepEntry>>(stored_deps_json) catch {
+        std.json.Bad { .. } => []
+    }
+    let prev_map = Map.new<str, u64>()
+    for pd in prev_deps {
+        prev_map.insert(pd.path.clone(), pd.hash)
+    }
+    let cur_map = Map.new<str, u64>()
+    let reasons: Vec<str> = []
+    for cd in current_deps {
+        cur_map.insert(cd.path.clone(), cd.hash)
+        if prev_map.lookup(cd.path) is .Some(old_h) {
+            if old_h != cd.hash {
+                reasons.push(cd.path.clone())
+            }
+        } else {
+            reasons.push("+${cd.path}")
+        }
+    }
+    for pd in prev_deps {
+        if !cur_map.contains(pd.path) {
+            reasons.push("-${pd.path}")
+        }
+    }
+    if reasons.is_empty() {
+        reasons.push("env_or_kernel_changed")
+    }
+
+    CacheProof {
+        module: module.clone(),
+        cache_key: current_key.clone(),
+        hit: false,
+        invalidated_by: reasons,
+        dep_count: current_deps.len(),
+        deps: current_deps.clone(),
+    }
+}
+
+pub fn CacheDb.record_pass(
+    mut c: CacheDb,
+    module: str,
+    cache_key: str,
+    deps: Vec<DepEntry>,
+    test_count: u64,
+    duration_us: u64,
+    now_ns: i64
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let deps_json = std.json.encode(deps)
+    let _ = c.db.exec_params(
+        "INSERT OR REPLACE INTO btest_cache (module, cache_key, deps_json, test_count, duration_us, passed_at_ns) VALUES (?, ?, ?, ?, ?, ?)",
+        [
+            bsqlite.OwnedVal.text(module),
+            bsqlite.OwnedVal.text(cache_key),
+            bsqlite.OwnedVal.text(deps_json),
+            bsqlite.OwnedVal.Int(test_count.to_i64()),
+            bsqlite.OwnedVal.Int(duration_us.to_i64()),
+            bsqlite.OwnedVal.Int(now_ns),
+        ]
+    )?
+}
+
+pub fn CacheDb.invalidate(mut c: CacheDb, module: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = c.db.exec_params(
+        "DELETE FROM btest_cache WHERE module = ?",
+        [bsqlite.OwnedVal.text(module)]
+    )?
+}
+
+test "transitive import graph invalidates only dependent tests in bsqlite cache" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("btest-graph-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all(std.path.join(root, "lib"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "tests"))?
+
+        std.sys.write_text(std.path.join(root, "lib/core.py"), "VAL = 1\n")?
+        std.sys.write_text(std.path.join(root, "lib/helper.py"), "from core import VAL\n")?
+        std.sys.write_text(std.path.join(root, "tests/test_a.py"), "import helper\n")?
+        std.sys.write_text(std.path.join(root, "tests/test_b.py"), "import os\n")?
+
+        let g1 = build_dep_graph(root)?
+        let (ka1, da1) = compute_module_deps(g1, "tests/test_a.py", "py3.15", "darwin-arm64")
+        let (kb1, db1) = compute_module_deps(g1, "tests/test_b.py", "py3.15", "darwin-arm64")
+        assert da1.len() == 3
+        assert db1.len() == 1
+
+        let cache_path = std.path.join(root, "cache.sqlite")
+        let cache = CacheDb.open(cache_path)?
+        defer CacheDb.close(move cache)
+
+        let p_cold = cache.lookup("test_a", ka1, da1)?
+        assert !p_cold.hit
+        assert p_cold.invalidated_by[0] == "cold_miss"
+
+        cache.record_pass("test_a", ka1, da1, 2, 500, 1000)?
+        cache.record_pass("test_b", kb1, db1, 1, 200, 1000)?
+
+        let p_warm = cache.lookup("test_a", ka1, da1)?
+        assert p_warm.hit
+
+        // Edit transitive prod file lib/core.py -> test_a invalidates with exact cause, test_b stays cached!
+        std.sys.write_text(std.path.join(root, "lib/core.py"), "VAL = 2\n")?
+        let g2 = build_dep_graph(root)?
+        let (ka2, da2) = compute_module_deps(g2, "tests/test_a.py", "py3.15", "darwin-arm64")
+        let (kb2, db2) = compute_module_deps(g2, "tests/test_b.py", "py3.15", "darwin-arm64")
+        assert ka1 != ka2
+        assert kb1 == kb2
+
+        let pa2 = cache.lookup("test_a", ka2, da2)?
+        let pb2 = cache.lookup("test_b", kb2, db2)?
+        assert !pa2.hit
+        assert pa2.invalidated_by.contains("lib/core.py")
+        assert pb2.hit
+    }
+}
