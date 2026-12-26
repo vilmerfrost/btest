@@ -1,6 +1,7 @@
 // Minimal OS-boundary C shim for btest:
 // - High-resolution monotonic clock
-// - Real macOS kernel Seatbelt micro-child probe (sandbox_init, 0 python3 spawned)
+// - Real macOS kernel Seatbelt micro-child probe (sandbox_init / sandbox_init_with_parameters)
+// - Persistent Seatbelt micro-child pool over AF_UNIX socketpair (zero python3 spawned)
 // - Direct kernel sigaction() snapshot (SIGTERM + SIGHUP)
 // - macOS APFS clonefile() zero-copy CoW directory cloning
 
@@ -9,6 +10,7 @@
 #include <limits.h>
 #include <signal.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -17,11 +19,66 @@
 #include <unistd.h>
 
 #ifdef __APPLE__
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <spawn.h>
 #include <sys/clonefile.h>
-// Private libSystem entry point invoked by /usr/bin/sandbox-exec.
+#include <sys/socket.h>
+#include <sys/un.h>
+
+extern char **environ;
+
+// Private libSystem entry points invoked by /usr/bin/sandbox-exec.
 extern int sandbox_init(const char *profile, uint64_t flags, char **errorbuf);
+extern int sandbox_init_with_parameters(
+    const char *profile,
+    uint64_t flags,
+    const char *const parameters[],
+    char **errorbuf
+);
 extern void sandbox_free_error(char *errorbuf);
 #endif
+
+// Legacy one-shot btest_seatbelt_probe opcodes (0..2)
+#define BTEST_LEGACY_OPEN_W 0
+#define BTEST_LEGACY_OPEN_R 1
+#define BTEST_LEGACY_UNLINK 2
+
+// Pool & listener multiplexed opcodes over btest_seatbelt_probe
+#define BTEST_OP_POOL_OPEN         100
+#define BTEST_OP_POOL_PROBE        101
+#define BTEST_OP_POOL_CLOSE        102
+#define BTEST_OP_POOL_CLOSE_ALL    103
+#define BTEST_OP_POOL_ALIVE_COUNT  104
+#define BTEST_OP_POOL_CHILD_PID    105
+#define BTEST_OP_TCP_LISTEN_START  110
+#define BTEST_OP_TCP_LISTEN_STOP   111
+#define BTEST_OP_UNIX_LISTEN_START 112
+#define BTEST_OP_UNIX_LISTEN_STOP  113
+#define BTEST_OP_LISTEN_DRAIN      114
+
+// Micro-child probe opcodes
+#define BTEST_PROBE_SHUTDOWN     0u
+#define BTEST_PROBE_OPEN_W       1u
+#define BTEST_PROBE_OPEN_A       2u
+#define BTEST_PROBE_OPEN_R       3u
+#define BTEST_PROBE_UNLINK       4u
+#define BTEST_PROBE_MKDIR        5u
+#define BTEST_PROBE_RENAME       6u
+#define BTEST_PROBE_TCP_CONNECT  7u
+#define BTEST_PROBE_UNIX_CONNECT 8u
+#define BTEST_PROBE_EXEC_PROBE   9u
+
+// Return codes
+#define BTEST_SB_ERR_INTERNAL   (-1)
+#define BTEST_SB_ERR_NESTED     (-2)
+#define BTEST_SB_ERR_COMPILE    (-3)
+#define BTEST_SB_ERR_NON_DARWIN (-99)
+
+#define BTEST_SB_MAX_WORKERS   64
+#define BTEST_SB_MAX_LISTENERS 32
+#define BTEST_SB_MAX_FRAME     65536u
+#define BTEST_SB_MAX_PARAMS    128u
 
 int64_t btest_now_ns(void) {
     struct timespec ts;
@@ -46,13 +103,810 @@ uint64_t btest_sigaction_hash(void) {
     return h;
 }
 
-// op: 0 = write (O_WRONLY|O_CREAT|O_TRUNC), 1 = read (O_RDONLY), 2 = unlink
+#ifdef __APPLE__
+
+static uint32_t read_u32_le(const unsigned char *p) {
+    return ((uint32_t)p[0])
+         | ((uint32_t)p[1] << 8)
+         | ((uint32_t)p[2] << 16)
+         | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t read_u64_le(const unsigned char *p) {
+    return (uint64_t)read_u32_le(p) | ((uint64_t)read_u32_le(p + 4) << 32);
+}
+
+static void write_u32_le(unsigned char *p, uint32_t v) {
+    p[0] = (unsigned char)(v & 0xFFu);
+    p[1] = (unsigned char)((v >> 8) & 0xFFu);
+    p[2] = (unsigned char)((v >> 16) & 0xFFu);
+    p[3] = (unsigned char)((v >> 24) & 0xFFu);
+}
+
+static int set_cloexec(int fd) {
+    int flags = fcntl(fd, F_GETFD);
+    if (flags < 0) return -1;
+    return fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+}
+
+static void set_nosigpipe(int fd) {
+    int one = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+}
+
+static int write_exact(int fd, const void *buf, size_t len) {
+    const unsigned char *p = (const unsigned char *)buf;
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n = write(fd, p + done, len - done);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+        done += (size_t)n;
+    }
+    return 0;
+}
+
+static int read_exact(int fd, void *buf, size_t len) {
+    unsigned char *p = (unsigned char *)buf;
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n = read(fd, p + done, len - done);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+        done += (size_t)n;
+    }
+    return 0;
+}
+
+typedef struct {
+    int active;
+    uint32_t gen;
+    int fd;
+    pid_t pid;
+} SbWorkerSlot;
+
+typedef struct {
+    int active;
+    int is_unix;
+    int fd;
+    uint16_t port;
+    char unix_path[108];
+} SbListenerSlot;
+
+static SbWorkerSlot g_workers[BTEST_SB_MAX_WORKERS];
+static SbListenerSlot g_listeners[BTEST_SB_MAX_LISTENERS];
+static pid_t g_owner_pid = 0;
+static int g_atexit_registered = 0;
+
+static void btest_sb_drain_listeners(void) {
+    for (int i = 0; i < BTEST_SB_MAX_LISTENERS; i++) {
+        if (!g_listeners[i].active || g_listeners[i].fd < 0) continue;
+        for (;;) {
+            int cfd = accept(g_listeners[i].fd, NULL, NULL);
+            if (cfd < 0) break;
+            close(cfd);
+        }
+    }
+}
+
+static void btest_sb_reap_slot(SbWorkerSlot *slot) {
+    if (!slot || !slot->active) return;
+    if (slot->fd >= 0) {
+        // Send graceful shutdown frame (best-effort) before closing socket.
+        unsigned char frame[20];
+        write_u32_le(frame, 16u);
+        write_u32_le(frame + 4, BTEST_PROBE_SHUTDOWN);
+        write_u32_le(frame + 8, 0u);
+        write_u32_le(frame + 12, 0u);
+        write_u32_le(frame + 16, 0u);
+        (void)write_exact(slot->fd, frame, sizeof(frame));
+        close(slot->fd);
+        slot->fd = -1;
+    }
+    if (slot->pid > 0) {
+        int status = 0;
+        while (waitpid(slot->pid, &status, 0) < 0 && errno == EINTR) {}
+        slot->pid = 0;
+    }
+    slot->active = 0;
+}
+
+static int32_t btest_sb_pool_close_all(void) {
+    int32_t closed = 0;
+    for (int i = 0; i < BTEST_SB_MAX_WORKERS; i++) {
+        if (g_workers[i].active) {
+            btest_sb_reap_slot(&g_workers[i]);
+            closed++;
+        }
+    }
+    return closed;
+}
+
+static void btest_sb_close_all_listeners(void) {
+    for (int i = 0; i < BTEST_SB_MAX_LISTENERS; i++) {
+        if (!g_listeners[i].active) continue;
+        if (g_listeners[i].fd >= 0) {
+            close(g_listeners[i].fd);
+            g_listeners[i].fd = -1;
+        }
+        if (g_listeners[i].is_unix && g_listeners[i].unix_path[0] != '\0') {
+            (void)unlink(g_listeners[i].unix_path);
+            g_listeners[i].unix_path[0] = '\0';
+        }
+        g_listeners[i].active = 0;
+    }
+}
+
+static void btest_sb_atexit_cleanup(void) {
+    if (g_owner_pid != 0 && getpid() == g_owner_pid) {
+        (void)btest_sb_pool_close_all();
+        btest_sb_close_all_listeners();
+    }
+}
+
+static void btest_sb_ensure_atexit(void) {
+    if (!g_atexit_registered) {
+        g_owner_pid = getpid();
+        (void)atexit(btest_sb_atexit_cleanup);
+        g_atexit_registered = 1;
+    }
+}
+
+static SbWorkerSlot *btest_sb_lookup_handle(int32_t handle_id) {
+    if (handle_id < BTEST_SB_MAX_WORKERS) return NULL;
+    uint32_t u = (uint32_t)handle_id;
+    uint32_t idx = u & (uint32_t)(BTEST_SB_MAX_WORKERS - 1);
+    uint32_t gen = u >> 6;
+    if (idx >= BTEST_SB_MAX_WORKERS || gen == 0) return NULL;
+    SbWorkerSlot *slot = &g_workers[idx];
+    if (!slot->active || slot->gen != gen || slot->fd < 0 || slot->pid <= 0) {
+        return NULL;
+    }
+    return slot;
+}
+
+static int32_t btest_sb_exec_op_in_child(
+    uint32_t probe_op,
+    uint32_t arg_u32,
+    const char *path1,
+    size_t path1_len,
+    const char *path2,
+    size_t path2_len,
+    int devnull_fd
+) {
+    switch (probe_op) {
+    case BTEST_PROBE_OPEN_W: {
+        if (path1_len == 0) return BTEST_SB_ERR_INTERNAL;
+        int fd = open(path1, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (fd < 0) return errno;
+        close(fd);
+        return 0;
+    }
+    case BTEST_PROBE_OPEN_A: {
+        if (path1_len == 0) return BTEST_SB_ERR_INTERNAL;
+        int fd = open(path1, O_WRONLY | O_CREAT | O_APPEND, 0600);
+        if (fd < 0) return errno;
+        close(fd);
+        return 0;
+    }
+    case BTEST_PROBE_OPEN_R: {
+        if (path1_len == 0) return BTEST_SB_ERR_INTERNAL;
+        int fd = open(path1, O_RDONLY);
+        if (fd < 0) return errno;
+        close(fd);
+        return 0;
+    }
+    case BTEST_PROBE_UNLINK: {
+        if (path1_len == 0) return BTEST_SB_ERR_INTERNAL;
+        if (unlink(path1) != 0) return errno;
+        return 0;
+    }
+    case BTEST_PROBE_MKDIR: {
+        if (path1_len == 0) return BTEST_SB_ERR_INTERNAL;
+        if (mkdir(path1, 0700) != 0) return errno;
+        return 0;
+    }
+    case BTEST_PROBE_RENAME: {
+        if (path1_len == 0 || path2_len == 0) return BTEST_SB_ERR_INTERNAL;
+        if (rename(path1, path2) != 0) return errno;
+        return 0;
+    }
+    case BTEST_PROBE_TCP_CONNECT: {
+        if (arg_u32 == 0 || arg_u32 > 65535u) return BTEST_SB_ERR_INTERNAL;
+        int sfd = socket(AF_INET, SOCK_STREAM, 0);
+        if (sfd < 0) return errno;
+        struct sockaddr_in addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons((uint16_t)arg_u32);
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        int rc = connect(sfd, (struct sockaddr *)&addr, sizeof(addr));
+        int saved = (rc < 0) ? errno : 0;
+        close(sfd);
+        return saved;
+    }
+    case BTEST_PROBE_UNIX_CONNECT: {
+        struct sockaddr_un addr;
+        if (path1_len == 0 || path1_len >= sizeof(addr.sun_path)) return BTEST_SB_ERR_INTERNAL;
+        int sfd = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (sfd < 0) return errno;
+        memset(&addr, 0, sizeof(addr));
+        addr.sun_family = AF_UNIX;
+        memcpy(addr.sun_path, path1, path1_len);
+        addr.sun_path[path1_len] = '\0';
+        int rc = connect(sfd, (struct sockaddr *)&addr, (socklen_t)sizeof(addr));
+        int saved = (rc < 0) ? errno : 0;
+        close(sfd);
+        return saved;
+    }
+    case BTEST_PROBE_EXEC_PROBE: {
+        if (path1_len == 0) return BTEST_SB_ERR_INTERNAL;
+        posix_spawn_file_actions_t fa;
+        posix_spawn_file_actions_t *fa_ptr = NULL;
+        if (devnull_fd >= 0 && posix_spawn_file_actions_init(&fa) == 0) {
+            (void)posix_spawn_file_actions_adddup2(&fa, devnull_fd, STDIN_FILENO);
+            (void)posix_spawn_file_actions_adddup2(&fa, devnull_fd, STDOUT_FILENO);
+            (void)posix_spawn_file_actions_adddup2(&fa, devnull_fd, STDERR_FILENO);
+            fa_ptr = &fa;
+        }
+        char *argv[2];
+        argv[0] = (char *)path1;
+        argv[1] = NULL;
+        pid_t cpid = 0;
+        int rc = posix_spawn(&cpid, path1, fa_ptr, NULL, argv, environ);
+        if (fa_ptr) {
+            posix_spawn_file_actions_destroy(&fa);
+        }
+        if (rc != 0) {
+            return rc;
+        }
+        int status = 0;
+        while (waitpid(cpid, &status, 0) < 0 && errno == EINTR) {}
+        return 0;
+    }
+    default:
+        return BTEST_SB_ERR_INTERNAL;
+    }
+}
+
+static void btest_sb_worker_loop(
+    int sock_fd,
+    const char *profile,
+    uint64_t flags,
+    const char *const *params_argv,
+    uint32_t param_count
+) {
+    // Close inherited fds from sibling pooled workers and parent listeners.
+    for (int i = 0; i < BTEST_SB_MAX_WORKERS; i++) {
+        if (g_workers[i].active && g_workers[i].fd >= 0 && g_workers[i].fd != sock_fd) {
+            close(g_workers[i].fd);
+        }
+        g_workers[i].active = 0;
+        g_workers[i].fd = -1;
+        g_workers[i].pid = 0;
+    }
+    for (int i = 0; i < BTEST_SB_MAX_LISTENERS; i++) {
+        if (g_listeners[i].active && g_listeners[i].fd >= 0 && g_listeners[i].fd != sock_fd) {
+            close(g_listeners[i].fd);
+        }
+        g_listeners[i].active = 0;
+        g_listeners[i].fd = -1;
+    }
+
+    (void)set_cloexec(sock_fd);
+    set_nosigpipe(sock_fd);
+
+    // Open /dev/null BEFORE entering Seatbelt so EXEC_PROBE can dup2 it even under strict profiles,
+    // and redirect child stdio away from parent stdout/stderr.
+    int devnull_fd = open("/dev/null", O_RDWR);
+    if (devnull_fd >= 0) {
+        (void)set_cloexec(devnull_fd);
+        if (devnull_fd != STDIN_FILENO)  (void)dup2(devnull_fd, STDIN_FILENO);
+        if (devnull_fd != STDOUT_FILENO) (void)dup2(devnull_fd, STDOUT_FILENO);
+        if (devnull_fd != STDERR_FILENO) (void)dup2(devnull_fd, STDERR_FILENO);
+    }
+
+    char *errbuf = NULL;
+    int init_rc = 0;
+    errno = 0;
+    if (param_count > 0) {
+        init_rc = sandbox_init_with_parameters(profile, flags, params_argv, &errbuf);
+    } else {
+        init_rc = sandbox_init(profile, flags, &errbuf);
+    }
+
+    int32_t handshake = 0;
+    if (init_rc != 0) {
+        int saved_errno = errno;
+        if ((errbuf && strstr(errbuf, "Operation not permitted") != NULL) ||
+            (!errbuf && saved_errno == EPERM)) {
+            handshake = BTEST_SB_ERR_NESTED;
+        } else {
+            handshake = BTEST_SB_ERR_COMPILE;
+        }
+        if (errbuf) sandbox_free_error(errbuf);
+    }
+
+    unsigned char ack[4];
+    write_u32_le(ack, (uint32_t)handshake);
+    (void)write_exact(sock_fd, ack, sizeof(ack));
+    if (handshake != 0) {
+        close(sock_fd);
+        if (devnull_fd >= 0) close(devnull_fd);
+        _exit(0);
+    }
+
+    // Persistent request loop over length-prefixed binary frames.
+    unsigned char hdr[4];
+    unsigned char payload_hdr[16];
+    char path1[PATH_MAX];
+    char path2[PATH_MAX];
+
+    for (;;) {
+        if (read_exact(sock_fd, hdr, sizeof(hdr)) != 0) {
+            break;
+        }
+        uint32_t frame_len = read_u32_le(hdr);
+        if (frame_len < 16u || frame_len > BTEST_SB_MAX_FRAME) {
+            break;
+        }
+        if (read_exact(sock_fd, payload_hdr, sizeof(payload_hdr)) != 0) {
+            break;
+        }
+        uint32_t probe_op  = read_u32_le(payload_hdr);
+        uint32_t arg_u32   = read_u32_le(payload_hdr + 4);
+        uint32_t path1_len = read_u32_le(payload_hdr + 8);
+        uint32_t path2_len = read_u32_le(payload_hdr + 12);
+
+        if ((uint64_t)16u + (uint64_t)path1_len + (uint64_t)path2_len != (uint64_t)frame_len) {
+            break;
+        }
+        if (path1_len >= PATH_MAX || path2_len >= PATH_MAX) {
+            // Drain oversized payload and report internal error
+            size_t rem = (size_t)path1_len + (size_t)path2_len;
+            unsigned char sink[256];
+            while (rem > 0) {
+                size_t chunk = rem > sizeof(sink) ? sizeof(sink) : rem;
+                if (read_exact(sock_fd, sink, chunk) != 0) {
+                    close(sock_fd);
+                    if (devnull_fd >= 0) close(devnull_fd);
+                    _exit(0);
+                }
+                rem -= chunk;
+            }
+            unsigned char resp[8];
+            write_u32_le(resp, 4u);
+            write_u32_le(resp + 4, (uint32_t)BTEST_SB_ERR_INTERNAL);
+            if (write_exact(sock_fd, resp, sizeof(resp)) != 0) break;
+            continue;
+        }
+
+        if (path1_len > 0 && read_exact(sock_fd, path1, path1_len) != 0) {
+            break;
+        }
+        path1[path1_len] = '\0';
+
+        if (path2_len > 0 && read_exact(sock_fd, path2, path2_len) != 0) {
+            break;
+        }
+        path2[path2_len] = '\0';
+
+        if (probe_op == BTEST_PROBE_SHUTDOWN) {
+            break;
+        }
+
+        int32_t res = btest_sb_exec_op_in_child(
+            probe_op, arg_u32, path1, path1_len, path2, path2_len, devnull_fd
+        );
+
+        unsigned char resp[8];
+        write_u32_le(resp, 4u);
+        write_u32_le(resp + 4, (uint32_t)res);
+        if (write_exact(sock_fd, resp, sizeof(resp)) != 0) {
+            break;
+        }
+    }
+
+    close(sock_fd);
+    if (devnull_fd >= 0) close(devnull_fd);
+    _exit(0);
+}
+
+static int32_t btest_sb_pool_open(
+    const unsigned char *profile_ptr, size_t profile_len,
+    const unsigned char *cfg_ptr, size_t cfg_len
+) {
+    if (!profile_ptr || profile_len == 0) {
+        return BTEST_SB_ERR_INTERNAL;
+    }
+
+    btest_sb_ensure_atexit();
+
+    // Parse open config: [flags: u64 LE, param_count: u32 LE, (klen, key, vlen, val)*]
+    uint64_t flags = 0;
+    uint32_t param_count = 0;
+    char **params_argv = NULL;
+
+    if (cfg_ptr && cfg_len > 0) {
+        if (cfg_len < 12) return BTEST_SB_ERR_INTERNAL;
+        flags = read_u64_le(cfg_ptr);
+        param_count = read_u32_le(cfg_ptr + 8);
+        if (param_count > BTEST_SB_MAX_PARAMS) return BTEST_SB_ERR_INTERNAL;
+        if (param_count > 0) {
+            params_argv = (char **)calloc((size_t)param_count * 2u + 1u, sizeof(char *));
+            if (!params_argv) return BTEST_SB_ERR_INTERNAL;
+
+            size_t pos = 12;
+            for (uint32_t i = 0; i < param_count; i++) {
+                if (pos + 4 > cfg_len) goto fail_params;
+                uint32_t klen = read_u32_le(cfg_ptr + pos);
+                pos += 4;
+                if (pos + klen + 4 > cfg_len) goto fail_params;
+                char *kstr = (char *)malloc((size_t)klen + 1u);
+                if (!kstr) goto fail_params;
+                if (klen > 0) memcpy(kstr, cfg_ptr + pos, klen);
+                kstr[klen] = '\0';
+                params_argv[i * 2u] = kstr;
+                pos += klen;
+
+                uint32_t vlen = read_u32_le(cfg_ptr + pos);
+                pos += 4;
+                if (pos + vlen > cfg_len) goto fail_params;
+                char *vstr = (char *)malloc((size_t)vlen + 1u);
+                if (!vstr) goto fail_params;
+                if (vlen > 0) memcpy(vstr, cfg_ptr + pos, vlen);
+                vstr[vlen] = '\0';
+                params_argv[i * 2u + 1u] = vstr;
+                pos += vlen;
+            }
+            if (pos != cfg_len) goto fail_params;
+            params_argv[param_count * 2u] = NULL;
+        }
+    }
+
+    // Find free worker slot
+    int slot_idx = -1;
+    for (int i = 0; i < BTEST_SB_MAX_WORKERS; i++) {
+        if (!g_workers[i].active) {
+            slot_idx = i;
+            break;
+        }
+    }
+    if (slot_idx < 0) {
+        goto fail_params;
+    }
+
+    char *profile = (char *)malloc(profile_len + 1u);
+    if (!profile) {
+        goto fail_params;
+    }
+    memcpy(profile, profile_ptr, profile_len);
+    profile[profile_len] = '\0';
+
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
+        free(profile);
+        goto fail_params;
+    }
+    (void)set_cloexec(sv[0]);
+    (void)set_cloexec(sv[1]);
+    set_nosigpipe(sv[0]);
+    set_nosigpipe(sv[1]);
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(sv[0]);
+        close(sv[1]);
+        free(profile);
+        goto fail_params;
+    }
+
+    if (pid == 0) {
+        close(sv[0]);
+        btest_sb_worker_loop(
+            sv[1],
+            profile,
+            flags,
+            (const char *const *)params_argv,
+            param_count
+        );
+        _exit(0);
+    }
+
+    // Parent path
+    close(sv[1]);
+    free(profile);
+    if (params_argv) {
+        for (uint32_t i = 0; i < param_count * 2u; i++) {
+            free(params_argv[i]);
+        }
+        free(params_argv);
+        params_argv = NULL;
+    }
+
+    unsigned char ack[4];
+    if (read_exact(sv[0], ack, sizeof(ack)) != 0) {
+        close(sv[0]);
+        int status = 0;
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        if (WIFSIGNALED(status)) {
+            return BTEST_SB_ERR_COMPILE;
+        }
+        return BTEST_SB_ERR_INTERNAL;
+    }
+
+    int32_t init_rc = (int32_t)read_u32_le(ack);
+    if (init_rc != 0) {
+        close(sv[0]);
+        int status = 0;
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        return init_rc;
+    }
+
+    SbWorkerSlot *slot = &g_workers[slot_idx];
+    uint32_t next_gen = slot->gen + 1u;
+    if (next_gen == 0u || next_gen > 0x00FFFFFFu) next_gen = 1u;
+    slot->gen = next_gen;
+    slot->fd = sv[0];
+    slot->pid = pid;
+    slot->active = 1;
+
+    return (int32_t)((slot->gen << 6) | (uint32_t)slot_idx);
+
+fail_params:
+    if (params_argv) {
+        for (uint32_t i = 0; i < param_count * 2u; i++) {
+            free(params_argv[i]);
+        }
+        free(params_argv);
+    }
+    return BTEST_SB_ERR_INTERNAL;
+}
+
+static int32_t btest_sb_pool_probe(
+    const unsigned char *req_ptr, size_t req_len,
+    const unsigned char *path2_ptr, size_t path2_len
+) {
+    if (!req_ptr || req_len < 12) return BTEST_SB_ERR_INTERNAL;
+    int32_t handle_id = (int32_t)read_u32_le(req_ptr);
+    uint32_t probe_op = read_u32_le(req_ptr + 4);
+    uint32_t arg_u32  = read_u32_le(req_ptr + 8);
+    size_t path1_len  = req_len - 12u;
+    const unsigned char *path1_ptr = req_ptr + 12u;
+
+    if (probe_op == BTEST_PROBE_SHUTDOWN || probe_op > BTEST_PROBE_EXEC_PROBE) {
+        return BTEST_SB_ERR_INTERNAL;
+    }
+    if (path1_len >= PATH_MAX || path2_len >= PATH_MAX) {
+        return BTEST_SB_ERR_INTERNAL;
+    }
+
+    SbWorkerSlot *slot = btest_sb_lookup_handle(handle_id);
+    if (!slot) return BTEST_SB_ERR_INTERNAL;
+
+    if (probe_op == BTEST_PROBE_TCP_CONNECT || probe_op == BTEST_PROBE_UNIX_CONNECT) {
+        btest_sb_drain_listeners();
+    }
+
+    uint32_t frame_len = (uint32_t)(16u + path1_len + path2_len);
+    if (frame_len > BTEST_SB_MAX_FRAME) return BTEST_SB_ERR_INTERNAL;
+
+    unsigned char hdr[20];
+    write_u32_le(hdr, frame_len);
+    write_u32_le(hdr + 4, probe_op);
+    write_u32_le(hdr + 8, arg_u32);
+    write_u32_le(hdr + 12, (uint32_t)path1_len);
+    write_u32_le(hdr + 16, (uint32_t)path2_len);
+
+    if (write_exact(slot->fd, hdr, sizeof(hdr)) != 0) {
+        btest_sb_reap_slot(slot);
+        return BTEST_SB_ERR_INTERNAL;
+    }
+    if (path1_len > 0 && write_exact(slot->fd, path1_ptr, path1_len) != 0) {
+        btest_sb_reap_slot(slot);
+        return BTEST_SB_ERR_INTERNAL;
+    }
+    if (path2_len > 0 && write_exact(slot->fd, path2_ptr, path2_len) != 0) {
+        btest_sb_reap_slot(slot);
+        return BTEST_SB_ERR_INTERNAL;
+    }
+
+    unsigned char resp[8];
+    if (read_exact(slot->fd, resp, sizeof(resp)) != 0) {
+        btest_sb_reap_slot(slot);
+        return BTEST_SB_ERR_INTERNAL;
+    }
+    uint32_t resp_len = read_u32_le(resp);
+    if (resp_len != 4u) {
+        btest_sb_reap_slot(slot);
+        return BTEST_SB_ERR_INTERNAL;
+    }
+    int32_t result = (int32_t)read_u32_le(resp + 4);
+
+    if (probe_op == BTEST_PROBE_TCP_CONNECT || probe_op == BTEST_PROBE_UNIX_CONNECT) {
+        btest_sb_drain_listeners();
+    }
+    return result;
+}
+
+static int32_t btest_sb_pool_close(const unsigned char *arg_ptr, size_t arg_len) {
+    if (!arg_ptr || arg_len < 4) return BTEST_SB_ERR_INTERNAL;
+    int32_t handle_id = (int32_t)read_u32_le(arg_ptr);
+    SbWorkerSlot *slot = btest_sb_lookup_handle(handle_id);
+    if (!slot) return BTEST_SB_ERR_INTERNAL;
+    btest_sb_reap_slot(slot);
+    return 0;
+}
+
+static int32_t btest_sb_pool_alive_count(void) {
+    int32_t count = 0;
+    for (int i = 0; i < BTEST_SB_MAX_WORKERS; i++) {
+        if (!g_workers[i].active) continue;
+        // Non-blocking check in case a child exited unexpectedly
+        int status = 0;
+        pid_t w = waitpid(g_workers[i].pid, &status, WNOHANG);
+        if (w == g_workers[i].pid) {
+            if (g_workers[i].fd >= 0) close(g_workers[i].fd);
+            g_workers[i].fd = -1;
+            g_workers[i].pid = 0;
+            g_workers[i].active = 0;
+            continue;
+        }
+        count++;
+    }
+    return count;
+}
+
+static int32_t btest_sb_pool_child_pid(const unsigned char *arg_ptr, size_t arg_len) {
+    if (!arg_ptr || arg_len < 4) return BTEST_SB_ERR_INTERNAL;
+    int32_t handle_id = (int32_t)read_u32_le(arg_ptr);
+    SbWorkerSlot *slot = btest_sb_lookup_handle(handle_id);
+    if (!slot) return BTEST_SB_ERR_INTERNAL;
+    int status = 0;
+    pid_t w = waitpid(slot->pid, &status, WNOHANG);
+    if (w == slot->pid) {
+        if (slot->fd >= 0) close(slot->fd);
+        slot->fd = -1;
+        slot->pid = 0;
+        slot->active = 0;
+        return BTEST_SB_ERR_INTERNAL;
+    }
+    return (int32_t)slot->pid;
+}
+
+static int32_t btest_sb_tcp_listen_start(void) {
+    btest_sb_ensure_atexit();
+    int slot_idx = -1;
+    for (int i = 0; i < BTEST_SB_MAX_LISTENERS; i++) {
+        if (!g_listeners[i].active) {
+            slot_idx = i;
+            break;
+        }
+    }
+    if (slot_idx < 0) return BTEST_SB_ERR_INTERNAL;
+
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return BTEST_SB_ERR_INTERNAL;
+    (void)set_cloexec(fd);
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+
+    int one = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(fd, 128) != 0) {
+        close(fd);
+        return BTEST_SB_ERR_INTERNAL;
+    }
+
+    socklen_t alen = sizeof(addr);
+    if (getsockname(fd, (struct sockaddr *)&addr, &alen) != 0) {
+        close(fd);
+        return BTEST_SB_ERR_INTERNAL;
+    }
+    uint16_t port = ntohs(addr.sin_port);
+    g_listeners[slot_idx].active = 1;
+    g_listeners[slot_idx].is_unix = 0;
+    g_listeners[slot_idx].fd = fd;
+    g_listeners[slot_idx].port = port;
+    g_listeners[slot_idx].unix_path[0] = '\0';
+    return (int32_t)port;
+}
+
+static int32_t btest_sb_tcp_listen_stop(const unsigned char *arg_ptr, size_t arg_len) {
+    if (!arg_ptr || arg_len < 4) return BTEST_SB_ERR_INTERNAL;
+    uint32_t port = read_u32_le(arg_ptr);
+    for (int i = 0; i < BTEST_SB_MAX_LISTENERS; i++) {
+        if (g_listeners[i].active && !g_listeners[i].is_unix && g_listeners[i].port == (uint16_t)port) {
+            close(g_listeners[i].fd);
+            g_listeners[i].fd = -1;
+            g_listeners[i].port = 0;
+            g_listeners[i].active = 0;
+            return 0;
+        }
+    }
+    return BTEST_SB_ERR_INTERNAL;
+}
+
+static int32_t btest_sb_unix_listen_start(const unsigned char *path_ptr, size_t path_len) {
+    btest_sb_ensure_atexit();
+    struct sockaddr_un addr;
+    if (!path_ptr || path_len == 0 || path_len >= sizeof(addr.sun_path)) {
+        return BTEST_SB_ERR_INTERNAL;
+    }
+    int slot_idx = -1;
+    for (int i = 0; i < BTEST_SB_MAX_LISTENERS; i++) {
+        if (!g_listeners[i].active) {
+            slot_idx = i;
+            break;
+        }
+    }
+    if (slot_idx < 0) return BTEST_SB_ERR_INTERNAL;
+
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return BTEST_SB_ERR_INTERNAL;
+    (void)set_cloexec(fd);
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    memcpy(addr.sun_path, path_ptr, path_len);
+    addr.sun_path[path_len] = '\0';
+    (void)unlink(addr.sun_path);
+
+    if (bind(fd, (struct sockaddr *)&addr, (socklen_t)sizeof(addr)) != 0 || listen(fd, 128) != 0) {
+        close(fd);
+        return BTEST_SB_ERR_INTERNAL;
+    }
+
+    g_listeners[slot_idx].active = 1;
+    g_listeners[slot_idx].is_unix = 1;
+    g_listeners[slot_idx].fd = fd;
+    g_listeners[slot_idx].port = 0;
+    memcpy(g_listeners[slot_idx].unix_path, addr.sun_path, path_len + 1u);
+    return (int32_t)(slot_idx + 1);
+}
+
+static int32_t btest_sb_unix_listen_stop(const unsigned char *arg_ptr, size_t arg_len) {
+    if (!arg_ptr || arg_len < 4) return BTEST_SB_ERR_INTERNAL;
+    int32_t slot = (int32_t)read_u32_le(arg_ptr);
+    int idx = slot - 1;
+    if (idx < 0 || idx >= BTEST_SB_MAX_LISTENERS || !g_listeners[idx].active || !g_listeners[idx].is_unix) {
+        return BTEST_SB_ERR_INTERNAL;
+    }
+    close(g_listeners[idx].fd);
+    g_listeners[idx].fd = -1;
+    if (g_listeners[idx].unix_path[0] != '\0') {
+        (void)unlink(g_listeners[idx].unix_path);
+        g_listeners[idx].unix_path[0] = '\0';
+    }
+    g_listeners[idx].active = 0;
+    return 0;
+}
+
+#endif // __APPLE__
+
+// Legacy op: 0 = write (O_WRONLY|O_CREAT|O_TRUNC), 1 = read (O_RDONLY), 2 = unlink
+// Pool/listener ops: 100..114 (multiplexed cleanly through the same registered FFI symbol)
 // Returns:
-//   0      = kernel allowed syscall
-//   > 0    = exact kernel errno (e.g. 1 == EPERM, 13 == EACCES, 2 == ENOENT)
+//   0      = kernel allowed syscall (or control op ok)
+//   > 0    = exact kernel errno (e.g. 1 == EPERM, 13 == EACCES, 2 == ENOENT) or pool handle/pid/port
 //   -2     = nested sandbox refused (caller already inside Seatbelt)
 //   -3     = invalid profile / sandbox_init error
-//   -1     = fork/pipe/arg failure
+//   -1     = fork/pipe/IPC/arg failure
 //   -99    = unsupported OS (non-Darwin)
 int32_t btest_seatbelt_probe(
     const unsigned char *profile_ptr, size_t profile_len,
@@ -61,13 +915,41 @@ int32_t btest_seatbelt_probe(
 ) {
 #ifndef __APPLE__
     (void)profile_ptr; (void)profile_len; (void)target_ptr; (void)target_len; (void)op;
-    return -99;
+    return BTEST_SB_ERR_NON_DARWIN;
 #else
+    switch (op) {
+    case BTEST_OP_POOL_OPEN:
+        return btest_sb_pool_open(profile_ptr, profile_len, target_ptr, target_len);
+    case BTEST_OP_POOL_PROBE:
+        return btest_sb_pool_probe(profile_ptr, profile_len, target_ptr, target_len);
+    case BTEST_OP_POOL_CLOSE:
+        return btest_sb_pool_close(profile_ptr, profile_len);
+    case BTEST_OP_POOL_CLOSE_ALL:
+        return btest_sb_pool_close_all();
+    case BTEST_OP_POOL_ALIVE_COUNT:
+        return btest_sb_pool_alive_count();
+    case BTEST_OP_POOL_CHILD_PID:
+        return btest_sb_pool_child_pid(profile_ptr, profile_len);
+    case BTEST_OP_TCP_LISTEN_START:
+        return btest_sb_tcp_listen_start();
+    case BTEST_OP_TCP_LISTEN_STOP:
+        return btest_sb_tcp_listen_stop(profile_ptr, profile_len);
+    case BTEST_OP_UNIX_LISTEN_START:
+        return btest_sb_unix_listen_start(profile_ptr, profile_len);
+    case BTEST_OP_UNIX_LISTEN_STOP:
+        return btest_sb_unix_listen_stop(profile_ptr, profile_len);
+    case BTEST_OP_LISTEN_DRAIN:
+        btest_sb_drain_listeners();
+        return 0;
+    default:
+        break;
+    }
+
     if (!profile_ptr || profile_len == 0 || !target_ptr || target_len == 0 || target_len >= PATH_MAX) {
-        return -1;
+        return BTEST_SB_ERR_INTERNAL;
     }
     char *profile = (char *)malloc(profile_len + 1);
-    if (!profile) return -1;
+    if (!profile) return BTEST_SB_ERR_INTERNAL;
     memcpy(profile, profile_ptr, profile_len);
     profile[profile_len] = '\0';
 
@@ -78,15 +960,17 @@ int32_t btest_seatbelt_probe(
     int pfd[2];
     if (pipe(pfd) != 0) {
         free(profile);
-        return -1;
+        return BTEST_SB_ERR_INTERNAL;
     }
+    (void)set_cloexec(pfd[0]);
+    (void)set_cloexec(pfd[1]);
 
     pid_t pid = fork();
     if (pid < 0) {
         close(pfd[0]);
         close(pfd[1]);
         free(profile);
-        return -1;
+        return BTEST_SB_ERR_INTERNAL;
     }
 
     if (pid == 0) {
@@ -95,13 +979,13 @@ int32_t btest_seatbelt_probe(
         int32_t code = 0;
         if (sandbox_init(profile, 0, &errbuf) != 0) {
             if (errbuf && strstr(errbuf, "Operation not permitted") != NULL) {
-                code = -2;
+                code = BTEST_SB_ERR_NESTED;
             } else {
-                code = -3;
+                code = BTEST_SB_ERR_COMPILE;
             }
             if (errbuf) sandbox_free_error(errbuf);
         } else {
-            if (op == 0) {
+            if (op == BTEST_LEGACY_OPEN_W) {
                 int fd = open(target, O_WRONLY | O_CREAT | O_TRUNC, 0600);
                 if (fd < 0) {
                     code = errno;
@@ -109,7 +993,7 @@ int32_t btest_seatbelt_probe(
                     close(fd);
                     code = 0;
                 }
-            } else if (op == 1) {
+            } else if (op == BTEST_LEGACY_OPEN_R) {
                 int fd = open(target, O_RDONLY);
                 if (fd < 0) {
                     code = errno;
@@ -117,14 +1001,14 @@ int32_t btest_seatbelt_probe(
                     close(fd);
                     code = 0;
                 }
-            } else if (op == 2) {
+            } else if (op == BTEST_LEGACY_UNLINK) {
                 if (unlink(target) != 0) {
                     code = errno;
                 } else {
                     code = 0;
                 }
             } else {
-                code = -1;
+                code = BTEST_SB_ERR_INTERNAL;
             }
         }
         (void)write(pfd[1], &code, sizeof(code));
@@ -134,12 +1018,12 @@ int32_t btest_seatbelt_probe(
 
     close(pfd[1]);
     free(profile);
-    int32_t result = -1;
+    int32_t result = BTEST_SB_ERR_INTERNAL;
     ssize_t n = read(pfd[0], &result, sizeof(result));
     close(pfd[0]);
     int status = 0;
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-    if (n != (ssize_t)sizeof(result)) return -1;
+    if (n != (ssize_t)sizeof(result)) return BTEST_SB_ERR_INTERNAL;
     return result;
 #endif
 }
@@ -150,11 +1034,11 @@ int32_t btest_clone_dir(
 ) {
 #ifndef __APPLE__
     (void)src_ptr; (void)src_len; (void)dst_ptr; (void)dst_len;
-    return -99;
+    return BTEST_SB_ERR_NON_DARWIN;
 #else
     if (!src_ptr || src_len == 0 || src_len >= PATH_MAX ||
         !dst_ptr || dst_len == 0 || dst_len >= PATH_MAX) {
-        return -1;
+        return BTEST_SB_ERR_INTERNAL;
     }
     char src[PATH_MAX];
     char dst[PATH_MAX];

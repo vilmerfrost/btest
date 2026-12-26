@@ -1,0 +1,991 @@
+namespace btest.sandbox_pool
+
+// Persistent macOS Seatbelt Micro-Child Pool (Slice 1A.1).
+//
+// For each unique (profile_hash, params_hash), forks ONE lightweight micro-child,
+// applies sandbox_init_with_parameters() ONCE against the real macOS kernel,
+// and streams real kernel syscall probes over a length-prefixed AF_UNIX socketpair.
+
+pub extern service PoolShim {
+    fn call(a: [u8], b: [u8], op: i32) -> i32 = "btest_seatbelt_probe";
+    fn now_ns() -> i64 = "btest_now_ns";
+}
+
+// sandbox_init_with_parameters flags
+pub const FLAG_RAW_PROFILE: u64 = 0
+pub const FLAG_NAMED_PROFILE: u64 = 1
+
+// Exact kernel / shim return codes
+pub const RC_ALLOW: i32 = 0
+pub const RC_EPERM: i32 = 1
+pub const RC_ENOENT: i32 = 2
+pub const RC_EACCES: i32 = 13
+pub const RC_EEXIST: i32 = 17
+pub const RC_ECONNREFUSED: i32 = 61
+pub const RC_INTERNAL_ERR: i32 = -1
+pub const RC_NESTED_SANDBOX: i32 = -2
+pub const RC_COMPILE_ERR: i32 = -3
+pub const RC_NON_DARWIN: i32 = -99
+
+// Multiplexed shim opcodes (dispatched through btest_seatbelt_probe)
+priv const OP_POOL_OPEN: i32 = 100
+priv const OP_POOL_PROBE: i32 = 101
+priv const OP_POOL_CLOSE: i32 = 102
+priv const OP_POOL_CLOSE_ALL: i32 = 103
+priv const OP_POOL_ALIVE_COUNT: i32 = 104
+priv const OP_POOL_CHILD_PID: i32 = 105
+priv const OP_TCP_LISTEN_START: i32 = 110
+priv const OP_TCP_LISTEN_STOP: i32 = 111
+priv const OP_UNIX_LISTEN_START: i32 = 112
+priv const OP_UNIX_LISTEN_STOP: i32 = 113
+priv const OP_LISTEN_DRAIN: i32 = 114
+
+@derive(Copy, Eq)
+pub enum ProbeOp {
+    OpenW,
+    OpenA,
+    OpenR,
+    Unlink,
+    Mkdir,
+    Rename,
+    TcpConnect,
+    UnixConnect,
+    ExecProbe,
+}
+
+pub fn probe_op_code(op: ProbeOp) -> u32 {
+    match op {
+        ProbeOp.OpenW => 1u32,
+        ProbeOp.OpenA => 2u32,
+        ProbeOp.OpenR => 3u32,
+        ProbeOp.Unlink => 4u32,
+        ProbeOp.Mkdir => 5u32,
+        ProbeOp.Rename => 6u32,
+        ProbeOp.TcpConnect => 7u32,
+        ProbeOp.UnixConnect => 8u32,
+        ProbeOp.ExecProbe => 9u32,
+    }
+}
+
+pub struct SandboxParam {
+    pub key: str
+    pub value: str
+}
+
+pub fn param(key: str, value: str) -> SandboxParam {
+    SandboxParam { key: key.clone(), value: value.clone() }
+}
+
+pub struct PoolKey {
+    pub profile_hash: str
+    pub params_hash: str
+    pub composite: str
+}
+
+@derive(Copy)
+pub struct PoolStats {
+    pub spawns: u64
+    pub cache_hits: u64
+    pub probes: u64
+    pub active_workers: u64
+}
+
+pub struct SandboxPool {
+    priv handles: Map<str, i32>
+    pub spawns: u64
+    pub cache_hits: u64
+    pub probes: u64
+}
+
+fn hex_nibble(v: u8) -> u8 {
+    if v < 10u8 { '0' + v } else { 'a' + (v - 10u8) }
+}
+
+fn bytes_to_hex(data: [u8]) -> str {
+    let out = ""
+    for b in data {
+        out.push_byte(hex_nibble((b >> 4u8) & 15u8))
+        out.push_byte(hex_nibble(b & 15u8))
+    }
+    out
+}
+
+fn param_cmp(a: SandboxParam, b: SandboxParam) -> std.Ordering {
+    match std.bytes.cmp(a.key, b.key) {
+        std.Ordering.Equal => std.bytes.cmp(a.value, b.value),
+        ord => ord,
+    }
+}
+
+fn canonicalize_params(params: [SandboxParam]) -> Vec<SandboxParam> {
+    let out: Vec<SandboxParam> = []
+    for p in params {
+        out.push(SandboxParam { key: p.key.clone(), value: p.value.clone() })
+    }
+    out.sort_by(|a, b| param_cmp(a, b))
+    out
+}
+
+pub fn compute_pool_key(profile: str, flags: u64, params: [SandboxParam]) -> PoolKey {
+    let ph = std.hash.Blake3.new()
+    let fbuf = std.bytes.Bytes.with_capacity(8)
+    fbuf.push_u64_le(flags)
+    ph.update(fbuf.view_of())
+    ph.update(profile)
+    let pdigest = ph.finish()
+    let profile_hash = bytes_to_hex(pdigest)
+
+    let sorted = canonicalize_params(params)
+    let kh = std.hash.Blake3.new()
+    let kbuf = std.bytes.Bytes.new()
+    kbuf.push_u32_le(sorted.len().to_u32())
+    for p in sorted {
+        kbuf.push_u32_le(p.key.len().to_u32())
+        kbuf.push_str(p.key)
+        kbuf.push_u32_le(p.value.len().to_u32())
+        kbuf.push_str(p.value)
+    }
+    kh.update(kbuf.view_of())
+    let kdigest = kh.finish()
+    let params_hash = bytes_to_hex(kdigest)
+
+    let composite = "$profile_hash:$params_hash"
+    PoolKey { profile_hash, params_hash, composite }
+}
+
+fn encode_open_config(flags: u64, params: [SandboxParam]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(16)
+    out.push_u64_le(flags)
+    out.push_u32_le(params.len().to_u32())
+    for p in params {
+        out.push_u32_le(p.key.len().to_u32())
+        out.push_str(p.key)
+        out.push_u32_le(p.value.len().to_u32())
+        out.push_str(p.value)
+    }
+    out
+}
+
+fn encode_u32_arg(val: u32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(4)
+    out.push_u32_le(val)
+    out
+}
+
+pub fn new_pool() -> SandboxPool {
+    SandboxPool {
+        handles: Map.new<str, i32>(),
+        spawns: 0,
+        cache_hits: 0,
+        probes: 0,
+    }
+}
+
+pub fn child_pid(handle: i32) -> i32 needs { PoolShim } {
+    if handle <= 0 { return RC_INTERNAL_ERR }
+    let arg = encode_u32_arg(handle.to_u32())
+    let empty: [u8; 0] = []
+    PoolShim.call(arg.view_of(), empty, OP_POOL_CHILD_PID)
+}
+
+pub fn alive_count() -> i32 needs { PoolShim } {
+    let empty: [u8; 0] = []
+    PoolShim.call(empty, empty, OP_POOL_ALIVE_COUNT)
+}
+
+pub fn close_handle(handle: i32) -> i32 needs { PoolShim } {
+    if handle <= 0 { return RC_INTERNAL_ERR }
+    let arg = encode_u32_arg(handle.to_u32())
+    let empty: [u8; 0] = []
+    PoolShim.call(arg.view_of(), empty, OP_POOL_CLOSE)
+}
+
+pub fn close_all_global() -> i32 needs { PoolShim } {
+    let empty: [u8; 0] = []
+    PoolShim.call(empty, empty, OP_POOL_CLOSE_ALL)
+}
+
+pub fn tcp_listen_start() -> i32 needs { PoolShim } {
+    let empty: [u8; 0] = []
+    PoolShim.call(empty, empty, OP_TCP_LISTEN_START)
+}
+
+pub fn tcp_listen_stop(port: u32) -> i32 needs { PoolShim } {
+    let arg = encode_u32_arg(port)
+    let empty: [u8; 0] = []
+    PoolShim.call(arg.view_of(), empty, OP_TCP_LISTEN_STOP)
+}
+
+pub fn unix_listen_start(sock_path: str) -> i32 needs { PoolShim } {
+    let empty: [u8; 0] = []
+    PoolShim.call(sock_path, empty, OP_UNIX_LISTEN_START)
+}
+
+pub fn unix_listen_stop(slot: i32) -> i32 needs { PoolShim } {
+    if slot <= 0 { return RC_INTERNAL_ERR }
+    let arg = encode_u32_arg(slot.to_u32())
+    let empty: [u8; 0] = []
+    PoolShim.call(arg.view_of(), empty, OP_UNIX_LISTEN_STOP)
+}
+
+pub fn listen_drain() -> i32 needs { PoolShim } {
+    let empty: [u8; 0] = []
+    PoolShim.call(empty, empty, OP_LISTEN_DRAIN)
+}
+
+pub fn acquire(
+    mut pool: SandboxPool,
+    profile: str,
+    flags: u64,
+    params: [SandboxParam],
+) -> i32 needs { PoolShim } {
+    let key = compute_pool_key(profile, flags, params)
+    if pool.handles.lookup(key.composite) is .Some(existing) {
+        if child_pid(existing) > 0 {
+            pool.cache_hits += 1
+            return existing
+        }
+        let _ = pool.handles.remove(key.composite)
+    }
+
+    let sorted = canonicalize_params(params)
+    let cfg = encode_open_config(flags, sorted.view_of())
+    let handle = PoolShim.call(profile, cfg.view_of(), OP_POOL_OPEN)
+    if handle > 0 {
+        pool.handles.insert(key.composite.clone(), handle)
+        pool.spawns += 1
+    }
+    handle
+}
+
+pub fn probe_handle(
+    mut pool: SandboxPool,
+    handle: i32,
+    op: ProbeOp,
+    path1: str,
+    path2: str,
+    port: u32,
+) -> i32 needs { PoolShim } {
+    if handle <= 0 { return RC_INTERNAL_ERR }
+    let req = std.bytes.Bytes.with_capacity(12 + path1.len())
+    req.push_u32_le(handle.to_u32())
+    req.push_u32_le(probe_op_code(op))
+    req.push_u32_le(port)
+    req.push_str(path1)
+    let rc = PoolShim.call(req.view_of(), path2, OP_POOL_PROBE)
+    pool.probes += 1
+    rc
+}
+
+pub fn probe_with_profile(
+    mut pool: SandboxPool,
+    profile: str,
+    flags: u64,
+    params: [SandboxParam],
+    op: ProbeOp,
+    path1: str,
+    path2: str,
+    port: u32,
+) -> i32 needs { PoolShim } {
+    let h = acquire(mut pool, profile, flags, params)
+    if h <= 0 { return h }
+    probe_handle(mut pool, h, op, path1, path2, port)
+}
+
+pub fn open_w(mut pool: SandboxPool, handle: i32, path: str) -> i32 needs { PoolShim } {
+    probe_handle(mut pool, handle, ProbeOp.OpenW, path, "", 0u32)
+}
+
+pub fn open_a(mut pool: SandboxPool, handle: i32, path: str) -> i32 needs { PoolShim } {
+    probe_handle(mut pool, handle, ProbeOp.OpenA, path, "", 0u32)
+}
+
+pub fn open_r(mut pool: SandboxPool, handle: i32, path: str) -> i32 needs { PoolShim } {
+    probe_handle(mut pool, handle, ProbeOp.OpenR, path, "", 0u32)
+}
+
+pub fn unlink_probe(mut pool: SandboxPool, handle: i32, path: str) -> i32 needs { PoolShim } {
+    probe_handle(mut pool, handle, ProbeOp.Unlink, path, "", 0u32)
+}
+
+pub fn mkdir_probe(mut pool: SandboxPool, handle: i32, path: str) -> i32 needs { PoolShim } {
+    probe_handle(mut pool, handle, ProbeOp.Mkdir, path, "", 0u32)
+}
+
+pub fn rename_probe(mut pool: SandboxPool, handle: i32, src: str, dst: str) -> i32 needs { PoolShim } {
+    probe_handle(mut pool, handle, ProbeOp.Rename, src, dst, 0u32)
+}
+
+pub fn tcp_connect(mut pool: SandboxPool, handle: i32, port: u32) -> i32 needs { PoolShim } {
+    probe_handle(mut pool, handle, ProbeOp.TcpConnect, "", "", port)
+}
+
+pub fn unix_connect(mut pool: SandboxPool, handle: i32, sock_path: str) -> i32 needs { PoolShim } {
+    probe_handle(mut pool, handle, ProbeOp.UnixConnect, sock_path, "", 0u32)
+}
+
+pub fn exec_probe(mut pool: SandboxPool, handle: i32, bin_path: str) -> i32 needs { PoolShim } {
+    probe_handle(mut pool, handle, ProbeOp.ExecProbe, bin_path, "", 0u32)
+}
+
+pub fn evict(
+    mut pool: SandboxPool,
+    profile: str,
+    flags: u64,
+    params: [SandboxParam],
+) -> bool needs { PoolShim } {
+    let key = compute_pool_key(profile, flags, params)
+    if pool.handles.remove(key.composite) is .Some(h) {
+        let _ = close_handle(h)
+        return true
+    }
+    false
+}
+
+pub fn close_pool(mut pool: SandboxPool) -> u64 needs { PoolShim } {
+    let to_close: Vec<i32> = []
+    pool.handles.for_each(|_k, h| {
+        to_close.push(h)
+    })
+    pool.handles = Map.new<str, i32>()
+    let closed: u64 = 0
+    for h in to_close {
+        if close_handle(h) == 0 {
+            closed += 1
+        }
+    }
+    closed
+}
+
+pub fn stats(pool: SandboxPool) -> PoolStats {
+    PoolStats {
+        spawns: pool.spawns,
+        cache_hits: pool.cache_hits,
+        probes: pool.probes,
+        active_workers: pool.handles.len(),
+    }
+}
+
+fn py_exit_rc(out: std.sys.Output) -> i32 {
+    match out.status {
+        std.sys.Exit.Code { code } => code.to_i32(),
+        std.sys.Exit.Signal { number } => -(number.to_i32()),
+        std.sys.Exit.Unknown => RC_INTERNAL_ERR,
+    }
+}
+
+priv struct PyBenchCtx {
+    profile_path: str
+    tmp_param: str
+    sock_dir_param: str
+    py_script: str
+}
+
+fn run_sandbox_exec_py(
+    ctx: PyBenchCtx,
+    op_name: str,
+    arg1: str,
+    arg2: str,
+) -> i32 needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.argv_command([
+        "/usr/bin/sandbox-exec",
+        "-f",
+        ctx.profile_path.clone(),
+        "-D",
+        "TMP=${ctx.tmp_param}",
+        "-D",
+        "SOCK_DIR=${ctx.sock_dir_param}",
+        "/usr/bin/python3",
+        "-c",
+        ctx.py_script.clone(),
+        op_name.clone(),
+        arg1.clone(),
+        arg2.clone(),
+    ])
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    let out = std.sys.Process.run_status(cmd)?
+    py_exit_rc(out)
+}
+
+fn make_short_sock_dir() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let base = std.path.resolve("/tmp")?
+    let (pid, seed) = std.sys.Fs.temp_seed("bts")
+    let dir = std.path.join(base, "bts-$pid-${seed % 1000000u64}")
+    std.sys.Fs.make_dir_all(dir)?
+    dir
+}
+
+fn bench_profile_sb() -> str {
+    """
+(version 1)
+(allow default)
+(deny file-write*
+  (subpath (string-append (param "TMP") "/blocked")))
+(deny file-read-data
+  (literal (string-append (param "TMP") "/blocked/secret.txt")))
+(deny network-outbound
+  (remote tcp "localhost:*"))
+(deny network-outbound
+  (remote unix-socket
+    (literal (string-append (param "SOCK_DIR") "/d.sock"))))
+(deny process-exec*
+  (literal "/usr/bin/false"))
+"""
+}
+
+fn bench_py_probe_script() -> str {
+    """
+import os, socket, subprocess, sys
+op, p1, p2 = sys.argv[1], sys.argv[2], sys.argv[3]
+try:
+    if op == "open_w":
+        fd = os.open(p1, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.close(fd)
+    elif op == "open_a":
+        fd = os.open(p1, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        os.close(fd)
+    elif op == "open_r":
+        fd = os.open(p1, os.O_RDONLY)
+        os.close(fd)
+    elif op == "unlink":
+        os.unlink(p1)
+    elif op == "mkdir":
+        os.mkdir(p1, 0o700)
+    elif op == "rename":
+        os.rename(p1, p2)
+    elif op == "tcp":
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            s.connect(("127.0.0.1", int(p1)))
+        finally:
+            s.close()
+    elif op == "unix":
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            s.connect(p1)
+        finally:
+            s.close()
+    elif op == "exec":
+        subprocess.run([p1], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    sys.exit(0)
+except OSError as e:
+    sys.exit(e.errno if e.errno and 0 < e.errno < 126 else 125)
+"""
+}
+
+fn fmt_ms(us: u64) -> str {
+    let ms = us / 1000
+    let frac = (us % 1000) / 10
+    if frac < 10 {
+        "$ms.0$frac"
+    } else {
+        "$ms.$frac"
+    }
+}
+
+// Run realistic multi-op parameterized Seatbelt benchmark + 100% parity check against
+// /usr/bin/sandbox-exec -f profile.sb -D TMP=... /usr/bin/python3.
+pub fn run_bench(iters_in: u64) -> u8 needs { PoolShim, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let iters = if iters_in == 0 { 1u64 } else { iters_in }
+
+    let tmp = std.r#test.TempDir.with_prefix("bt-")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+
+    let root = std.path.resolve(tmp.path())?
+    let blocked_dir = std.path.join(root, "blocked")
+    let scratch_pool = std.path.join(root, "scratch_pool")
+    let scratch_py = std.path.join(root, "scratch_py")
+    std.sys.Fs.make_dir_all(blocked_dir)?
+    std.sys.Fs.make_dir_all(scratch_pool)?
+    std.sys.Fs.make_dir_all(scratch_py)?
+
+    let secret_file = std.path.join(blocked_dir, "secret.txt")
+    let keep_file = std.path.join(blocked_dir, "keep.txt")
+    let blocked_w = std.path.join(blocked_dir, "w.txt")
+    let blocked_moved = std.path.join(blocked_dir, "moved.txt")
+    let pool_readable = std.path.join(scratch_pool, "readable.txt")
+    let py_readable = std.path.join(scratch_py, "readable.txt")
+    std.sys.write_text(secret_file, "secret")?
+    std.sys.write_text(keep_file, "keep")?
+    std.sys.write_text(pool_readable, "ok")?
+    std.sys.write_text(py_readable, "ok")?
+
+    let profile = bench_profile_sb()
+    let profile_path = std.path.join(root, "profile.sb")
+    std.sys.write_text(profile_path, profile)?
+
+    let sock_dir = make_short_sock_dir()?
+    defer {
+        let _ = try std.sys.Fs.remove_tree(sock_dir)
+    }
+    let denied_sock = std.path.join(sock_dir, "d.sock")
+    let allowed_sock = std.path.join(sock_dir, "a.sock")
+
+    let tcp_port_i32 = tcp_listen_start()
+    if tcp_port_i32 == RC_NON_DARWIN {
+        std.sys.Stdio.write_out("SKIP: Darwin Seatbelt pool benchmark requires macOS\n")?
+        return 0
+    }
+    if tcp_port_i32 <= 0 {
+        std.sys.Stdio.eprintln("FAIL: failed to bind loopback TCP listener")
+        return 1
+    }
+    let tcp_port = tcp_port_i32.to_u32()
+    defer {
+        let _ = tcp_listen_stop(tcp_port)
+    }
+
+    let u_denied = unix_listen_start(denied_sock)
+    if u_denied <= 0 {
+        std.sys.Stdio.eprintln("FAIL: failed to bind denied AF_UNIX listener at $denied_sock")
+        return 1
+    }
+    defer {
+        let _ = unix_listen_stop(u_denied)
+    }
+
+    let u_allowed = unix_listen_start(allowed_sock)
+    if u_allowed <= 0 {
+        std.sys.Stdio.eprintln("FAIL: failed to bind allowed AF_UNIX listener at $allowed_sock")
+        return 1
+    }
+    defer {
+        let _ = unix_listen_stop(u_allowed)
+    }
+
+    let params: Vec<SandboxParam> = [param("TMP", root), param("SOCK_DIR", sock_dir)]
+    let pool = new_pool()
+    defer {
+        let _ = close_pool(mut pool)
+    }
+
+    // Acquire persistent micro-child once (and verify environment supports Seatbelt)
+    let t_pool_start = PoolShim.now_ns()
+    let handle = acquire(mut pool, profile, FLAG_RAW_PROFILE, params.view_of())
+    if handle == RC_NESTED_SANDBOX {
+        std.sys.Stdio.write_out("SKIP: caller is already inside a Seatbelt sandbox (nested sandbox_init refused)\n")?
+        return 0
+    }
+    if handle == RC_NON_DARWIN {
+        std.sys.Stdio.write_out("SKIP: Darwin Seatbelt pool benchmark requires macOS\n")?
+        return 0
+    }
+    if handle <= 0 {
+        std.sys.Stdio.eprintln("FAIL: sandbox_pool acquire failed with rc=$handle")
+        return 1
+    }
+
+    // 17 real kernel probes per iteration (all 9 ops, both deny & allow):
+    //  0: OPEN_W blocked   (EPERM)   1: OPEN_W scratch   (ALLOW)
+    //  2: OPEN_A blocked   (EPERM)   3: OPEN_A scratch   (ALLOW)
+    //  4: OPEN_R secret    (EPERM)   5: OPEN_R scratch   (ALLOW)
+    //  6: UNLINK blocked   (EPERM)   7: UNLINK scratch   (ALLOW)
+    //  8: MKDIR blocked    (EPERM)   9: MKDIR scratch    (ALLOW)
+    // 10: RENAME blocked   (EPERM)  11: RENAME scratch   (ALLOW)
+    // 12: TCP_CONNECT lo   (EPERM)  13: UNIX_CONNECT den (EPERM)
+    // 14: UNIX_CONNECT ok  (ALLOW)  15: EXEC_PROBE false (EPERM)
+    // 16: EXEC_PROBE true  (ALLOW)
+    let probes_per_iter: u64 = 17
+    let pool_results: Vec<i32> = Vec.with_capacity<i32>(iters * probes_per_iter)
+    let syscall_ns: i64 = 0
+
+    for i in 0u64..iters {
+        let sw = std.path.join(scratch_pool, "w_$i.txt")
+        let bd = std.path.join(blocked_dir, "d_$i")
+        let sd = std.path.join(scratch_pool, "d_$i")
+        let sdm = std.path.join(scratch_pool, "dm_$i")
+
+        let ts0 = PoolShim.now_ns()
+        let r0  = open_w(mut pool, handle, blocked_w)
+        let r1  = open_w(mut pool, handle, sw)
+        let r2  = open_a(mut pool, handle, keep_file)
+        let r3  = open_a(mut pool, handle, pool_readable)
+        let r4  = open_r(mut pool, handle, secret_file)
+        let r5  = open_r(mut pool, handle, pool_readable)
+        let r6  = unlink_probe(mut pool, handle, keep_file)
+        let r7  = unlink_probe(mut pool, handle, sw)
+        let r8  = mkdir_probe(mut pool, handle, bd)
+        let r9  = mkdir_probe(mut pool, handle, sd)
+        let r10 = rename_probe(mut pool, handle, keep_file, blocked_moved)
+        let r11 = rename_probe(mut pool, handle, sd, sdm)
+        let r12 = tcp_connect(mut pool, handle, tcp_port)
+        let r13 = unix_connect(mut pool, handle, denied_sock)
+        let r14 = unix_connect(mut pool, handle, allowed_sock)
+        let r15 = exec_probe(mut pool, handle, "/usr/bin/false")
+        let ts1 = PoolShim.now_ns()
+        if ts1 > ts0 {
+            syscall_ns += ts1 - ts0
+        }
+        let r16 = exec_probe(mut pool, handle, "/usr/bin/true")
+
+        pool_results.push(r0)
+        pool_results.push(r1)
+        pool_results.push(r2)
+        pool_results.push(r3)
+        pool_results.push(r4)
+        pool_results.push(r5)
+        pool_results.push(r6)
+        pool_results.push(r7)
+        pool_results.push(r8)
+        pool_results.push(r9)
+        pool_results.push(r10)
+        pool_results.push(r11)
+        pool_results.push(r12)
+        pool_results.push(r13)
+        pool_results.push(r14)
+        pool_results.push(r15)
+        pool_results.push(r16)
+    }
+    let t_pool_end = PoolShim.now_ns()
+    let pool_us: u64 = if t_pool_end > t_pool_start { ((t_pool_end - t_pool_start) / 1000).to_u64() } else { 1u64 }
+    let syscall_us: u64 = if syscall_ns > 0 { (syscall_ns / 1000).to_u64() } else { 1u64 }
+
+    let pool_st = stats(pool)
+    // Shut down pool and verify zero leaked micro-children right away.
+    let closed = close_pool(mut pool)
+    let leaked = alive_count()
+    if closed != 1 || leaked != 0 || pool_st.spawns != 1 || pool_st.probes != iters * probes_per_iter {
+        std.sys.Stdio.eprintln("FAIL: pool shutdown check failed (closed=$closed, alive=$leaked, spawns=${pool_st.spawns}, probes=${pool_st.probes})")
+        return 1
+    }
+
+    // Run exact same 17 * iters probes via /usr/bin/sandbox-exec -f profile.sb -D TMP=... -D SOCK_DIR=... /usr/bin/python3
+    let py_ctx = PyBenchCtx {
+        profile_path: profile_path.clone(),
+        tmp_param: root.clone(),
+        sock_dir_param: sock_dir.clone(),
+        py_script: bench_py_probe_script(),
+    }
+    let port_str = "$tcp_port"
+    let py_results: Vec<i32> = Vec.with_capacity<i32>(iters * probes_per_iter)
+
+    let t_py_start = PoolShim.now_ns()
+    for i in 0u64..iters {
+        let sw = std.path.join(scratch_py, "w_$i.txt")
+        let bd = std.path.join(blocked_dir, "pd_$i")
+        let sd = std.path.join(scratch_py, "d_$i")
+        let sdm = std.path.join(scratch_py, "dm_$i")
+
+        py_results.push(run_sandbox_exec_py(py_ctx, "open_w", blocked_w, "")?)
+        py_results.push(run_sandbox_exec_py(py_ctx, "open_w", sw, "")?)
+        py_results.push(run_sandbox_exec_py(py_ctx, "open_a", keep_file, "")?)
+        py_results.push(run_sandbox_exec_py(py_ctx, "open_a", py_readable, "")?)
+        py_results.push(run_sandbox_exec_py(py_ctx, "open_r", secret_file, "")?)
+        py_results.push(run_sandbox_exec_py(py_ctx, "open_r", py_readable, "")?)
+        py_results.push(run_sandbox_exec_py(py_ctx, "unlink", keep_file, "")?)
+        py_results.push(run_sandbox_exec_py(py_ctx, "unlink", sw, "")?)
+        py_results.push(run_sandbox_exec_py(py_ctx, "mkdir", bd, "")?)
+        py_results.push(run_sandbox_exec_py(py_ctx, "mkdir", sd, "")?)
+        py_results.push(run_sandbox_exec_py(py_ctx, "rename", keep_file, blocked_moved)?)
+        py_results.push(run_sandbox_exec_py(py_ctx, "rename", sd, sdm)?)
+        let _ = listen_drain()
+        py_results.push(run_sandbox_exec_py(py_ctx, "tcp", port_str, "")?)
+        py_results.push(run_sandbox_exec_py(py_ctx, "unix", denied_sock, "")?)
+        py_results.push(run_sandbox_exec_py(py_ctx, "unix", allowed_sock, "")?)
+        let _ = listen_drain()
+        py_results.push(run_sandbox_exec_py(py_ctx, "exec", "/usr/bin/false", "")?)
+        py_results.push(run_sandbox_exec_py(py_ctx, "exec", "/usr/bin/true", "")?)
+    }
+    let t_py_end = PoolShim.now_ns()
+    let py_us: u64 = if t_py_end > t_py_start { ((t_py_end - t_py_start) / 1000).to_u64() } else { 1u64 }
+
+    // Assert 100% exact kernel errno / allow parity AND expected ground truth
+    let expected: [i32; 17] = [
+        RC_EPERM, RC_ALLOW,
+        RC_EPERM, RC_ALLOW,
+        RC_EPERM, RC_ALLOW,
+        RC_EPERM, RC_ALLOW,
+        RC_EPERM, RC_ALLOW,
+        RC_EPERM, RC_ALLOW,
+        RC_EPERM, RC_EPERM,
+        RC_ALLOW, RC_EPERM,
+        RC_ALLOW,
+    ]
+    let total_probes = iters * probes_per_iter
+    let mismatches: u64 = 0
+    let idx: u64 = 0
+    while idx < total_probes {
+        let exp = expected[idx % probes_per_iter]
+        let pr = pool_results[idx]
+        let yr = py_results[idx]
+        if pr != yr || pr != exp {
+            if mismatches < 10 {
+                std.sys.Stdio.eprintln("MISMATCH probe#$idx (op=${idx % probes_per_iter}): pool=$pr py=$yr expected=$exp")
+            }
+            mismatches += 1
+        }
+        idx += 1
+    }
+
+    let pool_ms_str = fmt_ms(pool_us)
+    let py_ms_str = fmt_ms(py_us)
+    let pool_per_probe_us = pool_us / total_probes
+    let syscall_probes = iters * 16u64
+    let syscall_per_probe_us = syscall_us / syscall_probes
+    let py_per_probe_us = py_us / total_probes
+    let speedup_x10 = if pool_us > 0 { (py_us * 10) / pool_us } else { 0 }
+    let syscall_speedup_x10 = if syscall_per_probe_us > 0 { (py_per_probe_us * 10) / syscall_per_probe_us } else { 0 }
+
+    std.sys.Stdio.write_out("btest sandbox-pool-bench ($total_probes real macOS kernel Seatbelt probes: $iters iters x $probes_per_iter ops)\n")?
+    std.sys.Stdio.write_out("  sandbox_pool:     $pool_ms_str ms total  (${pool_per_probe_us} us/probe all-ops; ${syscall_per_probe_us} us/probe syscall+deny-exec; 1 micro-child, 0 python3 spawned)\n")?
+    std.sys.Stdio.write_out("  sandbox-exec+py3: $py_ms_str ms total  (${py_per_probe_us} us/probe)\n")?
+    std.sys.Stdio.write_out("  speedup:          ${speedup_x10 / 10}.${speedup_x10 % 10}x overall (${syscall_speedup_x10 / 10}.${syscall_speedup_x10 % 10}x syscall+deny-exec)\n")?
+    std.sys.Stdio.write_out("  parity:           ${total_probes - mismatches}/$total_probes exact kernel EPERM/allow matches ($mismatches mismatches; alive_after_close=$leaked)\n")?
+
+    if mismatches != 0 {
+        return 1
+    }
+    0
+}
+
+test "pool key hashes are deterministic and order-invariant across params" {
+    let prof = "(version 1)(allow default)"
+    let p1: Vec<SandboxParam> = [param("TMP", "/tmp/a"), param("HOME", "/tmp/h")]
+    let p2: Vec<SandboxParam> = [param("HOME", "/tmp/h"), param("TMP", "/tmp/a")]
+    let p3: Vec<SandboxParam> = [param("TMP", "/tmp/b"), param("HOME", "/tmp/h")]
+
+    let k1 = compute_pool_key(prof, FLAG_RAW_PROFILE, p1.view_of())
+    let k2 = compute_pool_key(prof, FLAG_RAW_PROFILE, p2.view_of())
+    let k3 = compute_pool_key(prof, FLAG_RAW_PROFILE, p3.view_of())
+    let k4 = compute_pool_key(prof, FLAG_NAMED_PROFILE, p1.view_of())
+
+    assert k1.profile_hash.len() == 64
+    assert k1.params_hash.len() == 64
+    assert k1.composite == k2.composite
+    assert k1.profile_hash == k3.profile_hash
+    assert k1.params_hash != k3.params_hash
+    assert k1.composite != k3.composite
+    assert k1.profile_hash != k4.profile_hash
+}
+
+test "sandbox pool reuses one micro-child per key and isolates distinct params" {
+    provide { std.sys.Host, PoolShim } {
+        let tmp = std.r#test.TempDir.with_prefix("bt-reuse-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        let dir_a = std.path.join(root, "a")
+        let dir_b = std.path.join(root, "b")
+        std.sys.Fs.make_dir_all(dir_a)?
+        std.sys.Fs.make_dir_all(dir_b)?
+
+        let profile = """
+(version 1)
+(allow default)
+(deny file-write* (subpath (param "DENY_DIR")))
+"""
+        let pool = new_pool()
+        defer {
+            let _ = close_pool(mut pool)
+        }
+
+        let pa: Vec<SandboxParam> = [param("DENY_DIR", dir_a)]
+        let pb: Vec<SandboxParam> = [param("DENY_DIR", dir_b)]
+
+        let ha1 = acquire(mut pool, profile, FLAG_RAW_PROFILE, pa.view_of())
+        if ha1 == RC_NESTED_SANDBOX || ha1 == RC_NON_DARWIN {
+            return ()
+        }
+        assert ha1 > 0
+        let pid_a1 = child_pid(ha1)
+        assert pid_a1 > 0
+
+        let ha2 = acquire(mut pool, profile, FLAG_RAW_PROFILE, pa.view_of())
+        assert ha2 == ha1
+        assert child_pid(ha2) == pid_a1
+        assert pool.spawns == 1
+        assert pool.cache_hits == 1
+
+        let hb = acquire(mut pool, profile, FLAG_RAW_PROFILE, pb.view_of())
+        assert hb > 0
+        assert hb != ha1
+        assert child_pid(hb) != pid_a1
+        assert pool.spawns == 2
+        assert alive_count() >= 2
+
+        // Worker A denies dir_a and allows dir_b; Worker B denies dir_b and allows dir_a
+        assert open_w(mut pool, ha1, std.path.join(dir_a, "x.txt")) == RC_EPERM
+        assert open_w(mut pool, ha1, std.path.join(dir_b, "from_a.txt")) == RC_ALLOW
+        assert open_w(mut pool, hb, std.path.join(dir_b, "y.txt")) == RC_EPERM
+        assert open_w(mut pool, hb, std.path.join(dir_a, "from_b.txt")) == RC_ALLOW
+
+        // Clean shutdown reaps both workers and invalidates handles
+        let closed = close_pool(mut pool)
+        assert closed == 2
+        assert alive_count() == 0
+        assert child_pid(ha1) == RC_INTERNAL_ERR
+        assert open_w(mut pool, ha1, std.path.join(dir_a, "z.txt")) == RC_INTERNAL_ERR
+    }
+}
+
+test "sandbox pool enforces all 9 real kernel probe ops with exact parity" {
+    provide { std.sys.Host, PoolShim } {
+        let tmp = std.r#test.TempDir.with_prefix("bt-ops-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        let blocked = std.path.join(root, "blocked")
+        let scratch = std.path.join(root, "scratch")
+        std.sys.Fs.make_dir_all(blocked)?
+        std.sys.Fs.make_dir_all(scratch)?
+
+        let secret = std.path.join(blocked, "secret.txt")
+        let keep = std.path.join(blocked, "keep.txt")
+        let readable = std.path.join(scratch, "readable.txt")
+        std.sys.write_text(secret, "top-secret")?
+        std.sys.write_text(keep, "do-not-delete")?
+        std.sys.write_text(readable, "hello")?
+
+        let sock_dir = make_short_sock_dir()?
+        defer { let _ = try std.sys.Fs.remove_tree(sock_dir) }
+        let denied_sock = std.path.join(sock_dir, "d.sock")
+        let allowed_sock = std.path.join(sock_dir, "a.sock")
+        let port_i32 = tcp_listen_start()
+        if port_i32 == RC_NON_DARWIN {
+            return ()
+        }
+        assert port_i32 > 0
+        let port = port_i32.to_u32()
+        defer { let _ = tcp_listen_stop(port) }
+
+        let ud = unix_listen_start(denied_sock)
+        assert ud > 0
+        defer { let _ = unix_listen_stop(ud) }
+
+        let ua = unix_listen_start(allowed_sock)
+        assert ua > 0
+        defer { let _ = unix_listen_stop(ua) }
+
+        let profile = bench_profile_sb()
+        let params: Vec<SandboxParam> = [param("TMP", root), param("SOCK_DIR", sock_dir)]
+        let pool = new_pool()
+        defer { let _ = close_pool(mut pool) }
+
+        let h = acquire(mut pool, profile, FLAG_RAW_PROFILE, params.view_of())
+        if h == RC_NESTED_SANDBOX || h == RC_NON_DARWIN {
+            return ()
+        }
+        assert h > 0
+
+        // 1. OPEN_W
+        let ok_w = std.path.join(scratch, "created.txt")
+        assert open_w(mut pool, h, std.path.join(blocked, "nope.txt")) == RC_EPERM
+        assert open_w(mut pool, h, ok_w) == RC_ALLOW
+
+        // 2. OPEN_A
+        assert open_a(mut pool, h, keep) == RC_EPERM
+        assert open_a(mut pool, h, readable) == RC_ALLOW
+
+        // 3. OPEN_R
+        assert open_r(mut pool, h, secret) == RC_EPERM
+        assert open_r(mut pool, h, readable) == RC_ALLOW
+        assert open_r(mut pool, h, std.path.join(scratch, "missing.txt")) == RC_ENOENT
+
+        // 4. UNLINK
+        assert unlink_probe(mut pool, h, keep) == RC_EPERM
+        assert unlink_probe(mut pool, h, ok_w) == RC_ALLOW
+
+        // 5. MKDIR
+        let ok_dir = std.path.join(scratch, "sub")
+        assert mkdir_probe(mut pool, h, std.path.join(blocked, "sub")) == RC_EPERM
+        assert mkdir_probe(mut pool, h, ok_dir) == RC_ALLOW
+
+        // 6. RENAME (both inside-blocked and cross-boundary denied; scratch-to-scratch allowed)
+        let moved_dir = std.path.join(scratch, "sub_moved")
+        assert rename_probe(mut pool, h, keep, std.path.join(blocked, "keep2.txt")) == RC_EPERM
+        assert rename_probe(mut pool, h, keep, std.path.join(scratch, "stolen.txt")) == RC_EPERM
+        assert rename_probe(mut pool, h, ok_dir, moved_dir) == RC_ALLOW
+
+        // 7. TCP_CONNECT (loopback denied)
+        assert tcp_connect(mut pool, h, port) == RC_EPERM
+
+        // 8. UNIX_CONNECT (denied vs allowed)
+        assert unix_connect(mut pool, h, denied_sock) == RC_EPERM
+        assert unix_connect(mut pool, h, allowed_sock) == RC_ALLOW
+
+        // 9. EXEC_PROBE (denied vs allowed vs missing)
+        assert exec_probe(mut pool, h, "/usr/bin/false") == RC_EPERM
+        assert exec_probe(mut pool, h, "/usr/bin/true") == RC_ALLOW
+        assert exec_probe(mut pool, h, "/usr/bin/nonexistent_btest_binary_xyz") == RC_ENOENT
+
+        // Verify clean shutdown
+        let closed = close_pool(mut pool)
+        assert closed == 1
+        assert alive_count() == 0
+    }
+}
+
+test "sandbox pool distinguishes compile errors and supports parameterless profiles" {
+    provide { std.sys.Host, PoolShim } {
+        let tmp = std.r#test.TempDir.with_prefix("bt-err-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        let empty_params: Vec<SandboxParam> = []
+
+        let pool = new_pool()
+        defer { let _ = close_pool(mut pool) }
+
+        // Invalid SBPL profile returns -3 (compile error) and leaks 0 workers
+        let bad = acquire(mut pool, "(version 1)(nonexistent-sbpl-form)", FLAG_RAW_PROFILE, empty_params.view_of())
+        if bad == RC_NON_DARWIN {
+            return ()
+        }
+        assert bad == RC_COMPILE_ERR
+        assert alive_count() == 0
+
+        // Parameterless profile works cleanly and enforces EPERM vs allow
+        let blocked = std.path.join(root, "locked.txt")
+        let ok = std.path.join(root, "free.txt")
+        let prof = "(version 1)(allow default)(deny file-write* (literal \"$blocked\"))"
+        let h = acquire(mut pool, prof, FLAG_RAW_PROFILE, empty_params.view_of())
+        if h == RC_NESTED_SANDBOX {
+            return ()
+        }
+        assert h > 0
+        assert open_w(mut pool, h, blocked) == RC_EPERM
+        assert open_w(mut pool, h, ok) == RC_ALLOW
+        assert close_pool(mut pool) == 1
+        assert alive_count() == 0
+    }
+}
+
+test "sandbox pool supports probe_with_profile, evict, and stats" {
+    provide { std.sys.Host, PoolShim } {
+        let tmp = std.r#test.TempDir.with_prefix("bt-evict-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        let blocked = std.path.join(root, "blocked.txt")
+        let allowed = std.path.join(root, "allowed.txt")
+        let prof = "(version 1)(allow default)(deny file-write* (literal (param \"DENY\")))"
+        let params: Vec<SandboxParam> = [param("DENY", blocked)]
+
+        let pool = new_pool()
+        defer { let _ = close_pool(mut pool) }
+
+        let r1 = probe_with_profile(mut pool, prof, FLAG_RAW_PROFILE, params.view_of(), ProbeOp.OpenW, blocked, "", 0u32)
+        if r1 == RC_NESTED_SANDBOX || r1 == RC_NON_DARWIN {
+            return ()
+        }
+        assert r1 == RC_EPERM
+        let r2 = probe_with_profile(mut pool, prof, FLAG_RAW_PROFILE, params.view_of(), ProbeOp.OpenW, allowed, "", 0u32)
+        assert r2 == RC_ALLOW
+
+        let st = stats(pool)
+        assert st.spawns == 1
+        assert st.cache_hits == 1
+        assert st.probes == 2
+        assert st.active_workers == 1
+
+        assert evict(mut pool, prof, FLAG_RAW_PROFILE, params.view_of())
+        assert !evict(mut pool, prof, FLAG_RAW_PROFILE, params.view_of())
+        assert stats(pool).active_workers == 0
+        assert alive_count() == 0
+    }
+}
+
+test "sandbox pool matches sandbox-exec + python3 on parameterized suite" {
+    provide { std.sys.Host, PoolShim } {
+        let rc = run_bench(1u64)?
+        assert rc == 0
+        assert alive_count() == 0
+    }
+}
