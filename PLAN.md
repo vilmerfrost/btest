@@ -25,41 +25,51 @@
 
 ---
 
-## Slice 1 — Stage 1: Zero-Subprocess Execution Engine (NEXT)
-**Goal:** Run real Python `unittest` suites from `btest` with **ZERO `python3` subprocesses spawned**, `10x–30x` lower CPU/RAM/wall time, and `0` false greens across 50 -> 300 -> 1,000+ test modules.
+## Slice 1A — Mac-Only Gate in Blood (`darwin` Milestone — NEXT)
+**Goal:** Run an entire macOS-only test gate (Seatbelt sandbox tests, host-truth suites, Darwin kernel/Mach-O/launchd probes, system-runtime checks, and selftests) inside **one native Blood binary** with **zero `python3` subprocess storms**, **`~3–8 s` cold / `<1 s` incremental**, **`~150–250 MB` peak RAM** (no macOS memory-pressure throttling), and **`0` false greens** vs stock `python3`.
 
-### 1.1 Parallel Discovery + AST-Exact Content-Addressed Cache (`graph.blood`)
-- Parallelize `discover.blood` across CPU cores (`fork`/`join` in `std.tasks`) -> cut full discovery from `84 ms` to **`<20 ms`**.
-- Add `bsqlite` (`pkg/bsqlite`) cache keyed by:
-  - `hash(test_file_bytes + transitive_imported_local_py_bytes + referenced_fixture_bytes + env_contract + os_kernel_version)`.
-- Build lightweight local Python import resolver (`import foo`, `from bar import baz`, `sys.path.insert` repo dirs) in Blood so editing 1 production `.py` file invalidates ONLY tests that transitively depend on it.
-- Emit exact skip proofs (`cached_pass`, `cache_key`, `invalidated_by`).
+### 1A.1 Persistent Seatbelt Micro-Child Pool (`sandbox_pool.blood` + `shim.c`)
+- Extend `shim.c` with a persistent **Seatbelt Profile Multiplexer**: for each unique `(profile_sha256, params_hash)`, fork **one** tiny ~300 KB Blood micro-child, apply `sandbox_init_with_parameters()` **once** against the real macOS kernel, and accept probe requests over a Unix socketpair (`OPEN_W`, `OPEN_R`, `UNLINK`, `RENAME`, `MKDIR`, `TCP_CONNECT`, `UNIX_CONNECT`, `EXEC_PROBE`).
+- Turns repeated per-path `sandbox-exec` + `python3` loops (~40–60 ms + 40 MB RAM per probe) into **`~0.02 ms` (20 µs) per probe** inside the **real macOS Seatbelt kernel**, zero mocking.
+- Benchmark live against real Seatbelt test suites and verify `100%` `EPERM`/allow parity.
 
-### 1.2 Single In-Process Embedded `libpython` (`py_embed.blood` + `py_embed_shim.c`)
-- Link `libpython` **once** inside `btest` (macOS: `python3-config --includes --ldflags --embed`; Linux: `libpython3.x.so`) via `package.blood` FFI link flags.
-- Boot the CPython runtime **once per `btest` process** (or 1 per OS worker thread using Python 3.13+/3.14+ PEP 684 subinterpreters — zero `posix_spawn`, zero macOS AMFI storms).
-- Execute discovered `unittest.TestCase` classes/methods in-process with:
-  - Per-module `PATH` mutation check before/after import and run,
-  - Direct Blood `sigaction_hash()` check before/after each module (`SIGTERM`/`SIGHUP` leak detection),
+### 1A.2 Parallel Discovery + Per-Unit AST-Exact Skip Cache (`graph.blood`)
+- Parallelize `discover.blood` across CPU cores (`fork`/`join` in `std.tasks`) -> full discovery in **`<20 ms`**.
+- Replace coarse directory-level invalidation with a `pkg/bsqlite` cache keyed **per test module / selftest**:
+  - `hash(test_file_bytes + transitive_imported_local_py_bytes + referenced_sb_profiles_and_fixtures + env_contract + macos_kern_osversion)`.
+- Editing 1 helper file invalidates ONLY the Darwin tests that transitively depend on it; all untouched modules skip in **`~0.05 ms`**.
+
+### 1A.3 Single Embedded `libpython` + `VExec` Subprocess Virtualizer (`py_embed.blood`, `vexec.blood`)
+- Link `libpython` **once** inside `btest` (macOS: `python3-config --includes --ldflags --embed`) and execute discovered `unittest` modules + Python selftests in-process with:
+  - per-module `PATH` mutation guard,
+  - direct Blood `sigaction_hash()` check before/after each unit (`SIGTERM`/`SIGHUP` leak detection),
   - `NetworkDisabled` socket audit hook parity,
-  - Live failure streaming (`LIVE-FAIL <step> <test_id>` + detail block) and exact JSON ledger output (`DOD_LEDGER_DETAIL` compatible).
+  - live failure streaming (`LIVE-FAIL <step> <test_id>`) and JSON ledger output.
+- Intercept `subprocess.run` / `subprocess.Popen` in `VExec`:
+  - **`/usr/bin/sandbox-exec` + simple syscall/Python probes:** route straight into `sandbox_pool.blood` (20 µs real kernel probes, zero `python3` booted).
+  - **Repo Python CLIs & scripts** (`[sys.executable, script, ...]`, `[bin/*, ...]`, `[python3, -c, code]`): run **in-process in `~0.3 ms`** with isolated `argv`/`env`/`cwd`/`stdio` and `SystemExit` capture.
+  - **`git` calls:** route to native in-process git (`pkg/git` / `bgit`) where safe, falling back cleanly on exotic flags.
+  - **Apple system-runtime tests** (`/usr/bin/python3` 3.9, `/bin/bash` 3.2): never faked — skipped by AST hash when untouched, and when dirty executed via **one warm persistent `/usr/bin/python3` worker** (zero cold-boot storms).
+  - Explicit opt-out allowlist for commands that genuinely require a real child PID (`os.fork()` / `setsid()` / `execve` binary-boundary checks).
 
-### 1.3 `VExec` — In-Process Subprocess Virtualizer (`vexec.blood`)
-- Install a clean Python-side `subprocess.Popen` / `subprocess.run` interceptor inside the embedded runtime that routes calls back to Blood `VExec`:
-  - **Python CLI invocations** (`[sys.executable, script, ...]`, `[repo/bin/*, ...]`, `[python3, -c, code]`): executed **in-process** in `~0.3 ms` with isolated `sys.argv`, `os.environ` snapshot, `cwd`, `stdin`/`stdout`/`stderr` buffers, and `SystemExit` returncode capture.
-  - **`git` read/write invocations:** routed to native in-process git (`pkg/git` or fast libgit/bgit library) where safe, falling back cleanly on exotic flags.
-  - **OS kernel-boundary calls** (`/usr/bin/sandbox-exec`, `bwrap`, explicit `execve`/signal tests): routed directly to Blood's `0.4 ms` native micro-child probes (`kernel_probe.blood`) where applicable, or real OS `posix_spawn` when testing true binary boundaries.
-- Add explicit opt-out allowlist for commands that genuinely require a real child PID (e.g. `os.fork()` / `setsid()` daemon detachment tests).
+### 1A.4 APFS `clonefile` Golden Fixture Pool + Native Darwin Kernel Probes (`cow_fixture.blood`)
+- Pre-bake one golden isolated `$HOME` + initialized git repo + worktree template per run; hand every test a **`0.46 ms` APFS `clonefile` CoW copy** instead of repeating `git init` + bootstrap.
+- Run Darwin-specific kernel probes (`sysctl`, `proc_pidpath`, `LOCAL_PEERCRED`/`LOCAL_PEERPID`, `kqueue`, `renamex_np`, Mach-O inspection via `pkg/binfmt`) directly via native Blood / `libSystem` where applicable.
 
-### 1.4 APFS `clonefile` / Linux `FICLONE` Fixture Pool (`cow_fixture.blood`)
-- Pre-bake one golden isolated `$HOME` + initialized git repo template per run; hand every test a `0.5 ms` CoW clone instead of running `git init` + bootstrap hundreds of times.
+### 1A.5 Slice 1A Verification & Exit Gate
+- `btest run --repo <TARGET> --darwin-only --verify-parity` executes every Mac-only root module + selftest side-by-side against the stock macOS gate:
+  - **`0` false greens** across the entire Mac-only suite.
+  - **Mutation test:** inject 20+ deliberate defects (loosened `.sb` Seatbelt rule, broken guard, leaked signal, wrong exit code, failing assertion) -> `btest` catches **100%**.
+  - Record exact cold wall time, warm incremental wall time, peak RSS, CPU seconds, and `python3` spawn count in `BENCHMARKS.md`.
 
-### 1.5 Slice 1 Verification & Exit Gate
-- `btest run --repo <TARGET> --verify-parity` runs a 50-module batch -> 300-module batch -> full 1,269-module suite side-by-side against stock `python3`:
-  - **`0` false greens** across the entire suite.
-  - **Mutation test:** inject 20–50 deliberate defects (broken guard, leaked signal, wrong exit code, failing assertion) -> `btest` catches **100%**.
-  - Record exact wall time, CPU seconds, peak RSS, and subprocess spawn count (`0` `python3` spawns!) in `BENCHMARKS.md`.
-- Build & test on Linux `x86_64` as well (adding `clone(CLONE_NEWUSER|CLONE_NEWNS)` / `bwrap` native micro-probe in `shim.c`).
+---
+
+## Slice 1B — Full Suite Expansion & Linux Kernel Parity
+**Goal:** Extend the proven Slice 1A engine to run the **entire 1,000+ module portable suite** on macOS and Linux `x86_64` with `0` false greens.
+
+- Scale `btest run --repo <TARGET> --verify-parity` across 50 -> 300 -> all 1,269+ modules (`0` false greens + 50-bug mutation suite).
+- Add Linux `x86_64` build + native Blood Linux fence micro-probes (`clone(CLONE_NEWUSER|CLONE_NEWNS)` / `mount(MS_RDONLY)` / `prctl` / `bwrap` in `shim.c`) + Linux `FICLONE` reflink fixture pool.
+- Add native `blood test` passthrough so Blood packages run under the exact same binary and ledger.
 
 ---
 
