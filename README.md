@@ -1,35 +1,36 @@
-# btest
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="logo/wordmark-dark.svg">
+  <img src="logo/wordmark-light.svg" alt="btest" height="56">
+</picture>
 
-**A zero-subprocess, Blood-native test & verification engine for Python test suites (and native Blood suites).**
+btest runs Python and Blood test suites in a single native [Blood](https://blood-lang.org) binary without spawning child `python3` processes, keeping real OS kernel probes (macOS Seatbelt, Linux namespaces/`bwrap`, `sigaction`) and copy-on-write fixtures intact. Set `BTEST_OFF=1` to fall back to stock `python3`.
 
-Built in [Blood](https://github.com/anomalyco/blood) (`0.0.23+`) for macOS (`arm64`) and Linux (`x86_64`).
+Early work: discovery, parity checks, macOS Seatbelt micro-probes, APFS `clonefile` fixtures and `sigaction` hashing are in place (Slice 0). The embedded `libpython` zero-spawn runner is next, so keep stock `python3` installed.
 
-## Why `btest` exists
+## Slice 0 numbers
 
-Large Python test suites spend most of their CPU, RAM, and wall time **not** running assertions, but:
-1. Cold-booting thousands of nested `python3`, `git`, `bash`, and sandbox child processes (each paying OS spawn, macOS AMFI signature checks, ~35 MB RAM allocation, and stdlib imports for ~2 ms of real logic).
-2. Rebuilding temp `$HOME` directories and running `git init` from scratch hundreds of times.
-3. Re-running unchanged tests because coarse git-level caching misses file/symbol granularity.
-4. Spawning full Python interpreters inside OS sandbox probes (`sandbox-exec` / `bwrap`) just to check a single kernel `EPERM`.
+Measured on Apple Silicon macOS with a 640 KB release binary (Blood 0.0.23) against a 1,269-file, 17,041-test Python repository, strictly read-only. Shorter bars are better. Each panel uses its own scale.
 
-`btest` eliminates all four without weakening a single test or security boundary:
+<!-- picture -->
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/numbers-dark.svg">
+  <img src="docs/numbers-light.svg" alt="50 macOS Seatbelt probes: btest 218 ms (4.3 ms/probe, 0 python3 spawned), sandbox-exec + python3 751 ms (15.0 ms/probe). Isolated fixture setup per fixture: btest 0.46 ms (APFS clonefile CoW), git init + bootstrap ~400 ms." width="760">
+</picture>
+<!-- end picture -->
 
-| Stage | Architecture | Goal |
-|---|---|---|
-| **Stage 1** | Single Blood binary · parallel AST discovery (`<20 ms`) · content-addressed AST skip cache · single embedded `libpython` + `VExec` in-process CLI virtualization · APFS `clonefile` / reflink fixtures · **0.4 ms native Blood OS kernel micro-probes** (Darwin Seatbelt, Linux namespaces/`bwrap`, `sigaction`) | **Zero `python3` subprocesses spawned**, 10x–30x faster, ~200 MB RAM, **100.00% CPython parity** (`0` false greens) |
-| **Stage 2 (`bpy`)** | Pure-Blood Python `.pyc` bytecode VM backed by Blood `MemFs`, `bsqlite`, `std.json`, `pkg/regex` (transparent handoff to Stage 1 only for C extensions) | **Zero CPython loaded** for pure-Python modules, ~30 MB RAM |
-| **Stage 3 (`bpy-aot` + `verify` + Live Gate)** | AOT Python -> Blood native compilation · deterministic virtual clock (`0 ms` `sleep`), crash-injection & 10,000-future race prover over unmodified Python tests · continuous `<500 ms` watch-mode gate | **`~1–2 s` cold / `0 ms` warm**, every existing Python test becomes a formal chaos/race prover |
+Full repository scan, 17,041 test-method discovery and FNV-1a content hashing ran in 84 ms warm (219 ms cold, single-threaded) with 100% module parity on macOS (`1269/1269`) and Linux manifest filtering (`1123/1123`, 84 ms). Seatbelt probes were 3.4x faster with zero `python3` spawns and 100% kernel `EPERM`/allow parity; APFS `clonefile` clones took 23 ms for 50 fixtures. End-to-end zero-subprocess test execution is pending Slice 1. [All measurements](BENCHMARKS.md)
 
-## Quick start
+## Build
 
 ```sh
-blood check
-blood test
-blood run
+blood check && blood test          # needs Blood 0.0.23 and a C compiler for shim.c
+blood build --release -o btest     # builds a ~640 KB native binary
 ```
 
-See [DESIGN.md](DESIGN.md) for the full 4-layer architecture, [STATUS.md](STATUS.md) for current milestone progress, and [BENCHMARKS.md](BENCHMARKS.md) for parity & speed tracking.
+Run `btest --help` to list the Slice 0 subcommands (`discover`, `verify-parity`, `probe-darwin`, `clone-bench`, `sig-check`).
+
+[Architecture](DESIGN.md) · [Plan](PLAN.md) · [Status](STATUS.md) · [Benchmarks](BENCHMARKS.md)
 
 ## License
 
-MIT
+[MIT](LICENSE).
