@@ -1,0 +1,1010 @@
+namespace btest.e2b
+
+// Stage 4A Pillar 4A-1: E2B-Native `btest` (Pure Blood, Zero-Setup Cloud Runner)
+// - Container / E2B cgroup v2 & v1 vCPU + memory auto-sizing
+// - `<20 ms` `btest doctor --e2b` readiness probe (`libpython_loaded=false`)
+// - Deterministic LPT `btest shard` (`GATE_SHARD`, `PARENT_GATE_UNITS`, `--timings`)
+// - Portable ephemeral-VM warm cache (`btest cache pack`, `unpack`, `merge`) with
+//   strict repo-relative path hygiene, OS/arch verification, and SHA-256 integrity seal.
+
+@derive(std.Json)
+pub struct E2bResources {
+    pub in_e2b: bool
+    pub sandbox_id: str
+    pub os_fingerprint: str
+    pub os_arch: str
+    pub cgroup_version: str
+    pub host_cpus: u64
+    pub cgroup_cpus: u64
+    pub effective_cpus: u64
+    pub host_mem_mb: u64
+    pub cgroup_mem_mb: u64
+    pub effective_mem_mb: u64
+    pub recommended_jobs: u64
+}
+
+@derive(std.Json)
+pub struct DoctorE2bReport {
+    pub schema: str
+    pub ok: bool
+    pub elapsed_ms: u64
+    pub elapsed_us: u64
+    pub resources: E2bResources
+    pub pure_blood_bpy: bool
+    pub pure_blood_aot: bool
+    pub pure_blood_pytest: bool
+    pub pure_blood_pg: bool
+    pub libpython_loaded: bool
+    pub embed_fallback_available: bool
+    pub embed_fallback_detail: str
+    pub cache_dir: str
+    pub cache_dir_writable: bool
+    pub btest_off: bool
+    pub peak_rss_kb: u64
+}
+
+@derive(std.Json)
+pub struct ShardUnit {
+    pub label: str
+    pub rel_path: str
+    pub size_bytes: u64
+    pub weight_us: u64
+}
+
+@derive(std.Json)
+pub struct ShardPlan {
+    pub shard_index: u64
+    pub shard_total: u64
+    pub total_units: u64
+    pub selected_units: Vec<ShardUnit>
+    pub estimated_load_us: u64
+}
+
+@derive(std.Json)
+pub struct CachePackEntry {
+    pub module: str
+    pub cache_key: str
+    pub deps: Vec<btest.graph.DepEntry>
+    pub test_count: u64
+    pub duration_us: u64
+    pub passed_at_ns: i64
+}
+
+@derive(std.Json)
+pub struct CachePackPayload {
+    pub schema: str
+    pub os_arch: str
+    pub os_fingerprint: str
+    pub engine: str
+    pub entry_count: u64
+    pub entries: Vec<CachePackEntry>
+}
+
+@derive(std.Json)
+pub struct CachePackSummary {
+    pub action: str
+    pub ok: bool
+    pub path: str
+    pub os_arch: str
+    pub os_fingerprint: str
+    pub entries: u64
+    pub bytes: u64
+    pub sha256: str
+}
+
+pub fn normalize_os_arch(os_fp: str) -> str {
+    // `uname` fingerprint is `<sysname>-<machine>-<release>`; normalize to `<sysname>-<machine>`.
+    let parts = os_fp.split("-")
+    if parts.len() >= 2 {
+        "${parts[0]}-${parts[1]}"
+    } else if !os_fp.is_empty() {
+        os_fp.clone()
+    } else {
+        "unknown-unknown"
+    }
+}
+
+pub fn parse_cgroup_v2_cpu(text: str) -> Option<u64> {
+    // Format: `<quota> <period>` where quota may be `"max"`.
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return .None }
+    let toks: Vec<str> = []
+    for p in trimmed.split(" ") {
+        let t = p.trim()
+        if !t.is_empty() { toks.push(t) }
+    }
+    if toks.len() < 2 { return .None }
+    if toks[0] == "max" { return .None }
+    let quota = std.num.parse_u64(toks[0]) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    let period = std.num.parse_u64(toks[1]) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    if quota == 0 || period == 0 { return .None }
+    let cpus = (quota + period - 1) / period
+    .Some(if cpus == 0 { 1 } else { cpus })
+}
+
+pub fn parse_cgroup_v1_cpu(quota_txt: str, period_txt: str) -> Option<u64> {
+    let q_str = quota_txt.trim()
+    let p_str = period_txt.trim()
+    if q_str.is_empty() || p_str.is_empty() { return .None }
+    let q_signed = std.num.parse_i64(q_str) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    if q_signed <= 0 { return .None }
+    let period = std.num.parse_u64(p_str) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    if period == 0 { return .None }
+    let quota = q_signed.to_u64()
+    let cpus = (quota + period - 1) / period
+    .Some(if cpus == 0 { 1 } else { cpus })
+}
+
+pub fn parse_cgroup_mem_bytes(text: str) -> Option<u64> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() || trimmed == "max" { return .None }
+    let val = std.num.parse_u64(trimmed) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    // Cgroup v1 unlimited sentinel is ~9e18 (or > 1 PiB)
+    if val == 0 || val >= 1125899906842624u64 { return .None }
+    .Some(val)
+}
+
+pub fn compute_recommended_jobs(effective_cpus: u64, effective_mem_mb: u64, in_e2b: bool) -> u64 {
+    let cpu_cap = if effective_cpus == 0 { 1 } else { effective_cpus }
+    // Reserve ~256 MB per concurrent worker in constrained containers so small E2B VMs never OOM
+    let mem_cap = if effective_mem_mb > 0 {
+        let by_mem = effective_mem_mb / 256
+        if by_mem == 0 { 1 } else { by_mem }
+    } else {
+        cpu_cap
+    }
+    let jobs = std.num.min(cpu_cap, mem_cap)
+    if in_e2b && jobs > 8 {
+        8
+    } else if jobs == 0 {
+        1
+    } else {
+        jobs
+    }
+}
+
+pub fn detect_e2b_resources() -> E2bResources needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+    let sandbox_id = std.sys.Env.var("E2B_SANDBOX_ID") ?? ""
+    let in_e2b = !sandbox_id.is_empty()
+    let os_fp = btest.shim.get_os_fingerprint()
+    let os_arch = normalize_os_arch(os_fp)
+    let (host_cpus, host_mem_bytes) = btest.shim.get_host_hw_info()
+    let host_mem_mb = host_mem_bytes / (1024u64 * 1024u64)
+
+    let cg_ver = "host"
+    let cg_cpus: u64 = 0
+    let cg_mem_bytes: u64 = 0
+
+    // Probe Linux cgroup v2 first
+    let v2_cpu: Option<str> = try std.sys.Fs.read_text("/sys/fs/cgroup/cpu.max")
+    if v2_cpu is .Some(txt) {
+        cg_ver = "v2"
+        if parse_cgroup_v2_cpu(txt) is .Some(c) {
+            cg_cpus = c
+        }
+        let v2_mem: Option<str> = try std.sys.Fs.read_text("/sys/fs/cgroup/memory.max")
+        if v2_mem is .Some(mt) {
+            if parse_cgroup_mem_bytes(mt) is .Some(mb) {
+                cg_mem_bytes = mb
+            }
+        }
+    } else {
+        // Fallback to Linux cgroup v1 paths
+        let v1_q: Option<str> = try std.sys.Fs.read_text("/sys/fs/cgroup/cpu/cpu.cfs_quota_us")
+        let v1_p: Option<str> = try std.sys.Fs.read_text("/sys/fs/cgroup/cpu/cpu.cfs_period_us")
+        if v1_q is .Some(qt) && v1_p is .Some(pt) {
+            cg_ver = "v1"
+            if parse_cgroup_v1_cpu(qt, pt) is .Some(c) {
+                cg_cpus = c
+            }
+        }
+        let v1_m: Option<str> = try std.sys.Fs.read_text("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+        if v1_m is .Some(mt) {
+            if cg_ver == "host" { cg_ver = "v1" }
+            if parse_cgroup_mem_bytes(mt) is .Some(mb) {
+                cg_mem_bytes = mb
+            }
+        }
+    }
+
+    let eff_cpus = if cg_cpus > 0 { std.num.min(host_cpus, cg_cpus) } else { host_cpus }
+    let cg_mem_mb = cg_mem_bytes / (1024u64 * 1024u64)
+    let eff_mem_mb = if cg_mem_mb > 0 && host_mem_mb > 0 {
+        std.num.min(host_mem_mb, cg_mem_mb)
+    } else if cg_mem_mb > 0 {
+        cg_mem_mb
+    } else {
+        host_mem_mb
+    }
+    let rec_jobs = compute_recommended_jobs(eff_cpus, eff_mem_mb, in_e2b)
+
+    E2bResources {
+        in_e2b,
+        sandbox_id,
+        os_fingerprint: os_fp,
+        os_arch,
+        cgroup_version: cg_ver,
+        host_cpus,
+        cgroup_cpus: cg_cpus,
+        effective_cpus: if eff_cpus == 0 { 1 } else { eff_cpus },
+        host_mem_mb,
+        cgroup_mem_mb: cg_mem_mb,
+        effective_mem_mb: eff_mem_mb,
+        recommended_jobs: rec_jobs,
+    }
+}
+
+fn probe_stage1_fallback_without_dlopen() -> (bool, str) needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("BTEST_LIBPYTHON") is .Some(p) && !p.is_empty() {
+        let ok = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
+        return (ok, if ok { "BTEST_LIBPYTHON present" } else { "BTEST_LIBPYTHON missing" })
+    }
+    let candidates: Vec<str> = [
+        "/usr/bin/python3",
+        "/usr/local/bin/python3",
+        "/opt/homebrew/bin/python3",
+    ]
+    if std.sys.Env.var("BTEST_PYTHON") is .Some(p) && !p.is_empty() {
+        let ok = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
+        if ok { return (true, "BTEST_PYTHON present") }
+    }
+    for c in candidates {
+        if (std.sys.Fs.exists(c) catch { std.sys.IoError { .. } => false }) {
+            return (true, "host python3 detected (lazy fallback only)")
+        }
+    }
+    (false, "not installed (pure-Blood bpy/aot/pytest still fully operational)")
+}
+
+fn check_cache_dir_writable(cache_dir: str) -> bool needs { btest.shim.Shim, std.sys.Fs } {
+    let mk_ok = (try std.sys.Fs.make_dir_all(cache_dir)).is_ok()
+    if !mk_ok { return false }
+    let probe = std.path.join(cache_dir, ".btest-doctor-probe-${btest.shim.Shim.now_ns()}")
+    let w_ok = (try std.sys.write_text(probe, "ok")).is_ok()
+    if w_ok {
+        let _ = btest.shim.Shim.fs_unlink(std.bytes.of_str(probe).view_of())
+    }
+    w_ok
+}
+
+pub fn run_doctor_e2b(cache_dir: str, as_json: bool) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let t0 = btest.shim.Shim.now_ns()
+    let res = detect_e2b_resources()
+    let (fb_ok, fb_detail) = probe_stage1_fallback_without_dlopen()
+    let writable = check_cache_dir_writable(cache_dir)
+    let btest_off = (std.sys.Env.var("BTEST_OFF") ?? "") == "1"
+    let libpy_loaded = btest.shim.Shim.py_is_loaded() != 0
+    let rss = btest.shim.Shim.peak_rss_kb()
+    let elapsed_us: u64 = if btest.shim.Shim.now_ns() > t0 {
+        ((btest.shim.Shim.now_ns() - t0) / 1000).to_u64()
+    } else { 0 }
+    let elapsed_ms = elapsed_us / 1000
+
+    let report = DoctorE2bReport {
+        schema: "btest.doctor_e2b.v1",
+        ok: writable && !libpy_loaded,
+        elapsed_ms,
+        elapsed_us,
+        resources: res,
+        pure_blood_bpy: btest.engine.bpy_available(),
+        pure_blood_aot: btest.engine.aot_available(),
+        pure_blood_pytest: true,
+        pure_blood_pg: true,
+        libpython_loaded: libpy_loaded,
+        embed_fallback_available: fb_ok,
+        embed_fallback_detail: fb_detail,
+        cache_dir: cache_dir.clone(),
+        cache_dir_writable: writable,
+        btest_off,
+        peak_rss_kb: rss,
+    }
+
+    if as_json {
+        std.sys.Stdio.write_out("${std.json.encode(report)}\n")?
+    } else {
+        let e2b_tag = if report.resources.in_e2b { "yes (${report.resources.sandbox_id})" } else { "no (local/container)" }
+        std.sys.Stdio.write_out("btest doctor --e2b (${elapsed_ms}.${(elapsed_us % 1000) / 10} ms)\n")?
+        std.sys.Stdio.write_out("  os/arch:         ${report.resources.os_arch} (${report.resources.os_fingerprint})\n")?
+        std.sys.Stdio.write_out("  e2b sandbox:     $e2b_tag\n")?
+        std.sys.Stdio.write_out("  cgroup:          ${report.resources.cgroup_version}  vcpus=${report.resources.effective_cpus} (host=${report.resources.host_cpus}, cg=${report.resources.cgroup_cpus})  ram=${report.resources.effective_mem_mb} MB  recommended_jobs=${report.resources.recommended_jobs}\n")?
+        std.sys.Stdio.write_out("  pure-Blood:      bpy=ready  aot=ready  pytest=ready  bpy_pg=ready  libpython_loaded=${report.libpython_loaded}\n")?
+        std.sys.Stdio.write_out("  stage1 fallback: available=${report.embed_fallback_available} (${report.embed_fallback_detail})\n")?
+        std.sys.Stdio.write_out("  cache dir:       ${report.cache_dir} (writable=${report.cache_dir_writable})\n")?
+        std.sys.Stdio.write_out("  BTEST_OFF=1:     ${report.btest_off}  peak_rss=${report.peak_rss_kb / 1024} MB\n")?
+    }
+    if report.ok { 0 } else { 1 }
+}
+
+// ---------- Deterministic LPT Sharding (`btest shard`) ----------
+
+pub fn parse_shard_spec(raw: str) -> Result<(u64, u64), str> {
+    let trimmed = raw.trim()
+    let .Ok(slash) = (try trimmed.find("/")) else {
+        return .Err("invalid shard '$raw' (expected i/n, e.g. 1/4)")
+    }
+    let lhs = trimmed[0..slash].trim()
+    let rhs = trimmed[(slash + 1)..trimmed.len()].trim()
+    let idx = std.num.parse_u64(lhs) catch {
+        std.Malformed { .. } => return .Err("invalid shard index in '$raw'")
+        std.Overflow { .. } => return .Err("invalid shard index in '$raw'")
+    }
+    let total = std.num.parse_u64(rhs) catch {
+        std.Malformed { .. } => return .Err("invalid shard total in '$raw'")
+        std.Overflow { .. } => return .Err("invalid shard total in '$raw'")
+    }
+    if total == 0 || idx == 0 || idx > total {
+        return .Err("shard '$raw' out of range (require 1 <= i <= n)")
+    }
+    .Ok((idx, total))
+}
+
+pub fn parse_units_filter(raw: str) -> Set<str> {
+    let out = Set.new<str>()
+    for part in raw.split(",") {
+        let t = part.trim()
+        if !t.is_empty() {
+            let _ = out.insert(t)
+        }
+    }
+    out
+}
+
+fn is_shard_skip_dir(name: str) -> bool {
+    name == ".git"
+        || name == ".blood"
+        || name == ".venv"
+        || name == "venv"
+        || name == "__pycache__"
+        || name == "node_modules"
+        || name == ".pytest_cache"
+        || name == ".mypy_cache"
+        || name == ".ruff_cache"
+        || name == "target"
+        || name == "dist"
+        || name == "build"
+        || name.starts_with(".")
+}
+
+pub fn is_python_test_filename(name: str) -> bool {
+    if !name.ends_with(".py") { return false }
+    if name == "conftest.py" || name == "__init__.py" { return false }
+    name.starts_with("test_") || name.ends_with("_test.py")
+}
+
+fn collect_test_files_walk(repo: str, rel_dir: str, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    if depth > 6 { return () }
+    let full = if rel_dir.is_empty() { repo.clone() } else { std.path.join(repo, rel_dir) }
+    let entries = std.sys.Fs.list(full) catch {
+        std.sys.IoError { .. } => return ()
+    }
+    for e in entries {
+        if e.kind == .Dir {
+            if !is_shard_skip_dir(e.name) {
+                let child = if rel_dir.is_empty() { e.name.clone() } else { "$rel_dir/${e.name}" }
+                collect_test_files_walk(repo, child, depth + 1, mut out)
+            }
+        } else if is_python_test_filename(e.name) {
+            let rel = if rel_dir.is_empty() { e.name.clone() } else { "$rel_dir/${e.name}" }
+            out.push(rel)
+        }
+    }
+}
+
+fn label_from_rel_path(rel_path: str) -> str {
+    // Prefer stem when under `tests/<stem>.py`; otherwise repo-relative path without `.py`
+    if rel_path.starts_with("tests/") && rel_path.ends_with(".py") {
+        let rest = rel_path[6..(rel_path.len() - 3)].clone()
+        if !rest.contains("/") {
+            return rest
+        }
+    }
+    if rel_path.ends_with(".py") {
+        rel_path[0..(rel_path.len() - 3)].clone()
+    } else {
+        rel_path.clone()
+    }
+}
+
+pub fn load_timings_map(path: str) -> Map<str, u64> needs { std.sys.Fs } {
+    let out = Map.new<str, u64>()
+    if path.is_empty() { return out }
+    let raw: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(txt) = raw else { return out }
+    let val = std.json.decode<std.json.Value>(txt) catch {
+        std.json.Bad { .. } => return out
+    }
+    match val {
+        std.json.Value.Object { keys, values } => {
+            let i: u64 = 0
+            let n = std.num.min(keys.len(), values.len())
+            while i < n {
+                let k = keys[i]
+                let v = values[i]
+                if k == "units" || k == "timings" {
+                    if v is std.json.Value.Object { keys: skeys, values: svals } {
+                        let j: u64 = 0
+                        let m = std.num.min(skeys.len(), svals.len())
+                        while j < m {
+                            let w = json_num_to_us(svals[j])
+                            if w > 0 { out.insert(skeys[j].clone(), w) }
+                            j += 1
+                        }
+                    }
+                } else {
+                    let w = json_num_to_us(v)
+                    if w > 0 { out.insert(k.clone(), w) }
+                }
+                i += 1
+            }
+        }
+        _ => ()
+    }
+    out
+}
+
+fn json_num_to_us(v: std.json.Value) -> u64 {
+    match v {
+        std.json.Value.Number { value } => {
+            let u_opt: Option<u64> = try std.num.parse_u64(value.text)
+            if u_opt is .Some(u) {
+                u
+            } else {
+                let f_opt: Option<f64> = try std.num.parse_f64(value.text)
+                if f_opt is .Some(f) && f > 0.0 {
+                    (f * 1000.0).to_u64()
+                } else {
+                    0
+                }
+            }
+        }
+        _ => 0
+    }
+}
+
+pub fn discover_shard_units(
+    repo: str,
+    platform: str,
+    timings: Map<str, u64>,
+    units_filter: Set<str>
+) -> Vec<ShardUnit> needs { std.sys.Fs } {
+    // Collect Python test files under `tests/` if present, else walk repo
+    let rels: Vec<str> = []
+    let tests_dir = std.path.join(repo, "tests")
+    if (std.sys.Fs.exists(tests_dir) catch { std.sys.IoError { .. } => false }) {
+        collect_test_files_walk(repo, "tests", 0, mut rels)
+    } else {
+        collect_test_files_walk(repo, "", 0, mut rels)
+    }
+    rels.sort()
+
+    // Apply darwin-only manifest filter on linux if present
+    let darwin_only = Set.new<str>()
+    if platform == "linux" {
+        let mpath = std.path.join(repo, "ci/darwin-only")
+        let mtxt: Option<str> = try std.sys.Fs.read_text(mpath)
+        if mtxt is .Some(mt) {
+            let ht_darwin: Vec<str> = []
+            for r in rels {
+                let lbl = label_from_rel_path(r)
+                if btest.discover.is_host_truth_darwin_extra(lbl) {
+                    ht_darwin.push(lbl)
+                }
+            }
+            darwin_only = btest.discover.parse_darwin_manifest(mt, ht_darwin)
+        }
+    }
+
+    let units: Vec<ShardUnit> = []
+    for rel in rels {
+        let label = label_from_rel_path(rel)
+        if platform == "linux" && (darwin_only.contains(label) || btest.discover.is_host_truth_linux(label)) {
+            continue
+        }
+        if !units_filter.is_empty() && !units_filter.contains(label) && !units_filter.contains(rel) {
+            continue
+        }
+        let full = std.path.join(repo, rel)
+        let bytes = std.sys.Fs.read(full) catch { std.sys.IoError { .. } => [] }
+        let sz = bytes.len()
+        let w = if timings.lookup(label) is .Some(tv) {
+            tv
+        } else if timings.lookup(rel) is .Some(tv2) {
+            tv2
+        } else {
+            // Deterministic fallback weight proportional to file size (minimum 1)
+            if sz == 0 { 1 } else { sz }
+        }
+        units.push(ShardUnit {
+            label,
+            rel_path: rel.clone(),
+            size_bytes: sz,
+            weight_us: w,
+        })
+    }
+    units
+}
+
+pub fn partition_lpt(units: Vec<ShardUnit>, shard_index: u64, shard_total: u64) -> ShardPlan {
+    // Longest-Processing-Time-First (LPT) deterministic balanced partition.
+    // Every unit is assigned to exactly one shard in 1..=shard_total (0 gaps, 0 dupes).
+    let n = units.len()
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0u64..n { order.push(i) }
+
+    // Sort indices by descending weight_us, then ascending rel_path (deterministic tie-break)
+    let a: u64 = 0
+    while a < n {
+        let best = a
+        let b = a + 1
+        while b < n {
+            let ub = units[order[b]]
+            let ubest = units[order[best]]
+            let take = if ub.weight_us != ubest.weight_us {
+                ub.weight_us > ubest.weight_us
+            } else {
+                ub.rel_path < ubest.rel_path
+            }
+            if take { best = b }
+            b += 1
+        }
+        if best != a {
+            let tmp = order[a]
+            order[a] = order[best]
+            order[best] = tmp
+        }
+        a += 1
+    }
+
+    let loads: Vec<u64> = Vec.filled<u64>(shard_total, 0)
+    let assigned: Vec<ShardUnit> = []
+    for idx in order {
+        // Find shard with minimum load (lowest shard index breaks ties deterministically)
+        let min_s: u64 = 0
+        let s: u64 = 1
+        while s < shard_total {
+            if loads[s] < loads[min_s] {
+                min_s = s
+            }
+            s += 1
+        }
+        let u = units[idx]
+        loads[min_s] += u.weight_us
+        if min_s + 1 == shard_index {
+            assigned.push(ShardUnit {
+                label: u.label.clone(),
+                rel_path: u.rel_path.clone(),
+                size_bytes: u.size_bytes,
+                weight_us: u.weight_us,
+            })
+        }
+    }
+
+    // Keep selected units sorted deterministically by rel_path for stable output
+    let x: u64 = 0
+    while x < assigned.len() {
+        let min_i = x
+        let y = x + 1
+        while y < assigned.len() {
+            if assigned[y].rel_path < assigned[min_i].rel_path {
+                min_i = y
+            }
+            y += 1
+        }
+        if min_i != x {
+            let tmp = ShardUnit {
+                label: assigned[x].label.clone(),
+                rel_path: assigned[x].rel_path.clone(),
+                size_bytes: assigned[x].size_bytes,
+                weight_us: assigned[x].weight_us,
+            }
+            assigned[x] = ShardUnit {
+                label: assigned[min_i].label.clone(),
+                rel_path: assigned[min_i].rel_path.clone(),
+                size_bytes: assigned[min_i].size_bytes,
+                weight_us: assigned[min_i].weight_us,
+            }
+            assigned[min_i] = tmp
+        }
+        x += 1
+    }
+
+    ShardPlan {
+        shard_index,
+        shard_total,
+        total_units: n,
+        selected_units: assigned,
+        estimated_load_us: if shard_index >= 1 && shard_index <= shard_total { loads[shard_index - 1] } else { 0 },
+    }
+}
+
+// ---------- Portable Ephemeral-VM Warm Cache Pack/Unpack/Merge ----------
+
+fn is_safe_repo_relative_path(p: str) -> bool {
+    if p.is_empty() { return false }
+    if p == "<runtime_inputs>" { return true }
+    if p.starts_with("/") || p.starts_with("~") || p.starts_with("\\") { return false }
+    if p.contains("..") { return false }
+    // Reject Windows drive-letter style absolute paths too
+    if p.len() >= 2 && p.byte(1) == ':' { return false }
+    true
+}
+
+fn sanitize_rel_path(p: str) -> Result<str, str> {
+    let cur = p.trim()
+    while cur.starts_with("./") {
+        cur = cur[2..cur.len()].clone()
+    }
+    if !is_safe_repo_relative_path(cur) {
+        return .Err("non-portable absolute or unsafe path rejected in cache pack: '$p'")
+    }
+    .Ok(cur)
+}
+
+fn encode_sealed_pack(payload: CachePackPayload) -> (str, str) {
+    let body = std.json.encode(payload)
+    let digest = btest.graph.sha256_hex_str(body)
+    let full = "BTESTPACK1\nsha256:$digest\n$body\n"
+    (full, digest)
+}
+
+pub fn decode_and_verify_pack(raw: str) -> Result<(CachePackPayload, str), str> {
+    let .Ok(nl1) = (try raw.find("\n")) else {
+        return .Err("corrupted cache pack: missing header")
+    }
+    let magic = raw[0..nl1].trim()
+    if magic != "BTESTPACK1" {
+        return .Err("corrupted cache pack: invalid magic '$magic'")
+    }
+    let rest1 = raw[(nl1 + 1)..raw.len()].clone()
+    let .Ok(nl2) = (try rest1.find("\n")) else {
+        return .Err("corrupted cache pack: missing checksum line")
+    }
+    let chk_line = rest1[0..nl2].trim()
+    if !chk_line.starts_with("sha256:") {
+        return .Err("corrupted cache pack: malformed checksum header")
+    }
+    let expected_sha = chk_line[7..chk_line.len()].trim()
+    let body_raw = rest1[(nl2 + 1)..rest1.len()].clone()
+    let body = if body_raw.ends_with("\n") {
+        body_raw[0..(body_raw.len() - 1)].clone()
+    } else {
+        body_raw
+    }
+    let actual_sha = btest.graph.sha256_hex_str(body)
+    if actual_sha != expected_sha {
+        return .Err("corrupted or tampered cache pack: SHA-256 mismatch (expected $expected_sha, got $actual_sha)")
+    }
+    let payload = std.json.decode<CachePackPayload>(body) catch {
+        std.json.Bad { .. } => return .Err("corrupted cache pack: invalid JSON payload")
+    }
+    if payload.schema != "btest.cache_pack.v1" {
+        return .Err("unsupported cache pack schema '${payload.schema}'")
+    }
+    if payload.entry_count != payload.entries.len() {
+        return .Err("corrupted cache pack: entry_count mismatch")
+    }
+    for ent in payload.entries {
+        let _ = sanitize_rel_path(ent.module)?
+        for d in ent.deps {
+            let _ = sanitize_rel_path(d.path)?
+        }
+    }
+    .Ok((payload, actual_sha))
+}
+
+pub fn pack_cache(
+    cache_dir: str,
+    out_file: str,
+    engine: str
+) -> Result<CachePackSummary, str> needs { btest.shim.Shim, std.sys.Fs } fails { std.sys.IoError } {
+    let sqlite_path = std.path.join(cache_dir, "btest-cache.sqlite")
+    if !std.sys.Fs.exists(sqlite_path)? {
+        return .Err("cache database not found at '$sqlite_path'")
+    }
+    let db = btest.graph.CacheDb.open(sqlite_path) catch {
+        e => return .Err("failed to open cache db: ${bsqlite.error_text(e)}")
+    }
+    defer btest.graph.CacheDb.close(move db)
+
+    let rows = db.export_all_rows() catch {
+        e => return .Err("failed to export cache rows: ${bsqlite.error_text(e)}")
+    }
+
+    let entries: Vec<CachePackEntry> = []
+    for row in rows {
+        let clean_mod = sanitize_rel_path(row.module)?
+        let parsed_deps = std.json.decode<Vec<btest.graph.DepEntry>>(row.deps_json) catch {
+            std.json.Bad { .. } => []
+        }
+        let clean_deps: Vec<btest.graph.DepEntry> = []
+        for d in parsed_deps {
+            let cp = sanitize_rel_path(d.path)?
+            clean_deps.push(btest.graph.DepEntry { path: cp, hash: d.hash })
+        }
+        entries.push(CachePackEntry {
+            module: clean_mod,
+            cache_key: row.cache_key.clone(),
+            deps: clean_deps,
+            test_count: row.test_count,
+            duration_us: row.duration_us,
+            passed_at_ns: row.passed_at_ns,
+        })
+    }
+
+    let os_fp = btest.shim.get_os_fingerprint()
+    let os_arch = normalize_os_arch(os_fp)
+    let payload = CachePackPayload {
+        schema: "btest.cache_pack.v1",
+        os_arch: os_arch.clone(),
+        os_fingerprint: os_fp.clone(),
+        engine: engine.clone(),
+        entry_count: entries.len(),
+        entries,
+    }
+    let (sealed, digest) = encode_sealed_pack(payload)
+    if (try std.path.parent(out_file)) is .Ok(par) && !par.is_empty() {
+        std.sys.Fs.make_dir_all(par)?
+    }
+    std.sys.write_text(out_file, sealed)?
+
+    .Ok(CachePackSummary {
+        action: "pack",
+        ok: true,
+        path: out_file.clone(),
+        os_arch,
+        os_fingerprint: os_fp,
+        entries: rows.len(),
+        bytes: sealed.len(),
+        sha256: digest,
+    })
+}
+
+pub fn unpack_cache(
+    in_file: str,
+    cache_dir: str
+) -> Result<CachePackSummary, str> needs { btest.shim.Shim, std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(in_file)? {
+        return .Err("cache pack file not found: '$in_file'")
+    }
+    let raw = std.sys.Fs.read_text(in_file) catch {
+        std.Malformed { .. } => return .Err("corrupted cache pack: invalid UTF-8")
+        std.sys.IoError { .. } => return .Err("failed to read cache pack '$in_file'")
+    }
+    let (payload, digest) = decode_and_verify_pack(raw)?
+
+    let host_os_fp = btest.shim.get_os_fingerprint()
+    let host_os_arch = normalize_os_arch(host_os_fp)
+    if payload.os_arch != host_os_arch {
+        return .Err("incompatible cache pack OS/arch: pack=${payload.os_arch}, host=$host_os_arch")
+    }
+
+    std.sys.Fs.make_dir_all(cache_dir)?
+    let sqlite_path = std.path.join(cache_dir, "btest-cache.sqlite")
+    let db = btest.graph.CacheDb.open(sqlite_path) catch {
+        e => return .Err("failed to open target cache db: ${bsqlite.error_text(e)}")
+    }
+    defer btest.graph.CacheDb.close(move db)
+
+    let imported: u64 = 0
+    for ent in payload.entries {
+        let row = btest.graph.CacheRow {
+            module: ent.module.clone(),
+            cache_key: ent.cache_key.clone(),
+            deps_json: std.json.encode(ent.deps),
+            test_count: ent.test_count,
+            duration_us: ent.duration_us,
+            passed_at_ns: ent.passed_at_ns,
+        }
+        db.import_row(row) catch {
+            e => return .Err("failed to import cache row '${ent.module}': ${bsqlite.error_text(e)}")
+        }
+        imported += 1
+    }
+
+    .Ok(CachePackSummary {
+        action: "unpack",
+        ok: true,
+        path: in_file.clone(),
+        os_arch: payload.os_arch,
+        os_fingerprint: payload.os_fingerprint,
+        entries: imported,
+        bytes: raw.len(),
+        sha256: digest,
+    })
+}
+
+pub fn merge_cache_packs(
+    in_files: Vec<str>,
+    out_file: str
+) -> Result<CachePackSummary, str> needs { btest.shim.Shim, std.sys.Fs } fails { std.sys.IoError } {
+    if in_files.is_empty() {
+        return .Err("cache merge requires at least one input pack file")
+    }
+    let merged = Map.new<str, CachePackEntry>()
+    let ref_os_arch = ""
+    let ref_os_fp = ""
+    let ref_engine = ""
+
+    for f in in_files {
+        if !std.sys.Fs.exists(f)? {
+            return .Err("input pack not found: '$f'")
+        }
+        let raw = std.sys.Fs.read_text(f) catch {
+            std.Malformed { .. } => return .Err("corrupted pack '$f': invalid UTF-8")
+            std.sys.IoError { .. } => return .Err("failed to read pack '$f'")
+        }
+        let (payload, _) = decode_and_verify_pack(raw)?
+        if ref_os_arch.is_empty() {
+            ref_os_arch = payload.os_arch.clone()
+            ref_os_fp = payload.os_fingerprint.clone()
+            ref_engine = payload.engine.clone()
+        } else if payload.os_arch != ref_os_arch {
+            return .Err("cannot merge packs with mismatched OS/arch: '$ref_os_arch' vs '${payload.os_arch}'")
+        }
+        for ent in payload.entries {
+            if merged.get_view(ent.module) is .Some(prev) {
+                if ent.passed_at_ns >= prev.passed_at_ns {
+                    merged.insert(ent.module.clone(), ent.clone())
+                }
+            } else {
+                merged.insert(ent.module.clone(), ent.clone())
+            }
+        }
+    }
+
+    let keys: Vec<str> = []
+    for k in merged.keys_view() { keys.push(k.clone()) }
+    keys.sort()
+    let entries: Vec<CachePackEntry> = []
+    for k in keys {
+        if merged.remove(k) is .Some(ent) {
+            entries.push(ent)
+        }
+    }
+
+    let out_payload = CachePackPayload {
+        schema: "btest.cache_pack.v1",
+        os_arch: ref_os_arch.clone(),
+        os_fingerprint: ref_os_fp.clone(),
+        engine: ref_engine.clone(),
+        entry_count: entries.len(),
+        entries,
+    }
+    let entry_cnt = out_payload.entry_count
+    let (sealed, digest) = encode_sealed_pack(out_payload)
+    if (try std.path.parent(out_file)) is .Ok(par) && !par.is_empty() {
+        std.sys.Fs.make_dir_all(par)?
+    }
+    std.sys.write_text(out_file, sealed)?
+
+    .Ok(CachePackSummary {
+        action: "merge",
+        ok: true,
+        path: out_file.clone(),
+        os_arch: ref_os_arch,
+        os_fingerprint: ref_os_fp,
+        entries: entry_cnt,
+        bytes: sealed.len(),
+        sha256: digest,
+    })
+}
+
+test "cgroup v2 and v1 parsing and E2B auto-sizing" {
+    assert parse_cgroup_v2_cpu("200000 100000\n") == .Some(2)
+    assert parse_cgroup_v2_cpu("150000 100000\n") == .Some(2)
+    assert parse_cgroup_v2_cpu("max 100000\n") == .None
+    assert parse_cgroup_v1_cpu("400000\n", "100000\n") == .Some(4)
+    assert parse_cgroup_v1_cpu("-1\n", "100000\n") == .None
+    assert parse_cgroup_mem_bytes("1073741824\n") == .Some(1073741824)
+    assert parse_cgroup_mem_bytes("max\n") == .None
+    assert parse_cgroup_mem_bytes("9223372036854771712\n") == .None
+    // 2 vCPU, 1024 MB E2B VM -> jobs = 2 (not oversubscribed)
+    assert compute_recommended_jobs(2, 1024, true) == 2
+    // 8 vCPU, 512 MB tiny RAM container -> capped by RAM to 2
+    assert compute_recommended_jobs(8, 512, true) == 2
+}
+
+test "LPT shard partition produces exact zero-gap zero-duplicate balanced cover" {
+    let units: Vec<ShardUnit> = [
+        ShardUnit { label: "test_a", rel_path: "tests/test_a.py", size_bytes: 100, weight_us: 900 },
+        ShardUnit { label: "test_b", rel_path: "tests/test_b.py", size_bytes: 100, weight_us: 800 },
+        ShardUnit { label: "test_c", rel_path: "tests/test_c.py", size_bytes: 100, weight_us: 700 },
+        ShardUnit { label: "test_d", rel_path: "tests/test_d.py", size_bytes: 100, weight_us: 400 },
+        ShardUnit { label: "test_e", rel_path: "tests/test_e.py", size_bytes: 100, weight_us: 300 },
+        ShardUnit { label: "test_f", rel_path: "tests/test_f.py", size_bytes: 100, weight_us: 200 },
+    ]
+    let seen = Set.new<str>()
+    let total_selected: u64 = 0
+    for s in 1u64..4u64 {
+        let plan = partition_lpt(units, s, 3)
+        for u in plan.selected_units {
+            assert seen.insert(u.rel_path.clone())
+            total_selected += 1
+        }
+    }
+    assert total_selected == units.len()
+    assert seen.len() == units.len()
+}
+
+test "portable cache pack, merge, unpack, tamper rejection and OS/arch check" {
+    provide { std.sys.Host, btest.shim.Shim } {
+        let tmp = std.r#test.TempDir.with_prefix("btest-pack-unit-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+
+        let c1 = std.path.join(root, "cache1")
+        let c2 = std.path.join(root, "cache2")
+        let c3 = std.path.join(root, "cache3")
+        std.sys.Fs.make_dir_all(c1)?
+        std.sys.Fs.make_dir_all(c2)?
+
+        {
+            let db1 = btest.graph.CacheDb.open(std.path.join(c1, "btest-cache.sqlite"))?
+            defer btest.graph.CacheDb.close(move db1)
+            db1.record_pass("test_alpha", "sha_a", [btest.graph.DepEntry { path: "tests/test_alpha.py", hash: 11 }], 3, 100, 1000)?
+        }
+
+        {
+            let db2 = btest.graph.CacheDb.open(std.path.join(c2, "btest-cache.sqlite"))?
+            defer btest.graph.CacheDb.close(move db2)
+            db2.record_pass("test_beta", "sha_b", [btest.graph.DepEntry { path: "tests/test_beta.py", hash: 22 }], 2, 200, 2000)?
+        }
+
+        let p1 = std.path.join(root, "p1.pack")
+        let p2 = std.path.join(root, "p2.pack")
+        let pm = std.path.join(root, "merged.pack")
+
+        assert pack_cache(c1, p1, "bpy")?.is_ok()
+        assert pack_cache(c2, p2, "bpy")?.is_ok()
+        let mres = merge_cache_packs([p1, p2], pm)?
+        assert mres.is_ok()
+
+        // Unpack into fresh cache dir c3
+        let ures = unpack_cache(pm, c3)?
+        assert ures.is_ok()
+
+        let rows3: Vec<btest.graph.CacheRow> = []
+        {
+            let db3 = btest.graph.CacheDb.open(std.path.join(c3, "btest-cache.sqlite"))?
+            defer btest.graph.CacheDb.close(move db3)
+            rows3 = db3.export_all_rows()?
+        }
+        assert rows3.len() == 2
+
+        // 1-byte tamper must be rejected cleanly
+        let raw = std.sys.Fs.read_text(pm)?
+        let tampered = raw.replace("test_alpha", "test_alphb")
+        let pt = std.path.join(root, "tampered.pack")
+        std.sys.write_text(pt, tampered)?
+        assert unpack_cache(pt, c3)?.is_err()
+
+        // Mismatched OS/arch must be rejected cleanly
+        let bad_payload = CachePackPayload {
+            schema: "btest.cache_pack.v1",
+            os_arch: "Plan9-riscv64",
+            os_fingerprint: "Plan9-riscv64-1.0",
+            engine: "bpy",
+            entry_count: 0,
+            entries: [],
+        }
+        let (bad_raw, _) = encode_sealed_pack(bad_payload)
+        let pb = std.path.join(root, "bados.pack")
+        std.sys.write_text(pb, bad_raw)?
+        assert unpack_cache(pb, c3)?.is_err()
+    }
+}

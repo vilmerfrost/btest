@@ -19,6 +19,7 @@ pub struct CacheProof {
 pub struct LocalPyFile {
     pub rel_path: str
     pub hash: u64
+    pub sha256: str
     pub imports: Vec<str>
 }
 
@@ -27,7 +28,28 @@ pub struct DepGraph {
     pub files: Map<str, LocalPyFile>
     pub by_module: Map<str, Vec<str>>
     pub runtime_files: Vec<DepEntry>
+    pub runtime_file_sha256: Map<str, str>
     pub runtime_inputs_hash: u64
+    pub runtime_inputs_sha256: str
+}
+
+@derive(std.Json)
+pub struct CacheRow {
+    pub module: str
+    pub cache_key: str
+    pub deps_json: str
+    pub test_count: u64
+    pub duration_us: u64
+    pub passed_at_ns: i64
+}
+
+pub fn sha256_hex_bytes(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    std.enc.hex_32(digest)
+}
+
+pub fn sha256_hex_str(s: str) -> str {
+    sha256_hex_bytes(std.bytes.of_str(s).view_of())
 }
 
 fn should_skip_dir(name: str) -> bool {
@@ -50,7 +72,10 @@ fn is_runtime_input_file(rel: str, name: str) -> bool {
     if name == "watch_status.json" || name.starts_with("watch_status.json.tmp") {
         return false
     }
-    if name.ends_with(".json")
+    if name == "uv.lock"
+        || name == ".env"
+        || name == ".env.local"
+        || name.ends_with(".json")
         || name.ends_with(".toml")
         || name.ends_with(".sh")
         || name.ends_with(".sql")
@@ -103,8 +128,8 @@ fn collect_repo_files(
     }
 }
 
-fn scan_runtime_range(repo: str, rels: [str], start: u64, end: u64) -> Vec<DepEntry> needs { std.sys.Fs } {
-    let out: Vec<DepEntry> = Vec.with_capacity<DepEntry>(end - start)
+fn scan_runtime_range(repo: str, rels: [str], start: u64, end: u64) -> Vec<(DepEntry, str)> needs { std.sys.Fs } {
+    let out: Vec<(DepEntry, str)> = Vec.with_capacity<(DepEntry, str)>(end - start)
     let i = start
     while i < end {
         let rel = rels[i]
@@ -116,7 +141,8 @@ fn scan_runtime_range(repo: str, rels: [str], start: u64, end: u64) -> Vec<DepEn
             }
         }
         let hash = btest.discover.fnv1a_bytes(bytes.view_of())
-        out.push(DepEntry { path: rel.clone(), hash })
+        let s256 = sha256_hex_bytes(bytes.view_of())
+        out.push((DepEntry { path: rel.clone(), hash }, s256))
         i += 1
     }
     out
@@ -135,9 +161,10 @@ fn scan_py_range(repo: str, rels: [str], start: u64, end: u64) -> Vec<LocalPyFil
             }
         }
         let hash = btest.discover.fnv1a_bytes(bytes.view_of())
+        let s256 = sha256_hex_bytes(bytes.view_of())
         let text = btest.discover.decode_utf8_ascii_fallback(bytes.view_of())
         let imports = btest.discover.extract_python_imports(text)
-        out.push(LocalPyFile { rel_path: rel.clone(), hash, imports })
+        out.push(LocalPyFile { rel_path: rel.clone(), hash, sha256: s256, imports })
         i += 1
     }
     out
@@ -238,6 +265,7 @@ pub fn build_dep_graph(repo: str) -> DepGraph needs { std.sys.Fs, std.tasks.Task
                 scanned.push(LocalPyFile {
                     rel_path: f.rel_path.clone(),
                     hash: f.hash,
+                    sha256: f.sha256.clone(),
                     imports: f.imports.clone(),
                 })
             }
@@ -255,20 +283,25 @@ pub fn build_dep_graph(repo: str) -> DepGraph needs { std.sys.Fs, std.tasks.Task
         files.insert(rp, move f)
     }
 
-    // Hash non-Python runtime inputs (.json, .toml, .sh, .sql, .sb, etc.) in parallel
+    // Hash non-Python runtime inputs (.json, .toml, .sh, .sql, .sb, uv.lock, etc.) in parallel
     let runtime_files: Vec<DepEntry> = []
+    let runtime_file_sha256 = Map.new<str, str>()
     let rt_workers: u64 = if width <= 1 || rt_rels.len() < 16 { 1 } else if width > rt_rels.len() { rt_rels.len() } else { width }
     if rt_rels.is_empty() {
         // nothing to hash
     } else if rt_workers <= 1 {
-        runtime_files = scan_runtime_range(repo, rt_rels.view_of(), 0, rt_rels.len())
+        let pairs = scan_runtime_range(repo, rt_rels.view_of(), 0, rt_rels.len())
+        for (ent, s256) in pairs {
+            runtime_file_sha256.insert(ent.path.clone(), s256.clone())
+            runtime_files.push(DepEntry { path: ent.path.clone(), hash: ent.hash })
+        }
     } else {
         let rt_total = rt_rels.len()
         let rt_chunk = (rt_total + rt_workers - 1) / rt_workers
         let rt_chunks = (rt_total + rt_chunk - 1) / rt_chunk
         let rt_slice = rt_rels.view_of()
-        let rt_parts: Vec<Vec<DepEntry>> = scope {
-            let handles: Vec<std.tasks.Task<Vec<DepEntry>, std.tasks.NoError>> = []
+        let rt_parts: Vec<Vec<(DepEntry, str)>> = scope {
+            let handles: Vec<std.tasks.Task<Vec<(DepEntry, str)>, std.tasks.NoError>> = []
             let ci: u64 = 0
             while ci < rt_chunks {
                 let start = ci * rt_chunk
@@ -277,7 +310,7 @@ pub fn build_dep_graph(repo: str) -> DepGraph needs { std.sys.Fs, std.tasks.Task
                 handles.push(move t)
                 ci += 1
             }
-            let out: Vec<Vec<DepEntry>> = []
+            let out: Vec<Vec<(DepEntry, str)>> = []
             std.Vec.drain_with(move handles) { move h =>
                 let part = std.tasks.Task.join_ok(move h)
                 out.push(part)
@@ -285,19 +318,32 @@ pub fn build_dep_graph(repo: str) -> DepGraph needs { std.sys.Fs, std.tasks.Task
             out
         }
         for p in rt_parts {
-            for ent in p {
+            for (ent, s256) in p {
+                runtime_file_sha256.insert(ent.path.clone(), s256.clone())
                 runtime_files.push(DepEntry { path: ent.path.clone(), hash: ent.hash })
             }
         }
     }
 
     let rt_hash: u64 = 14695981039346656037
+    let rt_hasher = std.crypto.Sha256.new()
     for rf in runtime_files {
         rt_hash = fnv1a_mix_str(rt_hash, rf.path)
         rt_hash = fnv1a_mix_u64(rt_hash, rf.hash)
+        let s256 = runtime_file_sha256.lookup(rf.path) ?? ""
+        rt_hasher.update(std.bytes.of_str("${rf.path}\0$s256\n").view_of())
     }
+    let rt_sha256 = std.enc.hex_32(rt_hasher.finish())
 
-    DepGraph { repo: repo.clone(), files, by_module, runtime_files, runtime_inputs_hash: rt_hash }
+    DepGraph {
+        repo: repo.clone(),
+        files,
+        by_module,
+        runtime_files,
+        runtime_file_sha256,
+        runtime_inputs_hash: rt_hash,
+        runtime_inputs_sha256: rt_sha256,
+    }
 }
 
 @overflow(wrap)
@@ -378,16 +424,17 @@ pub fn compute_module_deps(
     dep_paths.sort()
 
     let deps: Vec<DepEntry> = Vec.with_capacity<DepEntry>(dep_paths.len())
-    let h: u64 = 14695981039346656037
-    h = fnv1a_mix_str(h, "btest-cache-v2")
-    h = fnv1a_mix_str(h, env_contract)
-    h = fnv1a_mix_str(h, os_kernel)
-    h = fnv1a_mix_u64(h, graph.runtime_inputs_hash)
+    let hasher = std.crypto.Sha256.new()
+    hasher.update(std.bytes.of_str("btest-cache-v3-sha256\0$env_contract\0$os_kernel\0${graph.runtime_inputs_sha256}\0").view_of())
 
     for p in dep_paths {
-        let fh: u64 = if graph.files.get_view(p) is .Some(fi) { fi.hash } else { 0 }
-        h = fnv1a_mix_str(h, p)
-        h = fnv1a_mix_u64(h, fh)
+        let fh: u64 = 0
+        let fsha = ""
+        if graph.files.get_view(p) is .Some(fi) {
+            fh = fi.hash
+            fsha = fi.sha256.clone()
+        }
+        hasher.update(std.bytes.of_str("$p\0$fsha\n").view_of())
         deps.push(DepEntry { path: p.clone(), hash: fh })
     }
     if !graph.runtime_files.is_empty() {
@@ -400,7 +447,52 @@ pub fn compute_module_deps(
         }
     }
 
-    (hex_u64(h), deps)
+    (std.enc.hex_32(hasher.finish()), deps)
+}
+
+fn collect_migration_files(base_dir: str, rel_dir: str, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    if depth > 6 { return () }
+    let full = if rel_dir.is_empty() { base_dir.clone() } else { std.path.join(base_dir, rel_dir) }
+    let entries = std.sys.Fs.list(full) catch {
+        std.sys.IoError { .. } => return ()
+    }
+    for e in entries {
+        if e.kind == .Dir {
+            if !e.name.starts_with(".") {
+                let child = if rel_dir.is_empty() { e.name.clone() } else { "$rel_dir/${e.name}" }
+                collect_migration_files(base_dir, child, depth + 1, mut out)
+            }
+        } else if e.name.ends_with(".sql") || e.name.ends_with(".py") {
+            let rel = if rel_dir.is_empty() { e.name.clone() } else { "$rel_dir/${e.name}" }
+            out.push(rel)
+        }
+    }
+}
+
+pub fn compute_migrations_hash(repo: str, migrations_dir: str) -> str needs { std.sys.Fs } {
+    if migrations_dir.is_empty() {
+        return "none"
+    }
+    let abs_dir = if migrations_dir.starts_with("/") {
+        migrations_dir.clone()
+    } else {
+        std.path.join(repo, migrations_dir)
+    }
+    if !(std.sys.Fs.exists(abs_dir) catch { std.sys.IoError { .. } => false }) {
+        return "missing"
+    }
+    let rels: Vec<str> = []
+    collect_migration_files(abs_dir, "", 0, mut rels)
+    rels.sort()
+    let hasher = std.crypto.Sha256.new()
+    hasher.update(std.bytes.of_str("btest-migrations-v1\0").view_of())
+    for rel in rels {
+        let full = std.path.join(abs_dir, rel)
+        let bytes = std.sys.Fs.read(full) catch { std.sys.IoError { .. } => continue }
+        let fsha = sha256_hex_bytes(bytes.view_of())
+        hasher.update(std.bytes.of_str("$rel\0$fsha\n").view_of())
+    }
+    std.enc.hex_32(hasher.finish())
 }
 
 pub linear struct CacheDb {
@@ -521,6 +613,54 @@ pub fn CacheDb.invalidate(mut c: CacheDb, module: str) needs { std.sys.Fs } fail
     let _ = c.db.exec_params(
         "DELETE FROM btest_cache WHERE module = ?",
         [bsqlite.OwnedVal.text(module)]
+    )?
+}
+
+pub fn CacheDb.export_all_rows(mut c: CacheDb) -> Vec<CacheRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = c.db.query(
+        "SELECT module, cache_key, deps_json, test_count, duration_us, passed_at_ns FROM btest_cache ORDER BY module ASC"
+    )?
+    let out: Vec<CacheRow> = []
+    let i: u64 = 0
+    while i < rows.len() {
+        let module = if rows.cell(i, 0) is .Some(v) { v.as_str() ?? "" } else { "" }
+        let cache_key = if rows.cell(i, 1) is .Some(v) { v.as_str() ?? "" } else { "" }
+        let deps_json = if rows.cell(i, 2) is .Some(v) { v.as_str() ?? "[]" } else { "[]" }
+        let test_count: u64 = if rows.cell(i, 3) is .Some(v) {
+            let iv = v.as_i64() ?? 0
+            if iv > 0 { iv.to_u64() } else { 0 }
+        } else { 0 }
+        let duration_us: u64 = if rows.cell(i, 4) is .Some(v) {
+            let iv = v.as_i64() ?? 0
+            if iv > 0 { iv.to_u64() } else { 0 }
+        } else { 0 }
+        let passed_at_ns: i64 = if rows.cell(i, 5) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+        if !module.is_empty() && !cache_key.is_empty() {
+            out.push(CacheRow {
+                module,
+                cache_key,
+                deps_json,
+                test_count,
+                duration_us,
+                passed_at_ns,
+            })
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn CacheDb.import_row(mut c: CacheDb, row: CacheRow) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = c.db.exec_params(
+        "INSERT OR REPLACE INTO btest_cache (module, cache_key, deps_json, test_count, duration_us, passed_at_ns) VALUES (?, ?, ?, ?, ?, ?)",
+        [
+            bsqlite.OwnedVal.text(row.module),
+            bsqlite.OwnedVal.text(row.cache_key),
+            bsqlite.OwnedVal.text(row.deps_json),
+            bsqlite.OwnedVal.Int(row.test_count.to_i64()),
+            bsqlite.OwnedVal.Int(row.duration_us.to_i64()),
+            bsqlite.OwnedVal.Int(row.passed_at_ns),
+        ]
     )?
 }
 

@@ -474,6 +474,17 @@ pub fn vm_native_instance_getattr(
     if nk == "Logger" {
         return .Ok(.Some(vm_make_bound_builtin(mut vm, "logging.Logger.$attr", obj)))
     }
+    if nk == "CaptureResult" {
+        if obj is PyVal.Obj(oid) && oid < vm.heap.len() && vm.heap[oid] is HeapObj.Instance(inst) {
+            if attrs_get(inst.attrs.view_of(), attr) is .Some(v) { return .Ok(.Some(v)) }
+        }
+    }
+    if nk == "PgConn" || nk == "PgCursor" || nk == "PgSqlPart" || nk == "PytestMark" || nk == "PytestFixtureDec"
+        || nk == "PytestMarkDec" || nk == "PytestRaisesCtx" || nk == "PytestExcInfo"
+        || nk == "MonkeyPatch" || nk == "Capsys" || nk == "Caplog" || nk == "CaplogAtLevel"
+    {
+        return vm_pytest_pg_getattr(mut vm, obj, nk, nidx, attr)
+    }
     .Ok(.None)
 }
 
@@ -510,8 +521,8 @@ fn is_c_ext_or_unsupported_module(name: str) -> bool {
     let root = if (try name.find(".")) is .Ok(d) { name[0..d].clone() } else { name.clone() }
     root == "multiprocessing"
         || root == "resource"
-        || root == "termios" || root == "tty" || root == "pty" || root == "ssl"
-        || root == "psycopg" || root == "psycopg2" || root == "asyncio"
+        || root == "termios" || root == "tty" || root == "pty"
+        || root == "psycopg2"
         || root == "pickle" || root == "grp"
         || root == "yaml" || root == "numpy" || root == "scipy" || root == "requests"
 }
@@ -522,7 +533,7 @@ pub fn vm_import_module(
     level: u64,
     from_mod_id: u64,
     return_leaf: bool
-) -> Result<PyVal, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+) -> Result<PyVal, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net } {
     let full_name = raw_name.clone()
     if level > 0 && from_mod_id < vm.heap.len() && vm.heap[from_mod_id] is HeapObj.Module(fm) {
         let pkg = py_str(vm, attrs_get(fm.attrs.view_of(), "__package__") ?? PyVal.Str(""))
@@ -646,6 +657,9 @@ fn vm_make_mod(mut vm: Vm, name: str, attrs: Vec<(str, PyVal)>) -> u64 {
 }
 
 fn vm_build_stdlib_module(mut vm: Vm, name: str) -> Option<u64> needs { std.sys.Env } {
+    if vm_build_stage4a_module(mut vm, name) is .Some(s4_mid) {
+        return .Some(s4_mid)
+    }
     if name == "unittest" {
         let mock_mid = vm_build_stdlib_module(mut vm, "unittest.mock") ?? 0
         vm.modules.insert("unittest.mock", mock_mid)
@@ -951,10 +965,25 @@ fn vm_build_stdlib_module(mut vm: Vm, name: str) -> Option<u64> needs { std.sys.
         ]))
     }
     if name == "types" {
+        let obj_c = vm.builtin_classes.lookup("object") ?? 0
         return .Some(vm_make_mod(mut vm, "types", [
             ("SimpleNamespace", PyVal.Obj(vm.builtin_classes.lookup("SimpleNamespace") ?? 0)),
             ("ModuleType", vm_make_builtin(mut vm, "types.ModuleType")),
             ("FunctionType", PyVal.Obj(vm.builtin_classes.lookup("function") ?? 0)),
+            ("TracebackType", PyVal.Obj(obj_c)),
+            ("FrameType", PyVal.Obj(obj_c)),
+            ("CodeType", PyVal.Obj(obj_c)),
+            ("MappingProxyType", PyVal.Obj(vm.builtin_classes.lookup("dict") ?? obj_c)),
+            ("GenericAlias", PyVal.Obj(obj_c)),
+            ("UnionType", PyVal.Obj(obj_c)),
+        ]))
+    }
+    if name == "importlib.metadata" {
+        let exc_b = vm.builtin_classes.lookup("Exception") ?? 0
+        let pnf = vm_reg_class(mut vm, "PackageNotFoundError", [exc_b], "importlib.metadata")
+        return .Some(vm_make_mod(mut vm, "importlib.metadata", [
+            ("version", vm_make_builtin(mut vm, "importlib.metadata.version")),
+            ("PackageNotFoundError", PyVal.Obj(pnf)),
         ]))
     }
     if name == "importlib.util" {
@@ -1131,7 +1160,7 @@ fn pyval_to_json_str(
     item_sep: str,
     key_sep: str,
     default_fn: PyVal
-) -> Result<str, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+) -> Result<str, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net } {
     match v {
         PyVal.NoneVal => .Ok("null"),
         PyVal.Bool(b) => .Ok(if b { "true" } else { "false" }),
@@ -1394,10 +1423,13 @@ pub fn call_stdlib_builtin(
     bound_self: Option<PyVal>,
     pos_args: Vec<PyVal>,
     kw_args: Vec<(str, PyVal)>
-) -> Result<PyVal, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+) -> Result<PyVal, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net } {
     if id == "ctx.self_enter" { return .Ok(bound_self.clone() ?? PyVal.NoneVal) }
     if id == "ctx.none_enter" { return .Ok(PyVal.NoneVal) }
     if id == "ctx.noop_exit" { return .Ok(PyVal.Bool(false)) }
+    if id.starts_with("pg.") || id.starts_with("pytest.") || id.starts_with("dotenv.") || id.starts_with("asyncio.") {
+        return call_stage4a_builtin(mut vm, id, bound_self, pos_args, kw_args)
+    }
 
     // --- json ---
     if id == "json.loads" {
@@ -1915,7 +1947,7 @@ fn expand_regex_repl(repl: str, hay: str, caps: regex.Captures) -> str {
     out
 }
 
-fn call_io_method(mut vm: Vm, id: str, bound_self: Option<PyVal>, pos_args: Vec<PyVal>) -> Result<PyVal, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+fn call_io_method(mut vm: Vm, id: str, bound_self: Option<PyVal>, pos_args: Vec<PyVal>) -> Result<PyVal, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net } {
     let .Some(PyVal.Obj(oid)) = bound_self else { return .Ok(PyVal.NoneVal) }
     let idx = if oid < vm.heap.len() && vm.heap[oid] is HeapObj.Instance(i) { i.native_idx } else { 0 }
     if idx >= vm.io_buffers.len() { return .Ok(PyVal.NoneVal) }
@@ -2457,7 +2489,7 @@ fn call_os_fs_builtin(
     bound_self: Option<PyVal>,
     pos_args: Vec<PyVal>,
     kw_args: Vec<(str, PyVal)>
-) -> Result<PyVal, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+) -> Result<PyVal, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net } {
     let _ = bound_self
     if id == "os.fspath" { return .Ok(PyVal.Str(py_str(vm, pos_args[0]))) }
     if id == "os.getpid" { return .Ok(PyVal.Int(1000)) }
@@ -2918,7 +2950,7 @@ fn call_runtime_stdlib(
     bound_self: Option<PyVal>,
     pos_args: Vec<PyVal>,
     kw_args: Vec<(str, PyVal)>
-) -> Result<PyVal, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+) -> Result<PyVal, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net } {
     let _ = kw_args
     let obj_cls = vm.builtin_classes.lookup("object") ?? 0
     if id == "contextlib.contextmanager" {
@@ -3078,6 +3110,9 @@ fn call_runtime_stdlib(
             name: nm.clone(), file: "", attrs: [("__name__", PyVal.Str(nm)), ("__doc__", doc)]
         }))
         return .Ok(PyVal.Obj(mid))
+    }
+    if id == "importlib.metadata.version" {
+        return .Ok(PyVal.Str("0.0.0"))
     }
     if id == "importlib.import_module" {
         let nm = py_str(vm, pos_args[0])

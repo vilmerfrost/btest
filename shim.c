@@ -36,6 +36,7 @@ extern char **environ;
 #include <spawn.h>
 #include <sys/clonefile.h>
 #include <sys/socket.h>
+#include <sys/sysctl.h>
 #include <sys/un.h>
 
 // Private libSystem entry points invoked by /usr/bin/sandbox-exec.
@@ -185,12 +186,36 @@ BTEST_EXPORT int32_t btest_self_exe(unsigned char *out_ptr, size_t out_cap, uint
 
 static int btest_env_is_volatile(const char *entry) {
     static const char *const kSkip[] = {
-        "_=", "SHLVL=", "OLDPWD=", "PWD=", "RANDOM=", "BTEST_CACHE_DIR=", NULL
+        "_=", "SHLVL=", "OLDPWD=", "PWD=", "RANDOM=", "BTEST_CACHE_DIR=",
+        "E2B_SANDBOX_ID=", "GATE_SHARD=", "PARENT_GATE_UNITS=", "HOSTNAME=",
+        "TMPDIR=", NULL
     };
     for (int i = 0; kSkip[i] != NULL; i++) {
         size_t n = strlen(kSkip[i]);
         if (strncmp(entry, kSkip[i], n) == 0) return 1;
     }
+    return 0;
+}
+
+BTEST_EXPORT int32_t btest_host_hw_info(uint64_t *out_cpus, uint64_t *out_mem_bytes) {
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    uint64_t cpus = (ncpu > 0) ? (uint64_t)ncpu : 1ULL;
+    uint64_t mem = 0ULL;
+#ifdef __APPLE__
+    uint64_t hw_mem = 0;
+    size_t sz = sizeof(hw_mem);
+    if (sysctlbyname("hw.memsize", &hw_mem, &sz, NULL, 0) == 0) {
+        mem = hw_mem;
+    }
+#else
+    long pages = sysconf(_SC_PHYS_PAGES);
+    long psize = sysconf(_SC_PAGESIZE);
+    if (pages > 0 && psize > 0) {
+        mem = (uint64_t)pages * (uint64_t)psize;
+    }
+#endif
+    if (out_cpus) *out_cpus = cpus;
+    if (out_mem_bytes) *out_mem_bytes = mem;
     return 0;
 }
 
