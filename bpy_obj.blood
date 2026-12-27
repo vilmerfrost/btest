@@ -174,6 +174,7 @@ pub struct RegexCompiled {
     pub pattern: str
     pub flags: i64
     pub matcher: Option<regex.Matcher>
+    pub bt_matcher: Option<BtRegex>
 }
 
 pub struct RegexMatchData {
@@ -196,6 +197,7 @@ pub struct IoBufferState {
     pub dirty: bool
     pub existed_before: bool
     pub fsynced: bool
+    pub os_fd: i32
 }
 
 pub struct HashState {
@@ -247,6 +249,13 @@ pub linear struct Vm {
     pub pg_closed: Vec<bool>
     pub pg_dict_row: Vec<bool>
     pub pg_cursors: Vec<PgCursorState>
+    pub sockets: Vec<PySocketState>
+    pub http_servers: Vec<PyHttpServerState>
+    pub open_os_fds: Vec<i32>
+    pub atexit_hooks: Vec<(PyVal, Vec<PyVal>, Vec<(str, PyVal)>)>
+    pub signal_handlers: Map<i64, PyVal>
+    pub env_clear_host: bool
+    pub stdin_buf: Vec<u8>
     pub monkeypatch_states: Vec<MonkeyPatchState>
     pub caplog_records: Vec<(str, str, str)>
     pub regex_matchers: Vec<RegexCompiled>
@@ -295,11 +304,18 @@ pub fn Vm.close(move vm: Vm) needs { btest.shim.Shim, std.sys.Fs, std.sys.Net } 
         pg_closed: _,
         pg_dict_row: _,
         pg_cursors: _,
+        sockets,
+        http_servers: _,
+        open_os_fds,
+        atexit_hooks: _,
+        signal_handlers: _,
+        env_clear_host: _,
+        stdin_buf: _,
         monkeypatch_states: _,
         caplog_records: _,
         regex_matchers: _,
         regex_matches: _,
-        io_buffers: _,
+        io_buffers,
         hash_states: _,
         mock_states: _,
         patch_states: _,
@@ -328,6 +344,23 @@ pub fn Vm.close(move vm: Vm) needs { btest.shim.Shim, std.sys.Fs, std.sys.Net } 
     }
     std.Vec.drain_with(move pg_conns) { move conn =>
         btest.pg.PgConn.close(move conn)
+    }
+    std.Vec.drain_with(move sockets) { move sock =>
+        let PySocketState { fd, .. } = move sock
+        match move fd {
+            .Some(sfd) => std.sys.Net.close_quiet(move sfd),
+            .None => ()
+        }
+    }
+    for buf in io_buffers {
+        if buf.os_fd >= 0 {
+            let _ = btest.shim.Shim.fd_close(buf.os_fd)
+        }
+    }
+    for ofd in open_os_fds {
+        if ofd >= 0 {
+            let _ = btest.shim.Shim.fd_close(ofd)
+        }
     }
     for td in temp_dirs {
         let _ = btest.shim.Shim.fs_rmtree(std.bytes.of_str(td).view_of())
@@ -406,7 +439,29 @@ pub fn vm_make_exc_args(mut vm: Vm, exc_type: str, args: Vec<PyVal>) -> PyVal {
 }
 
 pub fn vm_exc_err(mut vm: Vm, exc_type: str, msg: str) -> VmErr {
-    VmErr.PyExc(vm_make_exc(mut vm, exc_type, msg))
+    let exc_v = vm_make_exc(mut vm, exc_type, msg)
+    let errno_opt: Option<i64> = if exc_type == "FileNotFoundError" { .Some(2) }
+        else if exc_type == "PermissionError" { .Some(13) }
+        else if exc_type == "FileExistsError" { .Some(17) }
+        else if exc_type == "IsADirectoryError" { .Some(21) }
+        else if exc_type == "NotADirectoryError" { .Some(20) }
+        else if exc_type == "BlockingIOError" { .Some(11) }
+        else if exc_type == "ConnectionRefusedError" { .Some(61) }
+        else if exc_type == "OSError" { .Some(1) }
+        else { .None }
+    if errno_opt is .Some(en) && exc_v is PyVal.Obj(oid) && oid < vm.heap.len() {
+        let obj = vm_heap_take(mut vm, oid)
+        match move obj {
+            HeapObj.ExceptionObj(eo) => {
+                let eo2 = eo.clone()
+                attrs_set(mut eo2.attrs, "errno", PyVal.Int(en))
+                attrs_set(mut eo2.attrs, "strerror", PyVal.Str(msg.clone()))
+                vm_heap_put(mut vm, oid, move HeapObj.ExceptionObj(move eo2))
+            }
+            other => vm_heap_put(mut vm, oid, move other),
+        }
+    }
+    VmErr.PyExc(exc_v)
 }
 
 pub fn vm_unsupported(mut vm: Vm, reason: str) -> VmErr {
@@ -1217,6 +1272,16 @@ pub fn py_str(vm: Vm, v: PyVal) -> str {
                     }
                     if inst.native_kind == "PgSqlPart" {
                         if attrs_get(inst.attrs.view_of(), "text") is .Some(PyVal.Str(s)) {
+                            return s.clone()
+                        }
+                    }
+                    if inst.native_kind == "HttpxURL" {
+                        if attrs_get(inst.attrs.view_of(), "_raw") is .Some(PyVal.Str(s)) {
+                            return s.clone()
+                        }
+                    }
+                    if inst.native_kind == "IpAddress" || inst.native_kind == "IpNetwork" {
+                        if attrs_get(inst.attrs.view_of(), "_str") is .Some(PyVal.Str(s)) {
                             return s.clone()
                         }
                     }

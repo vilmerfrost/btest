@@ -1,0 +1,2033 @@
+namespace btest.bpy
+
+// Stage 5 Pillars 5A & 5E:
+// - Pillar 5A: Pure-Blood `subprocess.run` / `Popen` / `check_output` / `check_call` / `call`
+//   (In-process isolated child `bpy` VM fast path for python/[project.scripts] console scripts with 0 python3 spawns;
+//    real OS binaries executed via Blood `std.sys.Process.run_status`)
+// - Pillar 5E: `tomllib`, `threading`, `concurrent.futures`, `fcntl` (real POSIX flock/lockf),
+//   `os.open`/`fdopen`/`read`/`write`/`close`/`pipe`/`dup`/`fstat`/`kill`, `atexit`, `inspect`,
+//   `ipaddress`, `difflib`, `signal`, `importlib.resources`
+
+// ============================================================================
+// Pillar 5A: Pure-Blood `subprocess`
+// ============================================================================
+
+fn extract_console_script_entry(repo: str, script_name: str) -> Option<(str, str)> needs { btest.shim.Shim, std.sys.Fs } {
+    // Check known project `[project.scripts]` in pyproject.toml
+    let candidates: Vec<str> = []
+    if !repo.is_empty() {
+        candidates.push(std.path.join(repo, "pyproject.toml"))
+        let par = path_parent_str(repo)
+        if !par.is_empty() && par != repo {
+            candidates.push(std.path.join(par, "pyproject.toml"))
+        }
+    }
+    for p in candidates {
+        let txt_opt: Option<str> = try std.sys.Fs.read_text(p)
+        if txt_opt is .Some(txt) {
+            let in_scripts = false
+            for raw_ln in txt.lines() {
+                let ln = raw_ln.trim()
+                if ln.starts_with("[") {
+                    in_scripts = ln == "[project.scripts]"
+                    continue
+                }
+                if !in_scripts || ln.is_empty() || ln.starts_with("#") { continue }
+                if (try ln.find("=")) is .Ok(eqi) {
+                    let k = ln[0..eqi].trim()
+                    if k == script_name {
+                        let v = ln[(eqi + 1)..ln.len()].trim()
+                        if v.len() >= 2 && (v.starts_with("\"") || v.starts_with("'")) {
+                            v = v[1..(v.len() - 1)].clone()
+                        }
+                        if (try v.find(":")) is .Ok(ci) {
+                            return .Some((v[0..ci].trim(), v[(ci + 1)..v.len()].trim()))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+fn is_python_exe_name(exe: str) -> bool {
+    let base = path_basename(exe)
+    base == "bpy" || base == "python" || base == "python3"
+        || base.starts_with("python3.") || base == "python3-dbg"
+}
+
+fn file_has_python_shebang(path: str) -> bool needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return false }
+    if raw.len() < 4 || raw[0] != '#' || raw[1] != '!' { return false }
+    let end = std.num.min(raw.len(), 120)
+    let first_line = btest.discover.decode_utf8_ascii_fallback(raw.view_of()[0..end])
+    first_line.contains("python") || first_line.contains("bpy")
+}
+
+struct SubprocRunResult {
+    returncode: i64
+    stdout: Vec<u8>
+    stderr: Vec<u8>
+    timed_out: bool
+}
+
+fn run_inproc_bpy_child(
+    parent_vm: Vm,
+    argv: Vec<str>,
+    cwd: str,
+    env_exact: Option<Vec<(str, str)>>,
+    stdin_bytes: Vec<u8>,
+    console_entry: Option<(str, str)>
+) -> Result<SubprocRunResult, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let child = vm_create(parent_vm.repo, "__main__")
+    defer Vm.close(move child)
+    child.sys_path = parent_vm.sys_path.clone()
+    child.cwd = cwd.clone()
+    child.stdin_buf = stdin_bytes.clone()
+    match env_exact {
+        .Some(pairs) => {
+            child.env_clear_host = true
+            for (k, v) in pairs {
+                child.env_overlay.insert(k.clone(), .Some(v.clone()))
+            }
+        }
+        .None => {
+            child.env_clear_host = parent_vm.env_clear_host
+            for k in parent_vm.env_overlay.keys_view() {
+                if parent_vm.env_overlay.lookup(k) is .Some(vo) {
+                    child.env_overlay.insert(k.clone(), vo.clone())
+                }
+            }
+        }
+    }
+
+    // Re-add PYTHONPATH from child's env if set
+    if vm_env_get(child, "PYTHONPATH") is .Some(pp) && !pp.is_empty() {
+        let extra: Vec<str> = []
+        for raw_e in pp.split(":") {
+            let e = raw_e.trim()
+            if !e.is_empty() {
+                let resolved = if e.starts_with("/") { e } else { std.path.join(cwd, e) }
+                extra.push(resolved)
+            }
+        }
+        for old_p in child.sys_path { extra.push(old_p.clone()) }
+        child.sys_path = extra
+    }
+
+    let rc: i64 = 0
+    if console_entry is .Some((mod_name, fn_name)) {
+        child.sys_argv = argv.clone()
+        let exec_res: Result<PyVal, VmErr> = {
+            let mval = vm_import_module(mut child, mod_name, 0, 0, true)?
+            let fn_v = vm_getattr(mut child, mval, fn_name)?
+            vm_call(mut child, fn_v, [], [])
+        }
+        match exec_res {
+            .Ok(rv) => {
+                if py_as_i64(rv) is .Some(n) { rc = n }
+            }
+            .Err(VmErr.Unsupported(u)) => return .Err(VmErr.Unsupported(u)),
+            .Err(VmErr.PyExc(ex)) => {
+                rc = handle_child_exception(mut child, ex)
+            }
+        }
+    } else {
+        // Parse python CLI args: [python, flags..., (-c code | -m mod | script.py), rest...]
+        let i: u64 = 1
+        let mode = "script"
+        let target = ""
+        while i < argv.len() {
+            let a = argv[i]
+            if a == "-c" && i + 1 < argv.len() {
+                mode = "code"
+                target = argv[i + 1].clone()
+                i += 2
+                break
+            } else if a == "-m" && i + 1 < argv.len() {
+                mode = "module"
+                target = argv[i + 1].clone()
+                i += 2
+                break
+            } else if a == "-W" || a == "-X" {
+                i += 2
+            } else if a.starts_with("-") && a != "-" {
+                i += 1
+            } else {
+                target = a.clone()
+                i += 1
+                break
+            }
+        }
+        let child_argv: Vec<str> = [if mode == "code" { "-c" } else { target.clone() }]
+        while i < argv.len() {
+            child_argv.push(argv[i].clone())
+            i += 1
+        }
+        child.sys_argv = child_argv
+
+        let exec_res: Result<PyVal, VmErr> = if mode == "code" {
+            let mid = vm_alloc(mut child, move HeapObj.Module(PyModule {
+                name: "__main__", file: "<string>",
+                attrs: [("__name__", PyVal.Str("__main__")), ("__file__", PyVal.Str("<string>")), ("__package__", PyVal.Str(""))],
+            }))
+            child.modules.insert("__main__", mid)
+            vm_exec_source_in_module(mut child, target, "<string>", mid)
+        } else if mode == "module" {
+            let main_mod_name = target.clone()
+            let (fpath, pkg_name) = resolve_python_module_main_file(child, main_mod_name)
+            if fpath.is_empty() {
+                .Err(vm_exc_err(mut child, "ModuleNotFoundError", "No module named '$main_mod_name'"))
+            } else {
+                let raw_src = std.sys.Fs.read(fpath) catch {
+                    std.sys.IoError { .. } => return .Ok(SubprocRunResult { returncode: 1, stdout: [], stderr: std.bytes.of_str("cannot read $fpath\n"), timed_out: false })
+                }
+                let src = btest.discover.decode_utf8_ascii_fallback(raw_src.view_of())
+                child.sys_argv[0] = fpath.clone()
+                let mid = vm_alloc(mut child, move HeapObj.Module(PyModule {
+                    name: "__main__", file: fpath.clone(),
+                    attrs: [("__name__", PyVal.Str("__main__")), ("__file__", PyVal.Str(fpath.clone())), ("__package__", PyVal.Str(pkg_name))],
+                }))
+                child.modules.insert("__main__", mid)
+                vm_exec_source_in_module(mut child, src, fpath, mid)
+            }
+        } else if !target.is_empty() {
+            let abs_t = if target.starts_with("/") { target.clone() } else { std.path.join(cwd, target) }
+            let raw_src = std.sys.Fs.read(abs_t) catch {
+                std.sys.IoError { .. } => return .Ok(SubprocRunResult { returncode: 2, stdout: [], stderr: std.bytes.of_str("can't open file '$abs_t'\n"), timed_out: false })
+            }
+            let src = btest.discover.decode_utf8_ascii_fallback(raw_src.view_of())
+            let mid = vm_alloc(mut child, move HeapObj.Module(PyModule {
+                name: "__main__", file: abs_t.clone(),
+                attrs: [("__name__", PyVal.Str("__main__")), ("__file__", PyVal.Str(abs_t.clone())), ("__package__", PyVal.Str(""))],
+            }))
+            child.modules.insert("__main__", mid)
+            vm_exec_source_in_module(mut child, src, abs_t, mid)
+        } else {
+            .Ok(PyVal.NoneVal)
+        }
+
+        match exec_res {
+            .Ok(_) => ()
+            .Err(VmErr.Unsupported(u)) => return .Err(VmErr.Unsupported(u)),
+            .Err(VmErr.PyExc(ex)) => {
+                rc = handle_child_exception(mut child, ex)
+            }
+        }
+    }
+
+    // Drain any writes made directly to sys.stdout / sys.stderr StringIO objects
+    let out_s = child.stdout_buf.clone()
+    let err_s = child.stderr_buf.clone()
+    if child.modules.lookup("sys") is .Some(smid) && smid < child.heap.len() && child.heap[smid] is HeapObj.Module(sm) {
+        if attrs_get(sm.attrs.view_of(), "stdout") is .Some(PyVal.Obj(oid)) && oid < child.heap.len() && child.heap[oid] is HeapObj.Instance(si) {
+            if si.native_idx < child.io_buffers.len() {
+                let extra = child.io_buffers[si.native_idx].text_buf.clone()
+                if !extra.is_empty() { out_s.push(extra) }
+            }
+        }
+        if attrs_get(sm.attrs.view_of(), "stderr") is .Some(PyVal.Obj(oid)) && oid < child.heap.len() && child.heap[oid] is HeapObj.Instance(si) {
+            if si.native_idx < child.io_buffers.len() {
+                let extra = child.io_buffers[si.native_idx].text_buf.clone()
+                if !extra.is_empty() { err_s.push(extra) }
+            }
+        }
+    }
+
+    .Ok(SubprocRunResult {
+        returncode: rc,
+        stdout: std.bytes.of_str(out_s),
+        stderr: std.bytes.of_str(err_s),
+        timed_out: false,
+    })
+}
+
+fn resolve_python_module_main_file(vm: Vm, mod_name: str) -> (str, str) needs { std.sys.Fs } {
+    let rel = mod_name.replace(".", "/")
+    let pkg = match try mod_name.find(".") {
+        .Ok(_) => {
+            let parts = mod_name.split(".")
+            let out: Vec<str> = []
+            for i in 0u64..(parts.len() - 1) { out.push(parts[i].clone()) }
+            std.text.join(out, ".")
+        }
+        .Err(_) => "",
+    }
+    for sp in vm.sys_path {
+        let p_py = std.path.join(sp, "$rel.py")
+        if (std.sys.Fs.exists(p_py) catch { std.sys.IoError { .. } => false }) {
+            return (p_py, pkg)
+        }
+        let p_main = std.path.join(std.path.join(sp, rel), "__main__.py")
+        if (std.sys.Fs.exists(p_main) catch { std.sys.IoError { .. } => false }) {
+            return (p_main, mod_name.clone())
+        }
+    }
+    ("", "")
+}
+
+fn handle_child_exception(mut child: Vm, ex: PyVal) -> i64 {
+    if ex is PyVal.Obj(eid) && eid < child.heap.len() && child.heap[eid] is HeapObj.ExceptionObj(eo) {
+        if eo.exc_type == "SystemExit" {
+            if eo.args.is_empty() { return 0 }
+            match eo.args[0] {
+                PyVal.NoneVal => return 0,
+                PyVal.Int(n) => return n,
+                PyVal.Bool(b) => return if b { 1 } else { 0 },
+                other => {
+                    let msg = py_str(child, other)
+                    child.stderr_buf.push("$msg\n")
+                    return 1
+                }
+            }
+        }
+    }
+    let tb = format_py_exception(child, ex)
+    child.stderr_buf.push("$tb\n")
+    1
+}
+
+fn run_real_os_process(
+    mut vm: Vm,
+    argv: Vec<str>,
+    cwd: str,
+    env_exact: Option<Vec<(str, str)>>,
+    stdin_bytes: Vec<u8>,
+    timeout_opt: Option<f64>,
+    merge_stderr: bool
+) -> Result<SubprocRunResult, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if argv.is_empty() {
+        return .Err(vm_exc_err(mut vm, "ValueError", "subprocess argv is empty"))
+    }
+    // If stdin_bytes is non-empty, write to a temp file and pass via `/bin/sh -c 'exec "$@" < "$tmp"'`
+    let tmp_in_path: Option<str> = .None
+    let actual_argv = argv.clone()
+    if !stdin_bytes.is_empty() {
+        let td = std.r#test.TempDir.with_prefix("bpy-subin-") catch {
+            std.sys.IoError { .. } => return .Err(vm_exc_err(mut vm, "OSError", "failed to create temp dir for stdin"))
+        }
+        let dir = std.r#test.TempDir.keep(move td)
+        vm.temp_dirs.push(dir.clone())
+        let fp = std.path.join(dir, "stdin.bin")
+        let _ = std.sys.Fs.write(fp, stdin_bytes) catch {
+            std.sys.IoError { .. } => return .Err(vm_exc_err(mut vm, "OSError", "failed to write stdin temp file"))
+        }
+        tmp_in_path = .Some(fp.clone())
+        let wrapped: Vec<str> = ["/bin/sh", "-c", "f=\"$$1\"; shift; exec \"$$@\" < \"$$f\"", "--", fp]
+        for a in argv { wrapped.push(a.clone()) }
+        actual_argv = wrapped
+    }
+    let _ = tmp_in_path
+
+    let cmd = std.sys.argv_command(actual_argv)
+    cmd.cwd = cwd.clone()
+    cmd.stdout = .Capture
+    cmd.stderr = if merge_stderr { .MergeStdout } else { .Capture }
+    if timeout_opt is .Some(secs) && secs > 0.0 {
+        cmd.timeout_ns = (secs * 1000000000.0).to_u64()
+    }
+    match env_exact {
+        .Some(pairs) => {
+            let ev: Vec<str> = []
+            for (k, v) in pairs { ev.push("$k=$v") }
+            cmd.env = .Some(ev)
+        }
+        .None => {
+            if vm.env_clear_host {
+                let ev: Vec<str> = []
+                for k in vm.env_overlay.keys_view() {
+                    if vm.env_overlay.lookup(k) is .Some(.Some(v)) { ev.push("$k=$v") }
+                }
+                cmd.env = .Some(ev)
+            } else if vm.env_overlay.len() > 0 {
+                let ev: Vec<str> = []
+                for (k, v) in std.sys.Env.vars() {
+                    match vm.env_overlay.lookup(k) {
+                        .Some(.Some(ov)) => ev.push("$k=$ov"),
+                        .Some(.None) => (),
+                        .None => ev.push("$k=$v"),
+                    }
+                }
+                for k in vm.env_overlay.keys_view() {
+                    if vm.env_overlay.lookup(k) is .Some(.Some(v)) && (std.sys.Env.var(k) is .None) {
+                        ev.push("$k=$v")
+                    }
+                }
+                cmd.env = .Some(ev)
+            }
+        }
+    }
+
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind, path, .. } => {
+            if kind == std.sys.IoKind.NotFound {
+                return .Err(vm_exc_err(mut vm, "FileNotFoundError", "No such file or directory: '$path'"))
+            }
+            return .Err(vm_exc_err(mut vm, "OSError", "subprocess failed: ${kind.message()} ($path)"))
+        }
+    }
+    let rc: i64 = match out.status {
+        std.sys.Exit.Code { code } => code.to_i64(),
+        std.sys.Exit.Signal { number } => -(number.to_i64()),
+        std.sys.Exit.Unknown => 1,
+    }
+    .Ok(SubprocRunResult {
+        returncode: rc,
+        stdout: std.bytes.of_str(out.stdout),
+        stderr: std.bytes.of_str(out.stderr),
+        timed_out: out.timed_out,
+    })
+}
+
+fn execute_subprocess_core(
+    mut vm: Vm,
+    args_v: PyVal,
+    kw_args: Vec<(str, PyVal)>
+) -> Result<(Vec<str>, SubprocRunResult, bool, bool, bool, Option<f64>), VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let shell = py_truthy(vm, attrs_get(kw_args.view_of(), "shell") ?? PyVal.Bool(false))
+    let argv: Vec<str> = match args_v {
+        PyVal.Str(s) => if shell { ["/bin/sh", "-c", s.clone()] } else { [s.clone()] },
+        other => {
+            let xs = vm_to_vec(mut vm, other)?
+            let out: Vec<str> = []
+            for x in xs { out.push(py_str(vm, x)) }
+            if shell && !out.is_empty() { ["/bin/sh", "-c", out[0].clone()] } else { out }
+        }
+    }
+    let cwd = match attrs_get(kw_args.view_of(), "cwd") {
+        .Some(v) if !(v is PyVal.NoneVal) => resolve_path_abs(vm, py_str(vm, v)),
+        _ => vm.cwd.clone(),
+    }
+    let env_exact: Option<Vec<(str, str)>> = match attrs_get(kw_args.view_of(), "env") {
+        .Some(ev) if !(ev is PyVal.NoneVal) => {
+            let pairs: Vec<(str, str)> = []
+            if ev is PyVal.Obj(did) && did < vm.heap.len() && vm.heap[did] is HeapObj.Dict(ps) {
+                let cp = ps.clone()
+                for (k, val) in cp { pairs.push((py_str(vm, k), py_str(vm, val))) }
+            }
+            .Some(pairs)
+        }
+        _ => .None,
+    }
+    let stdin_bytes: Vec<u8> = match attrs_get(kw_args.view_of(), "input") {
+        .Some(iv) if !(iv is PyVal.NoneVal) => match iv {
+            PyVal.Bytes(bs) => bs.clone(),
+            PyVal.Str(s) => std.bytes.of_str(s),
+            _ => std.bytes.of_str(py_str(vm, iv)),
+        },
+        _ => [],
+    }
+    let timeout_opt: Option<f64> = match attrs_get(kw_args.view_of(), "timeout") {
+        .Some(tv) if !(tv is PyVal.NoneVal) => py_as_f64(tv),
+        _ => .None,
+    }
+    let text_mode = py_truthy(vm, attrs_get(kw_args.view_of(), "text") ?? PyVal.Bool(false))
+        || py_truthy(vm, attrs_get(kw_args.view_of(), "universal_newlines") ?? PyVal.Bool(false))
+        || (match attrs_get(kw_args.view_of(), "encoding") { .Some(v) if !(v is PyVal.NoneVal) => true, _ => false })
+    let cap_out = py_truthy(vm, attrs_get(kw_args.view_of(), "capture_output") ?? PyVal.Bool(false))
+    let stdout_opt = attrs_get(kw_args.view_of(), "stdout") ?? PyVal.NoneVal
+    let stderr_opt = attrs_get(kw_args.view_of(), "stderr") ?? PyVal.NoneVal
+    let want_out = cap_out || (py_as_i64(stdout_opt) == .Some(-1))
+    let merge_err = py_as_i64(stderr_opt) == .Some(-2)
+    let want_err = cap_out || (py_as_i64(stderr_opt) == .Some(-1))
+
+    if argv.is_empty() {
+        return .Err(vm_exc_err(mut vm, "ValueError", "empty subprocess command"))
+    }
+    let exe = argv[0].clone()
+    let base = path_basename(exe)
+
+    // In-process Python / console script fast path (ZERO python3 spawns!)
+    let res = if !shell && is_python_exe_name(exe) {
+        run_inproc_bpy_child(vm, argv, cwd, env_exact, stdin_bytes, .None)?
+    } else if !shell && extract_console_script_entry(vm.repo, base) is .Some(entry) {
+        run_inproc_bpy_child(vm, argv, cwd, env_exact, stdin_bytes, .Some(entry))?
+    } else if !shell && exe.ends_with(".py") {
+        let py_argv: Vec<str> = ["bpy"]
+        for a in argv { py_argv.push(a.clone()) }
+        run_inproc_bpy_child(vm, py_argv, cwd, env_exact, stdin_bytes, .None)?
+    } else if !shell && (std.sys.Fs.exists(exe) catch { std.sys.IoError { .. } => false }) && file_has_python_shebang(exe) {
+        let py_argv: Vec<str> = ["bpy"]
+        for a in argv { py_argv.push(a.clone()) }
+        run_inproc_bpy_child(vm, py_argv, cwd, env_exact, stdin_bytes, .None)?
+    } else {
+        run_real_os_process(mut vm, argv, cwd, env_exact, stdin_bytes, timeout_opt, merge_err)?
+    }
+
+    if merge_err && !res.stderr.is_empty() {
+        for b in res.stderr { res.stdout.push(b) }
+        res.stderr = []
+    }
+    .Ok((argv, res, text_mode, want_out, want_err, timeout_opt))
+}
+
+fn subproc_bytes_to_pyval(bs: Vec<u8>, text_mode: bool) -> PyVal {
+    if text_mode {
+        PyVal.Str(btest.discover.decode_utf8_ascii_fallback(bs.view_of()))
+    } else {
+        PyVal.Bytes(bs.clone())
+    }
+}
+
+pub fn call_subprocess_builtin(
+    mut vm: Vm,
+    id: str,
+    bound_self: Option<PyVal>,
+    raw_pos_args: Vec<PyVal>,
+    kw_args: Vec<(str, PyVal)>
+) -> Result<PyVal, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let pos_args = if bound_self is .Some(sv) {
+        let p: Vec<PyVal> = [sv.clone()]
+        for a in raw_pos_args { p.push(a.clone()) }
+        p
+    } else { raw_pos_args.clone() }
+    let obj_cls = vm.builtin_classes.lookup("object") ?? 0
+
+    if id == "subprocess.run" || id == "subprocess.check_output" || id == "subprocess.check_call" || id == "subprocess.call" {
+        let eff_kw = kw_args.clone()
+        if id == "subprocess.check_output" {
+            attrs_set(mut eff_kw, "stdout", PyVal.Int(-1))
+        }
+        let check = py_truthy(vm, attrs_get(kw_args.view_of(), "check") ?? PyVal.Bool(false))
+            || id == "subprocess.check_output" || id == "subprocess.check_call"
+        let (argv, res, text_mode, want_out, want_err, timeout_opt) = execute_subprocess_core(mut vm, pos_args[0], eff_kw)?
+        if res.timed_out {
+            let ex = vm_make_exc(mut vm, "TimeoutExpired", "Command timed out")
+            if ex is PyVal.Obj(eid) && eid < vm.heap.len() && vm.heap[eid] is HeapObj.ExceptionObj(eo) {
+                let eo2 = eo.clone()
+                attrs_set(mut eo2.attrs, "cmd", pos_args[0].clone())
+                attrs_set(mut eo2.attrs, "timeout", PyVal.Float(timeout_opt ?? 0.0))
+                attrs_set(mut eo2.attrs, "output", subproc_bytes_to_pyval(res.stdout, text_mode))
+                attrs_set(mut eo2.attrs, "stdout", subproc_bytes_to_pyval(res.stdout, text_mode))
+                attrs_set(mut eo2.attrs, "stderr", subproc_bytes_to_pyval(res.stderr, text_mode))
+                vm_heap_put(mut vm, eid, move HeapObj.ExceptionObj(move eo2))
+            }
+            return .Err(VmErr.PyExc(ex))
+        }
+        if check && res.returncode != 0 {
+            let cmd_disp = std.text.join(argv, " ")
+            let err_snip = btest.discover.decode_utf8_ascii_fallback(res.stderr.view_of())
+            let ex = vm_make_exc(mut vm, "CalledProcessError", "Command '$cmd_disp' returned non-zero exit status ${res.returncode}: $err_snip")
+            if ex is PyVal.Obj(eid) && eid < vm.heap.len() && vm.heap[eid] is HeapObj.ExceptionObj(eo) {
+                let eo2 = eo.clone()
+                attrs_set(mut eo2.attrs, "returncode", PyVal.Int(res.returncode))
+                attrs_set(mut eo2.attrs, "cmd", pos_args[0].clone())
+                attrs_set(mut eo2.attrs, "output", subproc_bytes_to_pyval(res.stdout, text_mode))
+                attrs_set(mut eo2.attrs, "stdout", subproc_bytes_to_pyval(res.stdout, text_mode))
+                attrs_set(mut eo2.attrs, "stderr", subproc_bytes_to_pyval(res.stderr, text_mode))
+                vm_heap_put(mut vm, eid, move HeapObj.ExceptionObj(move eo2))
+            }
+            return .Err(VmErr.PyExc(ex))
+        }
+        if id == "subprocess.check_output" {
+            return .Ok(subproc_bytes_to_pyval(res.stdout, text_mode))
+        }
+        if id == "subprocess.check_call" || id == "subprocess.call" {
+            return .Ok(PyVal.Int(res.returncode))
+        }
+        let out_v = if want_out { subproc_bytes_to_pyval(res.stdout, text_mode) } else { PyVal.NoneVal }
+        let err_v = if want_err { subproc_bytes_to_pyval(res.stderr, text_mode) } else { PyVal.NoneVal }
+        let cls = vm.builtin_classes.lookup("SimpleNamespace") ?? obj_cls
+        return .Ok(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+            class_id: cls,
+            attrs: [
+                ("args", pos_args[0].clone()),
+                ("returncode", PyVal.Int(res.returncode)),
+                ("stdout", out_v),
+                ("stderr", err_v),
+            ],
+            native_kind: "CompletedProcess",
+            native_idx: 0,
+        })))
+    }
+
+    if id == "subprocess.Popen" {
+        let popen_cls = vm.builtin_classes.lookup("subprocess.Popen") ?? obj_cls
+        let text_mode = py_truthy(vm, attrs_get(kw_args.view_of(), "text") ?? PyVal.Bool(false))
+            || py_truthy(vm, attrs_get(kw_args.view_of(), "universal_newlines") ?? PyVal.Bool(false))
+            || (match attrs_get(kw_args.view_of(), "encoding") { .Some(v) if !(v is PyVal.NoneVal) => true, _ => false })
+        let has_stdin_pipe = py_as_i64(attrs_get(kw_args.view_of(), "stdin") ?? PyVal.NoneVal) == .Some(-1)
+        let stdin_obj = if has_stdin_pipe {
+            if text_mode { vm_make_stringio(mut vm, "") } else { vm_make_bytesio(mut vm, []) }
+        } else { PyVal.NoneVal }
+        // If stdin is NOT piped, we can run eagerly so `.stdout.read()`, `.wait()`, `.poll()` all work immediately!
+        let (ran, rc, out_bs, err_bs): (bool, i64, Vec<u8>, Vec<u8>) = if !has_stdin_pipe {
+            let eff_kw = kw_args.clone()
+            let (_, r, _, _, _, _) = execute_subprocess_core(mut vm, pos_args[0], eff_kw)?
+            (true, r.returncode, r.stdout, r.stderr)
+        } else {
+            (false, 0, [], [])
+        }
+        let stdout_obj = if py_as_i64(attrs_get(kw_args.view_of(), "stdout") ?? PyVal.NoneVal) == .Some(-1) {
+            if text_mode { vm_make_stringio(mut vm, btest.discover.decode_utf8_ascii_fallback(out_bs.view_of())) }
+            else { vm_make_bytesio(mut vm, out_bs) }
+        } else { PyVal.NoneVal }
+        let stderr_obj = if py_as_i64(attrs_get(kw_args.view_of(), "stderr") ?? PyVal.NoneVal) == .Some(-1) {
+            if text_mode { vm_make_stringio(mut vm, btest.discover.decode_utf8_ascii_fallback(err_bs.view_of())) }
+            else { vm_make_bytesio(mut vm, err_bs) }
+        } else { PyVal.NoneVal }
+        let kw_dict_ps: Vec<(PyVal, PyVal)> = []
+        for (k, v) in kw_args { kw_dict_ps.push((PyVal.Str(k.clone()), v.clone())) }
+        return .Ok(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+            class_id: popen_cls,
+            attrs: [
+                ("args", pos_args[0].clone()),
+                ("_kw", vm_make_dict(mut vm, kw_dict_ps)),
+                ("_ran", PyVal.Bool(ran)),
+                ("_text", PyVal.Bool(text_mode)),
+                ("_stdout_bs", PyVal.Bytes(out_bs)),
+                ("_stderr_bs", PyVal.Bytes(err_bs)),
+                ("returncode", if ran { PyVal.Int(rc) } else { PyVal.NoneVal }),
+                ("pid", PyVal.Int(btest.shim.Shim.proc_getpid().to_i64() + 100)),
+                ("stdin", stdin_obj),
+                ("stdout", stdout_obj),
+                ("stderr", stderr_obj),
+            ],
+            native_kind: "Popen",
+            native_idx: 0,
+        })))
+    }
+    if id == "subprocess.Popen.communicate" || id == "subprocess.Popen.wait" || id == "subprocess.Popen.poll" {
+        let self_v = pos_args[0]
+        let ran = py_truthy(vm, vm_getattr(mut vm, self_v, "_ran")?)
+        let text_mode = py_truthy(vm, vm_getattr(mut vm, self_v, "_text")?)
+        if !ran {
+            let args_v = vm_getattr(mut vm, self_v, "args")?
+            let kw_d = vm_getattr(mut vm, self_v, "_kw")?
+            let eff_kw: Vec<(str, PyVal)> = []
+            if kw_d is PyVal.Obj(did) && did < vm.heap.len() && vm.heap[did] is HeapObj.Dict(ps) {
+                let cp = ps.clone()
+                for (k, v) in cp { eff_kw.push((py_str(vm, k), v.clone())) }
+            }
+            if id == "subprocess.Popen.communicate" && pos_args.len() >= 2 && !(pos_args[1] is PyVal.NoneVal) {
+                attrs_set(mut eff_kw, "input", pos_args[1].clone())
+            } else if vm_getattr(mut vm, self_v, "stdin") is .Ok(PyVal.Obj(soid)) && soid < vm.heap.len() && vm.heap[soid] is HeapObj.Instance(si) {
+                if si.native_idx < vm.io_buffers.len() {
+                    let ib = vm.io_buffers[si.native_idx].clone()
+                    if ib.is_binary && !ib.bytes_buf.is_empty() { attrs_set(mut eff_kw, "input", PyVal.Bytes(ib.bytes_buf)) }
+                    else if !ib.text_buf.is_empty() { attrs_set(mut eff_kw, "input", PyVal.Str(ib.text_buf)) }
+                }
+            }
+            let (_, r, _, _, _, _) = execute_subprocess_core(mut vm, args_v, eff_kw)?
+            let _ = vm_setattr(mut vm, self_v, "_ran", PyVal.Bool(true))
+            let _ = vm_setattr(mut vm, self_v, "returncode", PyVal.Int(r.returncode))
+            let _ = vm_setattr(mut vm, self_v, "_stdout_bs", PyVal.Bytes(r.stdout))
+            let _ = vm_setattr(mut vm, self_v, "_stderr_bs", PyVal.Bytes(r.stderr))
+        }
+        let rc = vm_getattr(mut vm, self_v, "returncode")?
+        if id == "subprocess.Popen.wait" || id == "subprocess.Popen.poll" {
+            return .Ok(rc)
+        }
+        let out_bs = get_inst_bytes_attr(vm, self_v, "_stdout_bs")
+        let err_bs = get_inst_bytes_attr(vm, self_v, "_stderr_bs")
+        return .Ok(vm_make_tuple(mut vm, [
+            subproc_bytes_to_pyval(out_bs, text_mode),
+            subproc_bytes_to_pyval(err_bs, text_mode),
+        ]))
+    }
+
+    .Err(vm_unsupported(mut vm, "unsupported subprocess builtin: $id"))
+}
+
+// ============================================================================
+// Pillar 5E: Pure-Blood `tomllib` (TOML 1.0 Parser)
+// ============================================================================
+
+struct TomlParser {
+    src: Vec<u8>
+    pos: u64
+    line: u64
+}
+
+fn toml_peek(p: TomlParser) -> Option<u8> {
+    if p.pos < p.src.len() { .Some(p.src[p.pos]) } else { .None }
+}
+
+fn toml_skip_ws(mut p: TomlParser) {
+    while p.pos < p.src.len() && (p.src[p.pos] == ' ' || p.src[p.pos] == '\t') { p.pos += 1 }
+}
+
+fn toml_skip_ws_nl_comments(mut p: TomlParser) {
+    while p.pos < p.src.len() {
+        let c = p.src[p.pos]
+        if c == ' ' || c == '\t' || c == '\r' { p.pos += 1 }
+        else if c == '\n' { p.pos += 1; p.line += 1 }
+        else if c == '#' {
+            while p.pos < p.src.len() && p.src[p.pos] != '\n' { p.pos += 1 }
+        } else { break }
+    }
+}
+
+fn toml_is_bare_key_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+fn toml_parse_basic_str(mut p: TomlParser) -> Result<str, str> {
+    // Leading '"' already verified
+    if p.pos + 2 < p.src.len() && p.src[p.pos] == '"' && p.src[p.pos + 1] == '"' && p.src[p.pos + 2] == '"' {
+        p.pos += 3
+        if p.pos < p.src.len() && p.src[p.pos] == '\r' { p.pos += 1 }
+        if p.pos < p.src.len() && p.src[p.pos] == '\n' { p.pos += 1; p.line += 1 }
+        let out = std.bytes.Bytes.new()
+        while p.pos < p.src.len() {
+            if p.pos + 2 < p.src.len() && p.src[p.pos] == '"' && p.src[p.pos + 1] == '"' && p.src[p.pos + 2] == '"' {
+                p.pos += 3
+                return .Ok(btest.discover.decode_utf8_ascii_fallback(out.view_of()))
+            }
+            let c = p.src[p.pos]
+            if c == '\\' {
+                p.pos += 1
+                if p.pos >= p.src.len() { return .Err("unterminated escape in multiline string") }
+                let e = p.src[p.pos]
+                if e == '\n' || e == '\r' || e == ' ' || e == '\t' {
+                    while p.pos < p.src.len() && (p.src[p.pos] == ' ' || p.src[p.pos] == '\t' || p.src[p.pos] == '\r' || p.src[p.pos] == '\n') {
+                        if p.src[p.pos] == '\n' { p.line += 1 }
+                        p.pos += 1
+                    }
+                    continue
+                }
+                toml_push_escape(mut p, mut out)?
+            } else {
+                if c == '\n' { p.line += 1 }
+                out.push_byte(c)
+                p.pos += 1
+            }
+        }
+        return .Err("unterminated multiline basic string")
+    }
+    p.pos += 1
+    let out = std.bytes.Bytes.new()
+    while p.pos < p.src.len() {
+        let c = p.src[p.pos]
+        if c == '"' {
+            p.pos += 1
+            return .Ok(btest.discover.decode_utf8_ascii_fallback(out.view_of()))
+        }
+        if c == '\n' { return .Err("newline in single-line string at line ${p.line}") }
+        if c == '\\' {
+            p.pos += 1
+            if p.pos >= p.src.len() { return .Err("unterminated escape") }
+            toml_push_escape(mut p, mut out)?
+        } else {
+            out.push_byte(c)
+            p.pos += 1
+        }
+    }
+    .Err("unterminated basic string at line ${p.line}")
+}
+
+fn toml_push_escape(mut p: TomlParser, mut out: std.bytes.Bytes) -> Result<(), str> {
+    let e = p.src[p.pos]
+    p.pos += 1
+    if e == 'n' { out.push_byte('\n'); return .Ok(()) }
+    if e == 'r' { out.push_byte('\r'); return .Ok(()) }
+    if e == 't' { out.push_byte('\t'); return .Ok(()) }
+    if e == 'b' { out.push_byte(0x08u8); return .Ok(()) }
+    if e == 'f' { out.push_byte(0x0cu8); return .Ok(()) }
+    if e == '"' { out.push_byte('"'); return .Ok(()) }
+    if e == '\\' { out.push_byte('\\'); return .Ok(()) }
+    if e == 'u' && p.pos + 4 <= p.src.len() {
+        let cp: u32 = 0
+        for _ in 0u64..4u64 { cp = (cp << 4u32) | bt_hex_val(p.src[p.pos]).to_u32(); p.pos += 1 }
+        toml_push_utf8(mut out, cp)
+        return .Ok(())
+    }
+    if e == 'U' && p.pos + 8 <= p.src.len() {
+        let cp: u32 = 0
+        for _ in 0u64..8u64 { cp = (cp << 4u32) | bt_hex_val(p.src[p.pos]).to_u32(); p.pos += 1 }
+        toml_push_utf8(mut out, cp)
+        return .Ok(())
+    }
+    .Err("invalid escape sequence at line ${p.line}")
+}
+
+fn toml_push_utf8(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xc0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xe0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else {
+        out.push_byte((0xf0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    }
+}
+
+fn toml_parse_literal_str(mut p: TomlParser) -> Result<str, str> {
+    if p.pos + 2 < p.src.len() && p.src[p.pos] == '\'' && p.src[p.pos + 1] == '\'' && p.src[p.pos + 2] == '\'' {
+        p.pos += 3
+        if p.pos < p.src.len() && p.src[p.pos] == '\r' { p.pos += 1 }
+        if p.pos < p.src.len() && p.src[p.pos] == '\n' { p.pos += 1; p.line += 1 }
+        let start = p.pos
+        while p.pos + 2 < p.src.len() {
+            if p.src[p.pos] == '\'' && p.src[p.pos + 1] == '\'' && p.src[p.pos + 2] == '\'' {
+                let s = btest.discover.decode_utf8_ascii_fallback(p.src.view_of()[start..p.pos])
+                p.pos += 3
+                return .Ok(s)
+            }
+            if p.src[p.pos] == '\n' { p.line += 1 }
+            p.pos += 1
+        }
+        return .Err("unterminated multiline literal string")
+    }
+    p.pos += 1
+    let start = p.pos
+    while p.pos < p.src.len() {
+        let c = p.src[p.pos]
+        if c == '\'' {
+            let s = btest.discover.decode_utf8_ascii_fallback(p.src.view_of()[start..p.pos])
+            p.pos += 1
+            return .Ok(s)
+        }
+        if c == '\n' { return .Err("newline in literal string at line ${p.line}") }
+        p.pos += 1
+    }
+    .Err("unterminated literal string")
+}
+
+fn toml_parse_key_segment(mut p: TomlParser) -> Result<str, str> {
+    toml_skip_ws(mut p)
+    let .Some(c) = toml_peek(p) else { return .Err("expected key at line ${p.line}") }
+    if c == '"' { return toml_parse_basic_str(mut p) }
+    if c == '\'' { return toml_parse_literal_str(mut p) }
+    let start = p.pos
+    while p.pos < p.src.len() && toml_is_bare_key_char(p.src[p.pos]) { p.pos += 1 }
+    if p.pos == start { return .Err("invalid key character at line ${p.line}") }
+    .Ok(btest.discover.decode_utf8_ascii_fallback(p.src.view_of()[start..p.pos]))
+}
+
+fn toml_parse_key_path(mut p: TomlParser) -> Result<Vec<str>, str> {
+    let segs: Vec<str> = []
+    segs.push(toml_parse_key_segment(mut p)?)
+    loop {
+        toml_skip_ws(mut p)
+        if toml_peek(p) == .Some('.') {
+            p.pos += 1
+            segs.push(toml_parse_key_segment(mut p)?)
+        } else {
+            break
+        }
+    }
+    .Ok(segs)
+}
+
+fn toml_parse_value(mut vm: Vm, mut p: TomlParser, depth: u64) -> Result<PyVal, str> {
+    if depth > 64 { return .Err("TOML nesting too deep") }
+    toml_skip_ws(mut p)
+    let .Some(c) = toml_peek(p) else { return .Err("expected value at line ${p.line}") }
+    if c == '"' { return .Ok(PyVal.Str(toml_parse_basic_str(mut p)?)) }
+    if c == '\'' { return .Ok(PyVal.Str(toml_parse_literal_str(mut p)?)) }
+    if c == '[' {
+        p.pos += 1
+        let items: Vec<PyVal> = []
+        loop {
+            toml_skip_ws_nl_comments(mut p)
+            if toml_peek(p) == .Some(']') { p.pos += 1; break }
+            items.push(toml_parse_value(mut vm, mut p, depth + 1)?)
+            toml_skip_ws_nl_comments(mut p)
+            if toml_peek(p) == .Some(',') {
+                p.pos += 1
+            } else if toml_peek(p) == .Some(']') {
+                p.pos += 1
+                break
+            } else {
+                return .Err("expected ',' or ']' in array at line ${p.line}")
+            }
+        }
+        return .Ok(vm_make_list(mut vm, items))
+    }
+    if c == '{' {
+        p.pos += 1
+        let did = vm_alloc(mut vm, move HeapObj.Dict([]))
+        toml_skip_ws(mut p)
+        if toml_peek(p) == .Some('}') { p.pos += 1; return .Ok(PyVal.Obj(did)) }
+        loop {
+            toml_skip_ws(mut p)
+            let kpath = toml_parse_key_path(mut p)?
+            toml_skip_ws(mut p)
+            if toml_peek(p) != .Some('=') { return .Err("expected '=' in inline table at line ${p.line}") }
+            p.pos += 1
+            let val = toml_parse_value(mut vm, mut p, depth + 1)?
+            toml_set_path(mut vm, did, kpath.view_of(), val)?
+            toml_skip_ws(mut p)
+            if toml_peek(p) == .Some(',') {
+                p.pos += 1
+                toml_skip_ws(mut p)
+                if toml_peek(p) == .Some('}') { p.pos += 1; break }
+            } else if toml_peek(p) == .Some('}') {
+                p.pos += 1
+                break
+            } else {
+                return .Err("expected ',' or '}' in inline table at line ${p.line}")
+            }
+        }
+        return .Ok(PyVal.Obj(did))
+    }
+    // Primitive token: bool, int, float, or ISO date/time
+    let start = p.pos
+    while p.pos < p.src.len() {
+        let ch = p.src[p.pos]
+        if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == ',' || ch == ']' || ch == '}' || ch == '#' {
+            break
+        }
+        p.pos += 1
+    }
+    let raw = btest.discover.decode_utf8_ascii_fallback(p.src.view_of()[start..p.pos])
+    if raw == "true" { return .Ok(PyVal.Bool(true)) }
+    if raw == "false" { return .Ok(PyVal.Bool(false)) }
+    if raw == "inf" || raw == "+inf" { return .Ok(PyVal.Float(1.0 / 0.0)) }
+    if raw == "-inf" { return .Ok(PyVal.Float(-1.0 / 0.0)) }
+    if raw == "nan" || raw == "+nan" || raw == "-nan" { return .Ok(PyVal.Float(0.0 / 0.0)) }
+    // ISO date/datetime literal (e.g. 2026-01-01 or 2026-01-01T12:00:00Z)
+    if raw.len() >= 10 && raw.byte(4) == '-' && raw.byte(7) == '-' {
+        return .Ok(PyVal.Str(raw))
+    }
+    let clean = raw.replace("_", "")
+    if clean.starts_with("0x") || clean.starts_with("0X") {
+        let v: i64 = 0
+        for b in std.bytes.of_str(clean[2..clean.len()].clone()) {
+            if !bt_is_hex(b) { return .Err("invalid hex int '$raw' at line ${p.line}") }
+            v = v * 16 + bt_hex_val(b).to_i64()
+        }
+        return .Ok(PyVal.Int(v))
+    }
+    if clean.starts_with("0o") || clean.starts_with("0O") {
+        let v: i64 = 0
+        for b in std.bytes.of_str(clean[2..clean.len()].clone()) {
+            if b < '0' || b > '7' { return .Err("invalid oct int '$raw' at line ${p.line}") }
+            v = v * 8 + (b - '0').to_i64()
+        }
+        return .Ok(PyVal.Int(v))
+    }
+    if clean.starts_with("0b") || clean.starts_with("0B") {
+        let v: i64 = 0
+        for b in std.bytes.of_str(clean[2..clean.len()].clone()) {
+            if b != '0' && b != '1' { return .Err("invalid bin int '$raw' at line ${p.line}") }
+            v = v * 2 + (b - '0').to_i64()
+        }
+        return .Ok(PyVal.Int(v))
+    }
+    if clean.contains(".") || clean.contains("e") || clean.contains("E") {
+        let fv = std.num.parse_f64(clean) catch { _ => return .Err("invalid float '$raw' at line ${p.line}") }
+        return .Ok(PyVal.Float(fv))
+    }
+    let iv_str = if clean.starts_with("+") { clean[1..clean.len()].clone() } else { clean }
+    let iv = std.num.parse_i64(iv_str) catch { _ => return .Err("invalid TOML value '$raw' at line ${p.line}") }
+    .Ok(PyVal.Int(iv))
+}
+
+fn toml_descend_table(mut vm: Vm, root_did: u64, path: [str]) -> Result<u64, str> {
+    let cur = root_did
+    for seg in path {
+        let existing: Option<PyVal> = if cur < vm.heap.len() && vm.heap[cur] is HeapObj.Dict(ps) {
+            py_dict_lookup(vm, ps.view_of(), PyVal.Str(seg.clone()))
+        } else { .None }
+        match existing {
+            .Some(PyVal.Obj(oid)) if oid < vm.heap.len() => {
+                if vm.heap[oid] is HeapObj.Dict(_) {
+                    cur = oid
+                } else if vm.heap[oid] is HeapObj.List(xs) && !xs.is_empty() {
+                    if xs[xs.len() - 1] is PyVal.Obj(last_did) { cur = last_did }
+                    else { return .Err("cannot traverse non-table array element '$seg'") }
+                } else {
+                    return .Err("key '$seg' already defined as non-table")
+                }
+            }
+            .Some(_) => return .Err("key '$seg' already defined as non-table"),
+            .None => {
+                let ndid = vm_alloc(mut vm, move HeapObj.Dict([]))
+                py_dict_set_id(mut vm, cur, PyVal.Str(seg.clone()), PyVal.Obj(ndid))
+                cur = ndid
+            }
+        }
+    }
+    .Ok(cur)
+}
+
+fn toml_set_path(mut vm: Vm, base_did: u64, path: [str], val: PyVal) -> Result<(), str> {
+    if path.is_empty() { return .Err("empty TOML key") }
+    let target = if path.len() == 1 { base_did } else { toml_descend_table(mut vm, base_did, path[0..(path.len() - 1)])? }
+    let leaf = path[path.len() - 1].clone()
+    let dup = if target < vm.heap.len() && vm.heap[target] is HeapObj.Dict(ps) {
+        py_dict_lookup(vm, ps.view_of(), PyVal.Str(leaf.clone())).is_some()
+    } else { false }
+    if dup { return .Err("duplicate TOML key '$leaf'") }
+    py_dict_set_id(mut vm, target, PyVal.Str(leaf), val)
+    .Ok(())
+}
+
+pub fn parse_toml_to_pyval(mut vm: Vm, text: str) -> Result<PyVal, str> {
+    let p = TomlParser { src: std.bytes.of_str(text), pos: 0, line: 1 }
+    let root_did = vm_alloc(mut vm, move HeapObj.Dict([]))
+    let cur_did = root_did
+    loop {
+        toml_skip_ws_nl_comments(mut p)
+        let .Some(c) = toml_peek(p) else { break }
+        if c == '[' {
+            let is_aot = p.pos + 1 < p.src.len() && p.src[p.pos + 1] == '['
+            p.pos += if is_aot { 2 } else { 1 }
+            let kpath = toml_parse_key_path(mut p)?
+            toml_skip_ws(mut p)
+            if is_aot {
+                if p.pos + 1 >= p.src.len() || p.src[p.pos] != ']' || p.src[p.pos + 1] != ']' {
+                    return .Err("expected ']]' at line ${p.line}")
+                }
+                p.pos += 2
+                let par = if kpath.len() == 1 { root_did } else { toml_descend_table(mut vm, root_did, kpath.view_of()[0..(kpath.len() - 1)])? }
+                let leaf = kpath[kpath.len() - 1].clone()
+                let new_tbl = vm_alloc(mut vm, move HeapObj.Dict([]))
+                let existing: Option<PyVal> = if par < vm.heap.len() && vm.heap[par] is HeapObj.Dict(ps) {
+                    py_dict_lookup(vm, ps.view_of(), PyVal.Str(leaf.clone()))
+                } else { .None }
+                match existing {
+                    .Some(PyVal.Obj(lid)) if lid < vm.heap.len() && vm.heap[lid] is HeapObj.List(_) => {
+                        vm_list_push(mut vm, lid, PyVal.Obj(new_tbl))
+                    }
+                    .None => {
+                        let arr = vm_make_list(mut vm, [PyVal.Obj(new_tbl)])
+                        py_dict_set_id(mut vm, par, PyVal.Str(leaf), arr)
+                    }
+                    _ => return .Err("cannot redefine '$leaf' as array of tables"),
+                }
+                cur_did = new_tbl
+            } else {
+                if toml_peek(p) != .Some(']') { return .Err("expected ']' at line ${p.line}") }
+                p.pos += 1
+                cur_did = toml_descend_table(mut vm, root_did, kpath.view_of())?
+            }
+        } else {
+            let kpath = toml_parse_key_path(mut p)?
+            toml_skip_ws(mut p)
+            if toml_peek(p) != .Some('=') { return .Err("expected '=' after key at line ${p.line}") }
+            p.pos += 1
+            let val = toml_parse_value(mut vm, mut p, 0)?
+            toml_set_path(mut vm, cur_did, kpath.view_of(), val)?
+        }
+        toml_skip_ws(mut p)
+        if toml_peek(p) == .Some('#') {
+            while p.pos < p.src.len() && p.src[p.pos] != '\n' { p.pos += 1 }
+        }
+        if toml_peek(p) == .Some('\r') { p.pos += 1 }
+        if toml_peek(p) == .Some('\n') { p.pos += 1; p.line += 1 }
+        else if p.pos < p.src.len() { return .Err("unexpected trailing token at line ${p.line}") }
+    }
+    .Ok(PyVal.Obj(root_did))
+}
+
+// ============================================================================
+// Pillar 5E: `fcntl`, `os` FD ops, `threading`, `concurrent.futures`, `inspect`, `atexit`, `ipaddress`, `difflib`, `signal`
+// ============================================================================
+
+fn extract_real_os_fd(mut vm: Vm, v: PyVal) -> Result<i32, VmErr> needs { btest.shim.Shim } {
+    if py_as_i64(v) is .Some(n) {
+        if n >= 1000 {
+            let idx = (n - 1000).to_u64()
+            if idx < vm.io_buffers.len() {
+                return ensure_io_buffer_os_fd(mut vm, idx)
+            }
+        }
+        return .Ok(n.to_i32())
+    }
+    if v is PyVal.Obj(oid) && oid < vm.heap.len() && vm.heap[oid] is HeapObj.Instance(inst) {
+        if inst.native_kind == "FileObj" && inst.native_idx < vm.io_buffers.len() {
+            return ensure_io_buffer_os_fd(mut vm, inst.native_idx)
+        }
+    }
+    .Err(vm_exc_err(mut vm, "TypeError", "argument must be an int or file object with fileno()"))
+}
+
+pub fn ensure_io_buffer_os_fd(mut vm: Vm, idx: u64) -> Result<i32, VmErr> needs { btest.shim.Shim } {
+    if vm.io_buffers[idx].os_fd >= 0 {
+        return .Ok(vm.io_buffers[idx].os_fd)
+    }
+    let p = vm.io_buffers[idx].path.clone()
+    if p.is_empty() || vm.io_buffers[idx].is_mem {
+        return .Err(vm_exc_err(mut vm, "OSError", "memory buffer has no OS file descriptor"))
+    }
+    let mode = vm.io_buffers[idx].mode.clone()
+    let flags: i32 = if mode.contains("+") { 2 | 0x200 }
+        else if mode.contains("a") { 1 | 0x200 | 0x008 }
+        else if mode.contains("w") { 1 | 0x200 }
+        else { 0 }
+    let fd = btest.shim.Shim.fd_open(std.bytes.of_str(p).view_of(), flags, 0o666u32)
+    if fd < 0 {
+        return .Err(errno_to_py_exc(mut vm, -fd, "open '$p'"))
+    }
+    vm.io_buffers[idx].os_fd = fd
+    .Ok(fd)
+}
+
+pub fn errno_to_py_exc(mut vm: Vm, err_no: i32, ctx: str) -> VmErr {
+    // Portable errno mapping (Darwin & Linux)
+    if err_no == 2 { return vm_exc_err(mut vm, "FileNotFoundError", "$ctx: No such file or directory") }
+    if err_no == 17 { return vm_exc_err(mut vm, "FileExistsError", "$ctx: File exists") }
+    if err_no == 13 || err_no == 1 { return vm_exc_err(mut vm, "PermissionError", "$ctx: Permission denied") }
+    if err_no == 21 { return vm_exc_err(mut vm, "IsADirectoryError", "$ctx: Is a directory") }
+    if err_no == 20 { return vm_exc_err(mut vm, "NotADirectoryError", "$ctx: Not a directory") }
+    if err_no == 3 { return vm_exc_err(mut vm, "ProcessLookupError", "$ctx: No such process") }
+    if err_no == 32 { return vm_exc_err(mut vm, "BrokenPipeError", "$ctx: Broken pipe") }
+    if err_no == 11 || err_no == 35 { return vm_exc_err(mut vm, "BlockingIOError", "$ctx: Resource temporarily unavailable") }
+    vm_exc_err(mut vm, "OSError", "$ctx: errno=$err_no")
+}
+
+pub fn call_stage5_os_builtin(
+    mut vm: Vm,
+    id: str,
+    bound_self: Option<PyVal>,
+    raw_pos_args: Vec<PyVal>,
+    kw_args: Vec<(str, PyVal)>
+) -> Result<PyVal, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let pos_args = if bound_self is .Some(sv) {
+        let p: Vec<PyVal> = [sv.clone()]
+        for a in raw_pos_args { p.push(a.clone()) }
+        p
+    } else { raw_pos_args.clone() }
+    let obj_cls = vm.builtin_classes.lookup("object") ?? 0
+
+    // --- POSIX FD ops ---
+    if id == "os.open" {
+        let p = resolve_path_abs(vm, py_str(vm, pos_args[0]))
+        let flags = (py_as_i64(pos_args[1]) ?? 0).to_i32()
+        let mode = if pos_args.len() >= 3 { (py_as_i64(pos_args[2]) ?? 0o777).to_u32() } else { 0o777u32 }
+        let fd = btest.shim.Shim.fd_open(std.bytes.of_str(p).view_of(), flags, mode)
+        if fd < 0 { return .Err(errno_to_py_exc(mut vm, -fd, "os.open('$p')")) }
+        vm.open_os_fds.push(fd)
+        return .Ok(PyVal.Int(fd.to_i64()))
+    }
+    if id == "os.close" {
+        let fd = (py_as_i64(pos_args[0]) ?? -1).to_i32()
+        if fd >= 1000 {
+            let idx = (fd - 1000).to_u64()
+            if idx < vm.io_buffers.len() && vm.io_buffers[idx].os_fd >= 0 {
+                let real = vm.io_buffers[idx].os_fd
+                vm.io_buffers[idx].os_fd = -1
+                let _ = btest.shim.Shim.fd_close(real)
+            }
+            return .Ok(PyVal.NoneVal)
+        }
+        let rc = btest.shim.Shim.fd_close(fd)
+        if rc != 0 { return .Err(errno_to_py_exc(mut vm, rc, "os.close($fd)")) }
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "os.read" {
+        let fd = (py_as_i64(pos_args[0]) ?? -1).to_i32()
+        let n = std.num.max(py_as_i64(pos_args[1]) ?? 0, 0).to_u64()
+        let buf = Vec.filled<u8>(std.num.min(n, 1048576), 0)
+        let got: u64 = 0
+        let rc = btest.shim.Shim.fd_read(fd, mut buf.items.slice_mut(0, buf.len()), mut got)
+        if rc != 0 { return .Err(errno_to_py_exc(mut vm, rc, "os.read($fd)")) }
+        return .Ok(PyVal.Bytes(buf.slice(0, got)))
+    }
+    if id == "os.write" {
+        let fd = (py_as_i64(pos_args[0]) ?? -1).to_i32()
+        let bs = extract_py_bytes(mut vm, pos_args[1], "data")?
+        let written: u64 = 0
+        let rc = btest.shim.Shim.fd_write(fd, bs.view_of(), mut written)
+        if rc != 0 { return .Err(errno_to_py_exc(mut vm, rc, "os.write($fd)")) }
+        return .Ok(PyVal.Int(written.to_i64()))
+    }
+    if id == "os.pipe" {
+        let rfd: i32 = -1
+        let wfd: i32 = -1
+        let rc = btest.shim.Shim.fd_pipe(mut rfd, mut wfd)
+        if rc != 0 { return .Err(errno_to_py_exc(mut vm, rc, "os.pipe")) }
+        vm.open_os_fds.push(rfd)
+        vm.open_os_fds.push(wfd)
+        return .Ok(vm_make_tuple(mut vm, [PyVal.Int(rfd.to_i64()), PyVal.Int(wfd.to_i64())]))
+    }
+    if id == "os.dup" {
+        let fd = (py_as_i64(pos_args[0]) ?? -1).to_i32()
+        let nfd = btest.shim.Shim.fd_dup(fd)
+        if nfd < 0 { return .Err(errno_to_py_exc(mut vm, -nfd, "os.dup($fd)")) }
+        vm.open_os_fds.push(nfd)
+        return .Ok(PyVal.Int(nfd.to_i64()))
+    }
+    if id == "os.dup2" {
+        let oldfd = (py_as_i64(pos_args[0]) ?? -1).to_i32()
+        let newfd = (py_as_i64(pos_args[1]) ?? -1).to_i32()
+        let r = btest.shim.Shim.fd_dup2(oldfd, newfd)
+        if r < 0 { return .Err(errno_to_py_exc(mut vm, -r, "os.dup2")) }
+        return .Ok(PyVal.Int(r.to_i64()))
+    }
+    if id == "os.lseek" {
+        let fd = (py_as_i64(pos_args[0]) ?? -1).to_i32()
+        let off = py_as_i64(pos_args[1]) ?? 0
+        let whence = (py_as_i64(pos_args[2]) ?? 0).to_i32()
+        let out_pos: i64 = 0
+        let rc = btest.shim.Shim.fd_lseek(fd, off, whence, mut out_pos)
+        if rc != 0 { return .Err(errno_to_py_exc(mut vm, rc, "os.lseek")) }
+        return .Ok(PyVal.Int(out_pos))
+    }
+    if id == "os.ftruncate" {
+        let fd = (py_as_i64(pos_args[0]) ?? -1).to_i32()
+        let len = py_as_i64(pos_args[1]) ?? 0
+        let rc = btest.shim.Shim.fd_ftruncate(fd, len)
+        if rc != 0 { return .Err(errno_to_py_exc(mut vm, rc, "os.ftruncate")) }
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "os.fstat" {
+        let fd = extract_real_os_fd(mut vm, pos_args[0])?
+        let mode: u64 = 0; let sz: u64 = 0; let mt: i64 = 0; let uid: u32 = 0
+        let rc = btest.shim.Shim.fd_fstat(fd, mut mode, mut sz, mut mt, mut uid)
+        if rc != 0 { return .Err(errno_to_py_exc(mut vm, rc, "os.fstat($fd)")) }
+        let cls_id = vm.builtin_classes.lookup("SimpleNamespace") ?? obj_cls
+        let mtime_f = mt.to_f64() / 1000000000.0
+        return .Ok(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+            class_id: cls_id,
+            attrs: [
+                ("st_mode", PyVal.Int(mode.to_i64())),
+                ("st_size", PyVal.Int(sz.to_i64())),
+                ("st_mtime", PyVal.Float(mtime_f)),
+                ("st_mtime_ns", PyVal.Int(mt)),
+                ("st_uid", PyVal.Int(uid.to_i64())),
+                ("st_gid", PyVal.Int(20)),
+                ("st_ino", PyVal.Int(1)),
+                ("st_dev", PyVal.Int(1)),
+                ("st_nlink", PyVal.Int(1)),
+            ],
+            native_kind: "SimpleNamespace",
+            native_idx: 0,
+        })))
+    }
+    if id == "os.fdopen" {
+        let fd = (py_as_i64(pos_args[0]) ?? -1).to_i32()
+        let mode = if pos_args.len() >= 2 { py_str(vm, pos_args[1]) } else {
+            py_str(vm, attrs_get(kw_args.view_of(), "mode") ?? PyVal.Str("r"))
+        }
+        let is_bin = mode.contains("b")
+        // If readable mode, preload current contents from OS fd
+        let bytes_buf: Vec<u8> = []
+        let text_buf = ""
+        if mode.contains("r") || mode.contains("+") {
+            let chunk = Vec.filled<u8>(65536, 0)
+            loop {
+                let got: u64 = 0
+                let rc = btest.shim.Shim.fd_read(fd, mut chunk.items.slice_mut(0, 65536), mut got)
+                if rc != 0 || got == 0 { break }
+                for k in 0u64..got { bytes_buf.push(chunk[k]) }
+            }
+            if !is_bin {
+                text_buf = btest.discover.decode_utf8_ascii_fallback(bytes_buf.view_of())
+            }
+        }
+        let idx = vm.io_buffers.len()
+        vm.io_buffers.push(IoBufferState {
+            path: "<fd:$fd>",
+            mode,
+            is_binary: is_bin,
+            is_mem: false,
+            text_buf,
+            bytes_buf,
+            pos: 0,
+            closed: false,
+            dirty: false,
+            existed_before: true,
+            fsynced: false,
+            os_fd: fd,
+        })
+        return .Ok(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+            class_id: obj_cls,
+            attrs: [],
+            native_kind: "FileObj",
+            native_idx: idx,
+        })))
+    }
+    if id == "os.kill" {
+        let pid = (py_as_i64(pos_args[0]) ?? 0).to_i32()
+        let sig = (py_as_i64(pos_args[1]) ?? 0).to_i32()
+        let rc = btest.shim.Shim.proc_kill(pid, sig)
+        if rc != 0 { return .Err(errno_to_py_exc(mut vm, rc, "os.kill($pid, $sig)")) }
+        return .Ok(PyVal.NoneVal)
+    }
+
+    // --- fcntl ---
+    if id == "fcntl.flock" || id == "fcntl.lockf" {
+        let fd = extract_real_os_fd(mut vm, pos_args[0])?
+        let op = (py_as_i64(pos_args[1]) ?? 0).to_i32()
+        let rc = if id == "fcntl.flock" {
+            btest.shim.Shim.fd_flock(fd, op)
+        } else {
+            btest.shim.Shim.fd_lockf(fd, op)
+        }
+        if rc != 0 { return .Err(errno_to_py_exc(mut vm, rc, id)) }
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "fcntl.fcntl" {
+        return .Ok(PyVal.Int(0))
+    }
+
+    // --- tomllib ---
+    if id == "tomllib.loads" {
+        let txt = match pos_args[0] {
+            PyVal.Str(s) => s,
+            _ => return .Err(vm_exc_err(mut vm, "TypeError", "Expected str object")),
+        }
+        match parse_toml_to_pyval(mut vm, txt) {
+            .Ok(v) => return .Ok(v),
+            .Err(m) => return .Err(vm_exc_err(mut vm, "TOMLDecodeError", m)),
+        }
+    }
+    if id == "tomllib.load" {
+        let rfn = vm_getattr(mut vm, pos_args[0], "read")?
+        let raw = vm_call(mut vm, rfn, [], [])?
+        let txt = match raw {
+            PyVal.Bytes(bs) => btest.discover.decode_utf8_ascii_fallback(bs.view_of()),
+            PyVal.Str(s) => s,
+            _ => return .Err(vm_exc_err(mut vm, "TypeError", "File must be opened in binary mode")),
+        }
+        match parse_toml_to_pyval(mut vm, txt) {
+            .Ok(v) => return .Ok(v),
+            .Err(m) => return .Err(vm_exc_err(mut vm, "TOMLDecodeError", m)),
+        }
+    }
+
+    // --- threading ---
+    if id == "threading.Thread.__init__" || id == "threading.Timer.__init__" {
+        let self_v = pos_args[0]
+        let is_timer = id == "threading.Timer.__init__"
+        let target = if is_timer {
+            if pos_args.len() >= 3 { pos_args[2].clone() } else { attrs_get(kw_args.view_of(), "function") ?? PyVal.NoneVal }
+        } else {
+            if pos_args.len() >= 3 { pos_args[2].clone() } else { attrs_get(kw_args.view_of(), "target") ?? PyVal.NoneVal }
+        }
+        let name = py_str(vm, attrs_get(kw_args.view_of(), "name") ?? PyVal.Str("Thread-1"))
+        let t_args = if is_timer {
+            if pos_args.len() >= 4 { pos_args[3].clone() } else { attrs_get(kw_args.view_of(), "args") ?? vm_make_tuple(mut vm, []) }
+        } else {
+            attrs_get(kw_args.view_of(), "args") ?? vm_make_tuple(mut vm, [])
+        }
+        let t_kwargs = if is_timer {
+            if pos_args.len() >= 5 { pos_args[4].clone() } else { attrs_get(kw_args.view_of(), "kwargs") ?? vm_make_dict(mut vm, []) }
+        } else {
+            attrs_get(kw_args.view_of(), "kwargs") ?? vm_make_dict(mut vm, [])
+        }
+        let daemon = py_truthy(vm, attrs_get(kw_args.view_of(), "daemon") ?? PyVal.Bool(false))
+        let _ = vm_setattr(mut vm, self_v, "_target", target)
+        let _ = vm_setattr(mut vm, self_v, "_args", t_args)
+        let _ = vm_setattr(mut vm, self_v, "_kwargs", t_kwargs)
+        let _ = vm_setattr(mut vm, self_v, "name", PyVal.Str(name))
+        let _ = vm_setattr(mut vm, self_v, "daemon", PyVal.Bool(daemon))
+        let _ = vm_setattr(mut vm, self_v, "_started", PyVal.Bool(false))
+        let _ = vm_setattr(mut vm, self_v, "_alive", PyVal.Bool(false))
+        let _ = vm_setattr(mut vm, self_v, "_cancelled", PyVal.Bool(false))
+        let _ = vm_setattr(mut vm, self_v, "ident", PyVal.Int(btest.shim.Shim.proc_getpid().to_i64() + 1))
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "threading.Thread.run" {
+        let self_v = pos_args[0]
+        let target = vm_getattr(mut vm, self_v, "_target")?
+        if target is PyVal.NoneVal { return .Ok(PyVal.NoneVal) }
+        let t_args_v = vm_getattr(mut vm, self_v, "_args")?
+        let t_kw_v = vm_getattr(mut vm, self_v, "_kwargs")?
+        let call_pos = if t_args_v is PyVal.NoneVal { [] } else { vm_to_vec(mut vm, t_args_v)? }
+        let call_kw: Vec<(str, PyVal)> = []
+        if t_kw_v is PyVal.Obj(did) && did < vm.heap.len() && vm.heap[did] is HeapObj.Dict(ps) {
+            let cp = ps.clone()
+            for (k, v) in cp { call_kw.push((py_str(vm, k), v.clone())) }
+        }
+        let _ = vm_call(mut vm, target, call_pos, call_kw)?
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "threading.Thread.start" {
+        let self_v = pos_args[0]
+        let _ = vm_setattr(mut vm, self_v, "_started", PyVal.Bool(true))
+        let is_canc = match vm_getattr(mut vm, self_v, "_cancelled") { .Ok(v) => py_truthy(vm, v), .Err(_) => false }
+        if is_canc {
+            return .Ok(PyVal.NoneVal)
+        }
+        // If the main thread currently holds an active uncommitted Postgres transaction,
+        // defer thread execution until `.join()` so single-threaded VM never deadlocks PG!
+        let has_open_pg_tx = for pi in 0u64..vm.pg_conns.len() {
+            if pi < vm.pg_closed.len() && !vm.pg_closed[pi] && vm.pg_conns[pi].tx_status == 'T' {
+                break true
+            }
+        } else { false }
+        if has_open_pg_tx {
+            let _ = vm_setattr(mut vm, self_v, "_deferred", PyVal.Bool(true))
+            let _ = vm_setattr(mut vm, self_v, "_alive", PyVal.Bool(true))
+            return .Ok(PyVal.NoneVal)
+        }
+        let _ = vm_setattr(mut vm, self_v, "_alive", PyVal.Bool(true))
+        let run_fn = vm_getattr(mut vm, self_v, "run")?
+        match vm_call(mut vm, run_fn, [], []) {
+            .Ok(_) => ()
+            .Err(VmErr.Unsupported(u)) => {
+                let _ = vm_setattr(mut vm, self_v, "_alive", PyVal.Bool(false))
+                return .Err(VmErr.Unsupported(u))
+            }
+            .Err(VmErr.PyExc(ex)) => {
+                let _ = vm_setattr(mut vm, self_v, "_exc", ex)
+            }
+        }
+        let _ = vm_setattr(mut vm, self_v, "_alive", PyVal.Bool(false))
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "threading.Thread.join" {
+        let self_v = pos_args[0]
+        let is_def = match vm_getattr(mut vm, self_v, "_deferred") { .Ok(v) => py_truthy(vm, v), .Err(_) => false }
+        if is_def {
+            let _ = vm_setattr(mut vm, self_v, "_deferred", PyVal.Bool(false))
+            let run_fn = vm_getattr(mut vm, self_v, "run")?
+            match vm_call(mut vm, run_fn, [], []) {
+                .Ok(_) => ()
+                .Err(VmErr.Unsupported(u)) => {
+                    let _ = vm_setattr(mut vm, self_v, "_alive", PyVal.Bool(false))
+                    return .Err(VmErr.Unsupported(u))
+                }
+                .Err(VmErr.PyExc(ex)) => {
+                    let _ = vm_setattr(mut vm, self_v, "_exc", ex)
+                }
+            }
+            let _ = vm_setattr(mut vm, self_v, "_alive", PyVal.Bool(false))
+        }
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "threading.Thread.is_alive" { return vm_getattr(mut vm, pos_args[0], "_alive") }
+    if id == "threading.Timer.cancel" {
+        let _ = vm_setattr(mut vm, pos_args[0], "_cancelled", PyVal.Bool(true))
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "threading.Barrier.__init__" {
+        let self_v = pos_args[0]
+        let parties = py_as_i64(pos_args[1]) ?? 1
+        let action = if pos_args.len() >= 3 { pos_args[2].clone() } else { attrs_get(kw_args.view_of(), "action") ?? PyVal.NoneVal }
+        let _ = vm_setattr(mut vm, self_v, "parties", PyVal.Int(parties))
+        let _ = vm_setattr(mut vm, self_v, "_action", action)
+        let _ = vm_setattr(mut vm, self_v, "_arrived", PyVal.Int(0))
+        let _ = vm_setattr(mut vm, self_v, "n_waiting", PyVal.Int(0))
+        let _ = vm_setattr(mut vm, self_v, "broken", PyVal.Bool(false))
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "threading.Barrier.wait" {
+        let self_v = pos_args[0]
+        if py_truthy(vm, vm_getattr(mut vm, self_v, "broken")?) {
+            return .Err(vm_exc_err(mut vm, "BrokenBarrierError", "Barrier is broken"))
+        }
+        let parties = std.num.max(py_as_i64(vm_getattr(mut vm, self_v, "parties")?) ?? 1, 1)
+        let idx = py_as_i64(vm_getattr(mut vm, self_v, "_arrived")?) ?? 0
+        let next = (idx + 1) % parties
+        let _ = vm_setattr(mut vm, self_v, "_arrived", PyVal.Int(next))
+        if next == 0 {
+            let act = vm_getattr(mut vm, self_v, "_action")?
+            if !(act is PyVal.NoneVal) { let _ = vm_call(mut vm, act, [], [])? }
+        }
+        return .Ok(PyVal.Int(idx))
+    }
+    if id == "threading.Barrier.abort" {
+        let _ = vm_setattr(mut vm, pos_args[0], "broken", PyVal.Bool(true))
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "threading.Barrier.reset" {
+        let _ = vm_setattr(mut vm, pos_args[0], "broken", PyVal.Bool(false))
+        let _ = vm_setattr(mut vm, pos_args[0], "_arrived", PyVal.Int(0))
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "threading.Condition.__init__" {
+        let self_v = pos_args[0]
+        let lock = if pos_args.len() >= 2 && !(pos_args[1] is PyVal.NoneVal) { pos_args[1].clone() } else {
+            call_misc_stdlib_builtin(mut vm, "threading.Lock", .None, [], [])?
+        }
+        let _ = vm_setattr(mut vm, self_v, "_lock", lock)
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "threading.Condition.wait_for" {
+        let pred = pos_args[1]
+        return vm_call(mut vm, pred, [], [])
+    }
+    if id == "threading.Semaphore.__init__" {
+        let val = if pos_args.len() >= 2 { py_as_i64(pos_args[1]) ?? 1 } else { 1 }
+        let _ = vm_setattr(mut vm, pos_args[0], "_value", PyVal.Int(val))
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "threading.Semaphore.acquire" {
+        let v = py_as_i64(vm_getattr(mut vm, pos_args[0], "_value")?) ?? 1
+        let blocking = if pos_args.len() >= 2 { py_truthy(vm, pos_args[1]) } else { true }
+        if v <= 0 && !blocking { return .Ok(PyVal.Bool(false)) }
+        let _ = vm_setattr(mut vm, pos_args[0], "_value", PyVal.Int(std.num.max(v - 1, 0)))
+        return .Ok(PyVal.Bool(true))
+    }
+    if id == "threading.Semaphore.release" {
+        let v = py_as_i64(vm_getattr(mut vm, pos_args[0], "_value")?) ?? 0
+        let _ = vm_setattr(mut vm, pos_args[0], "_value", PyVal.Int(v + 1))
+        return .Ok(PyVal.NoneVal)
+    }
+
+    // --- concurrent.futures ---
+    if id == "cf.Executor.__init__" { return .Ok(PyVal.NoneVal) }
+    if id == "cf.Executor.submit" {
+        let fn_v = pos_args[1]
+        let fargs: Vec<PyVal> = []
+        for i in 2u64..pos_args.len() { fargs.push(pos_args[i].clone()) }
+        let fcls = vm.builtin_classes.lookup("concurrent.futures.Future") ?? obj_cls
+        let (res_v, exc_v): (PyVal, PyVal) = match vm_call(mut vm, fn_v, fargs, kw_args) {
+            .Ok(v) => (v, PyVal.NoneVal),
+            .Err(VmErr.PyExc(ex)) => (PyVal.NoneVal, ex),
+            .Err(VmErr.Unsupported(u)) => return .Err(VmErr.Unsupported(u)),
+        }
+        return .Ok(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+            class_id: fcls,
+            attrs: [("_result", res_v), ("_exc", exc_v), ("_done", PyVal.Bool(true)), ("_cancelled", PyVal.Bool(false))],
+            native_kind: "Future",
+            native_idx: 0,
+        })))
+    }
+    if id == "cf.Executor.map" {
+        let fn_v = pos_args[1]
+        let xs = vm_to_vec(mut vm, pos_args[2])?
+        let out: Vec<PyVal> = []
+        for x in xs { out.push(vm_call(mut vm, fn_v, [x.clone()], [])?) }
+        return .Ok(vm_alloc_val(mut vm, move HeapObj.Iter(PyIter { items: out, idx: 0, is_gen: false, gen_id: 0 })))
+    }
+    if id == "cf.Future.result" {
+        let ex = vm_getattr(mut vm, pos_args[0], "_exc")?
+        if !(ex is PyVal.NoneVal) { return .Err(VmErr.PyExc(ex)) }
+        return vm_getattr(mut vm, pos_args[0], "_result")
+    }
+    if id == "cf.Future.exception" { return vm_getattr(mut vm, pos_args[0], "_exc") }
+    if id == "cf.Future.done" { return .Ok(PyVal.Bool(true)) }
+    if id == "cf.Future.cancelled" { return .Ok(PyVal.Bool(false)) }
+    if id == "cf.Future.cancel" { return .Ok(PyVal.Bool(false)) }
+    if id == "cf.Future.add_done_callback" {
+        let _ = vm_call(mut vm, pos_args[1], [pos_args[0].clone()], [])?
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "cf.as_completed" {
+        let xs = vm_to_vec(mut vm, pos_args[0])?
+        return .Ok(vm_alloc_val(mut vm, move HeapObj.Iter(PyIter { items: xs, idx: 0, is_gen: false, gen_id: 0 })))
+    }
+    if id == "cf.wait" {
+        let xs = vm_to_vec(mut vm, pos_args[0])?
+        let done = vm_make_set(mut vm, xs, false)
+        let not_done = vm_make_set(mut vm, [], false)
+        return .Ok(vm_make_tuple(mut vm, [done, not_done]))
+    }
+
+    // --- atexit ---
+    if id == "atexit.register" {
+        let fn_v = pos_args[0].clone()
+        let rest: Vec<PyVal> = []
+        for i in 1u64..pos_args.len() { rest.push(pos_args[i].clone()) }
+        vm.atexit_hooks.push((fn_v.clone(), rest, kw_args.clone()))
+        return .Ok(fn_v)
+    }
+    if id == "atexit.unregister" {
+        let target = pos_args[0]
+        let kept: Vec<(PyVal, Vec<PyVal>, Vec<(str, PyVal)>)> = []
+        for (f, a, k) in vm.atexit_hooks {
+            if !py_is_same(f, target) { kept.push((f.clone(), a.clone(), k.clone())) }
+        }
+        vm.atexit_hooks = kept
+        return .Ok(PyVal.NoneVal)
+    }
+
+    // --- inspect ---
+    if id == "inspect.signature" {
+        let target = pos_args[0]
+        let empty_sentinel = vm.builtin_classes.lookup("inspect._empty") ?? obj_cls
+        let param_cls = vm.builtin_classes.lookup("inspect.Parameter") ?? obj_cls
+        let sig_cls = vm.builtin_classes.lookup("inspect.Signature") ?? obj_cls
+        let params_pairs: Vec<(PyVal, PyVal)> = []
+        let fn_obj_opt: Option<PyFunc> = match target {
+            PyVal.Obj(fid) if fid < vm.heap.len() => match vm.heap[fid] {
+                HeapObj.Function(f) => .Some(f.clone()),
+                HeapObj.BoundMethod { func, .. } => match func {
+                    PyVal.Obj(ffid) if ffid < vm.heap.len() => if vm.heap[ffid] is HeapObj.Function(f) { .Some(f.clone()) } else { .None },
+                    _ => .None,
+                },
+                HeapObj.Class(c) => match py_class_lookup_attr(vm, c.id, "__init__") {
+                    .Some(PyVal.Obj(ifid)) if ifid < vm.heap.len() => if vm.heap[ifid] is HeapObj.Function(f) { .Some(f.clone()) } else { .None },
+                    _ => .None,
+                },
+                _ => .None,
+            },
+            _ => .None,
+        }
+        let skip_first = match target {
+            PyVal.Obj(oid) if oid < vm.heap.len() => match vm.heap[oid] {
+                HeapObj.BoundMethod { .. } | HeapObj.Class(_) => true,
+                _ => false,
+            },
+            _ => false,
+        }
+        if fn_obj_opt is .Some(f) && f.code_unit_id < vm.units.len() && f.code_id.to_u64() < vm.units[f.code_unit_id].codes.len() {
+            let co = vm.units[f.code_unit_id].codes[f.code_id.to_u64()].clone()
+            let npos = co.pos_params.len()
+            let start_i: u64 = if skip_first && npos > 0 { 1 } else { 0 }
+            let def_start: u64 = if npos >= f.defaults.len() { npos - f.defaults.len() } else { 0 }
+            for i in start_i..npos {
+                let pname = co.pos_params[i].clone()
+                let def_v = if i >= def_start && (i - def_start) < f.defaults.len() {
+                    f.defaults[i - def_start].clone()
+                } else { PyVal.Obj(empty_sentinel) }
+                let pobj = vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+                    class_id: param_cls,
+                    attrs: [("name", PyVal.Str(pname.clone())), ("default", def_v), ("kind", PyVal.Int(1)), ("annotation", PyVal.Obj(empty_sentinel))],
+                    native_kind: "InspectParam", native_idx: 0,
+                }))
+                params_pairs.push((PyVal.Str(pname), pobj))
+            }
+            for pname in co.kwonly_params {
+                let def_v = attrs_get(f.kwdefaults.view_of(), pname) ?? PyVal.Obj(empty_sentinel)
+                let pobj = vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+                    class_id: param_cls,
+                    attrs: [("name", PyVal.Str(pname.clone())), ("default", def_v), ("kind", PyVal.Int(3)), ("annotation", PyVal.Obj(empty_sentinel))],
+                    native_kind: "InspectParam", native_idx: 0,
+                }))
+                params_pairs.push((PyVal.Str(pname.clone()), pobj))
+            }
+            if co.star_arg is .Some(pname) {
+                let pobj = vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+                    class_id: param_cls,
+                    attrs: [("name", PyVal.Str(pname.clone())), ("default", PyVal.Obj(empty_sentinel)), ("kind", PyVal.Int(2)), ("annotation", PyVal.Obj(empty_sentinel))],
+                    native_kind: "InspectParam", native_idx: 0,
+                }))
+                params_pairs.push((PyVal.Str(pname), pobj))
+            }
+            if co.kw_arg is .Some(pname) {
+                let pobj = vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+                    class_id: param_cls,
+                    attrs: [("name", PyVal.Str(pname.clone())), ("default", PyVal.Obj(empty_sentinel)), ("kind", PyVal.Int(4)), ("annotation", PyVal.Obj(empty_sentinel))],
+                    native_kind: "InspectParam", native_idx: 0,
+                }))
+                params_pairs.push((PyVal.Str(pname), pobj))
+            }
+        }
+        return .Ok(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+            class_id: sig_cls,
+            attrs: [("parameters", vm_make_dict(mut vm, params_pairs)), ("return_annotation", PyVal.Obj(empty_sentinel))],
+            native_kind: "InspectSignature", native_idx: 0,
+        })))
+    }
+    if id == "inspect.getsource" || id == "inspect.getfile" || id == "inspect.getsourcefile" {
+        let target = pos_args[0]
+        let (fname, sym_name, is_cls): (str, str, bool) = match target {
+            PyVal.Obj(oid) if oid < vm.heap.len() => match vm.heap[oid] {
+                HeapObj.Function(f) => {
+                    let fnm = if f.code_unit_id < vm.units.len() { vm.units[f.code_unit_id].filename.clone() } else { "" }
+                    (fnm, f.name.clone(), false)
+                }
+                HeapObj.BoundMethod { func, .. } => match func {
+                    PyVal.Obj(fid) if fid < vm.heap.len() => if vm.heap[fid] is HeapObj.Function(f) {
+                        let fnm = if f.code_unit_id < vm.units.len() { vm.units[f.code_unit_id].filename.clone() } else { "" }
+                        (fnm, f.name.clone(), false)
+                    } else { ("", "", false) },
+                    _ => ("", "", false),
+                },
+                HeapObj.Class(c) => {
+                    let fnm = if vm.modules.lookup(c.module) is .Some(mid) && mid < vm.heap.len() && vm.heap[mid] is HeapObj.Module(m) {
+                        m.file.clone()
+                    } else { "" }
+                    (fnm, c.name.clone(), true)
+                }
+                HeapObj.Module(m) => (m.file.clone(), "", false),
+                _ => ("", "", false),
+            },
+            _ => ("", "", false),
+        }
+        if id == "inspect.getfile" || id == "inspect.getsourcefile" {
+            if fname.is_empty() { return .Err(vm_exc_err(mut vm, "TypeError", "cannot find file for object")) }
+            return .Ok(PyVal.Str(fname))
+        }
+        if fname.is_empty() { return .Err(vm_exc_err(mut vm, "OSError", "could not get source code")) }
+        let raw = std.sys.Fs.read(fname) catch {
+            std.sys.IoError { .. } => return .Err(vm_exc_err(mut vm, "OSError", "could not read '$fname'"))
+        }
+        let src = btest.discover.decode_utf8_ascii_fallback(raw.view_of())
+        if sym_name.is_empty() { return .Ok(PyVal.Str(src)) }
+        let kw1 = if is_cls { "class $sym_name" } else { "def $sym_name(" }
+        let kw2 = if is_cls { "class $sym_name(" } else { "async def $sym_name(" }
+        let lines = src.split("\n")
+        let start_idx: Option<u64> = .None
+        let base_indent: u64 = 0
+        for li in 0u64..lines.len() {
+            let trimmed = lines[li].trim()
+            if trimmed.starts_with(kw1) || trimmed.starts_with(kw2) || (is_cls && trimmed.starts_with("class $sym_name:")) {
+                start_idx = .Some(li)
+                let ind: u64 = 0
+                while ind < lines[li].len() && (lines[li].byte(ind) == ' ' || lines[li].byte(ind) == '\t') { ind += 1 }
+                base_indent = ind
+                break
+            }
+        }
+        let .Some(si) = start_idx else { return .Err(vm_exc_err(mut vm, "OSError", "could not find source for $sym_name")) }
+        let out_lines: Vec<str> = [lines[si].clone()]
+        let k = si + 1
+        while k < lines.len() {
+            let l = lines[k]
+            if l.trim().is_empty() {
+                out_lines.push(l.clone())
+                k += 1
+                continue
+            }
+            let ind: u64 = 0
+            while ind < l.len() && (l.byte(ind) == ' ' || l.byte(ind) == '\t') { ind += 1 }
+            if ind <= base_indent { break }
+            out_lines.push(l.clone())
+            k += 1
+        }
+        return .Ok(PyVal.Str("${std.text.join(out_lines, "\n")}\n"))
+    }
+    if id == "inspect.getmembers" {
+        let obj = pos_args[0]
+        let pred: Option<PyVal> = if pos_args.len() >= 2 && !(pos_args[1] is PyVal.NoneVal) { .Some(pos_args[1].clone()) } else { .None }
+        let pairs: Vec<(str, PyVal)> = match obj {
+            PyVal.Obj(oid) if oid < vm.heap.len() => match vm.heap[oid] {
+                HeapObj.Module(m) => m.attrs.clone(),
+                HeapObj.Class(c) => c.attrs.clone(),
+                HeapObj.Instance(inst) => inst.attrs.clone(),
+                _ => [],
+            },
+            _ => [],
+        }
+        pairs.sort_by(|a, b| std.Ord.cmp(a.0, b.0))
+        let out: Vec<PyVal> = []
+        for (k, v) in pairs {
+            let keep = match pred {
+                .Some(pfn) => py_truthy(vm, vm_call(mut vm, pfn, [v.clone()], [])?),
+                .None => true,
+            }
+            if keep { out.push(vm_make_tuple(mut vm, [PyVal.Str(k.clone()), v.clone()])) }
+        }
+        return .Ok(vm_make_list(mut vm, out))
+    }
+    if id == "inspect.ismethod" {
+        let is_m = if pos_args[0] is PyVal.Obj(oid) && oid < vm.heap.len() { vm.heap[oid] is HeapObj.BoundMethod { .. } } else { false }
+        return .Ok(PyVal.Bool(is_m))
+    }
+    if id == "inspect.ismodule" {
+        let is_m = if pos_args[0] is PyVal.Obj(oid) && oid < vm.heap.len() { vm.heap[oid] is HeapObj.Module(_) } else { false }
+        return .Ok(PyVal.Bool(is_m))
+    }
+    if id == "inspect.iscoroutinefunction" {
+        let is_cf = if pos_args[0] is PyVal.Obj(oid) && oid < vm.heap.len() && vm.heap[oid] is HeapObj.Function(f) {
+            f.code_unit_id < vm.units.len() && f.code_id.to_u64() < vm.units[f.code_unit_id].codes.len()
+                && vm.units[f.code_unit_id].codes[f.code_id.to_u64()].is_coroutine
+        } else { false }
+        return .Ok(PyVal.Bool(is_cf))
+    }
+    if id == "inspect.isgeneratorfunction" {
+        let is_gf = if pos_args[0] is PyVal.Obj(oid) && oid < vm.heap.len() && vm.heap[oid] is HeapObj.Function(f) {
+            f.code_unit_id < vm.units.len() && f.code_id.to_u64() < vm.units[f.code_unit_id].codes.len()
+                && vm.units[f.code_unit_id].codes[f.code_id.to_u64()].is_generator
+        } else { false }
+        return .Ok(PyVal.Bool(is_gf))
+    }
+    if id == "inspect.unwrap" {
+        let cur = pos_args[0].clone()
+        for _ in 0u64..16u64 {
+            if vm_getattr(mut vm, cur, "__wrapped__") is .Ok(w) { cur = w } else { break }
+        }
+        return .Ok(cur)
+    }
+
+    // --- signal ---
+    if id == "signal.signal" {
+        let sig = py_as_i64(pos_args[0]) ?? 0
+        let handler = pos_args[1].clone()
+        let prev = vm.signal_handlers.lookup(sig) ?? PyVal.Int(0)
+        vm.signal_handlers.insert(sig, handler)
+        return .Ok(prev)
+    }
+    if id == "signal.getsignal" {
+        let sig = py_as_i64(pos_args[0]) ?? 0
+        return .Ok(vm.signal_handlers.lookup(sig) ?? PyVal.Int(0))
+    }
+    if id == "signal.raise_signal" || id == "signal.alarm" {
+        return .Ok(PyVal.Int(0))
+    }
+
+    // --- ipaddress ---
+    if id == "ipaddress.ip_address" {
+        return make_ipaddress_obj(mut vm, py_str(vm, pos_args[0]))
+    }
+    if id == "ipaddress.ip_network" {
+        return make_ipnetwork_obj(mut vm, py_str(vm, pos_args[0]))
+    }
+    if id == "ipaddress.Net.__contains__" {
+        let net_v = pos_args[0]
+        let addr_v = if pos_args[1] is PyVal.Str(s) { make_ipaddress_obj(mut vm, s)? } else { pos_args[1].clone() }
+        let net_ver = py_as_i64(vm_getattr(mut vm, net_v, "version")?) ?? 4
+        let addr_ver = py_as_i64(vm_getattr(mut vm, addr_v, "version")?) ?? 4
+        if net_ver != addr_ver { return .Ok(PyVal.Bool(false)) }
+        if net_ver == 4 {
+            let n_int = (py_as_i64(vm_getattr(mut vm, net_v, "_net_int")?) ?? 0).to_u64()
+            let mask = (py_as_i64(vm_getattr(mut vm, net_v, "_mask")?) ?? 0).to_u64()
+            let a_int = (py_as_i64(vm_getattr(mut vm, addr_v, "_int")?) ?? 0).to_u64()
+            return .Ok(PyVal.Bool((a_int & mask) == (n_int & mask)))
+        }
+        let n_hi = (py_as_i64(vm_getattr(mut vm, net_v, "_net_hi")?) ?? 0).to_u64()
+        let n_lo = (py_as_i64(vm_getattr(mut vm, net_v, "_net_lo")?) ?? 0).to_u64()
+        let pref = (py_as_i64(vm_getattr(mut vm, net_v, "prefixlen")?) ?? 128).to_u64()
+        let a_hi = (py_as_i64(vm_getattr(mut vm, addr_v, "_hi")?) ?? 0).to_u64()
+        let a_lo = (py_as_i64(vm_getattr(mut vm, addr_v, "_lo")?) ?? 0).to_u64()
+        if pref == 0 { return .Ok(PyVal.Bool(true)) }
+        if pref <= 64 {
+            let mhi: u64 = if pref == 64 { 0xffffffffffffffffu64 } else { ~((1u64 << (64u64 - pref)) - 1u64) }
+            return .Ok(PyVal.Bool((a_hi & mhi) == (n_hi & mhi)))
+        }
+        let rem = pref - 64
+        let mlo: u64 = if rem == 64 { 0xffffffffffffffffu64 } else { ~((1u64 << (64u64 - rem)) - 1u64) }
+        return .Ok(PyVal.Bool(a_hi == n_hi && (a_lo & mlo) == (n_lo & mlo)))
+    }
+
+    // --- difflib ---
+    if id == "difflib.SequenceMatcher.__init__" {
+        let self_v = pos_args[0]
+        let a = if pos_args.len() >= 3 { pos_args[2].clone() } else { attrs_get(kw_args.view_of(), "a") ?? PyVal.Str("") }
+        let b = if pos_args.len() >= 4 { pos_args[3].clone() } else { attrs_get(kw_args.view_of(), "b") ?? PyVal.Str("") }
+        let _ = vm_setattr(mut vm, self_v, "a", a)
+        let _ = vm_setattr(mut vm, self_v, "b", b)
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "difflib.SequenceMatcher.ratio" || id == "difflib.SequenceMatcher.quick_ratio" {
+        let a = vm_getattr(mut vm, pos_args[0], "a")?
+        let b = vm_getattr(mut vm, pos_args[0], "b")?
+        return .Ok(PyVal.Float(difflib_ratio_vals(mut vm, a, b)?))
+    }
+    if id == "difflib.SequenceMatcher.get_opcodes" {
+        let a = vm_to_vec(mut vm, vm_getattr(mut vm, pos_args[0], "a")?)?
+        let b = vm_to_vec(mut vm, vm_getattr(mut vm, pos_args[0], "b")?)?
+        let ops: Vec<PyVal> = []
+        let i: u64 = 0
+        let j: u64 = 0
+        while i < a.len() && j < b.len() {
+            if py_eq_simple(vm, a[i], b[j]) {
+                let si = i; let sj = j
+                while i < a.len() && j < b.len() && py_eq_simple(vm, a[i], b[j]) { i += 1; j += 1 }
+                ops.push(vm_make_tuple(mut vm, [PyVal.Str("equal"), PyVal.Int(si.to_i64()), PyVal.Int(i.to_i64()), PyVal.Int(sj.to_i64()), PyVal.Int(j.to_i64())]))
+            } else {
+                let si = i; let sj = j
+                // Look ahead for next match in a or b
+                let found_i = a.len(); let found_j = b.len()
+                let k: u64 = 1
+                while k < 32 && found_i == a.len() {
+                    if i + k < a.len() && py_eq_simple(vm, a[i + k], b[j]) { found_i = i + k; found_j = j; break }
+                    if j + k < b.len() && py_eq_simple(vm, a[i], b[j + k]) { found_i = i; found_j = j + k; break }
+                    if i + k < a.len() && j + k < b.len() && py_eq_simple(vm, a[i + k], b[j + k]) { found_i = i + k; found_j = j + k; break }
+                    k += 1
+                }
+                i = found_i; j = found_j
+                let tag = if i > si && j > sj { "replace" } else if i > si { "delete" } else { "insert" }
+                ops.push(vm_make_tuple(mut vm, [PyVal.Str(tag), PyVal.Int(si.to_i64()), PyVal.Int(i.to_i64()), PyVal.Int(sj.to_i64()), PyVal.Int(j.to_i64())]))
+            }
+        }
+        if i < a.len() {
+            ops.push(vm_make_tuple(mut vm, [PyVal.Str("delete"), PyVal.Int(i.to_i64()), PyVal.Int(a.len().to_i64()), PyVal.Int(j.to_i64()), PyVal.Int(j.to_i64())]))
+        }
+        if j < b.len() {
+            ops.push(vm_make_tuple(mut vm, [PyVal.Str("insert"), PyVal.Int(i.to_i64()), PyVal.Int(i.to_i64()), PyVal.Int(j.to_i64()), PyVal.Int(b.len().to_i64())]))
+        }
+        return .Ok(vm_make_list(mut vm, ops))
+    }
+    if id == "difflib.ndiff" {
+        let a = vm_to_vec(mut vm, pos_args[0])?
+        let b = vm_to_vec(mut vm, pos_args[1])?
+        let out: Vec<PyVal> = []
+        let i: u64 = 0; let j: u64 = 0
+        while i < a.len() && j < b.len() {
+            let sa = py_str(vm, a[i]); let sb = py_str(vm, b[j])
+            if sa == sb { out.push(PyVal.Str("  $sa")); i += 1; j += 1 }
+            else { out.push(PyVal.Str("- $sa")); out.push(PyVal.Str("+ $sb")); i += 1; j += 1 }
+        }
+        while i < a.len() { out.push(PyVal.Str("- ${py_str(vm, a[i])}")); i += 1 }
+        while j < b.len() { out.push(PyVal.Str("+ ${py_str(vm, b[j])}")); j += 1 }
+        return .Ok(vm_alloc_val(mut vm, move HeapObj.Iter(PyIter { items: out, idx: 0, is_gen: false, gen_id: 0 })))
+    }
+    if id == "difflib.get_close_matches" {
+        let word = pos_args[0]
+        let poss = vm_to_vec(mut vm, pos_args[1])?
+        let n = if pos_args.len() >= 3 { std.num.max(py_as_i64(pos_args[2]) ?? 3, 0).to_u64() } else { 3 }
+        let cutoff = if pos_args.len() >= 4 { py_as_f64(pos_args[3]) ?? 0.6 } else { 0.6 }
+        let scored: Vec<(f64, PyVal)> = []
+        for p in poss {
+            let r = difflib_ratio_vals(mut vm, word, p)?
+            if r >= cutoff { scored.push((r, p.clone())) }
+        }
+        scored.sort_by(|x, y| if x.0 > y.0 { std.Ordering.Less } else if x.0 < y.0 { std.Ordering.Greater } else { std.Ordering.Equal })
+        let out: Vec<PyVal> = []
+        let lim = std.num.min(n, scored.len())
+        for i in 0u64..lim { out.push(scored[i].1.clone()) }
+        return .Ok(vm_make_list(mut vm, out))
+    }
+
+    // --- importlib.resources.files ---
+    if id == "importlib.resources.files" {
+        let pkg = py_str(vm, pos_args[0])
+        let rel = pkg.replace(".", "/")
+        for sp in vm.sys_path {
+            let cand = std.path.join(sp, rel)
+            if (std.sys.Fs.exists(cand) catch { std.sys.IoError { .. } => false }) {
+                return .Ok(vm_make_path_obj(mut vm, cand))
+            }
+        }
+        return .Ok(vm_make_path_obj(mut vm, rel))
+    }
+
+    let _ = bound_self
+    .Err(vm_unsupported(mut vm, "unsupported stage5 builtin: $id"))
+}
+
+// ============================================================================
+// IP Address & Difflib Helpers
+// ============================================================================
+
+fn parse_ipv4_u32(s: str) -> Option<u64> {
+    let parts = s.split(".")
+    if parts.len() != 4 { return .None }
+    let v: u64 = 0
+    for p in parts {
+        if p.is_empty() || p.len() > 3 { return .None }
+        let n_opt: Option<u64> = try std.num.parse_u64(p)
+        let .Some(n) = n_opt else { return .None }
+        if n > 255 { return .None }
+        v = (v << 8u64) | n
+    }
+    .Some(v)
+}
+
+fn parse_ipv6_u128(s: str) -> Option<(u64, u64)> {
+    if !s.contains(":") { return .None }
+    let clean = s.clone()
+    if (try clean.find("%")) is .Ok(zi) { clean = clean[0..zi].clone() }
+    let groups: Vec<u64> = []
+    if (try clean.find("::")) is .Ok(di) {
+        let left_s = clean[0..di].clone()
+        let right_s = clean[(di + 2)..clean.len()].clone()
+        let left: Vec<str> = if left_s.is_empty() { [] } else { left_s.split(":") }
+        let right: Vec<str> = if right_s.is_empty() { [] } else { right_s.split(":") }
+        if left.len() + right.len() > 8 { return .None }
+        for g in left { groups.push(parse_hex_u16(g)?) }
+        let zeros = 8 - left.len() - right.len()
+        for _ in 0u64..zeros { groups.push(0) }
+        for g in right { groups.push(parse_hex_u16(g)?) }
+    } else {
+        let parts = clean.split(":")
+        if parts.len() != 8 { return .None }
+        for g in parts { groups.push(parse_hex_u16(g)?) }
+    }
+    if groups.len() != 8 { return .None }
+    let hi: u64 = (groups[0] << 48u64) | (groups[1] << 32u64) | (groups[2] << 16u64) | groups[3]
+    let lo: u64 = (groups[4] << 48u64) | (groups[5] << 32u64) | (groups[6] << 16u64) | groups[7]
+    .Some((hi, lo))
+}
+
+fn parse_hex_u16(s: str) -> Option<u64> {
+    if s.is_empty() || s.len() > 4 { return .None }
+    let v: u64 = 0
+    for b in std.bytes.of_str(s) {
+        if !bt_is_hex(b) { return .None }
+        v = (v << 4u64) | bt_hex_val(b).to_u64()
+    }
+    .Some(v)
+}
+
+fn make_ipaddress_obj(mut vm: Vm, s: str) -> Result<PyVal, VmErr> {
+    let cls = vm.builtin_classes.lookup("SimpleNamespace") ?? (vm.builtin_classes.lookup("object") ?? 0)
+    if parse_ipv4_u32(s) is .Some(v) {
+        let b0 = (v >> 24u64) & 0xffu64
+        let b1 = (v >> 16u64) & 0xffu64
+        let is_loop = b0 == 127
+        let is_priv = is_loop || b0 == 10 || (b0 == 172 && b1 >= 16 && b1 <= 31) || (b0 == 192 && b1 == 168) || (b0 == 169 && b1 == 254) || b0 == 0
+        let is_ll = b0 == 169 && b1 == 254
+        let is_mc = b0 >= 224 && b0 <= 239
+        let is_unspec = v == 0
+        let is_glob = !is_priv && !is_mc && !(b0 == 100 && b1 >= 64 && b1 <= 127)
+        let packed: Vec<u8> = [b0.to_u8(), b1.to_u8(), ((v >> 8u64) & 0xffu64).to_u8(), (v & 0xffu64).to_u8()]
+        return .Ok(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+            class_id: cls,
+            attrs: [
+                ("_str", PyVal.Str(s.clone())), ("_int", PyVal.Int(v.to_i64())), ("version", PyVal.Int(4)),
+                ("is_loopback", PyVal.Bool(is_loop)), ("is_private", PyVal.Bool(is_priv)),
+                ("is_link_local", PyVal.Bool(is_ll)), ("is_multicast", PyVal.Bool(is_mc)),
+                ("is_unspecified", PyVal.Bool(is_unspec)), ("is_global", PyVal.Bool(is_glob)),
+                ("is_reserved", PyVal.Bool(b0 >= 240)), ("packed", PyVal.Bytes(packed)),
+            ],
+            native_kind: "IpAddress", native_idx: 0,
+        })))
+    }
+    if parse_ipv6_u128(s) is .Some((hi, lo)) {
+        let is_loop = hi == 0 && lo == 1
+        let is_unspec = hi == 0 && lo == 0
+        let is_ll = (hi & 0xffc0000000000000u64) == 0xfe80000000000000u64
+        let is_ula = (hi & 0xfe00000000000000u64) == 0xfc00000000000000u64
+        let is_mc = (hi & 0xff00000000000000u64) == 0xff00000000000000u64
+        let is_priv = is_loop || is_unspec || is_ll || is_ula
+        return .Ok(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+            class_id: cls,
+            attrs: [
+                ("_str", PyVal.Str(s.clone())), ("_hi", PyVal.Int(hi.to_i64())), ("_lo", PyVal.Int(lo.to_i64())),
+                ("version", PyVal.Int(6)), ("is_loopback", PyVal.Bool(is_loop)),
+                ("is_private", PyVal.Bool(is_priv)), ("is_link_local", PyVal.Bool(is_ll)),
+                ("is_multicast", PyVal.Bool(is_mc)), ("is_unspecified", PyVal.Bool(is_unspec)),
+                ("is_global", PyVal.Bool(!is_priv && !is_mc)), ("is_reserved", PyVal.Bool(false)),
+            ],
+            native_kind: "IpAddress", native_idx: 0,
+        })))
+    }
+    .Err(vm_exc_err(mut vm, "ValueError", "'$s' does not appear to be an IPv4 or IPv6 address"))
+}
+
+fn make_ipnetwork_obj(mut vm: Vm, s: str) -> Result<PyVal, VmErr> {
+    let cls = vm.builtin_classes.lookup("ipaddress.Network") ?? (vm.builtin_classes.lookup("object") ?? 0)
+    let (addr_part, pref_opt): (str, Option<u64>) = match try s.find("/") {
+        .Ok(si) => {
+            let p_str = s[(si + 1)..s.len()].clone()
+            let pn: Option<u64> = try std.num.parse_u64(p_str)
+            (s[0..si].clone(), pn)
+        }
+        .Err(_) => (s.clone(), .None),
+    }
+    if parse_ipv4_u32(addr_part) is .Some(v) {
+        let pref = pref_opt ?? 32
+        if pref > 32 { return .Err(vm_exc_err(mut vm, "ValueError", "invalid prefixlen")) }
+        let mask: u64 = if pref == 0 { 0 } else { (0xffffffffu64 << (32u64 - pref)) & 0xffffffffu64 }
+        return .Ok(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+            class_id: cls,
+            attrs: [("_str", PyVal.Str(s.clone())), ("version", PyVal.Int(4)), ("prefixlen", PyVal.Int(pref.to_i64())), ("_net_int", PyVal.Int((v & mask).to_i64())), ("_mask", PyVal.Int(mask.to_i64()))],
+            native_kind: "IpNetwork", native_idx: 0,
+        })))
+    }
+    if parse_ipv6_u128(addr_part) is .Some((hi, lo)) {
+        let pref = pref_opt ?? 128
+        if pref > 128 { return .Err(vm_exc_err(mut vm, "ValueError", "invalid prefixlen")) }
+        return .Ok(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+            class_id: cls,
+            attrs: [("_str", PyVal.Str(s.clone())), ("version", PyVal.Int(6)), ("prefixlen", PyVal.Int(pref.to_i64())), ("_net_hi", PyVal.Int(hi.to_i64())), ("_net_lo", PyVal.Int(lo.to_i64()))],
+            native_kind: "IpNetwork", native_idx: 0,
+        })))
+    }
+    .Err(vm_exc_err(mut vm, "ValueError", "'$s' does not appear to be an IPv4 or IPv6 network"))
+}
+
+fn difflib_ratio_vals(mut vm: Vm, a: PyVal, b: PyVal) -> Result<f64, VmErr> {
+    let sa = py_str(vm, a)
+    let sb = py_str(vm, b)
+    let ba = std.bytes.of_str(sa)
+    let bb = std.bytes.of_str(sb)
+    let tot = ba.len() + bb.len()
+    if tot == 0 { return .Ok(1.0) }
+    // Longest common subsequence length (bounded to keep O(N*M) fast)
+    let na = std.num.min(ba.len(), 512)
+    let nb = std.num.min(bb.len(), 512)
+    let prev = Vec.filled<u64>(nb + 1, 0)
+    let cur = Vec.filled<u64>(nb + 1, 0)
+    for i in 0u64..na {
+        for j in 0u64..nb {
+            if ba[i] == bb[j] {
+                cur[j + 1] = prev[j] + 1
+            } else {
+                cur[j + 1] = std.num.max(prev[j + 1], cur[j])
+            }
+        }
+        for j in 0u64..=nb { prev[j] = cur[j]; cur[j] = 0 }
+    }
+    let matches = prev[nb]
+    .Ok((2.0 * matches.to_f64()) / (na + nb).to_f64())
+}

@@ -1,0 +1,866 @@
+namespace btest.bpy
+
+// Pure-Blood Bounded Backtracking Regex Engine (Stage 5, Pillar 5C)
+// Used automatically whenever `pkg/regex` (linear-time NFA) declines a Python pattern
+// containing lookahead (?=...), (?!...), lookbehind (?<=...), (?<!...), backreferences
+// (\1-\9, (?P=name)), \Z, or scoped inline flags.
+
+@derive(Copy, Eq)
+pub enum BtAnchor {
+    Start,
+    End,
+    AbsStart,
+    AbsEnd,
+    WordBound,
+    NotWordBound,
+}
+
+@derive(Copy, Eq)
+pub enum BtClassItem {
+    Byte(u8),
+    Range(u8, u8),
+    Word,
+    NotWord,
+    Digit,
+    NotDigit,
+    Space,
+    NotSpace,
+}
+
+pub enum BtNode {
+    Empty,
+    Lit(u8),
+    Any,
+    Class { negated: bool, items: Vec<BtClassItem> },
+    Anchor(BtAnchor),
+    Seq(Vec<u64>),
+    Alt(Vec<u64>),
+    Group { idx: u64, body: u64, set_flags: i64, clr_flags: i64 },
+    Quant { body: u64, min: u64, max: Option<u64>, lazy: bool },
+    Lookahead { body: u64, positive: bool },
+    Lookbehind { body: u64, positive: bool },
+    Backref(u64),
+    FlagMod { set_flags: i64, clr_flags: i64 },
+}
+
+pub struct BtRegex {
+    pub pattern: str
+    pub flags: i64
+    pub root: u64
+    pub nodes: Vec<BtNode>
+    pub num_groups: u64
+    pub group_names: Vec<(str, u64)>
+}
+
+pub struct BtMatch {
+    pub spans: Vec<Option<(u64, u64)>>
+}
+
+const BT_FLAG_IGNORECASE: i64 = 2
+const BT_FLAG_MULTILINE: i64 = 8
+const BT_FLAG_DOTALL: i64 = 16
+const BT_FLAG_VERBOSE: i64 = 64
+const BT_STEP_BUDGET: u64 = 2500000u64
+
+struct BtParser {
+    src: Vec<u8>
+    pos: u64
+    flags: i64
+    nodes: Vec<BtNode>
+    num_groups: u64
+    group_names: Vec<(str, u64)>
+}
+
+fn bt_alloc(mut p: BtParser, move n: BtNode) -> u64 {
+    let id = p.nodes.len()
+    p.nodes.push(move n)
+    id
+}
+
+fn bt_is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+fn bt_is_hex(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') }
+fn bt_hex_val(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { b - '0' }
+    else if b >= 'a' && b <= 'f' { (b - 'a') + 10u8 }
+    else if b >= 'A' && b <= 'F' { (b - 'A') + 10u8 }
+    else { 0u8 }
+}
+fn bt_to_lower(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32u8 } else { b } }
+fn bt_is_word(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b >= 128u8
+}
+fn bt_is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0bu8 || b == 0x0cu8
+}
+
+fn bt_skip_verbose(mut p: BtParser, active_flags: i64) {
+    if (active_flags & BT_FLAG_VERBOSE) == 0 { return () }
+    while p.pos < p.src.len() {
+        let c = p.src[p.pos]
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            p.pos += 1
+        } else if c == '#' {
+            while p.pos < p.src.len() && p.src[p.pos] != '\n' { p.pos += 1 }
+        } else {
+            break
+        }
+    }
+}
+
+fn bt_parse_escape_byte(mut p: BtParser) -> Result<u8, str> {
+    if p.pos >= p.src.len() { return .Err("bad escape at end of pattern") }
+    let c = p.src[p.pos]
+    p.pos += 1
+    if c == 'n' { return .Ok('\n') }
+    if c == 'r' { return .Ok('\r') }
+    if c == 't' { return .Ok('\t') }
+    if c == 'f' { return .Ok(0x0cu8) }
+    if c == 'v' { return .Ok(0x0bu8) }
+    if c == 'a' { return .Ok(0x07u8) }
+    if c == '0' { return .Ok(0u8) }
+    if c == 'x' && p.pos + 2 <= p.src.len() && bt_is_hex(p.src[p.pos]) && bt_is_hex(p.src[p.pos + 1]) {
+        let v = (bt_hex_val(p.src[p.pos]) << 4u8) | bt_hex_val(p.src[p.pos + 1])
+        p.pos += 2
+        return .Ok(v)
+    }
+    if c == 'u' && p.pos + 4 <= p.src.len() {
+        let v: u32 = 0
+        for _ in 0u64..4u64 {
+            v = (v << 4u32) | bt_hex_val(p.src[p.pos]).to_u32()
+            p.pos += 1
+        }
+        return .Ok((v & 0xffu32).to_u8())
+    }
+    .Ok(c)
+}
+
+fn bt_parse_class(mut p: BtParser) -> Result<u64, str> {
+    // '[' already consumed
+    let negated = false
+    if p.pos < p.src.len() && p.src[p.pos] == '^' {
+        negated = true
+        p.pos += 1
+    }
+    let items: Vec<BtClassItem> = []
+    let first = true
+    while p.pos < p.src.len() {
+        let c = p.src[p.pos]
+        if c == ']' && !first {
+            p.pos += 1
+            return .Ok(bt_alloc(mut p, move BtNode.Class { negated, items }))
+        }
+        first = false
+        let single_byte: Option<u8> = .None
+        if c == '\\' {
+            p.pos += 1
+            if p.pos >= p.src.len() { return .Err("unterminated character class") }
+            let e = p.src[p.pos]
+            if e == 'd' { p.pos += 1; items.push(BtClassItem.Digit); continue }
+            if e == 'D' { p.pos += 1; items.push(BtClassItem.NotDigit); continue }
+            if e == 'w' { p.pos += 1; items.push(BtClassItem.Word); continue }
+            if e == 'W' { p.pos += 1; items.push(BtClassItem.NotWord); continue }
+            if e == 's' { p.pos += 1; items.push(BtClassItem.Space); continue }
+            if e == 'S' { p.pos += 1; items.push(BtClassItem.NotSpace); continue }
+            let b = bt_parse_escape_byte(mut p)?
+            single_byte = .Some(b)
+        } else {
+            p.pos += 1
+            single_byte = .Some(c)
+        }
+        if single_byte is .Some(lo) {
+            if p.pos + 1 < p.src.len() && p.src[p.pos] == '-' && p.src[p.pos + 1] != ']' {
+                p.pos += 1 // consume '-'
+                let hi = if p.src[p.pos] == '\\' {
+                    p.pos += 1
+                    bt_parse_escape_byte(mut p)?
+                } else {
+                    let h = p.src[p.pos]
+                    p.pos += 1
+                    h
+                }
+                items.push(BtClassItem.Range(lo, hi))
+            } else {
+                items.push(BtClassItem.Byte(lo))
+            }
+        }
+    }
+    .Err("unterminated character class")
+}
+
+fn bt_parse_alt(mut p: BtParser, active_flags: i64, depth: u64) -> Result<u64, str> {
+    if depth > 96 { return .Err("regex nesting too deep") }
+    let branches: Vec<u64> = []
+    branches.push(bt_parse_seq(mut p, active_flags, depth + 1)?)
+    while p.pos < p.src.len() && p.src[p.pos] == '|' {
+        p.pos += 1
+        branches.push(bt_parse_seq(mut p, active_flags, depth + 1)?)
+    }
+    if branches.len() == 1 { return .Ok(branches[0]) }
+    .Ok(bt_alloc(mut p, move BtNode.Alt(branches)))
+}
+
+fn bt_parse_seq(mut p: BtParser, active_flags: i64, depth: u64) -> Result<u64, str> {
+    let cur_flags = active_flags
+    let seq: Vec<u64> = []
+    loop {
+        bt_skip_verbose(mut p, cur_flags)
+        if p.pos >= p.src.len() { break }
+        let c = p.src[p.pos]
+        if c == ')' || c == '|' { break }
+        let atom = bt_parse_atom(mut p, mut cur_flags, depth)?
+        // Check for quantifier
+        bt_skip_verbose(mut p, cur_flags)
+        if p.pos < p.src.len() {
+            let qc = p.src[p.pos]
+            if qc == '*' || qc == '+' || qc == '?' {
+                p.pos += 1
+                let lazy = false
+                if p.pos < p.src.len() && (p.src[p.pos] == '?' || p.src[p.pos] == '+') {
+                    lazy = p.src[p.pos] == '?'
+                    p.pos += 1
+                }
+                let (mn, mx): (u64, Option<u64>) = if qc == '*' { (0, .None) } else if qc == '+' { (1, .None) } else { (0, .Some(1)) }
+                atom = bt_alloc(mut p, move BtNode.Quant { body: atom, min: mn, max: mx, lazy })
+            } else if qc == '{' {
+                let save = p.pos
+                p.pos += 1
+                let mn: u64 = 0
+                let has_min = false
+                while p.pos < p.src.len() && bt_is_digit(p.src[p.pos]) {
+                    mn = mn * 10 + (p.src[p.pos] - '0').to_u64()
+                    has_min = true
+                    p.pos += 1
+                }
+                let ok_q = false
+                let mx: Option<u64> = .Some(mn)
+                if has_min && p.pos < p.src.len() && p.src[p.pos] == '}' {
+                    p.pos += 1
+                    ok_q = true
+                } else if p.pos < p.src.len() && p.src[p.pos] == ',' {
+                    p.pos += 1
+                    let hi: u64 = 0
+                    let has_hi = false
+                    while p.pos < p.src.len() && bt_is_digit(p.src[p.pos]) {
+                        hi = hi * 10 + (p.src[p.pos] - '0').to_u64()
+                        has_hi = true
+                        p.pos += 1
+                    }
+                    if (has_min || has_hi) && p.pos < p.src.len() && p.src[p.pos] == '}' {
+                        p.pos += 1
+                        mx = if has_hi { .Some(hi) } else { .None }
+                        ok_q = true
+                    }
+                }
+                if ok_q {
+                    let lazy = false
+                    if p.pos < p.src.len() && (p.src[p.pos] == '?' || p.src[p.pos] == '+') {
+                        lazy = p.src[p.pos] == '?'
+                        p.pos += 1
+                    }
+                    atom = bt_alloc(mut p, move BtNode.Quant { body: atom, min: mn, max: mx, lazy })
+                } else {
+                    p.pos = save
+                }
+            }
+        }
+        seq.push(atom)
+    }
+    if seq.is_empty() { return .Ok(bt_alloc(mut p, move BtNode.Empty)) }
+    if seq.len() == 1 { return .Ok(seq[0]) }
+    .Ok(bt_alloc(mut p, move BtNode.Seq(seq)))
+}
+
+fn bt_flag_bit(c: u8) -> i64 {
+    if c == 'i' { return BT_FLAG_IGNORECASE }
+    if c == 'm' { return BT_FLAG_MULTILINE }
+    if c == 's' { return BT_FLAG_DOTALL }
+    if c == 'x' { return BT_FLAG_VERBOSE }
+    0
+}
+
+fn bt_parse_atom(mut p: BtParser, mut cur_flags: i64, depth: u64) -> Result<u64, str> {
+    let c = p.src[p.pos]
+    if c == '.' {
+        p.pos += 1
+        return .Ok(bt_alloc(mut p, move BtNode.Any))
+    }
+    if c == '^' {
+        p.pos += 1
+        return .Ok(bt_alloc(mut p, move BtNode.Anchor(BtAnchor.Start)))
+    }
+    if c == '$' {
+        p.pos += 1
+        return .Ok(bt_alloc(mut p, move BtNode.Anchor(BtAnchor.End)))
+    }
+    if c == '[' {
+        p.pos += 1
+        return bt_parse_class(mut p)
+    }
+    if c == '\\' {
+        p.pos += 1
+        if p.pos >= p.src.len() { return .Err("trailing backslash") }
+        let e = p.src[p.pos]
+        if e == 'A' { p.pos += 1; return .Ok(bt_alloc(mut p, move BtNode.Anchor(BtAnchor.AbsStart))) }
+        if e == 'Z' { p.pos += 1; return .Ok(bt_alloc(mut p, move BtNode.Anchor(BtAnchor.AbsEnd))) }
+        if e == 'b' { p.pos += 1; return .Ok(bt_alloc(mut p, move BtNode.Anchor(BtAnchor.WordBound))) }
+        if e == 'B' { p.pos += 1; return .Ok(bt_alloc(mut p, move BtNode.Anchor(BtAnchor.NotWordBound))) }
+        if e == 'd' { p.pos += 1; return .Ok(bt_alloc(mut p, move BtNode.Class { negated: false, items: [BtClassItem.Digit] })) }
+        if e == 'D' { p.pos += 1; return .Ok(bt_alloc(mut p, move BtNode.Class { negated: false, items: [BtClassItem.NotDigit] })) }
+        if e == 'w' { p.pos += 1; return .Ok(bt_alloc(mut p, move BtNode.Class { negated: false, items: [BtClassItem.Word] })) }
+        if e == 'W' { p.pos += 1; return .Ok(bt_alloc(mut p, move BtNode.Class { negated: false, items: [BtClassItem.NotWord] })) }
+        if e == 's' { p.pos += 1; return .Ok(bt_alloc(mut p, move BtNode.Class { negated: false, items: [BtClassItem.Space] })) }
+        if e == 'S' { p.pos += 1; return .Ok(bt_alloc(mut p, move BtNode.Class { negated: false, items: [BtClassItem.NotSpace] })) }
+        if e >= '1' && e <= '9' {
+            let gid = (e - '0').to_u64()
+            p.pos += 1
+            if p.pos < p.src.len() && bt_is_digit(p.src[p.pos]) && (gid * 10 + (p.src[p.pos] - '0').to_u64()) <= p.num_groups {
+                gid = gid * 10 + (p.src[p.pos] - '0').to_u64()
+                p.pos += 1
+            }
+            return .Ok(bt_alloc(mut p, move BtNode.Backref(gid)))
+        }
+        let b = bt_parse_escape_byte(mut p)?
+        return .Ok(bt_alloc(mut p, move BtNode.Lit(b)))
+    }
+    if c == '(' {
+        p.pos += 1
+        if p.pos < p.src.len() && p.src[p.pos] == '?' {
+            p.pos += 1
+            if p.pos >= p.src.len() { return .Err("unterminated group") }
+            let kind = p.src[p.pos]
+            if kind == ':' {
+                p.pos += 1
+                let body = bt_parse_alt(mut p, cur_flags, depth + 1)?
+                if p.pos >= p.src.len() || p.src[p.pos] != ')' { return .Err("unterminated non-capturing group") }
+                p.pos += 1
+                return .Ok(body)
+            }
+            if kind == '=' || kind == '!' {
+                p.pos += 1
+                let body = bt_parse_alt(mut p, cur_flags, depth + 1)?
+                if p.pos >= p.src.len() || p.src[p.pos] != ')' { return .Err("unterminated lookahead") }
+                p.pos += 1
+                return .Ok(bt_alloc(mut p, move BtNode.Lookahead { body, positive: kind == '=' }))
+            }
+            if kind == '<' && p.pos + 1 < p.src.len() && (p.src[p.pos + 1] == '=' || p.src[p.pos + 1] == '!') {
+                let pos_lb = p.src[p.pos + 1] == '='
+                p.pos += 2
+                let body = bt_parse_alt(mut p, cur_flags, depth + 1)?
+                if p.pos >= p.src.len() || p.src[p.pos] != ')' { return .Err("unterminated lookbehind") }
+                p.pos += 1
+                return .Ok(bt_alloc(mut p, move BtNode.Lookbehind { body, positive: pos_lb }))
+            }
+            if kind == 'P' && p.pos + 1 < p.src.len() && p.src[p.pos + 1] == '<' {
+                p.pos += 2
+                let nm_start = p.pos
+                while p.pos < p.src.len() && p.src[p.pos] != '>' { p.pos += 1 }
+                if p.pos >= p.src.len() { return .Err("unterminated named group") }
+                let gname = btest.discover.decode_utf8_ascii_fallback(p.src.view_of()[nm_start..p.pos])
+                p.pos += 1 // consume '>'
+                p.num_groups += 1
+                let gid = p.num_groups
+                p.group_names.push((gname, gid))
+                let body = bt_parse_alt(mut p, cur_flags, depth + 1)?
+                if p.pos >= p.src.len() || p.src[p.pos] != ')' { return .Err("unterminated named group body") }
+                p.pos += 1
+                return .Ok(bt_alloc(mut p, move BtNode.Group { idx: gid, body, set_flags: 0, clr_flags: 0 }))
+            }
+            if kind == 'P' && p.pos + 1 < p.src.len() && p.src[p.pos + 1] == '=' {
+                p.pos += 2
+                let nm_start = p.pos
+                while p.pos < p.src.len() && p.src[p.pos] != ')' { p.pos += 1 }
+                if p.pos >= p.src.len() { return .Err("unterminated named backref") }
+                let gname = btest.discover.decode_utf8_ascii_fallback(p.src.view_of()[nm_start..p.pos])
+                p.pos += 1
+                let gid: u64 = 0
+                for (gn, idx) in p.group_names {
+                    if gn == gname { gid = idx; break }
+                }
+                if gid == 0 { return .Err("unknown group name: $gname") }
+                return .Ok(bt_alloc(mut p, move BtNode.Backref(gid)))
+            }
+            if kind == '#' {
+                // Comment (?#...)
+                while p.pos < p.src.len() && p.src[p.pos] != ')' { p.pos += 1 }
+                if p.pos < p.src.len() { p.pos += 1 }
+                return .Ok(bt_alloc(mut p, move BtNode.Empty))
+            }
+            // Inline flags (?imsx-imsx) or (?imsx-imsx:...)
+            let set_f: i64 = 0
+            let clr_f: i64 = 0
+            let neg = false
+            while p.pos < p.src.len() && p.src[p.pos] != ':' && p.src[p.pos] != ')' {
+                let fc = p.src[p.pos]
+                p.pos += 1
+                if fc == '-' { neg = true; continue }
+                let bit = bt_flag_bit(fc)
+                if neg { clr_f = clr_f | bit } else { set_f = set_f | bit }
+            }
+            if p.pos < p.src.len() && p.src[p.pos] == ')' {
+                p.pos += 1
+                cur_flags = (cur_flags | set_f) & (~clr_f)
+                return .Ok(bt_alloc(mut p, move BtNode.FlagMod { set_flags: set_f, clr_flags: clr_f }))
+            }
+            if p.pos < p.src.len() && p.src[p.pos] == ':' {
+                p.pos += 1
+                let inner_flags = (cur_flags | set_f) & (~clr_f)
+                let body = bt_parse_alt(mut p, inner_flags, depth + 1)?
+                if p.pos >= p.src.len() || p.src[p.pos] != ')' { return .Err("unterminated flag group") }
+                p.pos += 1
+                return .Ok(bt_alloc(mut p, move BtNode.Group { idx: 0, body, set_flags: set_f, clr_flags: clr_f }))
+            }
+            return .Err("unsupported group extension")
+        }
+        p.num_groups += 1
+        let gid = p.num_groups
+        let body = bt_parse_alt(mut p, cur_flags, depth + 1)?
+        if p.pos >= p.src.len() || p.src[p.pos] != ')' { return .Err("unterminated group") }
+        p.pos += 1
+        return .Ok(bt_alloc(mut p, move BtNode.Group { idx: gid, body, set_flags: 0, clr_flags: 0 }))
+    }
+    p.pos += 1
+    .Ok(bt_alloc(mut p, move BtNode.Lit(c)))
+}
+
+pub fn bt_compile(pattern: str, flags: i64) -> Result<BtRegex, str> {
+    let p = BtParser {
+        src: std.bytes.of_str(pattern),
+        pos: 0,
+        flags,
+        nodes: [],
+        num_groups: 0,
+        group_names: [],
+    }
+    let root = bt_parse_alt(mut p, flags, 0)?
+    if p.pos < p.src.len() {
+        return .Err("unbalanced parenthesis in regex")
+    }
+    .Ok(BtRegex {
+        pattern: pattern.clone(),
+        flags,
+        root,
+        nodes: p.nodes,
+        num_groups: p.num_groups,
+        group_names: p.group_names,
+    })
+}
+
+// ============================================================================
+// Continuation-Based Backtracking Matcher
+// ============================================================================
+
+@derive(Copy, Eq)
+enum BtCont {
+    Node(u64),
+    CloseGroup(u64, u64),
+    RestoreFlags(i64),
+    QuantMore { body: u64, min: u64, max_has: bool, max_val: u64, lazy: bool, count: u64, prev_pos: u64 },
+}
+
+priv fn bt_class_matches(negated: bool, items: [BtClassItem], b: u8, icase: bool) -> bool {
+    let lb = if icase { bt_to_lower(b) } else { b }
+    let matched = for it in items {
+        let hit = match it {
+            BtClassItem.Byte(x) => if icase { lb == bt_to_lower(x) } else { b == x },
+            BtClassItem.Range(lo, hi) => if icase {
+                (b >= lo && b <= hi) || (lb >= bt_to_lower(lo) && lb <= bt_to_lower(hi))
+            } else {
+                b >= lo && b <= hi
+            },
+            BtClassItem.Word => bt_is_word(b),
+            BtClassItem.NotWord => !bt_is_word(b),
+            BtClassItem.Digit => bt_is_digit(b),
+            BtClassItem.NotDigit => !bt_is_digit(b),
+            BtClassItem.Space => bt_is_space(b),
+            BtClassItem.NotSpace => !bt_is_space(b),
+        }
+        if hit { break true }
+    } else { false }
+    if negated { !matched } else { matched }
+}
+
+fn bt_anchor_matches(a: BtAnchor, text: [u8], pos: u64, flags: i64) -> bool {
+    let multi = (flags & BT_FLAG_MULTILINE) != 0
+    match a {
+        BtAnchor.AbsStart => pos == 0,
+        BtAnchor.AbsEnd => pos == text.len(),
+        BtAnchor.Start => pos == 0 || (multi && pos > 0 && text[pos - 1] == '\n'),
+        BtAnchor.End => pos == text.len()
+            || (multi && pos < text.len() && text[pos] == '\n')
+            || (!multi && pos + 1 == text.len() && text[pos] == '\n'),
+        BtAnchor.WordBound => {
+            let left = pos > 0 && bt_is_word(text[pos - 1])
+            let right = pos < text.len() && bt_is_word(text[pos])
+            left != right
+        }
+        BtAnchor.NotWordBound => {
+            let left = pos > 0 && bt_is_word(text[pos - 1])
+            let right = pos < text.len() && bt_is_word(text[pos])
+            left == right
+        }
+    }
+}
+
+fn bt_fixed_width(re: BtRegex, nid: u64, depth: u64) -> Option<u64> {
+    if depth > 48 || nid >= re.nodes.len() { return .None }
+    match re.nodes[nid] {
+        BtNode.Empty | BtNode.Anchor(_) | BtNode.Lookahead { .. } | BtNode.Lookbehind { .. } | BtNode.FlagMod { .. } => .Some(0),
+        BtNode.Lit(_) | BtNode.Any | BtNode.Class { .. } => .Some(1),
+        BtNode.Seq(xs) => {
+            let tot: u64 = 0
+            for x in xs {
+                let w = bt_fixed_width(re, x, depth + 1)?
+                tot += w
+            }
+            .Some(tot)
+        }
+        BtNode.Alt(bs) => {
+            if bs.is_empty() { return .Some(0) }
+            let w0 = bt_fixed_width(re, bs[0], depth + 1)?
+            for i in 1u64..bs.len() {
+                let wi = bt_fixed_width(re, bs[i], depth + 1)?
+                if wi != w0 { return .None }
+            }
+            .Some(w0)
+        }
+        BtNode.Group { body, .. } => bt_fixed_width(re, body, depth + 1),
+        BtNode.Quant { body, min, max, .. } => {
+            if max is .Some(mx) && mx == min {
+                let bw = bt_fixed_width(re, body, depth + 1)?
+                .Some(bw * min)
+            } else { .None }
+        }
+        BtNode.Backref(_) => .None,
+    }
+}
+
+fn bt_run_cont(
+    re: BtRegex,
+    text: [u8],
+    pos: u64,
+    flags: i64,
+    cont: Vec<BtCont>,
+    mut caps: Vec<Option<(u64, u64)>>,
+    mut steps: u64,
+    exact_end: Option<u64>
+) -> Option<u64> {
+    if steps >= BT_STEP_BUDGET { return .None }
+    steps += 1
+    if cont.is_empty() {
+        if exact_end is .Some(req) {
+            return if pos == req { .Some(pos) } else { .None }
+        }
+        return .Some(pos)
+    }
+    let next_c = cont.clone()
+    let top = next_c.pop() catch { std.NotFound { .. } => return .None }
+    match top {
+        BtCont.CloseGroup(gid, start_p) => {
+            let old = caps[gid]
+            caps[gid] = .Some((start_p, pos))
+            let r = bt_run_cont(re, text, pos, flags, next_c, mut caps, mut steps, exact_end)
+            if r.is_some() { return r }
+            caps[gid] = old
+            .None
+        }
+        BtCont.RestoreFlags(old_f) => bt_run_cont(re, text, pos, old_f, next_c, mut caps, mut steps, exact_end),
+        BtCont.QuantMore { body, min, max_has, max_val, lazy, count, prev_pos } => {
+            // Avoid zero-width infinite loop once min is satisfied
+            if count > min && pos == prev_pos {
+                return bt_run_cont(re, text, pos, flags, next_c, mut caps, mut steps, exact_end)
+            }
+            let can_more = !max_has || count < max_val
+            if count < min {
+                let c2 = next_c.clone()
+                c2.push(BtCont.QuantMore { body, min, max_has, max_val, lazy, count: count + 1, prev_pos: pos })
+                c2.push(BtCont.Node(body))
+                return bt_run_cont(re, text, pos, flags, c2, mut caps, mut steps, exact_end)
+            }
+            if !can_more {
+                return bt_run_cont(re, text, pos, flags, next_c, mut caps, mut steps, exact_end)
+            }
+            if lazy {
+                let save_caps = caps.clone()
+                if bt_run_cont(re, text, pos, flags, next_c, mut caps, mut steps, exact_end) is .Some(ep) {
+                    return .Some(ep)
+                }
+                caps = save_caps
+                let c2 = next_c
+                c2.push(BtCont.QuantMore { body, min, max_has, max_val, lazy, count: count + 1, prev_pos: pos })
+                c2.push(BtCont.Node(body))
+                return bt_run_cont(re, text, pos, flags, c2, mut caps, mut steps, exact_end)
+            } else {
+                let save_caps = caps.clone()
+                let c2 = next_c.clone()
+                c2.push(BtCont.QuantMore { body, min, max_has, max_val, lazy, count: count + 1, prev_pos: pos })
+                c2.push(BtCont.Node(body))
+                if bt_run_cont(re, text, pos, flags, c2, mut caps, mut steps, exact_end) is .Some(ep) {
+                    return .Some(ep)
+                }
+                caps = save_caps
+                return bt_run_cont(re, text, pos, flags, next_c, mut caps, mut steps, exact_end)
+            }
+        }
+        BtCont.Node(nid) => {
+            if nid >= re.nodes.len() { return .None }
+            match re.nodes[nid] {
+                BtNode.Empty => bt_run_cont(re, text, pos, flags, next_c, mut caps, mut steps, exact_end),
+                BtNode.FlagMod { set_flags, clr_flags } => {
+                    let nf = (flags | set_flags) & (~clr_flags)
+                    bt_run_cont(re, text, pos, nf, next_c, mut caps, mut steps, exact_end)
+                }
+                BtNode.Lit(ch) => {
+                    if pos >= text.len() { return .None }
+                    let ic = (flags & BT_FLAG_IGNORECASE) != 0
+                    let ok = if ic { bt_to_lower(text[pos]) == bt_to_lower(ch) } else { text[pos] == ch }
+                    if !ok { return .None }
+                    bt_run_cont(re, text, pos + 1, flags, next_c, mut caps, mut steps, exact_end)
+                }
+                BtNode.Any => {
+                    if pos >= text.len() { return .None }
+                    let dotall = (flags & BT_FLAG_DOTALL) != 0
+                    if !dotall && text[pos] == '\n' { return .None }
+                    bt_run_cont(re, text, pos + 1, flags, next_c, mut caps, mut steps, exact_end)
+                }
+                BtNode.Class { negated, items } => {
+                    if pos >= text.len() { return .None }
+                    let ic = (flags & BT_FLAG_IGNORECASE) != 0
+                    if !bt_class_matches(negated, items.view_of(), text[pos], ic) { return .None }
+                    bt_run_cont(re, text, pos + 1, flags, next_c, mut caps, mut steps, exact_end)
+                }
+                BtNode.Anchor(a) => {
+                    if !bt_anchor_matches(a, text, pos, flags) { return .None }
+                    bt_run_cont(re, text, pos, flags, next_c, mut caps, mut steps, exact_end)
+                }
+                BtNode.Seq(xs) => {
+                    let c2 = next_c
+                    let i = xs.len()
+                    while i > 0 {
+                        i -= 1
+                        c2.push(BtCont.Node(xs[i]))
+                    }
+                    bt_run_cont(re, text, pos, flags, c2, mut caps, mut steps, exact_end)
+                }
+                BtNode.Alt(bs) => {
+                    for b in bs {
+                        let save_caps = caps.clone()
+                        let c2 = next_c.clone()
+                        c2.push(BtCont.Node(b))
+                        if bt_run_cont(re, text, pos, flags, c2, mut caps, mut steps, exact_end) is .Some(ep) {
+                            return .Some(ep)
+                        }
+                        caps = save_caps
+                    }
+                    .None
+                }
+                BtNode.Group { idx, body, set_flags, clr_flags } => {
+                    let c2 = next_c
+                    let nf = (flags | set_flags) & (~clr_flags)
+                    if set_flags != 0 || clr_flags != 0 {
+                        c2.push(BtCont.RestoreFlags(flags))
+                    }
+                    if idx > 0 && idx < caps.len() {
+                        c2.push(BtCont.CloseGroup(idx, pos))
+                    }
+                    c2.push(BtCont.Node(body))
+                    bt_run_cont(re, text, pos, nf, c2, mut caps, mut steps, exact_end)
+                }
+                BtNode.Quant { body, min, max, lazy } => {
+                    let (mh, mv): (bool, u64) = match max { .Some(v) => (true, v), .None => (false, 0) }
+                    let c2 = next_c
+                    c2.push(BtCont.QuantMore { body, min, max_has: mh, max_val: mv, lazy, count: 0, prev_pos: pos + 1 })
+                    bt_run_cont(re, text, pos, flags, c2, mut caps, mut steps, exact_end)
+                }
+                BtNode.Lookahead { body, positive } => {
+                    let save_caps = caps.clone()
+                    let sub_res = bt_run_cont(re, text, pos, flags, [BtCont.Node(body)], mut caps, mut steps, .None)
+                    let ok = if positive { sub_res.is_some() } else { sub_res.is_none() }
+                    if !positive { caps = save_caps.clone() }
+                    if !ok {
+                        caps = save_caps
+                        return .None
+                    }
+                    bt_run_cont(re, text, pos, flags, next_c, mut caps, mut steps, exact_end)
+                }
+                BtNode.Lookbehind { body, positive } => {
+                    let matched = false
+                    let save_caps = caps.clone()
+                    match bt_fixed_width(re, body, 0) {
+                        .Some(w) => {
+                            if pos >= w {
+                                let try_caps = caps.clone()
+                                if bt_run_cont(re, text, pos - w, flags, [BtCont.Node(body)], mut try_caps, mut steps, .Some(pos)).is_some() {
+                                    matched = true
+                                    if positive { caps = try_caps }
+                                }
+                            }
+                        }
+                        .None => {
+                            let min_s: u64 = if pos > 256 { pos - 256 } else { 0 }
+                            let st = pos
+                            loop {
+                                let try_caps = caps.clone()
+                                if bt_run_cont(re, text, st, flags, [BtCont.Node(body)], mut try_caps, mut steps, .Some(pos)).is_some() {
+                                    matched = true
+                                    if positive { caps = try_caps }
+                                    break
+                                }
+                                if st <= min_s { break }
+                                st -= 1
+                            }
+                        }
+                    }
+                    let ok = if positive { matched } else { !matched }
+                    if !ok {
+                        caps = save_caps
+                        return .None
+                    }
+                    bt_run_cont(re, text, pos, flags, next_c, mut caps, mut steps, exact_end)
+                }
+                BtNode.Backref(gid) => {
+                    if gid >= caps.len() { return .None }
+                    let .Some((glo, ghi)) = caps[gid] else { return .None }
+                    let glen = ghi - glo
+                    if pos + glen > text.len() { return .None }
+                    let ic = (flags & BT_FLAG_IGNORECASE) != 0
+                    for k in 0u64..glen {
+                        let a = text[pos + k]
+                        let b = text[glo + k]
+                        let eq = if ic { bt_to_lower(a) == bt_to_lower(b) } else { a == b }
+                        if !eq { return .None }
+                    }
+                    bt_run_cont(re, text, pos + glen, flags, next_c, mut caps, mut steps, exact_end)
+                }
+            }
+        }
+    }
+}
+
+pub fn bt_match_at(re: BtRegex, text_str: str, start_pos: u64, full: bool) -> Option<BtMatch> {
+    let text = std.bytes.of_str(text_str)
+    let caps = Vec.filled<Option<(u64, u64)>>(re.num_groups + 1, .None)
+    let steps: u64 = 0
+    let req_end: Option<u64> = if full { .Some(text.len()) } else { .None }
+    if bt_run_cont(re, text.view_of(), start_pos, re.flags, [BtCont.Node(re.root)], mut caps, mut steps, req_end) is .Some(end_pos) {
+        caps[0] = .Some((start_pos, end_pos))
+        return .Some(BtMatch { spans: caps })
+    }
+    .None
+}
+
+pub fn bt_search(re: BtRegex, text_str: str, start_pos: u64) -> Option<BtMatch> {
+    let text = std.bytes.of_str(text_str)
+    let p = start_pos
+    while p <= text.len() {
+        let caps = Vec.filled<Option<(u64, u64)>>(re.num_groups + 1, .None)
+        let steps: u64 = 0
+        if bt_run_cont(re, text.view_of(), p, re.flags, [BtCont.Node(re.root)], mut caps, mut steps, .None) is .Some(end_pos) {
+            caps[0] = .Some((p, end_pos))
+            return .Some(BtMatch { spans: caps })
+        }
+        p += 1
+    }
+    .None
+}
+
+pub fn bt_find_all(re: BtRegex, text_str: str) -> Vec<BtMatch> {
+    let text = std.bytes.of_str(text_str)
+    let out: Vec<BtMatch> = []
+    let pos: u64 = 0
+    while pos <= text.len() {
+        match bt_search(re, text_str, pos) {
+            .Some(m) => {
+                let (lo, hi) = m.spans[0] ?? (pos, pos)
+                out.push(m)
+                if hi > lo {
+                    pos = hi
+                } else {
+                    pos = hi + 1
+                }
+            }
+            .None => break,
+        }
+    }
+    out
+}
+
+pub fn make_bt_regex_match_obj(mut vm: Vm, text: str, re: BtRegex, m: BtMatch) -> PyVal {
+    let groups: Vec<Option<str>> = []
+    let spans: Vec<Option<(u64, u64)>> = []
+    for sp in m.spans {
+        match sp {
+            .Some((lo, hi)) => {
+                let slo = text.floor_char_boundary(std.num.min(lo, text.len()))
+                let shi = text.floor_char_boundary(std.num.min(hi, text.len()))
+                groups.push(.Some(text[slo..shi].clone()))
+                spans.push(.Some((slo, shi)))
+            }
+            .None => {
+                groups.push(.None)
+                spans.push(.None)
+            }
+        }
+    }
+    let named: Vec<(str, Option<str>)> = []
+    for (gn, gid) in re.group_names {
+        let gv: Option<str> = if gid < groups.len() { groups[gid].clone() } else { .None }
+        named.push((gn.clone(), gv))
+    }
+    let midx = vm.regex_matches.len()
+    vm.regex_matches.push(RegexMatchData { text: text.clone(), pattern: re.pattern.clone(), groups, spans, named })
+    let cls_id = vm.builtin_classes.lookup("object") ?? 0
+    vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+        class_id: cls_id, attrs: [], native_kind: "RegexMatch", native_idx: midx
+    }))
+}
+
+pub fn expand_bt_regex_repl(repl: str, text: str, m: BtMatch, group_names: [(str, u64)]) -> str {
+    let bs = std.bytes.of_str(repl)
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < bs.len() {
+        if bs[i] == '\\' && i + 1 < bs.len() {
+            let nx = bs[i + 1]
+            if nx >= '0' && nx <= '9' {
+                let gi = (nx - '0').to_u64()
+                if gi < m.spans.len() {
+                    if m.spans[gi] is .Some((lo, hi)) {
+                        out.push_str(text[text.floor_char_boundary(lo)..text.floor_char_boundary(hi)])
+                    }
+                }
+                i += 2
+                continue
+            }
+            if nx == 'g' && i + 2 < bs.len() && bs[i + 2] == '<' {
+                let k = i + 3
+                while k < bs.len() && bs[k] != '>' { k += 1 }
+                if k < bs.len() {
+                    let gkey = btest.discover.decode_utf8_ascii_fallback(bs.view_of()[(i + 3)..k])
+                    let gid_opt: Option<u64> = try std.num.parse_u64(gkey)
+                    let gi: u64 = match gid_opt {
+                        .Some(n) => n,
+                        .None => {
+                            let found: u64 = 999999
+                            for (gn, gidx) in group_names { if gn == gkey { found = gidx; break } }
+                            found
+                        }
+                    }
+                    if gi < m.spans.len() {
+                        if m.spans[gi] is .Some((lo, hi)) {
+                            out.push_str(text[text.floor_char_boundary(lo)..text.floor_char_boundary(hi)])
+                        }
+                    }
+                    i = k + 1
+                    continue
+                }
+            }
+            if nx == 'n' { out.push_byte('\n'); i += 2; continue }
+            if nx == 't' { out.push_byte('\t'); i += 2; continue }
+            if nx == 'r' { out.push_byte('\r'); i += 2; continue }
+            if nx == '\\' { out.push_byte('\\'); i += 2; continue }
+        }
+        out.push_byte(bs[i])
+        i += 1
+    }
+    btest.discover.decode_utf8_ascii_fallback(out.view_of())
+}

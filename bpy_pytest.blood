@@ -52,6 +52,8 @@ fn pyval_to_pg_param(vm: Vm, v: PyVal) -> Option<str> {
                         .Some(py_str(vm, attrs_get(inst.attrs.view_of(), "_iso") ?? PyVal.Str("")))
                     } else if inst.native_kind == "UuidObj" {
                         .Some(py_str(vm, attrs_get(inst.attrs.view_of(), "_str") ?? PyVal.Str("")))
+                    } else if inst.native_kind == "PgJson" {
+                        .Some(py_str(vm, attrs_get(inst.attrs.view_of(), "_json") ?? PyVal.Str("null")))
                     } else {
                         .Some(py_str(vm, v))
                     }
@@ -63,7 +65,7 @@ fn pyval_to_pg_param(vm: Vm, v: PyVal) -> Option<str> {
     }
 }
 
-fn pg_val_to_pyval(mut vm: Vm, v: btest.pg.PgVal) -> PyVal {
+fn pg_val_to_pyval(mut vm: Vm, v: btest.pg.PgVal) -> PyVal needs { btest.shim.Shim } {
     match v {
         btest.pg.PgVal.Null => PyVal.NoneVal,
         btest.pg.PgVal.Bool(b) => PyVal.Bool(b),
@@ -87,6 +89,24 @@ fn pg_val_to_pyval(mut vm: Vm, v: btest.pg.PgVal) -> PyVal {
                 native_kind: "UuidObj",
                 native_idx: 0,
             }))
+        }
+        btest.pg.PgVal.Date(s) => {
+            match call_datetime_builtin(mut vm, "date.fromisoformat", .None, [PyVal.Str(s.clone())], []) {
+                .Ok(dv) => dv,
+                .Err(_) => PyVal.Str(s.clone()),
+            }
+        }
+        btest.pg.PgVal.Timestamp(s) => {
+            // Normalize PG text timestamp e.g. `2026-01-02 03:04:05.123456+00` -> `+00:00`
+            let norm = s.clone()
+            if norm.len() >= 3 {
+                let c3 = norm.byte(norm.len() - 3)
+                if (c3 == '+' || c3 == '-') { norm.push(":00") }
+            }
+            match call_datetime_builtin(mut vm, "datetime.fromisoformat", .None, [PyVal.Str(norm)], []) {
+                .Ok(dtv) => dtv,
+                .Err(_) => PyVal.Str(s.clone()),
+            }
         }
         btest.pg.PgVal.Array(xs) => {
             let items: Vec<PyVal> = []
@@ -200,7 +220,7 @@ fn pg_exec_on_cursor(
     cur_idx: u64,
     sql_in: str,
     params_val: Option<PyVal>
-) -> Result<(), VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net } {
+) -> Result<(), VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
     if cur_idx >= vm.pg_cursors.len() || vm.pg_cursors[cur_idx].closed {
         return .Err(vm_exc_err(mut vm, "ProgrammingError", "the cursor is closed"))
     }
@@ -357,6 +377,7 @@ pub fn vm_build_stage4a_module(mut vm: Vm, name: str) -> Option<u64> {
             ("Identifier", vm_make_builtin(mut vm, "pg.sql.Identifier")),
             ("Literal", vm_make_builtin(mut vm, "pg.sql.Literal")),
             ("Composed", vm_make_builtin(mut vm, "pg.sql.Composed")),
+            ("Placeholder", vm_make_builtin(mut vm, "pg.sql.Placeholder")),
         ]))
     }
     if name == "psycopg.rows" {
@@ -659,10 +680,23 @@ pub fn vm_pytest_pg_getattr(
                 let t = vm.pg_conns[nidx].tx_status
                 if t == 'I' { 0 } else if t == 'T' { 2 } else if t == 'E' { 3 } else { 4 }
             } else { 4 }
+            let h = if nidx < vm.pg_conns.len() { vm.pg_conns[nidx].dsn.host.clone() } else { "" }
+            let p: i64 = if nidx < vm.pg_conns.len() { vm.pg_conns[nidx].dsn.port.to_i64() } else { 5432 }
+            let db = if nidx < vm.pg_conns.len() { vm.pg_conns[nidx].dsn.database.clone() } else { "" }
+            let usr = if nidx < vm.pg_conns.len() { vm.pg_conns[nidx].dsn.user.clone() } else { "" }
             let obj_cls = vm.builtin_classes.lookup("object") ?? 0
             return .Ok(.Some(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
                 class_id: obj_cls,
-                attrs: [("transaction_status", PyVal.Int(ts_code))],
+                attrs: [
+                    ("transaction_status", PyVal.Int(ts_code)),
+                    ("host", PyVal.Str(h)),
+                    ("port", PyVal.Int(p)),
+                    ("dbname", PyVal.Str(db)),
+                    ("user", PyVal.Str(usr)),
+                    ("encoding", PyVal.Str("utf-8")),
+                    ("server_version", PyVal.Int(170000)),
+                    ("pipeline_status", PyVal.Int(0)),
+                ],
                 native_kind: "PgConnInfo",
                 native_idx: nidx,
             }))))
@@ -834,7 +868,7 @@ pub fn call_stage4a_builtin(
     bound_self: Option<PyVal>,
     pos_args: Vec<PyVal>,
     kw_args: Vec<(str, PyVal)>
-) -> Result<PyVal, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net } {
+) -> Result<PyVal, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
     if id == "pg.conninfo.conninfo_to_dict" {
         let raw = if !pos_args.is_empty() { py_str(vm, pos_args[0]) } else { "" }
         let dsn = match btest.pg.parse_pg_dsn(raw) {
@@ -866,10 +900,16 @@ pub fn call_stage4a_builtin(
     if id == "pg.types.Json" {
         let val = if !pos_args.is_empty() { pos_args[0].clone() } else { PyVal.NoneVal }
         let json_s = call_stdlib_builtin(mut vm, "json.dumps", .None, [val.clone()], [])?
-        return .Ok(json_s)
+        let obj_cls = vm.builtin_classes.lookup("object") ?? 0
+        return .Ok(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+            class_id: obj_cls,
+            attrs: [("obj", val), ("_json", json_s)],
+            native_kind: "PgJson",
+            native_idx: 0,
+        })))
     }
     // -------- psycopg.sql (SQL / Identifier / Literal / Composed) --------
-    if id == "pg.sql.SQL" || id == "pg.sql.Identifier" || id == "pg.sql.Literal" || id == "pg.sql.Composed" {
+    if id == "pg.sql.SQL" || id == "pg.sql.Identifier" || id == "pg.sql.Literal" || id == "pg.sql.Composed" || id == "pg.sql.Placeholder" {
         let formatted = if id == "pg.sql.Identifier" {
             let parts: Vec<str> = []
             for a in pos_args {
@@ -903,6 +943,11 @@ pub fn call_stage4a_builtin(
                 }
             }
             std.text.join(parts, "")
+        } else if id == "pg.sql.Placeholder" {
+            let nm = if !pos_args.is_empty() && !(pos_args[0] is PyVal.NoneVal) { py_str(vm, pos_args[0]) }
+                else if attrs_get(kw_args.view_of(), "name") is .Some(v) && !(v is PyVal.NoneVal) { py_str(vm, v) }
+                else { "" }
+            if nm.is_empty() { "%s" } else { "%($nm)s" }
         } else {
             if !pos_args.is_empty() { py_str(vm, pos_args[0]) } else { "" }
         }
@@ -1063,6 +1108,19 @@ pub fn call_stage4a_builtin(
                 return .Err(pg_err_to_vmerr(mut vm, pe))
             }
             return .Ok(PyVal.NoneVal)
+        }
+        if meth == "pipeline" {
+            let obj_cls = vm.builtin_classes.lookup("object") ?? 0
+            return .Ok(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+                class_id: obj_cls,
+                attrs: [
+                    ("__enter__", vm_make_builtin(mut vm, "ctx.self_enter")),
+                    ("__exit__", vm_make_builtin(mut vm, "ctx.noop_exit")),
+                    ("sync", vm_make_builtin(mut vm, "logging.noop")),
+                ],
+                native_kind: "",
+                native_idx: 0,
+            })))
         }
         if meth == "transaction" {
             let sp_name = if !pos_args.is_empty() && !(pos_args[0] is PyVal.NoneVal) {
@@ -1810,6 +1868,34 @@ pub fn call_stage4a_builtin(
             monkeypatch_undo(mut vm, mp_idx)
             return .Ok(PyVal.NoneVal)
         }
+        if meth == "context" {
+            let sub_idx = vm.monkeypatch_states.len()
+            vm.monkeypatch_states.push(MonkeyPatchState { undo: [] })
+            let cls_id = vm.builtin_classes.lookup("object") ?? 0
+            return .Ok(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+                class_id: cls_id,
+                attrs: [],
+                native_kind: "MonkeyPatch",
+                native_idx: sub_idx,
+            })))
+        }
+        if meth == "__enter__" {
+            return .Ok(bound_self.clone() ?? PyVal.NoneVal)
+        }
+        if meth == "__exit__" {
+            monkeypatch_undo(mut vm, mp_idx)
+            return .Ok(PyVal.Bool(false))
+        }
+    }
+    if id == "pytest.tmp_path_factory.mktemp" {
+        let bname = if !pos_args.is_empty() { py_str(vm, pos_args[0]) } else { "tmp" }
+        let base_tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
+        let dir = std.path.join(base_tmp, "btest-tpf-$bname-${btest.shim.Shim.now_ns()}")
+        let _ = std.sys.Fs.make_dir_all(dir) catch {
+            std.sys.IoError { .. } => return .Err(vm_exc_err(mut vm, "OSError", "mktemp failed: '$dir'"))
+        }
+        vm.temp_dirs.push(dir.clone())
+        return .Ok(vm_make_path_obj(mut vm, dir))
     }
     if id == "pytest.capsys.readouterr" {
         let out_s = vm.stdout_buf.clone()
@@ -1835,7 +1921,7 @@ pub fn call_stage4a_builtin(
     if id == "pytest.request.getfixturevalue" {
         let fname = if !pos_args.is_empty() { py_str(vm, pos_args[0]) } else { "" }
         if bound_self is .Some(PyVal.Obj(oid)) && oid < vm.heap.len() && vm.heap[oid] is HeapObj.Instance(inst) {
-            if fname == "pg_url" {
+            if fname == "pg_url" || fname == "exclusive_pg_url" {
                 if attrs_get(inst.attrs.view_of(), "_pg_url") is .Some(pv) { return .Ok(pv) }
             }
         }
@@ -1858,7 +1944,7 @@ pub fn call_stage4a_builtin(
     .Err(vm_unsupported(mut vm, "unsupported stage4a builtin: $id"))
 }
 
-pub fn monkeypatch_undo(mut vm: Vm, mp_idx: u64) needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net } {
+pub fn monkeypatch_undo(mut vm: Vm, mp_idx: u64) needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
     if mp_idx >= vm.monkeypatch_states.len() { return () }
     let entries = vm.monkeypatch_states[mp_idx].undo.clone()
     vm.monkeypatch_states[mp_idx].undo.clear()
@@ -1903,6 +1989,7 @@ struct PytestScopeState {
     teardowns: Vec<PyVal>
     monkeypatches: Vec<u64>
     temp_dirs: Vec<str>
+    pg_start_idx: u64
 }
 
 fn scope_state_new() -> PytestScopeState {
@@ -1911,10 +1998,21 @@ fn scope_state_new() -> PytestScopeState {
         teardowns: [],
         monkeypatches: [],
         temp_dirs: [],
+        pg_start_idx: 0,
     }
 }
 
-fn teardown_scope(mut vm: Vm, mut st: PytestScopeState) needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net } {
+fn scope_state_new_at(pg_start_idx: u64) -> PytestScopeState {
+    PytestScopeState {
+        values: Map.new<str, PyVal>(),
+        teardowns: [],
+        monkeypatches: [],
+        temp_dirs: [],
+        pg_start_idx,
+    }
+}
+
+fn teardown_scope(mut vm: Vm, mut st: PytestScopeState) needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
     // 1. Resume yield fixtures in LIFO order
     let ti = st.teardowns.len()
     while ti > 0 {
@@ -1932,7 +2030,17 @@ fn teardown_scope(mut vm: Vm, mut st: PytestScopeState) needs { btest.shim.Shim,
     }
     st.monkeypatches.clear()
 
-    // 3. Remove per-test tmp_path directories
+    // 3. Close any unclosed Postgres connections opened in this scope (matches CPython GC refcount teardown!)
+    let pi = st.pg_start_idx
+    while pi < vm.pg_conns.len() {
+        if pi < vm.pg_closed.len() && !vm.pg_closed[pi] {
+            vm.pg_conns[pi].terminate()
+            vm.pg_closed[pi] = true
+        }
+        pi += 1
+    }
+
+    // 4. Remove per-test tmp_path directories
     for td in st.temp_dirs {
         let _ = btest.shim.Shim.fs_rmtree(std.bytes.of_str(td).view_of())
     }
@@ -2012,7 +2120,7 @@ fn resolve_fixture(
     mut ses_scope: PytestScopeState,
     pg_url: str,
     depth: u64
-) -> Result<PyVal, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net } {
+) -> Result<PyVal, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
     if depth > 24 {
         return .Err(vm_exc_err(mut vm, "RuntimeError", "cyclic pytest fixture dependency involving '$name'"))
     }
@@ -2031,6 +2139,17 @@ fn resolve_fixture(
         let pval = vm_make_path_obj(mut vm, dir)
         fn_scope.values.insert(name.clone(), pval.clone())
         return .Ok(pval)
+    }
+    if name == "tmp_path_factory" {
+        let obj_cls = vm.builtin_classes.lookup("object") ?? 0
+        let tpf = vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+            class_id: obj_cls,
+            attrs: [("mktemp", vm_make_builtin(mut vm, "pytest.tmp_path_factory.mktemp"))],
+            native_kind: "SimpleNamespace",
+            native_idx: 0,
+        }))
+        ses_scope.values.insert(name.clone(), tpf.clone())
+        return .Ok(tpf)
     }
     if name == "monkeypatch" {
         let mp_idx = vm.monkeypatch_states.len()
@@ -2076,6 +2195,11 @@ fn resolve_fixture(
         fn_scope.values.insert("pg_url", pv.clone())
         return .Ok(pv)
     }
+    if name == "exclusive_pg_url" && !pg_url.is_empty() && fixtures.lookup("exclusive_pg_url") is .None {
+        let pv = PyVal.Str(pg_url.clone())
+        fn_scope.values.insert("exclusive_pg_url", pv.clone())
+        return .Ok(pv)
+    }
     if name == "request" {
         let obj_cls = vm.builtin_classes.lookup("object") ?? 0
         let node_obj = vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
@@ -2086,7 +2210,10 @@ fn resolve_fixture(
         }))
         let cfg_obj = vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
             class_id: obj_cls,
-            attrs: [("rootpath", vm_make_path_obj(mut vm, vm.repo.clone()))],
+            attrs: [
+                ("rootpath", vm_make_path_obj(mut vm, vm.repo.clone())),
+                ("addinivalue_line", vm_make_builtin(mut vm, "logging.noop")),
+            ],
             native_kind: "SimpleNamespace",
             native_idx: 0,
         }))
@@ -2169,7 +2296,7 @@ struct ParamCase {
     bindings: Vec<(str, PyVal)>
 }
 
-fn expand_parametrize(mut vm: Vm, fn_val: PyVal) -> Result<Vec<ParamCase>, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net } {
+fn expand_parametrize(mut vm: Vm, fn_val: PyVal) -> Result<Vec<ParamCase>, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
     let cases: Vec<ParamCase> = [ParamCase { id_suffix: "", bindings: [] }]
     let .Some(PyVal.Obj(lid)) = get_func_or_obj_attr(vm, fn_val, "_pytest_parametrize") else {
         return .Ok(cases)
@@ -2368,7 +2495,7 @@ pub fn vm_populate_sys_path(
 
 pub fn run_pytest_file_bpy(
     req: PytestFileRequest
-) -> BpyModuleOutcome needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net } {
+) -> BpyModuleOutcome needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
     let t0 = btest.shim.Shim.now_ns()
     let full_path = std.path.join(req.repo, req.rel_path)
     let raw = std.sys.Fs.read(full_path) catch {
@@ -2548,7 +2675,7 @@ pub fn run_pytest_file_bpy(
             }
 
             let mt0 = btest.shim.Shim.now_ns()
-            let fn_scope = scope_state_new()
+            let fn_scope = scope_state_new_at(vm.pg_conns.len())
             vm.current_test_id = tid.clone()
             vm.stdout_buf = ""
             vm.stderr_buf = ""
@@ -2723,7 +2850,7 @@ pub fn run_pytest_file_bpy(
                 }
 
                 let mt0 = btest.shim.Shim.now_ns()
-                let fn_scope = scope_state_new()
+                let fn_scope = scope_state_new_at(vm.pg_conns.len())
                 vm.current_test_id = tid.clone()
                 vm.stdout_buf = ""
                 vm.stderr_buf = ""

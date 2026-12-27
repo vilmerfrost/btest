@@ -1,0 +1,1776 @@
+namespace btest.bpy
+
+// Pure-Blood `socket`, `http.client`, `http.server`, `urllib.request`, `urllib.error`, and `httpx`
+// (Stage 5, Pillar 5D & Socket part of 5E)
+// Backed natively by Blood `std.sys.Net` (TCP/UDP loopback + external) and zero-deadlock in-VM HTTPServer dispatch!
+
+pub struct PySocketState {
+    pub fd: Option<std.os.Fd>
+    pub family: i64
+    pub kind: i64
+    pub bound_host: str
+    pub bound_port: u16
+    pub peer_host: str
+    pub peer_port: u16
+    pub timeout_ms: Option<i64>
+    pub closed: bool
+    pub listening: bool
+    pub connected: bool
+}
+
+pub struct PyHttpServerState {
+    pub host: str
+    pub port: u16
+    pub handler_cls: PyVal
+    pub server_obj: PyVal
+    pub sock_idx: Option<u64>
+    pub serving: bool
+    pub shutdown_requested: bool
+}
+
+pub fn make_ready_awaitable(mut vm: Vm, val: PyVal) -> PyVal {
+    let obj_cls = vm.builtin_classes.lookup("object") ?? 0
+    vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+        class_id: obj_cls,
+        attrs: [("_val", val.clone())],
+        native_kind: "ReadyAwaitable",
+        native_idx: 0,
+    }))
+}
+
+// ============================================================================
+// Socket Helpers (std.sys.Net)
+// ============================================================================
+
+fn parse_host_port_tuple(mut vm: Vm, v: PyVal) -> Result<(str, u16), VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let items = vm_to_vec(mut vm, v)?
+    if items.len() < 2 {
+        return .Err(vm_exc_err(mut vm, "TypeError", "address must be a (host, port) 2-tuple"))
+    }
+    let host_raw = py_str(vm, items[0])
+    let host = if host_raw.is_empty() || host_raw == "localhost" { "127.0.0.1" } else { host_raw }
+    let port_i = py_as_i64(items[1]) ?? 0
+    if port_i < 0 || port_i > 65535 {
+        return .Err(vm_exc_err(mut vm, "OverflowError", "port must be 0-65535"))
+    }
+    .Ok((host, port_i.to_u16()))
+}
+
+fn net_parse_addr(host: str, port: u16) -> Result<std.sys.SocketAddr, str> {
+    let h = if host.is_empty() || host == "localhost" { "127.0.0.1" } else { host }
+    if h == "127.0.0.1" {
+        return .Ok(std.sys.SocketAddr.localhost(port))
+    }
+    let res = std.sys.SocketAddr.parse_ip(h, port) catch {
+        _ => return .Err("invalid IP address: $host")
+    }
+    .Ok(res)
+}
+
+pub fn make_socket_inst(mut vm: Vm, sidx: u64) -> PyVal {
+    let cls_id = vm.builtin_classes.lookup("socket.socket") ?? (vm.builtin_classes.lookup("object") ?? 0)
+    vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+        class_id: cls_id,
+        attrs: [],
+        native_kind: "PySocket",
+        native_idx: sidx,
+    }))
+}
+
+pub fn vm_socket_close_idx(mut vm: Vm, sidx: u64) needs { std.sys.Net } {
+    if sidx >= vm.sockets.len() { return () }
+    if vm.sockets[sidx].closed { return () }
+    vm.sockets[sidx].closed = true
+    let old = std.mem.replace(mut vm.sockets[sidx].fd, .None)
+    match move old {
+        .Some(fd) => std.sys.Net.close_quiet(move fd),
+        .None => ()
+    }
+}
+
+pub fn call_socket_builtin(
+    mut vm: Vm,
+    id: str,
+    bound_self: Option<PyVal>,
+    pos_args: Vec<PyVal>,
+    kw_args: Vec<(str, PyVal)>
+) -> Result<PyVal, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    if id == "socket.socket" {
+        let fam = if !pos_args.is_empty() { py_as_i64(pos_args[0]) ?? 2 } else { py_as_i64(attrs_get(kw_args.view_of(), "family") ?? PyVal.Int(2)) ?? 2 }
+        let kind = if pos_args.len() >= 2 { py_as_i64(pos_args[1]) ?? 1 } else { py_as_i64(attrs_get(kw_args.view_of(), "type") ?? PyVal.Int(1)) ?? 1 }
+        let sidx = vm.sockets.len()
+        vm.sockets.push(move PySocketState {
+            fd: .None,
+            family: fam,
+            kind,
+            bound_host: "0.0.0.0",
+            bound_port: 0,
+            peer_host: "",
+            peer_port: 0,
+            timeout_ms: .None,
+            closed: false,
+            listening: false,
+            connected: false,
+        })
+        return .Ok(make_socket_inst(mut vm, sidx))
+    }
+    if id == "socket.create_connection" {
+        let (host, port) = parse_host_port_tuple(mut vm, pos_args[0])?
+        let addr = match net_parse_addr(host, port) {
+            .Ok(a) => a,
+            .Err(m) => return .Err(vm_exc_err(mut vm, "gaierror", m)),
+        }
+        let fd = std.sys.Net.connect(addr, .None) catch {
+            e => return .Err(vm_exc_err(mut vm, "ConnectionRefusedError", "connect to $host:$port failed: ${e.kind.message()}"))
+        }
+        let sidx = vm.sockets.len()
+        vm.sockets.push(move PySocketState {
+            fd: .Some(move fd),
+            family: 2,
+            kind: 1,
+            bound_host: "127.0.0.1",
+            bound_port: 0,
+            peer_host: host,
+            peer_port: port,
+            timeout_ms: .None,
+            closed: false,
+            listening: false,
+            connected: true,
+        })
+        return .Ok(make_socket_inst(mut vm, sidx))
+    }
+
+    let .Some(PyVal.Obj(oid)) = bound_self else { return .Ok(PyVal.NoneVal) }
+    let sidx = if oid < vm.heap.len() && vm.heap[oid] is HeapObj.Instance(i) { i.native_idx } else { return .Ok(PyVal.NoneVal) }
+    if sidx >= vm.sockets.len() { return .Ok(PyVal.NoneVal) }
+
+    if id == "socket.inst.__enter__" { return .Ok(bound_self.clone() ?? PyVal.NoneVal) }
+    if id == "socket.inst.__exit__" || id == "socket.inst.close" {
+        vm_socket_close_idx(mut vm, sidx)
+        return .Ok(PyVal.Bool(false))
+    }
+    if id == "socket.inst.setsockopt" { return .Ok(PyVal.NoneVal) }
+    if id == "socket.inst.settimeout" {
+        if !pos_args.is_empty() && !(pos_args[0] is PyVal.NoneVal) {
+            let secs = py_as_f64(pos_args[0]) ?? 5.0
+            vm.sockets[sidx].timeout_ms = .Some((secs * 1000.0).to_i64())
+        } else {
+            vm.sockets[sidx].timeout_ms = .None
+        }
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "socket.inst.gettimeout" {
+        return .Ok(match vm.sockets[sidx].timeout_ms {
+            .Some(ms) => PyVal.Float(ms.to_f64() / 1000.0),
+            .None => PyVal.NoneVal,
+        })
+    }
+    if id == "socket.inst.setblocking" {
+        let on = if !pos_args.is_empty() { !py_truthy(vm, pos_args[0]) } else { false }
+        if vm.sockets[sidx].fd is .Some(fd) {
+            std.sys.Net.set_nonblocking(fd, on) catch {
+                e => return .Err(vm_exc_err(mut vm, "OSError", "setblocking failed: ${e.kind.message()}"))
+            }
+        }
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "socket.inst.bind" {
+        let (host, port) = parse_host_port_tuple(mut vm, pos_args[0])?
+        let addr = match net_parse_addr(host, port) {
+            .Ok(a) => a,
+            .Err(m) => return .Err(vm_exc_err(mut vm, "OSError", m)),
+        }
+        let kind = vm.sockets[sidx].kind
+        if kind == 2 {
+            // UDP
+            let fd = std.sys.bind_udp(addr) catch {
+                e => return .Err(vm_exc_err(mut vm, "OSError", "UDP bind failed: ${e.kind.message()}"))
+            }
+            let actual_port = std.sys.Net.local_port(fd) catch { std.sys.IoError { .. } => port }
+            let old = std.mem.replace(mut vm.sockets[sidx].fd, .Some(move fd))
+            match move old { .Some(ofd) => std.sys.Net.close_quiet(move ofd), .None => () }
+            vm.sockets[sidx].bound_host = host
+            vm.sockets[sidx].bound_port = actual_port
+        } else {
+            // TCP: bind+listen immediately so getsockname() yields OS port and listen() is ready
+            let fd = std.sys.Net.listen(addr, std.sys.ListenOptions {}) catch {
+                e => return .Err(vm_exc_err(mut vm, "OSError", "TCP bind failed: ${e.kind.message()}"))
+            }
+            let actual_port = std.sys.Net.local_port(fd) catch { std.sys.IoError { .. } => port }
+            let old = std.mem.replace(mut vm.sockets[sidx].fd, .Some(move fd))
+            match move old { .Some(ofd) => std.sys.Net.close_quiet(move ofd), .None => () }
+            vm.sockets[sidx].bound_host = host
+            vm.sockets[sidx].bound_port = actual_port
+            vm.sockets[sidx].listening = true
+        }
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "socket.inst.listen" {
+        if !vm.sockets[sidx].listening && vm.sockets[sidx].fd is .None {
+            let addr = std.sys.SocketAddr.localhost(vm.sockets[sidx].bound_port)
+            let fd = std.sys.Net.listen(addr, std.sys.ListenOptions {}) catch {
+                e => return .Err(vm_exc_err(mut vm, "OSError", "listen failed: ${e.kind.message()}"))
+            }
+            let actual_port = std.sys.Net.local_port(fd) catch { std.sys.IoError { .. } => 0u16 }
+            let old_u = std.mem.replace(mut vm.sockets[sidx].fd, .Some(move fd))
+            match move old_u { .Some(ofd) => std.sys.Net.close_quiet(move ofd), .None => () }
+            vm.sockets[sidx].bound_host = "127.0.0.1"
+            vm.sockets[sidx].bound_port = actual_port
+            vm.sockets[sidx].listening = true
+        }
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "socket.inst.getsockname" {
+        let h = vm.sockets[sidx].bound_host.clone()
+        let p = vm.sockets[sidx].bound_port.to_i64()
+        return .Ok(vm_make_tuple(mut vm, [PyVal.Str(h), PyVal.Int(p)]))
+    }
+    if id == "socket.inst.accept" {
+        if vm.sockets[sidx].fd is .Some(lfd) {
+            let cfd = std.sys.Net.accept(lfd) catch {
+                e => return .Err(vm_exc_err(mut vm, "OSError", "accept failed: ${e.kind.message()}"))
+            }
+            let cidx = vm.sockets.len()
+            vm.sockets.push(move PySocketState {
+                fd: .Some(move cfd),
+                family: 2,
+                kind: 1,
+                bound_host: vm.sockets[sidx].bound_host.clone(),
+                bound_port: vm.sockets[sidx].bound_port,
+                peer_host: "127.0.0.1",
+                peer_port: 0,
+                timeout_ms: vm.sockets[sidx].timeout_ms,
+                closed: false,
+                listening: false,
+                connected: true,
+            })
+            let cobj = make_socket_inst(mut vm, cidx)
+            let peer = vm_make_tuple(mut vm, [PyVal.Str("127.0.0.1"), PyVal.Int(0)])
+            return .Ok(vm_make_tuple(mut vm, [cobj, peer]))
+        }
+        return .Err(vm_exc_err(mut vm, "OSError", "accept on unbound socket"))
+    }
+    if id == "socket.inst.connect" || id == "socket.inst.connect_ex" {
+        let (host, port) = parse_host_port_tuple(mut vm, pos_args[0])?
+        let addr = match net_parse_addr(host, port) {
+            .Ok(a) => a,
+            .Err(m) => {
+                if id == "socket.inst.connect_ex" { return .Ok(PyVal.Int(111)) }
+                return .Err(vm_exc_err(mut vm, "gaierror", m))
+            }
+        }
+        let kind = vm.sockets[sidx].kind
+        let fd_res = if kind == 2 {
+            try std.sys.dial_udp(addr)
+        } else {
+            try std.sys.Net.connect(addr, .None)
+        }
+        match move fd_res {
+            .Ok(fd) => {
+                let local_p = std.sys.Net.local_port(fd) catch { std.sys.IoError { .. } => 0u16 }
+                let old = std.mem.replace(mut vm.sockets[sidx].fd, .Some(move fd))
+                match move old { .Some(ofd) => std.sys.Net.close_quiet(move ofd), .None => () }
+                vm.sockets[sidx].bound_host = "127.0.0.1"
+                vm.sockets[sidx].bound_port = local_p
+                vm.sockets[sidx].peer_host = host
+                vm.sockets[sidx].peer_port = port
+                vm.sockets[sidx].connected = true
+                return .Ok(if id == "socket.inst.connect_ex" { PyVal.Int(0) } else { PyVal.NoneVal })
+            }
+            .Err(e) => {
+                if id == "socket.inst.connect_ex" { return .Ok(PyVal.Int(61)) }
+                return .Err(vm_exc_err(mut vm, "ConnectionRefusedError", "connect failed: ${e.kind.message()}"))
+            }
+        }
+    }
+    if id == "socket.inst.send" || id == "socket.inst.sendall" {
+        let data = extract_py_bytes_strict(mut vm, pos_args[0], "data")?
+        if vm.sockets[sidx].fd is .Some(fd) {
+            std.sys.Net.send(fd, data.view_of()) catch {
+                e => return .Err(vm_exc_err(mut vm, "BrokenPipeError", "send failed: ${e.kind.message()}"))
+            }
+            if id == "socket.inst.sendall" { return .Ok(PyVal.NoneVal) }
+            return .Ok(PyVal.Int(data.len().to_i64()))
+        }
+        return .Err(vm_exc_err(mut vm, "OSError", "socket not connected"))
+    }
+    if id == "socket.inst.recv" {
+        let max_b = std.num.max(py_as_i64(pos_args[0]) ?? 4096, 1).to_u64()
+        if vm.sockets[sidx].fd is .Some(fd) {
+            let buf = std.bytes.Bytes.with_capacity(std.num.min(max_b, 65536))
+            let _ = std.sys.Net.recv_upto(fd, mut buf, max_b) catch {
+                e => return .Err(vm_exc_err(mut vm, "OSError", "recv failed: ${e.kind.message()}"))
+            }
+            return .Ok(PyVal.Bytes(std.bytes.Bytes.into_vec(move buf)))
+        }
+        return .Err(vm_exc_err(mut vm, "OSError", "socket not connected"))
+    }
+    if id == "socket.inst.sendto" {
+        let data = extract_py_bytes_strict(mut vm, pos_args[0], "data")?
+        let (host, port) = parse_host_port_tuple(mut vm, pos_args[1])?
+        let addr = match net_parse_addr(host, port) {
+            .Ok(a) => a,
+            .Err(m) => return .Err(vm_exc_err(mut vm, "OSError", m)),
+        }
+        if vm.sockets[sidx].fd is .None {
+            let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0)) catch {
+                e => return .Err(vm_exc_err(mut vm, "OSError", "udp init failed: ${e.kind.message()}"))
+            }
+            let old_u = std.mem.replace(mut vm.sockets[sidx].fd, .Some(move fd))
+            match move old_u { .Some(ofd) => std.sys.Net.close_quiet(move ofd), .None => () }
+        }
+        if vm.sockets[sidx].fd is .Some(fd) {
+            let sent = std.sys.Net.send_to(fd, addr, data.view_of()) catch {
+                e => return .Err(vm_exc_err(mut vm, "OSError", "sendto failed: ${e.kind.message()}"))
+            }
+            return .Ok(PyVal.Int(sent.to_i64()))
+        }
+        return .Ok(PyVal.Int(0))
+    }
+    if id == "socket.inst.recvfrom" {
+        let max_b = std.num.max(py_as_i64(pos_args[0]) ?? 4096, 1).to_u64()
+        if vm.sockets[sidx].fd is .Some(fd) {
+            let buf = std.bytes.Bytes.with_capacity(std.num.min(max_b, 65536))
+            let _ = std.sys.Net.recv_from(fd, mut buf, max_b) catch {
+                e => return .Err(vm_exc_err(mut vm, "OSError", "recvfrom failed: ${e.kind.message()}"))
+            }
+            let addr_t = vm_make_tuple(mut vm, [PyVal.Str("127.0.0.1"), PyVal.Int(0)])
+            return .Ok(vm_make_tuple(mut vm, [PyVal.Bytes(std.bytes.Bytes.into_vec(move buf)), addr_t]))
+        }
+        return .Err(vm_exc_err(mut vm, "OSError", "socket not bound"))
+    }
+    if id == "socket.inst.shutdown" {
+        if vm.sockets[sidx].fd is .Some(fd) {
+            std.sys.Net.shutdown_write(fd) catch {
+                e => return .Err(vm_exc_err(mut vm, "OSError", "shutdown failed: ${e.kind.message()}"))
+            }
+        }
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "socket.inst.fileno" {
+        return .Ok(PyVal.Int(if vm.sockets[sidx].closed { -1 } else { 100 + sidx.to_i64() }))
+    }
+
+    .Err(vm_unsupported(mut vm, "unsupported socket method: $id"))
+}
+
+// ============================================================================
+// HTTP/1.1 Wire Client & In-VM HttpServer Dispatcher
+// ============================================================================
+
+pub struct RawHttpResponse {
+    pub status: i64
+    pub reason: str
+    pub headers: Vec<(str, str)>
+    pub body: Vec<u8>
+}
+
+pub fn http_status_reason(code: i64) -> str {
+    if code == 200 { return "OK" }
+    if code == 201 { return "Created" }
+    if code == 202 { return "Accepted" }
+    if code == 204 { return "No Content" }
+    if code == 301 { return "Moved Permanently" }
+    if code == 302 { return "Found" }
+    if code == 304 { return "Not Modified" }
+    if code == 307 { return "Temporary Redirect" }
+    if code == 308 { return "Permanent Redirect" }
+    if code == 400 { return "Bad Request" }
+    if code == 401 { return "Unauthorized" }
+    if code == 403 { return "Forbidden" }
+    if code == 404 { return "Not Found" }
+    if code == 405 { return "Method Not Allowed" }
+    if code == 408 { return "Request Timeout" }
+    if code == 409 { return "Conflict" }
+    if code == 422 { return "Unprocessable Entity" }
+    if code == 429 { return "Too Many Requests" }
+    if code == 500 { return "Internal Server Error" }
+    if code == 502 { return "Bad Gateway" }
+    if code == 503 { return "Service Unavailable" }
+    if code == 504 { return "Gateway Timeout" }
+    ""
+}
+
+fn parse_http_url(raw: str) -> (str, str, u16, str, str) {
+    // Returns (scheme, host, port, path, query)
+    let scheme = "http"
+    let rest = raw.clone()
+    if (try raw.find("://")) is .Ok(si) {
+        scheme = str_to_lower(raw[0..si].clone())
+        rest = raw[(si + 3)..raw.len()].clone()
+    }
+    let slash_i = rest.find("/") catch { std.NotFound { .. } => rest.len() }
+    let q_i = rest.find("?") catch { std.NotFound { .. } => rest.len() }
+    let auth_end = std.num.min(slash_i, q_i)
+    let auth = rest[0..auth_end].clone()
+    let path_and_q = if auth_end < rest.len() { rest[auth_end..rest.len()].clone() } else { "/" }
+    let path = "/"
+    let query = ""
+    if (try path_and_q.find("?")) is .Ok(qi) {
+        path = if qi == 0 { "/" } else { path_and_q[0..qi].clone() }
+        query = path_and_q[(qi + 1)..path_and_q.len()].clone()
+    } else {
+        path = if path_and_q.is_empty() { "/" } else { path_and_q }
+    }
+    // Strip userinfo if present
+    let hostport = if (try auth.find("@")) is .Ok(ai) { auth[(ai + 1)..auth.len()].clone() } else { auth }
+    let default_port: u16 = if scheme == "https" { 443u16 } else { 80u16 }
+    let host = hostport.clone()
+    let port = default_port
+    if (try hostport.find(":")) is .Ok(ci) {
+        host = hostport[0..ci].clone()
+        let pstr = hostport[(ci + 1)..hostport.len()].clone()
+        let p_opt: Option<u64> = try std.num.parse_u64(pstr)
+        if p_opt is .Some(pv) && pv <= 65535 { port = pv.to_u16() }
+    }
+    (scheme, host, port, path, query)
+}
+
+fn find_bytes_seq(hay: [u8], needle: [u8], start: u64) -> Option<u64> {
+    if needle.is_empty() || start + needle.len() > hay.len() { return .None }
+    let i = start
+    while i + needle.len() <= hay.len() {
+        let ok = for j in 0u64..needle.len() {
+            if hay[i + j] != needle[j] { break false }
+        } else { true }
+        if ok { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+fn decode_chunked_body(raw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let pos: u64 = 0
+    while pos < raw.len() {
+        let crlf = find_bytes_seq(raw, [13u8, 10u8], pos) ?? raw.len()
+        let sz_line = btest.discover.decode_utf8_ascii_fallback(raw[pos..crlf]).trim()
+        let semi = sz_line.find(";") catch { std.NotFound { .. } => sz_line.len() }
+        let hex_s = sz_line[0..semi].trim()
+        let sz: u64 = 0
+        for b in std.bytes.of_str(hex_s) {
+            if b >= '0' && b <= '9' { sz = sz * 16 + (b - '0').to_u64() }
+            else if b >= 'a' && b <= 'f' { sz = sz * 16 + (b - 'a').to_u64() + 10 }
+            else if b >= 'A' && b <= 'F' { sz = sz * 16 + (b - 'A').to_u64() + 10 }
+        }
+        pos = std.num.min(crlf + 2, raw.len())
+        if sz == 0 { break }
+        let end = std.num.min(pos + sz, raw.len())
+        for k in pos..end { out.push(raw[k]) }
+        pos = std.num.min(end + 2, raw.len())
+    }
+    out
+}
+
+fn parse_raw_http_response(raw: [u8]) -> Result<RawHttpResponse, str> {
+    let hdr_end = match find_bytes_seq(raw, [13u8, 10u8, 13u8, 10u8], 0) {
+        .Some(idx) => idx,
+        .None => match find_bytes_seq(raw, [10u8, 10u8], 0) {
+            .Some(idx) => idx,
+            .None => return .Err("malformed HTTP response (no header terminator)"),
+        },
+    }
+    let sep_len: u64 = if hdr_end + 3 < raw.len() && raw[hdr_end] == 13u8 { 4 } else { 2 }
+    let hdr_txt = btest.discover.decode_utf8_ascii_fallback(raw[0..hdr_end])
+    let lines = hdr_txt.split("\n")
+    if lines.is_empty() { return .Err("empty HTTP response") }
+    let status_line = lines[0].trim()
+    let sp1 = status_line.find(" ") catch { std.NotFound { .. } => return .Err("bad status line: $status_line") }
+    let after1 = status_line[(sp1 + 1)..status_line.len()].trim()
+    let sp2 = after1.find(" ") catch { std.NotFound { .. } => after1.len() }
+    let code_str = after1[0..sp2].trim()
+    let code = std.num.parse_i64(code_str) catch { std.Malformed { .. } | std.Overflow { .. } => 200 }
+    let reason = if sp2 < after1.len() { after1[(sp2 + 1)..after1.len()].trim() } else { http_status_reason(code) }
+    let hdrs: Vec<(str, str)> = []
+    let is_chunked = false
+    for i in 1u64..lines.len() {
+        let ln = lines[i].trim()
+        if ln.is_empty() { continue }
+        if (try ln.find(":")) is .Ok(ci) {
+            let k = ln[0..ci].trim()
+            let v = ln[(ci + 1)..ln.len()].trim()
+            if str_to_lower(k) == "transfer-encoding" && str_to_lower(v).contains("chunked") {
+                is_chunked = true
+            }
+            hdrs.push((k, v))
+        }
+    }
+    let body_raw = raw[(hdr_end + sep_len)..raw.len()]
+    let body: Vec<u8> = if is_chunked {
+        decode_chunked_body(body_raw)
+    } else {
+        let v: Vec<u8> = Vec.with_capacity<u8>(body_raw.len())
+        for b in body_raw { v.push(b) }
+        v
+    }
+    .Ok(RawHttpResponse { status: code, reason, headers: hdrs, body })
+}
+
+fn dispatch_in_vm_http_server(
+    mut vm: Vm,
+    srv_idx: u64,
+    method: str,
+    target_path: str,
+    req_headers: Vec<(str, str)>,
+    req_body: Vec<u8>
+) -> Result<RawHttpResponse, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let hcls = vm.http_servers[srv_idx].handler_cls.clone()
+    let srv_obj = vm.http_servers[srv_idx].server_obj.clone()
+    let cls_id = if hcls is PyVal.Obj(cid) { cid } else { vm.builtin_classes.lookup("object") ?? 0 }
+    let hdrs_obj = make_http_headers_obj(mut vm, req_headers)
+    let rfile = vm_make_bytesio(mut vm, req_body)
+    let wfile = vm_make_bytesio(mut vm, [])
+    let client_addr = vm_make_tuple(mut vm, [PyVal.Str("127.0.0.1"), PyVal.Int(54321)])
+    let resp_hdrs_list = vm_make_list(mut vm, [])
+
+    let handler_obj = vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+        class_id: cls_id,
+        attrs: [
+            ("command", PyVal.Str(method.clone())),
+            ("path", PyVal.Str(target_path.clone())),
+            ("request_version", PyVal.Str("HTTP/1.1")),
+            ("headers", hdrs_obj),
+            ("rfile", rfile),
+            ("wfile", wfile.clone()),
+            ("server", srv_obj),
+            ("client_address", client_addr),
+            ("_status_code", PyVal.Int(200)),
+            ("_status_reason", PyVal.Str("OK")),
+            ("_resp_headers", resp_hdrs_list),
+            ("_headers_ended", PyVal.Bool(false)),
+        ],
+        native_kind: "HttpHandler",
+        native_idx: 0,
+    }))
+
+    let do_name = "do_${str_to_upper(method)}"
+    let do_fn = vm_getattr(mut vm, handler_obj, do_name)?
+    let _ = vm_call(mut vm, do_fn, [], [])?
+
+    let status = py_as_i64(vm_getattr(mut vm, handler_obj, "_status_code")?) ?? 200
+    let reason = py_str(vm, vm_getattr(mut vm, handler_obj, "_status_reason")?)
+    let out_hdrs: Vec<(str, str)> = []
+    if vm_getattr(mut vm, handler_obj, "_resp_headers") is .Ok(hl) {
+        let items = vm_to_vec(mut vm, hl)?
+        for it in items {
+            let pair = vm_to_vec(mut vm, it)?
+            if pair.len() >= 2 {
+                out_hdrs.push((py_str(vm, pair[0]), py_str(vm, pair[1])))
+            }
+        }
+    }
+    let body: Vec<u8> = if wfile is PyVal.Obj(wid) && wid < vm.heap.len() && vm.heap[wid] is HeapObj.Instance(wi) {
+        if wi.native_idx < vm.io_buffers.len() {
+            vm.io_buffers[wi.native_idx].bytes_buf.clone()
+        } else { [] }
+    } else { [] }
+    .Ok(RawHttpResponse { status, reason, headers: out_hdrs, body })
+}
+
+pub fn http_execute_request(
+    mut vm: Vm,
+    method: str,
+    host: str,
+    port: u16,
+    target_path: str,
+    headers: Vec<(str, str)>,
+    body: Vec<u8>,
+    timeout_opt: Option<f64>
+) -> Result<RawHttpResponse, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let norm_host = if host.is_empty() || host == "localhost" { "127.0.0.1" } else { host }
+    // 1. Check for active in-VM HTTPServer on this loopback port (zero-deadlock dispatch!)
+    if norm_host == "127.0.0.1" || norm_host == "::1" {
+        for si in 0u64..vm.http_servers.len() {
+            if vm.http_servers[si].serving && !vm.http_servers[si].shutdown_requested && vm.http_servers[si].port == port {
+                return dispatch_in_vm_http_server(mut vm, si, method, target_path, headers, body)
+            }
+        }
+    }
+    // 2. Real TCP HTTP/1.1 over Blood `std.sys.Net`
+    let addr = match net_parse_addr(norm_host, port) {
+        .Ok(a) => a,
+        .Err(m) => return .Err(vm_exc_err(mut vm, "ConnectionError", m)),
+    }
+    let _ = timeout_opt
+    let fd = std.sys.Net.connect(addr, .None) catch {
+        e => return .Err(vm_exc_err(mut vm, "ConnectionRefusedError", "HTTP connect $norm_host:$port failed: ${e.kind.message()}"))
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    let req = std.bytes.Bytes.new()
+    req.push_str("${str_to_upper(method)} $target_path HTTP/1.1\r\n")
+    let has_host = false
+    let has_conn = false
+    let has_cl = false
+    for (k, v) in headers {
+        let lk = str_to_lower(k)
+        if lk == "host" { has_host = true }
+        if lk == "connection" { has_conn = true }
+        if lk == "content-length" { has_cl = true }
+        req.push_str("$k: $v\r\n")
+    }
+    if !has_host { req.push_str("Host: $host:$port\r\n") }
+    if !has_conn { req.push_str("Connection: close\r\n") }
+    if !has_cl && !body.is_empty() { req.push_str("Content-Length: ${body.len()}\r\n") }
+    req.push_str("\r\n")
+    if !body.is_empty() { req.push_bytes(body.view_of()) }
+
+    std.sys.Net.send(fd, req.view_of()) catch {
+        e => return .Err(vm_exc_err(mut vm, "ConnectionError", "HTTP send failed: ${e.kind.message()}"))
+    }
+    let resp_buf = std.bytes.Bytes.new()
+    loop {
+        let before = resp_buf.len()
+        let n = std.sys.Net.recv_upto(fd, mut resp_buf, 65536) catch { std.sys.IoError { .. } => 0 }
+        if n == 0 || resp_buf.len() == before { break }
+    }
+    match parse_raw_http_response(resp_buf.view_of()) {
+        .Ok(r) => .Ok(r),
+        .Err(m) => .Err(vm_exc_err(mut vm, "OSError", m)),
+    }
+}
+
+// ============================================================================
+// Case-Insensitive HTTP Headers Object (shared by httpx / http.client / urllib / http.server)
+// ============================================================================
+
+pub fn make_http_headers_obj(mut vm: Vm, pairs: Vec<(str, str)>) -> PyVal {
+    let cls = vm.builtin_classes.lookup("httpx.Headers") ?? (vm.builtin_classes.lookup("object") ?? 0)
+    let py_pairs: Vec<PyVal> = []
+    for (k, v) in pairs {
+        py_pairs.push(vm_make_tuple(mut vm, [PyVal.Str(k.clone()), PyVal.Str(v.clone())]))
+    }
+    let plist = vm_make_list(mut vm, py_pairs)
+    vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+        class_id: cls,
+        attrs: [("_pairs", plist)],
+        native_kind: "HttpHeaders",
+        native_idx: 0,
+    }))
+}
+
+fn extract_headers_pairs(mut vm: Vm, v: PyVal) -> Result<Vec<(str, str)>, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let out: Vec<(str, str)> = []
+    if v is PyVal.NoneVal { return .Ok(out) }
+    if v is PyVal.Obj(oid) && oid < vm.heap.len() {
+        if vm.heap[oid] is HeapObj.Dict(ps) {
+            let copy = ps.clone()
+            for (k, val) in copy { out.push((py_str(vm, k), py_str(vm, val))) }
+            return .Ok(out)
+        }
+        if vm.heap[oid] is HeapObj.Instance(inst) && inst.native_kind == "HttpHeaders" {
+            if attrs_get(inst.attrs.view_of(), "_pairs") is .Some(pl) {
+                let items = vm_to_vec(mut vm, pl)?
+                for it in items {
+                    let t = vm_to_vec(mut vm, it)?
+                    if t.len() >= 2 { out.push((py_str(vm, t[0]), py_str(vm, t[1]))) }
+                }
+                return .Ok(out)
+            }
+        }
+    }
+    let items = vm_to_vec(mut vm, v)?
+    for it in items {
+        let t = vm_to_vec(mut vm, it)?
+        if t.len() >= 2 { out.push((py_str(vm, t[0]), py_str(vm, t[1]))) }
+    }
+    .Ok(out)
+}
+
+pub fn http_headers_get(vm: Vm, hdrs_obj: PyVal, key: str) -> Option<str> {
+    let lk = str_to_lower(key)
+    if hdrs_obj is PyVal.Obj(oid) && oid < vm.heap.len() && vm.heap[oid] is HeapObj.Instance(inst) {
+        if attrs_get(inst.attrs.view_of(), "_pairs") is .Some(PyVal.Obj(lid)) && lid < vm.heap.len() {
+            if vm.heap[lid] is HeapObj.List(xs) {
+                let res: Option<str> = .None
+                for it in xs {
+                    if it is PyVal.Obj(tid) && tid < vm.heap.len() && vm.heap[tid] is HeapObj.Tuple(ts) && ts.len() >= 2 {
+                        if str_to_lower(py_str(vm, ts[0])) == lk {
+                            res = .Some(py_str(vm, ts[1]))
+                        }
+                    }
+                }
+                return res
+            }
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// Module Builders: http, http.client, http.server, urllib.request, urllib.error, httpx
+// ============================================================================
+
+pub fn vm_build_http_module(mut vm: Vm, name: str) -> Option<u64> {
+    let obj_cls = vm.builtin_classes.lookup("object") ?? 0
+    let exc_cls = vm.builtin_classes.lookup("Exception") ?? obj_cls
+    let os_err = vm.builtin_classes.lookup("OSError") ?? exc_cls
+
+    // Ensure httpx.Headers class exists for shared header objects
+    if vm.builtin_classes.lookup("httpx.Headers") is .None {
+        let hcls = vm_reg_class(mut vm, "Headers", [obj_cls], "httpx")
+        vm.builtin_classes.insert("httpx.Headers", hcls)
+        vm_class_set_attr(mut vm, hcls, "__init__", vm_make_builtin(mut vm, "http.Headers.__init__"))
+        vm_class_set_attr(mut vm, hcls, "get", vm_make_builtin(mut vm, "http.Headers.get"))
+        vm_class_set_attr(mut vm, hcls, "get_list", vm_make_builtin(mut vm, "http.Headers.get_list"))
+        vm_class_set_attr(mut vm, hcls, "get_all", vm_make_builtin(mut vm, "http.Headers.get_list"))
+        vm_class_set_attr(mut vm, hcls, "items", vm_make_builtin(mut vm, "http.Headers.items"))
+        vm_class_set_attr(mut vm, hcls, "multi_items", vm_make_builtin(mut vm, "http.Headers.items"))
+        vm_class_set_attr(mut vm, hcls, "keys", vm_make_builtin(mut vm, "http.Headers.keys"))
+        vm_class_set_attr(mut vm, hcls, "values", vm_make_builtin(mut vm, "http.Headers.values"))
+        vm_class_set_attr(mut vm, hcls, "copy", vm_make_builtin(mut vm, "http.Headers.copy"))
+        vm_class_set_attr(mut vm, hcls, "update", vm_make_builtin(mut vm, "http.Headers.update"))
+        vm_class_set_attr(mut vm, hcls, "__getitem__", vm_make_builtin(mut vm, "http.Headers.__getitem__"))
+        vm_class_set_attr(mut vm, hcls, "__setitem__", vm_make_builtin(mut vm, "http.Headers.__setitem__"))
+        vm_class_set_attr(mut vm, hcls, "__contains__", vm_make_builtin(mut vm, "http.Headers.__contains__"))
+        vm_class_set_attr(mut vm, hcls, "__len__", vm_make_builtin(mut vm, "http.Headers.__len__"))
+        vm_class_set_attr(mut vm, hcls, "__iter__", vm_make_builtin(mut vm, "http.Headers.keys"))
+    }
+
+    if name == "http.client" {
+        let http_exc = vm_reg_class(mut vm, "HTTPException", [exc_cls], "http.client")
+        let rem_disc = vm_reg_class(mut vm, "RemoteDisconnected", [http_exc], "http.client")
+        let bad_st = vm_reg_class(mut vm, "BadStatusLine", [http_exc], "http.client")
+        let inc_rd = vm_reg_class(mut vm, "IncompleteRead", [http_exc], "http.client")
+        let conn_cls = vm_reg_class(mut vm, "HTTPConnection", [obj_cls], "http.client")
+        vm_class_set_attr(mut vm, conn_cls, "__init__", vm_make_builtin(mut vm, "http.client.HTTPConnection.__init__"))
+        vm_class_set_attr(mut vm, conn_cls, "request", vm_make_builtin(mut vm, "http.client.HTTPConnection.request"))
+        vm_class_set_attr(mut vm, conn_cls, "getresponse", vm_make_builtin(mut vm, "http.client.HTTPConnection.getresponse"))
+        vm_class_set_attr(mut vm, conn_cls, "connect", vm_make_builtin(mut vm, "logging.noop"))
+        vm_class_set_attr(mut vm, conn_cls, "close", vm_make_builtin(mut vm, "logging.noop"))
+        vm_class_set_attr(mut vm, conn_cls, "set_debuglevel", vm_make_builtin(mut vm, "logging.noop"))
+        let resp_cls = vm_reg_class(mut vm, "HTTPResponse", [obj_cls], "http.client")
+        vm_class_set_attr(mut vm, resp_cls, "read", vm_make_builtin(mut vm, "http.client.HTTPResponse.read"))
+        vm_class_set_attr(mut vm, resp_cls, "readline", vm_make_builtin(mut vm, "http.client.HTTPResponse.readline"))
+        vm_class_set_attr(mut vm, resp_cls, "getheader", vm_make_builtin(mut vm, "http.client.HTTPResponse.getheader"))
+        vm_class_set_attr(mut vm, resp_cls, "getheaders", vm_make_builtin(mut vm, "http.client.HTTPResponse.getheaders"))
+        vm_class_set_attr(mut vm, resp_cls, "close", vm_make_builtin(mut vm, "logging.noop"))
+        vm_class_set_attr(mut vm, resp_cls, "__enter__", vm_make_builtin(mut vm, "ctx.self_enter"))
+        vm_class_set_attr(mut vm, resp_cls, "__exit__", vm_make_builtin(mut vm, "ctx.noop_exit"))
+        let rdict = vm_make_dict(mut vm, [
+            (PyVal.Int(200), PyVal.Str("OK")), (PyVal.Int(201), PyVal.Str("Created")),
+            (PyVal.Int(204), PyVal.Str("No Content")), (PyVal.Int(400), PyVal.Str("Bad Request")),
+            (PyVal.Int(401), PyVal.Str("Unauthorized")), (PyVal.Int(403), PyVal.Str("Forbidden")),
+            (PyVal.Int(404), PyVal.Str("Not Found")), (PyVal.Int(500), PyVal.Str("Internal Server Error")),
+        ])
+        return .Some(vm_make_mod(mut vm, "http.client", [
+            ("HTTPException", PyVal.Obj(http_exc)),
+            ("RemoteDisconnected", PyVal.Obj(rem_disc)),
+            ("BadStatusLine", PyVal.Obj(bad_st)),
+            ("IncompleteRead", PyVal.Obj(inc_rd)),
+            ("HTTPConnection", PyVal.Obj(conn_cls)),
+            ("HTTPSConnection", PyVal.Obj(conn_cls)),
+            ("HTTPResponse", PyVal.Obj(resp_cls)),
+            ("HTTPMessage", PyVal.Obj(vm.builtin_classes.lookup("httpx.Headers") ?? obj_cls)),
+            ("responses", rdict),
+        ]))
+    }
+
+    if name == "http.server" {
+        let srv_cls = vm_reg_class(mut vm, "HTTPServer", [obj_cls], "http.server")
+        vm_class_set_attr(mut vm, srv_cls, "__init__", vm_make_builtin(mut vm, "http.server.HTTPServer.__init__"))
+        vm_class_set_attr(mut vm, srv_cls, "serve_forever", vm_make_builtin(mut vm, "http.server.HTTPServer.serve_forever"))
+        vm_class_set_attr(mut vm, srv_cls, "handle_request", vm_make_builtin(mut vm, "http.server.HTTPServer.handle_request"))
+        vm_class_set_attr(mut vm, srv_cls, "shutdown", vm_make_builtin(mut vm, "http.server.HTTPServer.shutdown"))
+        vm_class_set_attr(mut vm, srv_cls, "server_close", vm_make_builtin(mut vm, "http.server.HTTPServer.server_close"))
+        vm_class_set_attr(mut vm, srv_cls, "__enter__", vm_make_builtin(mut vm, "ctx.self_enter"))
+        vm_class_set_attr(mut vm, srv_cls, "__exit__", vm_make_builtin(mut vm, "http.server.HTTPServer.__exit__"))
+        vm_class_set_attr(mut vm, srv_cls, "allow_reuse_address", PyVal.Bool(true))
+
+        let tsrv_cls = vm_reg_class(mut vm, "ThreadingHTTPServer", [srv_cls], "http.server")
+        let h_cls = vm_reg_class(mut vm, "BaseHTTPRequestHandler", [obj_cls], "http.server")
+        vm_class_set_attr(mut vm, h_cls, "send_response", vm_make_builtin(mut vm, "http.server.Handler.send_response"))
+        vm_class_set_attr(mut vm, h_cls, "send_header", vm_make_builtin(mut vm, "http.server.Handler.send_header"))
+        vm_class_set_attr(mut vm, h_cls, "end_headers", vm_make_builtin(mut vm, "http.server.Handler.end_headers"))
+        vm_class_set_attr(mut vm, h_cls, "send_error", vm_make_builtin(mut vm, "http.server.Handler.send_error"))
+        vm_class_set_attr(mut vm, h_cls, "log_message", vm_make_builtin(mut vm, "logging.noop"))
+        return .Some(vm_make_mod(mut vm, "http.server", [
+            ("HTTPServer", PyVal.Obj(srv_cls)),
+            ("ThreadingHTTPServer", PyVal.Obj(tsrv_cls)),
+            ("BaseHTTPRequestHandler", PyVal.Obj(h_cls)),
+            ("SimpleHTTPRequestHandler", PyVal.Obj(h_cls)),
+        ]))
+    }
+
+    if name == "urllib.error" {
+        let url_err = vm_reg_class(mut vm, "URLError", [os_err], "urllib.error")
+        vm_class_set_attr(mut vm, url_err, "__init__", vm_make_builtin(mut vm, "urllib.URLError.__init__"))
+        let http_err = vm_reg_class(mut vm, "HTTPError", [url_err], "urllib.error")
+        vm_class_set_attr(mut vm, http_err, "__init__", vm_make_builtin(mut vm, "urllib.HTTPError.__init__"))
+        vm_class_set_attr(mut vm, http_err, "read", vm_make_builtin(mut vm, "urllib.HTTPError.read"))
+        vm_class_set_attr(mut vm, http_err, "close", vm_make_builtin(mut vm, "logging.noop"))
+        vm_class_set_attr(mut vm, http_err, "getcode", vm_make_builtin(mut vm, "urllib.HTTPError.getcode"))
+        vm_class_set_attr(mut vm, http_err, "__enter__", vm_make_builtin(mut vm, "ctx.self_enter"))
+        vm_class_set_attr(mut vm, http_err, "__exit__", vm_make_builtin(mut vm, "ctx.noop_exit"))
+        return .Some(vm_make_mod(mut vm, "urllib.error", [
+            ("URLError", PyVal.Obj(url_err)),
+            ("HTTPError", PyVal.Obj(http_err)),
+            ("ContentTooShortError", PyVal.Obj(url_err)),
+        ]))
+    }
+
+    if name == "urllib.request" {
+        let req_cls = vm_reg_class(mut vm, "Request", [obj_cls], "urllib.request")
+        vm_class_set_attr(mut vm, req_cls, "__init__", vm_make_builtin(mut vm, "urllib.Request.__init__"))
+        vm_class_set_attr(mut vm, req_cls, "get_method", vm_make_builtin(mut vm, "urllib.Request.get_method"))
+        vm_class_set_attr(mut vm, req_cls, "add_header", vm_make_builtin(mut vm, "urllib.Request.add_header"))
+        vm_class_set_attr(mut vm, req_cls, "get_header", vm_make_builtin(mut vm, "urllib.Request.get_header"))
+        vm_class_set_attr(mut vm, req_cls, "has_header", vm_make_builtin(mut vm, "urllib.Request.has_header"))
+        vm_class_set_attr(mut vm, req_cls, "header_items", vm_make_builtin(mut vm, "urllib.Request.header_items"))
+        let opener_cls = vm_reg_class(mut vm, "OpenerDirector", [obj_cls], "urllib.request")
+        vm_class_set_attr(mut vm, opener_cls, "open", vm_make_builtin(mut vm, "urllib.Opener.open"))
+        let h_cls = vm_reg_class(mut vm, "BaseHandler", [obj_cls], "urllib.request")
+        vm_class_set_attr(mut vm, h_cls, "__init__", vm_make_builtin(mut vm, "logging.noop"))
+        return .Some(vm_make_mod(mut vm, "urllib.request", [
+            ("Request", PyVal.Obj(req_cls)),
+            ("urlopen", vm_make_builtin(mut vm, "urllib.request.urlopen")),
+            ("urlretrieve", vm_make_builtin(mut vm, "urllib.request.urlopen")),
+            ("build_opener", vm_make_builtin(mut vm, "urllib.request.build_opener")),
+            ("install_opener", vm_make_builtin(mut vm, "logging.noop")),
+            ("parse_http_list", vm_make_builtin(mut vm, "urllib.request.parse_http_list")),
+            ("getproxies", vm_make_builtin(mut vm, "urllib.request.getproxies")),
+            ("HTTPHandler", PyVal.Obj(h_cls)),
+            ("HTTPSHandler", PyVal.Obj(h_cls)),
+            ("ProxyHandler", PyVal.Obj(h_cls)),
+            ("HTTPRedirectHandler", PyVal.Obj(h_cls)),
+            ("AbstractHTTPHandler", PyVal.Obj(h_cls)),
+            ("HTTPDefaultErrorHandler", PyVal.Obj(h_cls)),
+            ("BaseHandler", PyVal.Obj(h_cls)),
+            ("OpenerDirector", PyVal.Obj(opener_cls)),
+        ]))
+    }
+
+    if name == "httpx" {
+        let http_err = vm_reg_class(mut vm, "HTTPError", [exc_cls], "httpx")
+        let req_err = vm_reg_class(mut vm, "RequestError", [http_err], "httpx")
+        let tr_err = vm_reg_class(mut vm, "TransportError", [req_err], "httpx")
+        let tout_err = vm_reg_class(mut vm, "TimeoutException", [tr_err], "httpx")
+        let ctout_err = vm_reg_class(mut vm, "ConnectTimeout", [tout_err], "httpx")
+        let rtout_err = vm_reg_class(mut vm, "ReadTimeout", [tout_err], "httpx")
+        let wtout_err = vm_reg_class(mut vm, "WriteTimeout", [tout_err], "httpx")
+        let ptout_err = vm_reg_class(mut vm, "PoolTimeout", [tout_err], "httpx")
+        let net_err = vm_reg_class(mut vm, "NetworkError", [tr_err], "httpx")
+        let conn_err = vm_reg_class(mut vm, "ConnectError", [net_err], "httpx")
+        let read_err = vm_reg_class(mut vm, "ReadError", [net_err], "httpx")
+        let write_err = vm_reg_class(mut vm, "WriteError", [net_err], "httpx")
+        let close_err = vm_reg_class(mut vm, "CloseError", [net_err], "httpx")
+        let proto_err = vm_reg_class(mut vm, "ProtocolError", [tr_err], "httpx")
+        let rproto_err = vm_reg_class(mut vm, "RemoteProtocolError", [proto_err], "httpx")
+        let status_err = vm_reg_class(mut vm, "HTTPStatusError", [http_err], "httpx")
+        vm_class_set_attr(mut vm, status_err, "__init__", vm_make_builtin(mut vm, "httpx.HTTPStatusError.__init__"))
+
+        let url_cls = vm_reg_class(mut vm, "URL", [obj_cls], "httpx")
+        vm_class_set_attr(mut vm, url_cls, "__init__", vm_make_builtin(mut vm, "httpx.URL.__init__"))
+        vm_class_set_attr(mut vm, url_cls, "__str__", vm_make_builtin(mut vm, "httpx.URL.__str__"))
+        vm_class_set_attr(mut vm, url_cls, "__repr__", vm_make_builtin(mut vm, "httpx.URL.__str__"))
+        vm_class_set_attr(mut vm, url_cls, "__eq__", vm_make_builtin(mut vm, "httpx.URL.__eq__"))
+        vm_class_set_attr(mut vm, url_cls, "join", vm_make_builtin(mut vm, "httpx.URL.join"))
+
+        let req_cls = vm_reg_class(mut vm, "Request", [obj_cls], "httpx")
+        vm_class_set_attr(mut vm, req_cls, "__init__", vm_make_builtin(mut vm, "httpx.Request.__init__"))
+        vm_class_set_attr(mut vm, req_cls, "read", vm_make_builtin(mut vm, "httpx.Request.read"))
+
+        let resp_cls = vm_reg_class(mut vm, "Response", [obj_cls], "httpx")
+        vm_class_set_attr(mut vm, resp_cls, "__init__", vm_make_builtin(mut vm, "httpx.Response.__init__"))
+        vm_class_set_attr(mut vm, resp_cls, "json", vm_make_builtin(mut vm, "httpx.Response.json"))
+        vm_class_set_attr(mut vm, resp_cls, "read", vm_make_builtin(mut vm, "httpx.Response.read"))
+        vm_class_set_attr(mut vm, resp_cls, "aread", vm_make_builtin(mut vm, "httpx.Response.aread"))
+        vm_class_set_attr(mut vm, resp_cls, "raise_for_status", vm_make_builtin(mut vm, "httpx.Response.raise_for_status"))
+        vm_class_set_attr(mut vm, resp_cls, "iter_bytes", vm_make_builtin(mut vm, "httpx.Response.iter_bytes"))
+        vm_class_set_attr(mut vm, resp_cls, "iter_text", vm_make_builtin(mut vm, "httpx.Response.iter_text"))
+        vm_class_set_attr(mut vm, resp_cls, "iter_lines", vm_make_builtin(mut vm, "httpx.Response.iter_lines"))
+        vm_class_set_attr(mut vm, resp_cls, "close", vm_make_builtin(mut vm, "logging.noop"))
+        vm_class_set_attr(mut vm, resp_cls, "aclose", vm_make_builtin(mut vm, "httpx.noop_async"))
+        vm_class_set_attr(mut vm, resp_cls, "__enter__", vm_make_builtin(mut vm, "ctx.self_enter"))
+        vm_class_set_attr(mut vm, resp_cls, "__exit__", vm_make_builtin(mut vm, "ctx.noop_exit"))
+        vm_class_set_attr(mut vm, resp_cls, "__aenter__", vm_make_builtin(mut vm, "httpx.self_aenter"))
+        vm_class_set_attr(mut vm, resp_cls, "__aexit__", vm_make_builtin(mut vm, "httpx.noop_async"))
+
+        let base_tr = vm_reg_class(mut vm, "BaseTransport", [obj_cls], "httpx")
+        vm_class_set_attr(mut vm, base_tr, "handle_request", vm_make_builtin(mut vm, "httpx.BaseTransport.handle_request"))
+        vm_class_set_attr(mut vm, base_tr, "close", vm_make_builtin(mut vm, "logging.noop"))
+        let abase_tr = vm_reg_class(mut vm, "AsyncBaseTransport", [obj_cls], "httpx")
+        vm_class_set_attr(mut vm, abase_tr, "handle_async_request", vm_make_builtin(mut vm, "httpx.AsyncBaseTransport.handle_async_request"))
+        vm_class_set_attr(mut vm, abase_tr, "aclose", vm_make_builtin(mut vm, "httpx.noop_async"))
+
+        let mock_tr = vm_reg_class(mut vm, "MockTransport", [base_tr], "httpx")
+        vm_class_set_attr(mut vm, mock_tr, "__init__", vm_make_builtin(mut vm, "httpx.MockTransport.__init__"))
+        vm_class_set_attr(mut vm, mock_tr, "handle_request", vm_make_builtin(mut vm, "httpx.MockTransport.handle_request"))
+        vm_class_set_attr(mut vm, mock_tr, "handle_async_request", vm_make_builtin(mut vm, "httpx.MockTransport.handle_async_request"))
+
+        let cli_cls = vm_reg_class(mut vm, "Client", [obj_cls], "httpx")
+        vm_class_set_attr(mut vm, cli_cls, "__init__", vm_make_builtin(mut vm, "httpx.Client.__init__"))
+        vm_class_set_attr(mut vm, cli_cls, "build_request", vm_make_builtin(mut vm, "httpx.Client.build_request"))
+        vm_class_set_attr(mut vm, cli_cls, "send", vm_make_builtin(mut vm, "httpx.Client.send"))
+        vm_class_set_attr(mut vm, cli_cls, "request", vm_make_builtin(mut vm, "httpx.Client.request"))
+        vm_class_set_attr(mut vm, cli_cls, "get", vm_make_builtin(mut vm, "httpx.Client.get"))
+        vm_class_set_attr(mut vm, cli_cls, "post", vm_make_builtin(mut vm, "httpx.Client.post"))
+        vm_class_set_attr(mut vm, cli_cls, "put", vm_make_builtin(mut vm, "httpx.Client.put"))
+        vm_class_set_attr(mut vm, cli_cls, "patch", vm_make_builtin(mut vm, "httpx.Client.patch"))
+        vm_class_set_attr(mut vm, cli_cls, "delete", vm_make_builtin(mut vm, "httpx.Client.delete"))
+        vm_class_set_attr(mut vm, cli_cls, "head", vm_make_builtin(mut vm, "httpx.Client.head"))
+        vm_class_set_attr(mut vm, cli_cls, "options", vm_make_builtin(mut vm, "httpx.Client.options"))
+        vm_class_set_attr(mut vm, cli_cls, "close", vm_make_builtin(mut vm, "logging.noop"))
+        vm_class_set_attr(mut vm, cli_cls, "__enter__", vm_make_builtin(mut vm, "ctx.self_enter"))
+        vm_class_set_attr(mut vm, cli_cls, "__exit__", vm_make_builtin(mut vm, "ctx.noop_exit"))
+
+        let acli_cls = vm_reg_class(mut vm, "AsyncClient", [cli_cls], "httpx")
+        vm_class_set_attr(mut vm, acli_cls, "send", vm_make_builtin(mut vm, "httpx.AsyncClient.send"))
+        vm_class_set_attr(mut vm, acli_cls, "request", vm_make_builtin(mut vm, "httpx.AsyncClient.request"))
+        vm_class_set_attr(mut vm, acli_cls, "get", vm_make_builtin(mut vm, "httpx.AsyncClient.get"))
+        vm_class_set_attr(mut vm, acli_cls, "post", vm_make_builtin(mut vm, "httpx.AsyncClient.post"))
+        vm_class_set_attr(mut vm, acli_cls, "put", vm_make_builtin(mut vm, "httpx.AsyncClient.put"))
+        vm_class_set_attr(mut vm, acli_cls, "patch", vm_make_builtin(mut vm, "httpx.AsyncClient.patch"))
+        vm_class_set_attr(mut vm, acli_cls, "delete", vm_make_builtin(mut vm, "httpx.AsyncClient.delete"))
+        vm_class_set_attr(mut vm, acli_cls, "head", vm_make_builtin(mut vm, "httpx.AsyncClient.head"))
+        vm_class_set_attr(mut vm, acli_cls, "options", vm_make_builtin(mut vm, "httpx.AsyncClient.options"))
+        vm_class_set_attr(mut vm, acli_cls, "aclose", vm_make_builtin(mut vm, "httpx.noop_async"))
+        vm_class_set_attr(mut vm, acli_cls, "__aenter__", vm_make_builtin(mut vm, "httpx.self_aenter"))
+        vm_class_set_attr(mut vm, acli_cls, "__aexit__", vm_make_builtin(mut vm, "httpx.noop_async"))
+
+        let tout_cls = vm_reg_class(mut vm, "Timeout", [obj_cls], "httpx")
+        vm_class_set_attr(mut vm, tout_cls, "__init__", vm_make_builtin(mut vm, "logging.noop"))
+        let lim_cls = vm_reg_class(mut vm, "Limits", [obj_cls], "httpx")
+        vm_class_set_attr(mut vm, lim_cls, "__init__", vm_make_builtin(mut vm, "logging.noop"))
+        let auth_cls = vm_reg_class(mut vm, "Auth", [obj_cls], "httpx")
+        let bauth_cls = vm_reg_class(mut vm, "BasicAuth", [auth_cls], "httpx")
+        vm_class_set_attr(mut vm, bauth_cls, "__init__", vm_make_builtin(mut vm, "logging.noop"))
+
+        let hdrs_cls = vm.builtin_classes.lookup("httpx.Headers") ?? obj_cls
+        return .Some(vm_make_mod(mut vm, "httpx", [
+            ("__version__", PyVal.Str("0.28.0-bpy")),
+            ("Client", PyVal.Obj(cli_cls)),
+            ("AsyncClient", PyVal.Obj(acli_cls)),
+            ("Request", PyVal.Obj(req_cls)),
+            ("Response", PyVal.Obj(resp_cls)),
+            ("Headers", PyVal.Obj(hdrs_cls)),
+            ("URL", PyVal.Obj(url_cls)),
+            ("BaseTransport", PyVal.Obj(base_tr)),
+            ("AsyncBaseTransport", PyVal.Obj(abase_tr)),
+            ("MockTransport", PyVal.Obj(mock_tr)),
+            ("HTTPTransport", PyVal.Obj(base_tr)),
+            ("AsyncHTTPTransport", PyVal.Obj(abase_tr)),
+            ("Timeout", PyVal.Obj(tout_cls)),
+            ("Limits", PyVal.Obj(lim_cls)),
+            ("Auth", PyVal.Obj(auth_cls)),
+            ("BasicAuth", PyVal.Obj(bauth_cls)),
+            ("HTTPError", PyVal.Obj(http_err)),
+            ("RequestError", PyVal.Obj(req_err)),
+            ("TransportError", PyVal.Obj(tr_err)),
+            ("TimeoutException", PyVal.Obj(tout_err)),
+            ("ConnectTimeout", PyVal.Obj(ctout_err)),
+            ("ReadTimeout", PyVal.Obj(rtout_err)),
+            ("WriteTimeout", PyVal.Obj(wtout_err)),
+            ("PoolTimeout", PyVal.Obj(ptout_err)),
+            ("NetworkError", PyVal.Obj(net_err)),
+            ("ConnectError", PyVal.Obj(conn_err)),
+            ("ReadError", PyVal.Obj(read_err)),
+            ("WriteError", PyVal.Obj(write_err)),
+            ("CloseError", PyVal.Obj(close_err)),
+            ("ProtocolError", PyVal.Obj(proto_err)),
+            ("RemoteProtocolError", PyVal.Obj(rproto_err)),
+            ("HTTPStatusError", PyVal.Obj(status_err)),
+            ("request", vm_make_builtin(mut vm, "httpx.top.request")),
+            ("get", vm_make_builtin(mut vm, "httpx.top.get")),
+            ("post", vm_make_builtin(mut vm, "httpx.top.post")),
+            ("put", vm_make_builtin(mut vm, "httpx.top.put")),
+            ("patch", vm_make_builtin(mut vm, "httpx.top.patch")),
+            ("delete", vm_make_builtin(mut vm, "httpx.top.delete")),
+            ("head", vm_make_builtin(mut vm, "httpx.top.head")),
+            ("options", vm_make_builtin(mut vm, "httpx.top.options")),
+        ]))
+    }
+
+    .None
+}
+
+// ============================================================================
+// HTTP / urllib / httpx Builtin Implementation
+// ============================================================================
+
+fn build_httpx_url_obj(mut vm: Vm, raw_url: str) -> PyVal {
+    let cls = vm.builtin_classes.lookup("URL") ?? (vm.builtin_classes.lookup("object") ?? 0)
+    let (scheme, host, port, path, query) = parse_http_url(raw_url)
+    let raw_path = if query.is_empty() { path.clone() } else { "$path?$query" }
+    let full = if raw_url.contains("://") { raw_url.clone() } else { "$scheme://$host:$port$raw_path" }
+    vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+        class_id: cls,
+        attrs: [
+            ("_raw", PyVal.Str(full)),
+            ("scheme", PyVal.Str(scheme)),
+            ("host", PyVal.Str(host.clone())),
+            ("port", PyVal.Int(port.to_i64())),
+            ("path", PyVal.Str(path)),
+            ("raw_path", PyVal.Bytes(std.bytes.of_str(raw_path))),
+            ("query", PyVal.Bytes(std.bytes.of_str(query))),
+            ("netloc", PyVal.Bytes(std.bytes.of_str("$host:$port"))),
+        ],
+        native_kind: "HttpxURL",
+        native_idx: 0,
+    }))
+}
+
+fn make_httpx_response_from_raw(mut vm: Vm, r: RawHttpResponse, req_obj: PyVal) -> PyVal needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let cls = vm.builtin_classes.lookup("Response") ?? (vm.builtin_classes.lookup("object") ?? 0)
+    let hdrs = make_http_headers_obj(mut vm, r.headers)
+    let text = btest.discover.decode_utf8_ascii_fallback(r.body.view_of())
+    let is_ok = r.status >= 200 && r.status < 300
+    let is_err = r.status >= 400
+    let is_cli = r.status >= 400 && r.status < 500
+    let is_srv = r.status >= 500
+    let is_red = r.status >= 300 && r.status < 400
+    let url_v = if !(req_obj is PyVal.NoneVal) {
+        match vm_getattr(mut vm, req_obj, "url") {
+            .Ok(u) => u,
+            .Err(_) => build_httpx_url_obj(mut vm, ""),
+        }
+    } else { build_httpx_url_obj(mut vm, "") }
+    vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+        class_id: cls,
+        attrs: [
+            ("status_code", PyVal.Int(r.status)),
+            ("reason_phrase", PyVal.Str(if r.reason.is_empty() { http_status_reason(r.status) } else { r.reason })),
+            ("headers", hdrs),
+            ("content", PyVal.Bytes(r.body.clone())),
+            ("text", PyVal.Str(text)),
+            ("request", req_obj.clone()),
+            ("url", url_v),
+            ("is_success", PyVal.Bool(is_ok)),
+            ("is_error", PyVal.Bool(is_err)),
+            ("is_client_error", PyVal.Bool(is_cli)),
+            ("is_server_error", PyVal.Bool(is_srv)),
+            ("is_redirect", PyVal.Bool(is_red)),
+        ],
+        native_kind: "HttpxResponse",
+        native_idx: 0,
+    }))
+}
+
+pub fn urljoin_str(base: str, rel: str) -> str {
+    if rel.is_empty() { return base.clone() }
+    if rel.contains("://") { return rel.clone() }
+    let (scheme, host, port, path, _) = parse_http_url(base)
+    let port_part = if (scheme == "http" && port == 80) || (scheme == "https" && port == 443) { "" } else { ":$port" }
+    if rel.starts_with("/") {
+        return "$scheme://$host$port_part$rel"
+    }
+    let dir = path_parent_str(path)
+    let joined = if dir == "/" || dir == "." || dir.is_empty() { "/$rel" } else { "$dir/$rel" }
+    "$scheme://$host$port_part$joined"
+}
+
+fn encode_query_params(mut vm: Vm, params_v: PyVal) -> Result<str, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    if params_v is PyVal.NoneVal { return .Ok("") }
+    if params_v is PyVal.Str(s) { return .Ok(s.clone()) }
+    let pairs = extract_headers_pairs(mut vm, params_v)?
+    let parts: Vec<str> = []
+    for (k, v) in pairs {
+        parts.push("$k=$v")
+    }
+    .Ok(std.text.join(parts, "&"))
+}
+
+pub fn call_http_builtin(
+    mut vm: Vm,
+    id: str,
+    bound_self: Option<PyVal>,
+    raw_pos_args: Vec<PyVal>,
+    kw_args: Vec<(str, PyVal)>
+) -> Result<PyVal, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    if id == "httpx.const_return" {
+        return .Ok(bound_self.clone() ?? PyVal.NoneVal)
+    }
+    let pos_args = if bound_self is .Some(sv) {
+        let p: Vec<PyVal> = [sv.clone()]
+        for a in raw_pos_args { p.push(a.clone()) }
+        p
+    } else { raw_pos_args.clone() }
+    let obj_cls = vm.builtin_classes.lookup("object") ?? 0
+
+    // --- http.Headers ---
+    if id == "http.Headers.__init__" {
+        let self_v = pos_args[0]
+        let pairs = if pos_args.len() >= 2 { extract_headers_pairs(mut vm, pos_args[1])? } else { [] }
+        let py_pairs: Vec<PyVal> = []
+        for (k, v) in pairs { py_pairs.push(vm_make_tuple(mut vm, [PyVal.Str(k.clone()), PyVal.Str(v.clone())])) }
+        let _ = vm_setattr(mut vm, self_v, "_pairs", vm_make_list(mut vm, py_pairs))
+        if self_v is PyVal.Obj(oid) { vm_inst_set_kind(mut vm, oid, "HttpHeaders") }
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "http.Headers.get" {
+        let self_v = pos_args[0]
+        let k = py_str(vm, pos_args[1])
+        let def = if pos_args.len() >= 3 { pos_args[2].clone() } else { PyVal.NoneVal }
+        return .Ok(match http_headers_get(vm, self_v, k) { .Some(v) => PyVal.Str(v), .None => def })
+    }
+    if id == "http.Headers.get_list" {
+        let self_v = pos_args[0]
+        let lk = str_to_lower(py_str(vm, pos_args[1]))
+        let pairs = extract_headers_pairs(mut vm, self_v)?
+        let out: Vec<PyVal> = []
+        for (k, v) in pairs { if str_to_lower(k) == lk { out.push(PyVal.Str(v.clone())) } }
+        return .Ok(vm_make_list(mut vm, out))
+    }
+    if id == "http.Headers.items" {
+        let pairs = extract_headers_pairs(mut vm, pos_args[0])?
+        let out: Vec<PyVal> = []
+        for (k, v) in pairs { out.push(vm_make_tuple(mut vm, [PyVal.Str(k.clone()), PyVal.Str(v.clone())])) }
+        return .Ok(vm_make_list(mut vm, out))
+    }
+    if id == "http.Headers.keys" {
+        let pairs = extract_headers_pairs(mut vm, pos_args[0])?
+        let out: Vec<PyVal> = []
+        for (k, _) in pairs { out.push(PyVal.Str(k.clone())) }
+        return .Ok(vm_make_list(mut vm, out))
+    }
+    if id == "http.Headers.values" {
+        let pairs = extract_headers_pairs(mut vm, pos_args[0])?
+        let out: Vec<PyVal> = []
+        for (_, v) in pairs { out.push(PyVal.Str(v.clone())) }
+        return .Ok(vm_make_list(mut vm, out))
+    }
+    if id == "http.Headers.copy" {
+        let pairs = extract_headers_pairs(mut vm, pos_args[0])?
+        return .Ok(make_http_headers_obj(mut vm, pairs))
+    }
+    if id == "http.Headers.update" {
+        let self_v = pos_args[0]
+        let more = if pos_args.len() >= 2 { extract_headers_pairs(mut vm, pos_args[1])? } else { [] }
+        let cur = extract_headers_pairs(mut vm, self_v)?
+        for (mk, mv) in more {
+            let lmk = str_to_lower(mk)
+            let updated = for i in 0u64..cur.len() {
+                if str_to_lower(cur[i].0) == lmk { cur[i] = (mk.clone(), mv.clone()); break true }
+            } else { false }
+            if !updated { cur.push((mk.clone(), mv.clone())) }
+        }
+        let py_pairs: Vec<PyVal> = []
+        for (k, v) in cur { py_pairs.push(vm_make_tuple(mut vm, [PyVal.Str(k.clone()), PyVal.Str(v.clone())])) }
+        let _ = vm_setattr(mut vm, self_v, "_pairs", vm_make_list(mut vm, py_pairs))
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "http.Headers.__getitem__" {
+        let k = py_str(vm, pos_args[1])
+        match http_headers_get(vm, pos_args[0], k) {
+            .Some(v) => return .Ok(PyVal.Str(v)),
+            .None => return .Err(vm_exc_err(mut vm, "KeyError", k)),
+        }
+    }
+    if id == "http.Headers.__setitem__" {
+        let k = py_str(vm, pos_args[1])
+        let v = py_str(vm, pos_args[2])
+        let d = vm_make_dict(mut vm, [(PyVal.Str(k), PyVal.Str(v))])
+        return call_http_builtin(mut vm, "http.Headers.update", .None, [pos_args[0].clone(), d], [])
+    }
+    if id == "http.Headers.__contains__" {
+        return .Ok(PyVal.Bool(http_headers_get(vm, pos_args[0], py_str(vm, pos_args[1])).is_some()))
+    }
+    if id == "http.Headers.__len__" {
+        let pairs = extract_headers_pairs(mut vm, pos_args[0])?
+        return .Ok(PyVal.Int(pairs.len().to_i64()))
+    }
+
+    // --- http.server ---
+    if id == "http.server.HTTPServer.__init__" {
+        let self_v = pos_args[0]
+        let (host, req_port) = parse_host_port_tuple(mut vm, pos_args[1])?
+        let hcls = pos_args[2].clone()
+        let addr = match net_parse_addr(host, req_port) {
+            .Ok(a) => a,
+            .Err(m) => return .Err(vm_exc_err(mut vm, "OSError", m)),
+        }
+        let lfd = std.sys.Net.listen(addr, std.sys.ListenOptions {}) catch {
+            e => return .Err(vm_exc_err(mut vm, "OSError", "HTTPServer bind failed: ${e.kind.message()}"))
+        }
+        let actual_port = std.sys.Net.local_port(lfd) catch { std.sys.IoError { .. } => req_port }
+        let sidx = vm.sockets.len()
+        vm.sockets.push(move PySocketState {
+            fd: .Some(move lfd), family: 2, kind: 1,
+            bound_host: host.clone(), bound_port: actual_port,
+            peer_host: "", peer_port: 0, timeout_ms: .None,
+            closed: false, listening: true, connected: false,
+        })
+        let srv_idx = vm.http_servers.len()
+        vm.http_servers.push(PyHttpServerState {
+            host: host.clone(),
+            port: actual_port,
+            handler_cls: hcls,
+            server_obj: self_v.clone(),
+            sock_idx: .Some(sidx),
+            serving: true,
+            shutdown_requested: false,
+        })
+        let addr_tup = vm_make_tuple(mut vm, [PyVal.Str(host.clone()), PyVal.Int(actual_port.to_i64())])
+        let _ = vm_setattr(mut vm, self_v, "server_address", addr_tup)
+        let _ = vm_setattr(mut vm, self_v, "server_name", PyVal.Str(host))
+        let _ = vm_setattr(mut vm, self_v, "server_port", PyVal.Int(actual_port.to_i64()))
+        let _ = vm_setattr(mut vm, self_v, "_srv_idx", PyVal.Int(srv_idx.to_i64()))
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "http.server.HTTPServer.serve_forever" || id == "http.server.HTTPServer.handle_request" {
+        let srv_idx = (py_as_i64(vm_getattr(mut vm, pos_args[0], "_srv_idx")?) ?? 0).to_u64()
+        if srv_idx < vm.http_servers.len() {
+            vm.http_servers[srv_idx].serving = true
+            vm.http_servers[srv_idx].shutdown_requested = false
+        }
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "http.server.HTTPServer.shutdown" {
+        let srv_idx = (py_as_i64(vm_getattr(mut vm, pos_args[0], "_srv_idx")?) ?? 0).to_u64()
+        if srv_idx < vm.http_servers.len() {
+            vm.http_servers[srv_idx].shutdown_requested = true
+            vm.http_servers[srv_idx].serving = false
+        }
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "http.server.HTTPServer.server_close" || id == "http.server.HTTPServer.__exit__" {
+        let srv_idx = (py_as_i64(vm_getattr(mut vm, pos_args[0], "_srv_idx")?) ?? 0).to_u64()
+        if srv_idx < vm.http_servers.len() {
+            vm.http_servers[srv_idx].shutdown_requested = true
+            vm.http_servers[srv_idx].serving = false
+            if vm.http_servers[srv_idx].sock_idx is .Some(sidx) {
+                vm_socket_close_idx(mut vm, sidx)
+            }
+        }
+        return .Ok(PyVal.Bool(false))
+    }
+    if id == "http.server.Handler.send_response" {
+        let self_v = pos_args[0]
+        let code = py_as_i64(pos_args[1]) ?? 200
+        let msg = if pos_args.len() >= 3 && !(pos_args[2] is PyVal.NoneVal) { py_str(vm, pos_args[2]) } else { http_status_reason(code) }
+        let _ = vm_setattr(mut vm, self_v, "_status_code", PyVal.Int(code))
+        let _ = vm_setattr(mut vm, self_v, "_status_reason", PyVal.Str(msg))
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "http.server.Handler.send_header" {
+        let self_v = pos_args[0]
+        let k = py_str(vm, pos_args[1])
+        let v = py_str(vm, pos_args[2])
+        if vm_getattr(mut vm, self_v, "_resp_headers") is .Ok(PyVal.Obj(lid)) {
+            vm_list_push(mut vm, lid, vm_make_tuple(mut vm, [PyVal.Str(k), PyVal.Str(v)]))
+        }
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "http.server.Handler.end_headers" {
+        let _ = vm_setattr(mut vm, pos_args[0], "_headers_ended", PyVal.Bool(true))
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "http.server.Handler.send_error" {
+        let self_v = pos_args[0]
+        let code = py_as_i64(pos_args[1]) ?? 500
+        let msg = if pos_args.len() >= 3 && !(pos_args[2] is PyVal.NoneVal) { py_str(vm, pos_args[2]) } else { http_status_reason(code) }
+        let _ = vm_setattr(mut vm, self_v, "_status_code", PyVal.Int(code))
+        let _ = vm_setattr(mut vm, self_v, "_status_reason", PyVal.Str(msg))
+        return .Ok(PyVal.NoneVal)
+    }
+
+    // --- http.client ---
+    if id == "http.client.HTTPConnection.__init__" {
+        let self_v = pos_args[0]
+        let host = py_str(vm, pos_args[1])
+        let port = if pos_args.len() >= 3 && !(pos_args[2] is PyVal.NoneVal) { py_as_i64(pos_args[2]) ?? 80 }
+            else { py_as_i64(attrs_get(kw_args.view_of(), "port") ?? PyVal.Int(80)) ?? 80 }
+        let tout = if pos_args.len() >= 4 { pos_args[3].clone() } else { attrs_get(kw_args.view_of(), "timeout") ?? PyVal.NoneVal }
+        let _ = vm_setattr(mut vm, self_v, "host", PyVal.Str(host))
+        let _ = vm_setattr(mut vm, self_v, "port", PyVal.Int(port))
+        let _ = vm_setattr(mut vm, self_v, "timeout", tout)
+        let _ = vm_setattr(mut vm, self_v, "sock", PyVal.NoneVal)
+        let _ = vm_setattr(mut vm, self_v, "_last_resp", PyVal.NoneVal)
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "http.client.HTTPConnection.request" {
+        let self_v = pos_args[0]
+        let method = py_str(vm, pos_args[1])
+        let url_p = py_str(vm, pos_args[2])
+        let body_v = if pos_args.len() >= 4 { pos_args[3].clone() } else { attrs_get(kw_args.view_of(), "body") ?? PyVal.NoneVal }
+        let hdrs_v = if pos_args.len() >= 5 { pos_args[4].clone() } else { attrs_get(kw_args.view_of(), "headers") ?? PyVal.NoneVal }
+        let host = py_str(vm, vm_getattr(mut vm, self_v, "host")?)
+        let port = (py_as_i64(vm_getattr(mut vm, self_v, "port")?) ?? 80).to_u16()
+        let tout_v = vm_getattr(mut vm, self_v, "timeout")?
+        let tout_opt: Option<f64> = if tout_v is PyVal.NoneVal { .None } else { py_as_f64(tout_v) }
+        let body: Vec<u8> = match body_v {
+            PyVal.NoneVal => [],
+            PyVal.Bytes(bs) => bs.clone(),
+            PyVal.Str(s) => std.bytes.of_str(s),
+            _ => std.bytes.of_str(py_str(vm, body_v)),
+        }
+        let hdrs = extract_headers_pairs(mut vm, hdrs_v)?
+        let raw_r = http_execute_request(mut vm, method, host, port, url_p, hdrs, body, tout_opt)?
+        let rcls = vm.builtin_classes.lookup("HTTPResponse") ?? obj_cls
+        let bio = vm_make_bytesio(mut vm, raw_r.body)
+        let robj = vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+            class_id: rcls,
+            attrs: [
+                ("status", PyVal.Int(raw_r.status)),
+                ("code", PyVal.Int(raw_r.status)),
+                ("reason", PyVal.Str(raw_r.reason)),
+                ("headers", make_http_headers_obj(mut vm, raw_r.headers)),
+                ("_bio", bio),
+            ],
+            native_kind: "",
+            native_idx: 0,
+        }))
+        let _ = vm_setattr(mut vm, self_v, "_last_resp", robj)
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "http.client.HTTPConnection.getresponse" {
+        return vm_getattr(mut vm, pos_args[0], "_last_resp")
+    }
+    if id == "http.client.HTTPResponse.read" || id == "http.client.HTTPResponse.readline" {
+        let bio = vm_getattr(mut vm, pos_args[0], "_bio")?
+        let m = if id.ends_with("readline") { "readline" } else { "read" }
+        let rfn = vm_getattr(mut vm, bio, m)?
+        let rest: Vec<PyVal> = []
+        for i in 1u64..pos_args.len() { rest.push(pos_args[i].clone()) }
+        return vm_call(mut vm, rfn, rest, [])
+    }
+    if id == "http.client.HTTPResponse.getheader" {
+        let hdrs = vm_getattr(mut vm, pos_args[0], "headers")?
+        let def = if pos_args.len() >= 3 { pos_args[2].clone() } else { PyVal.NoneVal }
+        return .Ok(match http_headers_get(vm, hdrs, py_str(vm, pos_args[1])) { .Some(v) => PyVal.Str(v), .None => def })
+    }
+    if id == "http.client.HTTPResponse.getheaders" {
+        let hdrs = vm_getattr(mut vm, pos_args[0], "headers")?
+        return call_http_builtin(mut vm, "http.Headers.items", .None, [hdrs], [])
+    }
+
+    // --- urllib.request / urllib.error ---
+    if id == "urllib.URLError.__init__" {
+        let self_v = pos_args[0]
+        let reason = if pos_args.len() >= 2 { pos_args[1].clone() } else { PyVal.Str("") }
+        let _ = vm_setattr(mut vm, self_v, "reason", reason)
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "urllib.HTTPError.__init__" {
+        let self_v = pos_args[0]
+        let url_v = if pos_args.len() >= 2 { pos_args[1].clone() } else { PyVal.Str("") }
+        let code_v = if pos_args.len() >= 3 { pos_args[2].clone() } else { PyVal.Int(500) }
+        let msg_v = if pos_args.len() >= 4 { pos_args[3].clone() } else { PyVal.Str("") }
+        let hdrs_v = if pos_args.len() >= 5 { pos_args[4].clone() } else { make_http_headers_obj(mut vm, []) }
+        let fp_v = if pos_args.len() >= 6 { pos_args[5].clone() } else { vm_make_bytesio(mut vm, []) }
+        let _ = vm_setattr(mut vm, self_v, "url", url_v)
+        let _ = vm_setattr(mut vm, self_v, "code", code_v)
+        let _ = vm_setattr(mut vm, self_v, "status", code_v)
+        let _ = vm_setattr(mut vm, self_v, "msg", msg_v)
+        let _ = vm_setattr(mut vm, self_v, "reason", msg_v)
+        let _ = vm_setattr(mut vm, self_v, "headers", hdrs_v)
+        let _ = vm_setattr(mut vm, self_v, "fp", fp_v)
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "urllib.HTTPError.read" {
+        let fp = vm_getattr(mut vm, pos_args[0], "fp")?
+        if fp is PyVal.NoneVal { return .Ok(PyVal.Bytes([])) }
+        let rfn = vm_getattr(mut vm, fp, "read")?
+        return vm_call(mut vm, rfn, [], [])
+    }
+    if id == "urllib.HTTPError.getcode" { return vm_getattr(mut vm, pos_args[0], "code") }
+    if id == "urllib.Request.__init__" {
+        let self_v = pos_args[0]
+        let url = py_str(vm, pos_args[1])
+        let data = if pos_args.len() >= 3 { pos_args[2].clone() } else { attrs_get(kw_args.view_of(), "data") ?? PyVal.NoneVal }
+        let hdrs_v = if pos_args.len() >= 4 { pos_args[3].clone() } else { attrs_get(kw_args.view_of(), "headers") ?? PyVal.NoneVal }
+        let method_v = if pos_args.len() >= 7 { pos_args[6].clone() } else { attrs_get(kw_args.view_of(), "method") ?? PyVal.NoneVal }
+        let method = if !(method_v is PyVal.NoneVal) { str_to_upper(py_str(vm, method_v)) }
+            else if !(data is PyVal.NoneVal) { "POST" } else { "GET" }
+        let hdrs_pairs = extract_headers_pairs(mut vm, hdrs_v)?
+        let hdict_ps: Vec<(PyVal, PyVal)> = []
+        for (k, v) in hdrs_pairs { hdict_ps.push((PyVal.Str(k.clone()), PyVal.Str(v.clone()))) }
+        let _ = vm_setattr(mut vm, self_v, "full_url", PyVal.Str(url))
+        let _ = vm_setattr(mut vm, self_v, "data", data)
+        let _ = vm_setattr(mut vm, self_v, "headers", vm_make_dict(mut vm, hdict_ps))
+        let _ = vm_setattr(mut vm, self_v, "method", PyVal.Str(method))
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "urllib.Request.get_method" { return vm_getattr(mut vm, pos_args[0], "method") }
+    if id == "urllib.Request.add_header" {
+        let h = vm_getattr(mut vm, pos_args[0], "headers")?
+        if h is PyVal.Obj(did) { py_dict_set_id(mut vm, did, pos_args[1], pos_args[2]) }
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "urllib.Request.get_header" {
+        let h = vm_getattr(mut vm, pos_args[0], "headers")?
+        let k = str_to_lower(py_str(vm, pos_args[1]))
+        let def = if pos_args.len() >= 3 { pos_args[2].clone() } else { PyVal.NoneVal }
+        let pairs = extract_headers_pairs(mut vm, h)?
+        for (pk, pv) in pairs { if str_to_lower(pk) == k { return .Ok(PyVal.Str(pv.clone())) } }
+        return .Ok(def)
+    }
+    if id == "urllib.Request.has_header" {
+        let v = call_http_builtin(mut vm, "urllib.Request.get_header", .None, [pos_args[0].clone(), pos_args[1].clone()], [])?
+        return .Ok(PyVal.Bool(!(v is PyVal.NoneVal)))
+    }
+    if id == "urllib.Request.header_items" {
+        let h = vm_getattr(mut vm, pos_args[0], "headers")?
+        let pairs = extract_headers_pairs(mut vm, h)?
+        let out: Vec<PyVal> = []
+        for (k, v) in pairs { out.push(vm_make_tuple(mut vm, [PyVal.Str(k.clone()), PyVal.Str(v.clone())])) }
+        return .Ok(vm_make_list(mut vm, out))
+    }
+    if id == "urllib.request.parse_http_list" {
+        let s = py_str(vm, pos_args[0])
+        let out: Vec<PyVal> = []
+        for part in s.split(",") {
+            let t = part.trim()
+            if !t.is_empty() { out.push(PyVal.Str(t)) }
+        }
+        return .Ok(vm_make_list(mut vm, out))
+    }
+    if id == "urllib.request.getproxies" {
+        return .Ok(vm_make_dict(mut vm, []))
+    }
+    if id == "urllib.request.build_opener" {
+        let ocls = vm.builtin_classes.lookup("OpenerDirector") ?? obj_cls
+        return .Ok(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance { class_id: ocls, attrs: [], native_kind: "", native_idx: 0 })))
+    }
+    if id == "urllib.Opener.open" {
+        let rest: Vec<PyVal> = []
+        for i in 1u64..pos_args.len() { rest.push(pos_args[i].clone()) }
+        return call_http_builtin(mut vm, "urllib.request.urlopen", .None, rest, kw_args)
+    }
+    if id == "urllib.request.urlopen" {
+        let url_or_req = pos_args[0]
+        let (full_url, method, body_v, hdrs_pairs): (str, str, PyVal, Vec<(str, str)>) = if url_or_req is PyVal.Str(s) {
+            let d = if pos_args.len() >= 2 { pos_args[1].clone() } else { attrs_get(kw_args.view_of(), "data") ?? PyVal.NoneVal }
+            let m = if d is PyVal.NoneVal { "GET" } else { "POST" }
+            (s.clone(), m, d, [])
+        } else {
+            let u = py_str(vm, vm_getattr(mut vm, url_or_req, "full_url")?)
+            let m = py_str(vm, vm_getattr(mut vm, url_or_req, "method")?)
+            let d = vm_getattr(mut vm, url_or_req, "data")?
+            let h = vm_getattr(mut vm, url_or_req, "headers")?
+            let ps = extract_headers_pairs(mut vm, h)?
+            (u, m, d, ps)
+        }
+        let tout_v = if pos_args.len() >= 3 { pos_args[2].clone() } else { attrs_get(kw_args.view_of(), "timeout") ?? PyVal.NoneVal }
+        let tout_opt: Option<f64> = if tout_v is PyVal.NoneVal { .None } else { py_as_f64(tout_v) }
+        let (_, host, port, path, query) = parse_http_url(full_url)
+        let target = if query.is_empty() { path } else { "$path?$query" }
+        let body: Vec<u8> = match body_v {
+            PyVal.NoneVal => [],
+            PyVal.Bytes(bs) => bs.clone(),
+            PyVal.Str(s) => std.bytes.of_str(s),
+            _ => std.bytes.of_str(py_str(vm, body_v)),
+        }
+        let raw_r = match http_execute_request(mut vm, method, host, port, target, hdrs_pairs, body, tout_opt) {
+            .Ok(r) => r,
+            .Err(VmErr.PyExc(ex)) => {
+                // Wrap connection errors in urllib.error.URLError
+                let _ = vm_build_http_module(mut vm, "urllib.error")
+                let uerr = vm_make_exc(mut vm, "URLError", format_py_exception(vm, ex))
+                if uerr is PyVal.Obj(eid) && eid < vm.heap.len() && vm.heap[eid] is HeapObj.ExceptionObj(eo) {
+                    let eo2 = eo.clone()
+                    attrs_set(mut eo2.attrs, "reason", ex)
+                    vm_heap_put(mut vm, eid, move HeapObj.ExceptionObj(move eo2))
+                }
+                return .Err(VmErr.PyExc(uerr))
+            }
+            .Err(e) => return .Err(e),
+        }
+        let bio = vm_make_bytesio(mut vm, raw_r.body)
+        let hdrs_obj = make_http_headers_obj(mut vm, raw_r.headers)
+        if raw_r.status >= 400 {
+            let _ = vm_build_http_module(mut vm, "urllib.error")
+            let herr = vm_make_exc(mut vm, "HTTPError", "HTTP Error ${raw_r.status}: ${raw_r.reason}")
+            if herr is PyVal.Obj(eid) && eid < vm.heap.len() && vm.heap[eid] is HeapObj.ExceptionObj(eo) {
+                let eo2 = eo.clone()
+                attrs_set(mut eo2.attrs, "url", PyVal.Str(full_url))
+                attrs_set(mut eo2.attrs, "code", PyVal.Int(raw_r.status))
+                attrs_set(mut eo2.attrs, "status", PyVal.Int(raw_r.status))
+                attrs_set(mut eo2.attrs, "msg", PyVal.Str(raw_r.reason.clone()))
+                attrs_set(mut eo2.attrs, "reason", PyVal.Str(raw_r.reason))
+                attrs_set(mut eo2.attrs, "headers", hdrs_obj)
+                attrs_set(mut eo2.attrs, "fp", bio)
+                attrs_set(mut eo2.attrs, "read", vm_make_bound_builtin(mut vm, "io.read", bio))
+                attrs_set(mut eo2.attrs, "close", vm_make_builtin(mut vm, "logging.noop"))
+                vm_heap_put(mut vm, eid, move HeapObj.ExceptionObj(move eo2))
+            }
+            return .Err(VmErr.PyExc(herr))
+        }
+        let rcls = vm.builtin_classes.lookup("HTTPResponse") ?? obj_cls
+        return .Ok(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+            class_id: rcls,
+            attrs: [
+                ("status", PyVal.Int(raw_r.status)),
+                ("code", PyVal.Int(raw_r.status)),
+                ("reason", PyVal.Str(raw_r.reason)),
+                ("url", PyVal.Str(full_url.clone())),
+                ("headers", hdrs_obj.clone()),
+                ("_bio", bio.clone()),
+                ("read", vm_make_bound_builtin(mut vm, "io.read", bio)),
+                ("readline", vm_make_bound_builtin(mut vm, "io.readline", bio)),
+                ("getcode", vm_make_builtin(mut vm, "urllib.HTTPError.getcode")),
+                ("info", vm_make_bound_builtin(mut vm, "httpx.const_return", hdrs_obj)),
+                ("geturl", vm_make_bound_builtin(mut vm, "httpx.const_return", PyVal.Str(full_url))),
+                ("close", vm_make_builtin(mut vm, "logging.noop")),
+                ("__enter__", vm_make_builtin(mut vm, "ctx.self_enter")),
+                ("__exit__", vm_make_builtin(mut vm, "ctx.noop_exit")),
+            ],
+            native_kind: "",
+            native_idx: 0,
+        })))
+    }
+    if id == "httpx.const_return" {
+        return .Ok(bound_self.clone() ?? PyVal.NoneVal)
+    }
+
+    // --- httpx ---
+    if id == "httpx.noop_async" { return .Ok(make_ready_awaitable(mut vm, PyVal.NoneVal)) }
+    if id == "httpx.self_aenter" { return .Ok(make_ready_awaitable(mut vm, pos_args[0].clone())) }
+    if id == "httpx.HTTPStatusError.__init__" {
+        let self_v = pos_args[0]
+        let msg = if pos_args.len() >= 2 { pos_args[1].clone() } else { PyVal.Str("") }
+        let req_v = attrs_get(kw_args.view_of(), "request") ?? (if pos_args.len() >= 3 { pos_args[2].clone() } else { PyVal.NoneVal })
+        let resp_v = attrs_get(kw_args.view_of(), "response") ?? (if pos_args.len() >= 4 { pos_args[3].clone() } else { PyVal.NoneVal })
+        let _ = vm_setattr(mut vm, self_v, "request", req_v)
+        let _ = vm_setattr(mut vm, self_v, "response", resp_v)
+        let _ = vm_setattr(mut vm, self_v, "args", vm_make_tuple(mut vm, [msg]))
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "httpx.URL.__init__" {
+        let self_v = pos_args[0]
+        let raw = if pos_args.len() >= 2 { py_str(vm, pos_args[1]) } else { "" }
+        let params_v = attrs_get(kw_args.view_of(), "params") ?? PyVal.NoneVal
+        let qp = encode_query_params(mut vm, params_v)?
+        let full = if !qp.is_empty() {
+            if raw.contains("?") { "$raw&$qp" } else { "$raw?$qp" }
+        } else { raw }
+        let (scheme, host, port, path, query) = parse_http_url(full)
+        let raw_path = if query.is_empty() { path.clone() } else { "$path?$query" }
+        let _ = vm_setattr(mut vm, self_v, "_raw", PyVal.Str(full))
+        let _ = vm_setattr(mut vm, self_v, "scheme", PyVal.Str(scheme))
+        let _ = vm_setattr(mut vm, self_v, "host", PyVal.Str(host.clone()))
+        let _ = vm_setattr(mut vm, self_v, "port", PyVal.Int(port.to_i64()))
+        let _ = vm_setattr(mut vm, self_v, "path", PyVal.Str(path))
+        let _ = vm_setattr(mut vm, self_v, "raw_path", PyVal.Bytes(std.bytes.of_str(raw_path)))
+        let _ = vm_setattr(mut vm, self_v, "query", PyVal.Bytes(std.bytes.of_str(query)))
+        let _ = vm_setattr(mut vm, self_v, "netloc", PyVal.Bytes(std.bytes.of_str("$host:$port")))
+        if self_v is PyVal.Obj(oid) { vm_inst_set_kind(mut vm, oid, "HttpxURL") }
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "httpx.URL.__str__" { return vm_getattr(mut vm, pos_args[0], "_raw") }
+    if id == "httpx.URL.__eq__" {
+        let a = py_str(vm, vm_getattr(mut vm, pos_args[0], "_raw")?)
+        let b = py_str(vm, pos_args[1])
+        return .Ok(PyVal.Bool(a == b))
+    }
+    if id == "httpx.URL.join" {
+        let base = py_str(vm, vm_getattr(mut vm, pos_args[0], "_raw")?)
+        let rel = py_str(vm, pos_args[1])
+        return .Ok(build_httpx_url_obj(mut vm, urljoin_str(base, rel)))
+    }
+    if id == "httpx.Request.__init__" {
+        let self_v = pos_args[0]
+        let method = str_to_upper(py_str(vm, pos_args[1]))
+        let url_in = py_str(vm, pos_args[2])
+        let params_v = attrs_get(kw_args.view_of(), "params") ?? PyVal.NoneVal
+        let qp = encode_query_params(mut vm, params_v)?
+        let full_url = if !qp.is_empty() {
+            if url_in.contains("?") { "$url_in&$qp" } else { "$url_in?$qp" }
+        } else { url_in }
+        let hdrs_pairs = extract_headers_pairs(mut vm, attrs_get(kw_args.view_of(), "headers") ?? PyVal.NoneVal)?
+        let content_v = attrs_get(kw_args.view_of(), "content") ?? PyVal.NoneVal
+        let json_v = attrs_get(kw_args.view_of(), "json") ?? PyVal.NoneVal
+        let data_v = attrs_get(kw_args.view_of(), "data") ?? PyVal.NoneVal
+        let content: Vec<u8> = if !(content_v is PyVal.NoneVal) {
+            extract_py_bytes(mut vm, content_v, "content")?
+        } else if !(json_v is PyVal.NoneVal) {
+            let js = call_stdlib_builtin(mut vm, "json.dumps", .None, [json_v], [])?
+            let has_ct = false
+            for (k, _) in hdrs_pairs { if str_to_lower(k) == "content-type" { has_ct = true } }
+            if !has_ct { hdrs_pairs.push(("content-type", "application/json")) }
+            std.bytes.of_str(py_str(vm, js))
+        } else if !(data_v is PyVal.NoneVal) {
+            match data_v {
+                PyVal.Bytes(bs) => bs.clone(),
+                PyVal.Str(s) => std.bytes.of_str(s),
+                _ => std.bytes.of_str(encode_query_params(mut vm, data_v)?),
+            }
+        } else { [] }
+        let _ = vm_setattr(mut vm, self_v, "method", PyVal.Str(method))
+        let _ = vm_setattr(mut vm, self_v, "url", build_httpx_url_obj(mut vm, full_url))
+        let _ = vm_setattr(mut vm, self_v, "headers", make_http_headers_obj(mut vm, hdrs_pairs))
+        let _ = vm_setattr(mut vm, self_v, "content", PyVal.Bytes(content))
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "httpx.Request.read" { return vm_getattr(mut vm, pos_args[0], "content") }
+    if id == "httpx.Response.__init__" {
+        let self_v = pos_args[0]
+        let code = py_as_i64(pos_args[1]) ?? 200
+        let hdrs_pairs = extract_headers_pairs(mut vm, attrs_get(kw_args.view_of(), "headers") ?? PyVal.NoneVal)?
+        let content_v = attrs_get(kw_args.view_of(), "content") ?? PyVal.NoneVal
+        let text_v = attrs_get(kw_args.view_of(), "text") ?? PyVal.NoneVal
+        let json_v = attrs_get(kw_args.view_of(), "json") ?? PyVal.NoneVal
+        let req_v = attrs_get(kw_args.view_of(), "request") ?? PyVal.NoneVal
+        let body: Vec<u8> = if !(content_v is PyVal.NoneVal) {
+            extract_py_bytes(mut vm, content_v, "content")?
+        } else if !(text_v is PyVal.NoneVal) {
+            std.bytes.of_str(py_str(vm, text_v))
+        } else if !(json_v is PyVal.NoneVal) {
+            let js = call_stdlib_builtin(mut vm, "json.dumps", .None, [json_v], [])?
+            let has_ct = false
+            for (k, _) in hdrs_pairs { if str_to_lower(k) == "content-type" { has_ct = true } }
+            if !has_ct { hdrs_pairs.push(("content-type", "application/json")) }
+            std.bytes.of_str(py_str(vm, js))
+        } else { [] }
+        let text = btest.discover.decode_utf8_ascii_fallback(body.view_of())
+        let _ = vm_setattr(mut vm, self_v, "status_code", PyVal.Int(code))
+        let _ = vm_setattr(mut vm, self_v, "reason_phrase", PyVal.Str(http_status_reason(code)))
+        let _ = vm_setattr(mut vm, self_v, "headers", make_http_headers_obj(mut vm, hdrs_pairs))
+        let _ = vm_setattr(mut vm, self_v, "content", PyVal.Bytes(body))
+        let _ = vm_setattr(mut vm, self_v, "text", PyVal.Str(text))
+        let _ = vm_setattr(mut vm, self_v, "request", req_v)
+        let _ = vm_setattr(mut vm, self_v, "is_success", PyVal.Bool(code >= 200 && code < 300))
+        let _ = vm_setattr(mut vm, self_v, "is_error", PyVal.Bool(code >= 400))
+        let _ = vm_setattr(mut vm, self_v, "is_client_error", PyVal.Bool(code >= 400 && code < 500))
+        let _ = vm_setattr(mut vm, self_v, "is_server_error", PyVal.Bool(code >= 500))
+        let _ = vm_setattr(mut vm, self_v, "is_redirect", PyVal.Bool(code >= 300 && code < 400))
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "httpx.Response.json" {
+        let txt = vm_getattr(mut vm, pos_args[0], "text")?
+        return call_stdlib_builtin(mut vm, "json.loads", .None, [txt], [])
+    }
+    if id == "httpx.Response.read" { return vm_getattr(mut vm, pos_args[0], "content") }
+    if id == "httpx.Response.aread" {
+        let c = vm_getattr(mut vm, pos_args[0], "content")?
+        return .Ok(make_ready_awaitable(mut vm, c))
+    }
+    if id == "httpx.Response.iter_bytes" {
+        let c = vm_getattr(mut vm, pos_args[0], "content")?
+        return .Ok(vm_alloc_val(mut vm, move HeapObj.Iter(PyIter { items: [c], idx: 0, is_gen: false, gen_id: 0 })))
+    }
+    if id == "httpx.Response.iter_text" {
+        let t = vm_getattr(mut vm, pos_args[0], "text")?
+        return .Ok(vm_alloc_val(mut vm, move HeapObj.Iter(PyIter { items: [t], idx: 0, is_gen: false, gen_id: 0 })))
+    }
+    if id == "httpx.Response.iter_lines" {
+        let t = py_str(vm, vm_getattr(mut vm, pos_args[0], "text")?)
+        let out: Vec<PyVal> = []
+        for l in t.lines() { out.push(PyVal.Str(l.clone())) }
+        return .Ok(vm_alloc_val(mut vm, move HeapObj.Iter(PyIter { items: out, idx: 0, is_gen: false, gen_id: 0 })))
+    }
+    if id == "httpx.Response.raise_for_status" {
+        let self_v = pos_args[0]
+        let code = py_as_i64(vm_getattr(mut vm, self_v, "status_code")?) ?? 200
+        if code >= 400 {
+            let req_v = match vm_getattr(mut vm, self_v, "request") { .Ok(rv) => rv, .Err(_) => PyVal.NoneVal }
+            let ex = vm_make_exc(mut vm, "HTTPStatusError", "HTTP status $code ${http_status_reason(code)}")
+            if ex is PyVal.Obj(eid) && eid < vm.heap.len() && vm.heap[eid] is HeapObj.ExceptionObj(eo) {
+                let eo2 = eo.clone()
+                attrs_set(mut eo2.attrs, "request", req_v)
+                attrs_set(mut eo2.attrs, "response", self_v)
+                vm_heap_put(mut vm, eid, move HeapObj.ExceptionObj(move eo2))
+            }
+            return .Err(VmErr.PyExc(ex))
+        }
+        return .Ok(self_v.clone())
+    }
+    if id == "httpx.MockTransport.__init__" {
+        let _ = vm_setattr(mut vm, pos_args[0], "handler", pos_args[1].clone())
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "httpx.MockTransport.handle_request" {
+        let h = vm_getattr(mut vm, pos_args[0], "handler")?
+        let resp = vm_call(mut vm, h, [pos_args[1].clone()], [])?
+        let _ = vm_setattr(mut vm, resp, "request", pos_args[1].clone())
+        return .Ok(resp)
+    }
+    if id == "httpx.MockTransport.handle_async_request" {
+        let h = vm_getattr(mut vm, pos_args[0], "handler")?
+        let resp = vm_call(mut vm, h, [pos_args[1].clone()], [])?
+        let final_r = if resp is PyVal.Obj(oid) && oid < vm.heap.len() && vm.heap[oid] is HeapObj.Coroutine(_) {
+            vm_await_val(mut vm, resp)?
+        } else { resp }
+        let _ = vm_setattr(mut vm, final_r, "request", pos_args[1].clone())
+        return .Ok(make_ready_awaitable(mut vm, final_r))
+    }
+    if id == "httpx.BaseTransport.handle_request" || id == "httpx.AsyncBaseTransport.handle_async_request" {
+        let req_v = pos_args[1]
+        let method = py_str(vm, vm_getattr(mut vm, req_v, "method")?)
+        let url_s = py_str(vm, vm_getattr(mut vm, req_v, "url")?)
+        let hdrs = extract_headers_pairs(mut vm, vm_getattr(mut vm, req_v, "headers")?)?
+        let content = extract_py_bytes(mut vm, vm_getattr(mut vm, req_v, "content")?, "content")?
+        let (_, host, port, path, query) = parse_http_url(url_s)
+        let target = if query.is_empty() { path } else { "$path?$query" }
+        let raw_r = match http_execute_request(mut vm, method, host, port, target, hdrs, content, .None) {
+            .Ok(r) => r,
+            .Err(VmErr.PyExc(ex)) => {
+                let cerr = vm_make_exc(mut vm, "ConnectError", format_py_exception(vm, ex))
+                return .Err(VmErr.PyExc(cerr))
+            }
+            .Err(e) => return .Err(e),
+        }
+        let resp = make_httpx_response_from_raw(mut vm, raw_r, req_v)
+        if id.contains("Async") { return .Ok(make_ready_awaitable(mut vm, resp)) }
+        return .Ok(resp)
+    }
+    if id == "httpx.Client.__init__" {
+        let self_v = pos_args[0]
+        let base_url = py_str(vm, attrs_get(kw_args.view_of(), "base_url") ?? PyVal.Str(""))
+        let hdrs = extract_headers_pairs(mut vm, attrs_get(kw_args.view_of(), "headers") ?? PyVal.NoneVal)?
+        let transport = attrs_get(kw_args.view_of(), "transport") ?? PyVal.NoneVal
+        let _ = vm_setattr(mut vm, self_v, "base_url", PyVal.Str(base_url))
+        let _ = vm_setattr(mut vm, self_v, "headers", make_http_headers_obj(mut vm, hdrs))
+        let _ = vm_setattr(mut vm, self_v, "_transport", transport)
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "httpx.Client.build_request" {
+        let self_v = pos_args[0]
+        let method = py_str(vm, pos_args[1])
+        let url_raw = py_str(vm, pos_args[2])
+        let base_url = py_str(vm, vm_getattr(mut vm, self_v, "base_url")?)
+        let merged_url = if !base_url.is_empty() && !url_raw.contains("://") {
+            urljoin_str(base_url, url_raw)
+        } else { url_raw }
+        let cli_hdrs = extract_headers_pairs(mut vm, vm_getattr(mut vm, self_v, "headers")?)?
+        let req_hdrs = extract_headers_pairs(mut vm, attrs_get(kw_args.view_of(), "headers") ?? PyVal.NoneVal)?
+        for (k, v) in req_hdrs { cli_hdrs.push((k.clone(), v.clone())) }
+        let merged_kw = kw_args.clone()
+        attrs_set(mut merged_kw, "headers", make_http_headers_obj(mut vm, cli_hdrs))
+        let req_cls = vm.builtin_classes.lookup("Request") ?? obj_cls
+        return vm_call(mut vm, PyVal.Obj(req_cls), [PyVal.Str(method), PyVal.Str(merged_url)], merged_kw)
+    }
+    if id == "httpx.Client.send" || id == "httpx.AsyncClient.send" {
+        let self_v = pos_args[0]
+        let req_v = pos_args[1]
+        let is_async = id.starts_with("httpx.AsyncClient.")
+        let tr = vm_getattr(mut vm, self_v, "_transport")?
+        let resp: PyVal = if !(tr is PyVal.NoneVal) {
+            if is_async && vm_getattr(mut vm, tr, "handle_async_request") is .Ok(hafn) {
+                let r = vm_call(mut vm, hafn, [req_v.clone()], [])?
+                vm_await_val(mut vm, r)?
+            } else {
+                let hfn = vm_getattr(mut vm, tr, "handle_request")?
+                vm_call(mut vm, hfn, [req_v.clone()], [])?
+            }
+        } else {
+            call_http_builtin(mut vm, "httpx.BaseTransport.handle_request", .None, [PyVal.NoneVal, req_v.clone()], [])?
+        }
+        if is_async { return .Ok(make_ready_awaitable(mut vm, resp)) }
+        return .Ok(resp)
+    }
+    if id == "httpx.Client.request" || id == "httpx.AsyncClient.request" {
+        let self_v = pos_args[0]
+        let is_async = id.starts_with("httpx.AsyncClient.")
+        let req = call_http_builtin(mut vm, "httpx.Client.build_request", .None, pos_args, kw_args)?
+        return call_http_builtin(mut vm, if is_async { "httpx.AsyncClient.send" } else { "httpx.Client.send" }, .None, [self_v.clone(), req], [])
+    }
+    if id.starts_with("httpx.Client.") || id.starts_with("httpx.AsyncClient.") {
+        let is_async = id.starts_with("httpx.AsyncClient.")
+        let method = if is_async { id[18..id.len()].clone() } else { id[13..id.len()].clone() }
+        let new_pos: Vec<PyVal> = [pos_args[0].clone(), PyVal.Str(str_to_upper(method))]
+        for i in 1u64..pos_args.len() { new_pos.push(pos_args[i].clone()) }
+        return call_http_builtin(mut vm, if is_async { "httpx.AsyncClient.request" } else { "httpx.Client.request" }, .None, new_pos, kw_args)
+    }
+    if id.starts_with("httpx.top.") {
+        let sub = id[10..id.len()].clone()
+        let cli_cls = vm.builtin_classes.lookup("Client") ?? obj_cls
+        let cli = vm_call(mut vm, PyVal.Obj(cli_cls), [], [])?
+        let new_pos: Vec<PyVal> = [cli]
+        if sub != "request" { new_pos.push(PyVal.Str(str_to_upper(sub))) }
+        for a in pos_args { new_pos.push(a.clone()) }
+        return call_http_builtin(mut vm, "httpx.Client.request", .None, new_pos, kw_args)
+    }
+
+    .Err(vm_unsupported(mut vm, "unsupported http builtin: $id"))
+}

@@ -2380,3 +2380,197 @@ BTEST_EXPORT int32_t btest_fs_rmtree(const unsigned char *p_ptr, size_t p_len) {
     if (btest_copy_cpath(p_ptr, p_len, p, sizeof(p)) != 0) return EINVAL;
     return btest_rmtree_impl(p);
 }
+
+// ============================================================================
+// Stage 5: Portable POSIX FD, fcntl.flock/lockf, and Process Helpers
+// ============================================================================
+
+#include <sys/file.h>
+
+static int btest_translate_open_flags(int32_t py_flags) {
+    int acc = py_flags & 3;
+    int native = (acc == 1) ? O_WRONLY : (acc == 2 ? O_RDWR : O_RDONLY);
+    if (py_flags & 0x200) native |= O_CREAT;
+    if (py_flags & 0x400) native |= O_TRUNC;
+    if (py_flags & 0x800) native |= O_EXCL;
+    if (py_flags & 0x008) native |= O_APPEND;
+#ifdef O_NOFOLLOW
+    if (py_flags & 0x100) native |= O_NOFOLLOW;
+#endif
+#ifdef O_DIRECTORY
+    if (py_flags & 0x100000) native |= O_DIRECTORY;
+#endif
+#ifdef O_CLOEXEC
+    if (py_flags & 0x1000000) native |= O_CLOEXEC;
+#endif
+#ifdef O_NONBLOCK
+    if (py_flags & 0x004) native |= O_NONBLOCK;
+#endif
+    return native;
+}
+
+BTEST_EXPORT int32_t btest_fd_open(
+    const unsigned char *p_ptr, size_t p_len,
+    int32_t py_flags,
+    uint32_t mode
+) {
+    char p[PATH_MAX];
+    if (btest_copy_cpath(p_ptr, p_len, p, sizeof(p)) != 0) return -EINVAL;
+    int flags = btest_translate_open_flags(py_flags);
+    int fd = open(p, flags, (mode_t)mode);
+    if (fd < 0) return -errno;
+    return (int32_t)fd;
+}
+
+BTEST_EXPORT int32_t btest_fd_read(
+    int32_t fd,
+    unsigned char *out_ptr, size_t out_cap,
+    uint64_t *out_len
+) {
+    if (out_len) *out_len = 0;
+    if (!out_ptr || out_cap == 0) return 0;
+    ssize_t n;
+    do {
+        n = read(fd, out_ptr, out_cap);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0) return errno;
+    if (out_len) *out_len = (uint64_t)n;
+    return 0;
+}
+
+BTEST_EXPORT int32_t btest_fd_write(
+    int32_t fd,
+    const unsigned char *data_ptr, size_t data_len,
+    uint64_t *out_written
+) {
+    if (out_written) *out_written = 0;
+    if (!data_ptr || data_len == 0) return 0;
+    ssize_t n;
+    do {
+        n = write(fd, data_ptr, data_len);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0) return errno;
+    if (out_written) *out_written = (uint64_t)n;
+    return 0;
+}
+
+BTEST_EXPORT int32_t btest_fd_close(int32_t fd) {
+    if (fd < 0) return EBADF;
+    return (close(fd) == 0) ? 0 : errno;
+}
+
+BTEST_EXPORT int32_t btest_fd_fsync(int32_t fd) {
+    if (fd < 0) return EBADF;
+    return (fsync(fd) == 0) ? 0 : errno;
+}
+
+BTEST_EXPORT int32_t btest_fd_lseek(
+    int32_t fd, int64_t offset, int32_t whence, int64_t *out_pos
+) {
+    int w = (whence == 1) ? SEEK_CUR : (whence == 2 ? SEEK_END : SEEK_SET);
+    off_t p = lseek(fd, (off_t)offset, w);
+    if (p < 0) return errno;
+    if (out_pos) *out_pos = (int64_t)p;
+    return 0;
+}
+
+BTEST_EXPORT int32_t btest_fd_ftruncate(int32_t fd, int64_t length) {
+    return (ftruncate(fd, (off_t)length) == 0) ? 0 : errno;
+}
+
+BTEST_EXPORT int32_t btest_fd_pipe(int32_t *out_rfd, int32_t *out_wfd) {
+    int fds[2];
+    if (pipe(fds) != 0) return errno;
+    if (out_rfd) *out_rfd = (int32_t)fds[0];
+    if (out_wfd) *out_wfd = (int32_t)fds[1];
+    return 0;
+}
+
+BTEST_EXPORT int32_t btest_fd_dup(int32_t fd) {
+    int r = dup(fd);
+    return (r < 0) ? -errno : (int32_t)r;
+}
+
+BTEST_EXPORT int32_t btest_fd_dup2(int32_t oldfd, int32_t newfd) {
+    int r = dup2(oldfd, newfd);
+    return (r < 0) ? -errno : (int32_t)r;
+}
+
+BTEST_EXPORT int32_t btest_fd_fstat(
+    int32_t fd,
+    uint64_t *out_mode,
+    uint64_t *out_size,
+    int64_t *out_mtime_ns,
+    uint32_t *out_uid
+) {
+    struct stat st;
+    if (fstat(fd, &st) != 0) return errno;
+    if (out_mode) *out_mode = (uint64_t)st.st_mode;
+    if (out_size) *out_size = (uint64_t)st.st_size;
+    if (out_mtime_ns) {
+#ifdef __APPLE__
+        *out_mtime_ns = (int64_t)st.st_mtimespec.tv_sec * 1000000000LL + (int64_t)st.st_mtimespec.tv_nsec;
+#else
+        *out_mtime_ns = (int64_t)st.st_mtim.tv_sec * 1000000000LL + (int64_t)st.st_mtim.tv_nsec;
+#endif
+    }
+    if (out_uid) *out_uid = (uint32_t)st.st_uid;
+    return 0;
+}
+
+BTEST_EXPORT int32_t btest_fd_flock(int32_t fd, int32_t py_op) {
+    int op = 0;
+    if (py_op & 1) op |= LOCK_SH;
+    if (py_op & 2) op |= LOCK_EX;
+    if (py_op & 4) op |= LOCK_NB;
+    if (py_op & 8) op |= LOCK_UN;
+    int rc;
+    do {
+        rc = flock(fd, op);
+    } while (rc < 0 && errno == EINTR);
+    return (rc == 0) ? 0 : errno;
+}
+
+BTEST_EXPORT int32_t btest_fd_lockf(int32_t fd, int32_t py_op) {
+    struct flock fl;
+    memset(&fl, 0, sizeof(fl));
+    fl.l_whence = SEEK_SET;
+    fl.l_start = 0;
+    fl.l_len = 0;
+    if (py_op & 8) fl.l_type = F_UNLCK;
+    else if (py_op & 1) fl.l_type = F_RDLCK;
+    else fl.l_type = F_WRLCK;
+    int cmd = (py_op & 4) ? F_SETLK : F_SETLKW;
+    int rc;
+    do {
+        rc = fcntl(fd, cmd, &fl);
+    } while (rc < 0 && errno == EINTR);
+    return (rc == 0) ? 0 : errno;
+}
+
+BTEST_EXPORT int32_t btest_proc_getpid(void) {
+    return (int32_t)getpid();
+}
+
+BTEST_EXPORT int32_t btest_proc_getuid(void) {
+    return (int32_t)getuid();
+}
+
+BTEST_EXPORT int32_t btest_proc_kill(int32_t pid, int32_t sig) {
+    if (kill((pid_t)pid, sig) == 0) return 0;
+    return errno;
+}
+
+BTEST_EXPORT int32_t btest_fs_stat_uid(
+    const unsigned char *p_ptr, size_t p_len,
+    int32_t follow,
+    uint32_t *out_uid
+) {
+    char p[PATH_MAX];
+    if (btest_copy_cpath(p_ptr, p_len, p, sizeof(p)) != 0) return EINVAL;
+    struct stat st;
+    int rc = follow ? stat(p, &st) : lstat(p, &st);
+    if (rc != 0) return errno;
+    if (out_uid) *out_uid = (uint32_t)st.st_uid;
+    return 0;
+}

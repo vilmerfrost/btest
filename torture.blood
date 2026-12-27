@@ -957,7 +957,7 @@ class TestNativeStdlib(unittest.TestCase):
 // ============================================================================
 // TORTURE TEST #6: `bpy` Zero False Greens — 20 Deliberate Defects + 5 Controls
 // ============================================================================
-pub fn run_torture_6_bpy_zero_false_greens_mutations() -> Result<str, str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net } fails { std.sys.IoError } {
+pub fn run_torture_6_bpy_zero_false_greens_mutations() -> Result<str, str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } fails { std.sys.IoError } {
     let tmp = std.r#test.TempDir.with_prefix("btest-t6-mut-")?
     defer std.r#test.TempDir.close_quiet(move tmp)
     let root = std.path.resolve(tmp.path())?
@@ -3579,124 +3579,647 @@ def test_pg_errors_adapt_and_multi_migrations(pg_url):
     .Ok("src/+pyproject.toml+PYTHONPATH, multi-.sql+schema_migrations, Check/Unique/NotNullViolation+savepoints+adapt+0xFFFF..FFFF masks (2/2 pass, 1/1 defect caught, libpy=false, rss=${rss_mb}MB)")
 }
 
+pub fn run_torture_22_bpy_crypto_fernet_aead_gauntlet() -> Result<str, str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("btest-t22-crypto-")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let root = std.path.resolve(tmp.path())?
+
+    let good_py = r#"import base64
+import pytest
+from cryptography.fernet import Fernet, MultiFernet, InvalidToken
+from cryptography.exceptions import InvalidTag, InvalidSignature, InvalidKey
+from cryptography.hazmat.primitives import hashes, hmac
+from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM, ChaCha20Poly1305
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+from cryptography.hazmat.primitives import serialization
+
+def test_fernet_and_multifernet():
+    k1 = Fernet.generate_key()
+    k2 = Fernet.generate_key()
+    assert len(base64.urlsafe_b64decode(k1)) == 32
+    f1 = Fernet(k1)
+    f2 = Fernet(k2)
+    msg = b"pure-blood-stage5-secret-payload"
+    tok = f1.encrypt(msg)
+    assert f1.decrypt(tok) == msg
+
+    # Wrong key -> InvalidToken
+    with pytest.raises(InvalidToken):
+        f2.decrypt(tok)
+
+    # Tampered ciphertext -> InvalidToken
+    raw = base64.urlsafe_b64decode(tok)
+    bad_tok = base64.urlsafe_b64encode(raw[:-1] + bytes([raw[-1] ^ 0xFF]))
+    with pytest.raises(InvalidToken):
+        f1.decrypt(bad_tok)
+
+    # Deterministic timestamp + TTL expiry
+    ts = 1_700_000_000
+    t_tok = f1.encrypt_at_time(msg, ts)
+    assert f1.extract_timestamp(t_tok) == ts
+    assert f1.decrypt_at_time(t_tok, ttl=60, current_time=ts + 30) == msg
+    with pytest.raises(InvalidToken):
+        f1.decrypt_at_time(t_tok, ttl=60, current_time=ts + 120)
+
+    # MultiFernet rotation
+    mf = MultiFernet([f2, f1])
+    assert mf.decrypt(t_tok) == msg
+    rotated = mf.rotate(t_tok)
+    assert f2.decrypt(rotated) == msg
+    assert mf.extract_timestamp(rotated) == ts
+
+def test_aead_pbkdf2_hmac_and_ed25519():
+    # AESGCM + tampered AAD
+    key = AESGCM.generate_key(bit_length=256)
+    nonce = b"123456789012"
+    aad = b"header-v1"
+    aead = AESGCM(key)
+    ct = aead.encrypt(nonce, b"classified-frame", aad)
+    assert aead.decrypt(nonce, ct, aad) == b"classified-frame"
+    with pytest.raises(InvalidTag):
+        aead.decrypt(nonce, ct, b"wrong-aad")
+
+    # ChaCha20Poly1305
+    ckey = ChaCha20Poly1305.generate_key()
+    cc = ChaCha20Poly1305(ckey)
+    cct = cc.encrypt(nonce, b"stream-msg", aad)
+    assert cc.decrypt(nonce, cct, aad) == b"stream-msg"
+    with pytest.raises(InvalidTag):
+        cc.decrypt(nonce, cct, b"bad-aad")
+
+    # PBKDF2HMAC derive & verify
+    salt = b"stage5-salt-16by"
+    kdf = PBKDF2HMAC(algorithm=hashes.SHA256(), length=32, salt=salt, iterations=1000)
+    dk = kdf.derive(b"correct-horse-battery")
+    assert len(dk) == 32
+    PBKDF2HMAC(algorithm=hashes.SHA256(), length=32, salt=salt, iterations=1000).verify(b"correct-horse-battery", dk)
+    with pytest.raises(InvalidKey):
+        PBKDF2HMAC(algorithm=hashes.SHA256(), length=32, salt=salt, iterations=1000).verify(b"wrong-pass", dk)
+
+    # HMAC-SHA256
+    h = hmac.HMAC(b"mac-key", hashes.SHA256())
+    h.update(b"part1-")
+    h.update(b"part2")
+    sig_mac = h.finalize()
+    h2 = hmac.HMAC(b"mac-key", hashes.SHA256())
+    h2.update(b"part1-part2")
+    h2.verify(sig_mac)
+
+    # Ed25519 sign/verify + raw serialization round-trip
+    priv = Ed25519PrivateKey.generate()
+    pub = priv.public_key()
+    sig = priv.sign(b"authentic-message")
+    pub.verify(sig, b"authentic-message")
+    with pytest.raises(InvalidSignature):
+        pub.verify(sig, b"forged-message")
+    raw_pub = pub.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    pub2 = Ed25519PublicKey.from_public_bytes(raw_pub)
+    pub2.verify(sig, b"authentic-message")
+"#
+    let test_file = std.path.join(root, "test_t22_crypto.py")
+    std.sys.write_text(test_file, good_py)?
+
+    let self_exe = btest.shim.get_self_exe()
+    let run_cli = self_exe.ends_with("/btest") || self_exe == "btest"
+    let rss_mb: u64 = btest.shim.Shim.peak_rss_kb() / 1024
+
+    if run_cli {
+        let cmd = std.sys.argv_command([
+            self_exe.clone(), "pytest", test_file.clone(),
+            "--repo", root.clone(), "--engine", "bpy", "--no-cache", "--json"
+        ])
+        cmd.stdout = .Capture
+        cmd.stderr = .Capture
+        let out = std.sys.Process.run(cmd) catch {
+            std.sys.Nonzero { output, .. } => return .Err("T22 clean CLI run failed: ${output.stderr}"),
+            std.sys.IoError { kind, .. } => return .Err("T22 CLI io error: ${kind.message()}"),
+        }
+        let led = std.json.decode<Stage4LedgerCheck>(out.stdout.trim()) catch {
+            std.json.Bad { .. } => return .Err("T22 invalid ledger JSON: ${out.stderr}"),
+        }
+        if led.libpython_loaded { return .Err("CRITICAL: libpython_loaded=true in T22!") }
+        if led.vexec_python_real != 0 { return .Err("CRITICAL: python3 spawned in T22!") }
+        if led.tests_passed != 2 || led.tests_failed != 0 || led.tests_errors != 0 {
+            return .Err("T22 expected 2/2 pass, got p=${led.tests_passed} f=${led.tests_failed} e=${led.tests_errors}")
+        }
+        if led.peak_rss_kb > 15360 {
+            return .Err("T22 RSS exceeded 15 MB: ${led.peak_rss_kb} KB")
+        }
+        rss_mb = led.peak_rss_kb / 1024
+
+        // Deliberate defect: expect wrong plaintext -> MUST fail (0 false greens!)
+        std.sys.write_text(test_file, good_py.replace("== b\"classified-frame\"", "== b\"corrupted-frame\""))?
+        let mcmd = std.sys.argv_command([
+            self_exe, "pytest", test_file,
+            "--repo", root, "--engine", "bpy", "--no-cache", "--json"
+        ])
+        mcmd.stdout = .Capture
+        mcmd.stderr = .Capture
+        let m_ok = try {
+            let _ = std.sys.Process.run(mcmd)?
+            true
+        } catch {
+            std.sys.Nonzero { .. } => false
+            std.sys.IoError { .. } => false
+        }
+        if m_ok { return .Err("FALSE GREEN: T22 mutated crypto assertion passed!") }
+    } else {
+        let out = btest.engine.bpy_run_pytest_file(btest.bpy.PytestFileRequest {
+            repo: root.clone(),
+            module_name: "test_t22_crypto",
+            rel_path: "test_t22_crypto.py",
+            cache_key: "t22-clean",
+            invalidated_by: [],
+            pg_url: "",
+            no_conftest: true,
+        })
+        match out {
+            btest.bpy.BpyModuleOutcome.Executed(res) => {
+                if !res.ok || res.passed != 2 { return .Err("in-proc T22 clean failed: p=${res.passed} f=${res.failed} e=${res.errors}") }
+            }
+            btest.bpy.BpyModuleOutcome.Fallback(w) => return .Err("in-proc T22 unexpected fallback: $w"),
+        }
+        std.sys.write_text(test_file, good_py.replace("== b\"classified-frame\"", "== b\"corrupted-frame\""))?
+        let mout = btest.engine.bpy_run_pytest_file(btest.bpy.PytestFileRequest {
+            repo: root,
+            module_name: "test_t22_crypto",
+            rel_path: "test_t22_crypto.py",
+            cache_key: "t22-mut",
+            invalidated_by: [],
+            pg_url: "",
+            no_conftest: true,
+        })
+        if mout is btest.bpy.BpyModuleOutcome.Executed(mres) && mres.ok {
+            return .Err("FALSE GREEN: in-proc T22 mutated crypto assertion passed!")
+        }
+    }
+
+    .Ok("Fernet+TTL+MultiFernet+AESGCM+ChaCha20+PBKDF2+HMAC+Ed25519 (2/2 pass, 1/1 defect caught, libpy=false, 0 py3 spawns, rss=${rss_mb}MB)")
+}
+
+pub fn run_torture_23_bpy_regex_bt_httpx_tomllib_subprocess() -> Result<str, str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("btest-t23-re-http-")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let root = std.path.resolve(tmp.path())?
+
+    let good_py = r#"import re
+import sys
+import json
+import tomllib
+import httpx
+import subprocess
+import pytest
+
+def test_backtracking_regex_lookarounds_and_backrefs():
+    # Positive lookbehind + positive lookahead
+    dsn = "postgresql://alice:s3cr3t@127.0.0.1:5432/app"
+    m = re.search(r"(?<=://)[^@]+(?=@)", dsn)
+    assert m is not None and m.group(0) == "alice:s3cr3t"
+    redacted = re.sub(r"(?<=://)[^@]+(?=@)", "***", dsn)
+    assert redacted == "postgresql://***@127.0.0.1:5432/app"
+
+    # Negative lookbehind + negative lookahead
+    assert re.findall(r"(?<!\d)\d{3}(?!\d)", "12 345 6789 012") == ["345", "012"]
+
+    # Numbered and named backreferences with IGNORECASE
+    m2 = re.search(r"(\w+)=\1", "a=b Foo=foo c=d", re.IGNORECASE)
+    assert m2 is not None and m2.group(1) == "Foo"
+    m3 = re.search(r"(?P<tag>\w+):(?P=tag)", "x:y ok:ok z:w")
+    assert m3 is not None and m3.group("tag") == "ok"
+    assert m3.re.groupindex == {"tag": 1}
+
+def test_tomllib_httpx_mocktransport_and_inproc_subprocess():
+    # sys.implementation
+    assert sys.implementation.name == "bpy"
+
+    # tomllib valid + invalid TOML
+    cfg = tomllib.loads('''
+title = "stage5"
+[server]
+port = 8443
+enabled = true
+[[workers]]
+name = "w1"
+[[workers]]
+name = "w2"
+''')
+    assert cfg["title"] == "stage5"
+    assert cfg["server"]["port"] == 8443 and cfg["server"]["enabled"] is True
+    assert [w["name"] for w in cfg["workers"]] == ["w1", "w2"]
+    with pytest.raises(tomllib.TOMLDecodeError):
+        tomllib.loads("broken = [1, 2")
+
+    # httpx.Client with MockTransport
+    def handler(request):
+        if request.url.path == "/v1/echo":
+            payload = json.loads(request.content.decode("utf-8"))
+            return httpx.Response(200, json={"ok": True, "got": payload, "hdr": request.headers.get("x-trace")})
+        return httpx.Response(404, text="not found")
+
+    with httpx.Client(base_url="https://api.example.test", transport=httpx.MockTransport(handler)) as client:
+        r = client.post("/v1/echo", json={"n": 42}, headers={"X-Trace": "tr-9"})
+        assert r.status_code == 200
+        assert r.json() == {"ok": True, "got": {"n": 42}, "hdr": "tr-9"}
+        r404 = client.get("/missing")
+        assert r404.status_code == 404
+        with pytest.raises(httpx.HTTPStatusError):
+            r404.raise_for_status()
+
+    # In-process bpy subprocess.run([sys.executable, "-c", ...]) — ZERO python3 spawns!
+    cp = subprocess.run(
+        [sys.executable, "-c", "import os, sys; print(os.environ['STAGE5_TAG'] + ':' + sys.argv[1])", "arg7"],
+        capture_output=True, text=True, check=True, env={"STAGE5_TAG": "inproc-bpy"}
+    )
+    assert cp.returncode == 0
+    assert cp.stdout.strip() == "inproc-bpy:arg7"
+    with pytest.raises(subprocess.CalledProcessError) as exc:
+        subprocess.run([sys.executable, "-c", "import sys; sys.exit(7)"], check=True, capture_output=True, text=True)
+    assert exc.value.returncode == 7
+"#
+    let test_file = std.path.join(root, "test_t23_re_http_subproc.py")
+    std.sys.write_text(test_file, good_py)?
+
+    let self_exe = btest.shim.get_self_exe()
+    let run_cli = self_exe.ends_with("/btest") || self_exe == "btest"
+    let rss_mb: u64 = btest.shim.Shim.peak_rss_kb() / 1024
+
+    if run_cli {
+        let cmd = std.sys.argv_command([
+            self_exe.clone(), "pytest", test_file.clone(),
+            "--repo", root.clone(), "--engine", "bpy", "--no-cache", "--json"
+        ])
+        cmd.stdout = .Capture
+        cmd.stderr = .Capture
+        let out = std.sys.Process.run(cmd) catch {
+            std.sys.Nonzero { output, .. } => return .Err("T23 clean CLI run failed: ${output.stderr}"),
+            std.sys.IoError { kind, .. } => return .Err("T23 CLI io error: ${kind.message()}"),
+        }
+        let led = std.json.decode<Stage4LedgerCheck>(out.stdout.trim()) catch {
+            std.json.Bad { .. } => return .Err("T23 invalid ledger JSON: ${out.stderr}"),
+        }
+        if led.libpython_loaded { return .Err("CRITICAL: libpython_loaded=true in T23!") }
+        if led.vexec_python_real != 0 { return .Err("CRITICAL: python3 spawned in T23!") }
+        if led.tests_passed != 2 || led.tests_failed != 0 || led.tests_errors != 0 {
+            return .Err("T23 expected 2/2 pass, got p=${led.tests_passed} f=${led.tests_failed} e=${led.tests_errors}")
+        }
+        if led.peak_rss_kb > 15360 {
+            return .Err("T23 RSS exceeded 15 MB: ${led.peak_rss_kb} KB")
+        }
+        rss_mb = led.peak_rss_kb / 1024
+
+        // Deliberate mutation: break expected subprocess output -> MUST fail (0 false greens!)
+        std.sys.write_text(test_file, good_py.replace("== \"inproc-bpy:arg7\"", "== \"wrong-out\""))?
+        let mcmd = std.sys.argv_command([
+            self_exe, "pytest", test_file,
+            "--repo", root, "--engine", "bpy", "--no-cache", "--json"
+        ])
+        mcmd.stdout = .Capture
+        mcmd.stderr = .Capture
+        let m_ok = try {
+            let _ = std.sys.Process.run(mcmd)?
+            true
+        } catch {
+            std.sys.Nonzero { .. } => false
+            std.sys.IoError { .. } => false
+        }
+        if m_ok { return .Err("FALSE GREEN: T23 mutated assertion passed!") }
+    } else {
+        let out = btest.engine.bpy_run_pytest_file(btest.bpy.PytestFileRequest {
+            repo: root.clone(),
+            module_name: "test_t23_re_http_subproc",
+            rel_path: "test_t23_re_http_subproc.py",
+            cache_key: "t23-clean",
+            invalidated_by: [],
+            pg_url: "",
+            no_conftest: true,
+        })
+        match out {
+            btest.bpy.BpyModuleOutcome.Executed(res) => {
+                if !res.ok || res.passed != 2 { return .Err("in-proc T23 clean failed: p=${res.passed} f=${res.failed} e=${res.errors}") }
+            }
+            btest.bpy.BpyModuleOutcome.Fallback(w) => return .Err("in-proc T23 unexpected fallback: $w"),
+        }
+        std.sys.write_text(test_file, good_py.replace("== \"inproc-bpy:arg7\"", "== \"wrong-out\""))?
+        let mout = btest.engine.bpy_run_pytest_file(btest.bpy.PytestFileRequest {
+            repo: root,
+            module_name: "test_t23_re_http_subproc",
+            rel_path: "test_t23_re_http_subproc.py",
+            cache_key: "t23-mut",
+            invalidated_by: [],
+            pg_url: "",
+            no_conftest: true,
+        })
+        if mout is btest.bpy.BpyModuleOutcome.Executed(mres) && mres.ok {
+            return .Err("FALSE GREEN: in-proc T23 mutated assertion passed!")
+        }
+    }
+
+    .Ok("bt-regex(lookaround+backref)+tomllib+httpx(MockTransport)+inproc-subprocess (2/2 pass, 1/1 defect caught, libpy=false, 0 py3 spawns, rss=${rss_mb}MB)")
+}
+
+pub fn run_torture_24_bpy_threading_fcntl_fd_socket() -> Result<str, str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("btest-t24-os-sock-")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let root = std.path.resolve(tmp.path())?
+
+    let good_py = r#"import os
+import fcntl
+import socket
+import threading
+import pytest
+
+def test_threading_primitives():
+    lock = threading.Lock()
+    rlock = threading.RLock()
+    ev = threading.Event()
+    bar = threading.Barrier(1)
+    loc = threading.local()
+    loc.val = "main"
+    out = []
+
+    def worker(tag):
+        with lock:
+            with rlock:
+                with rlock:
+                    out.append(tag)
+        bar.wait()
+        ev.set()
+
+    t = threading.Thread(target=worker, args=("done-1",), name="w-1")
+    t.start()
+    t.join()
+    assert out == ["done-1"]
+    assert ev.is_set()
+    assert loc.val == "main"
+    assert threading.current_thread().name != ""
+
+def test_fcntl_flock_os_fds_and_loopback_socket(tmp_path):
+    # Real POSIX fcntl.flock non-blocking contention across 2 independent FDs
+    lock_file = str(tmp_path / "gate.lock")
+    fd1 = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
+    fd2 = os.open(lock_file, os.O_RDWR)
+    try:
+        fcntl.flock(fd1, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(BlockingIOError):
+            fcntl.flock(fd2, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd1, fcntl.LOCK_UN)
+        fcntl.flock(fd2, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd2, fcntl.LOCK_UN)
+    finally:
+        os.close(fd1)
+        os.close(fd2)
+
+    # Real POSIX os.open + os.fdopen + os.fstat + os.pipe + os.dup
+    data_path = str(tmp_path / "fd_data.txt")
+    wfd = os.open(data_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+    with os.fdopen(wfd, "w") as fh:
+        fh.write("fd-payload-ok")
+    rfd = os.open(data_path, os.O_RDONLY)
+    st = os.fstat(rfd)
+    assert st.st_size == len("fd-payload-ok")
+    dup_fd = os.dup(rfd)
+    os.close(rfd)
+    assert os.read(dup_fd, 64) == b"fd-payload-ok"
+    os.close(dup_fd)
+
+    pr, pw = os.pipe()
+    os.write(pw, b"pipe-msg")
+    os.close(pw)
+    assert os.read(pr, 32) == b"pipe-msg"
+    os.close(pr)
+
+    # Real loopback TCP socket.socket (bind, listen, getsockname, connect, accept, sendall, recv)
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    host, port = srv.getsockname()
+    assert host == "127.0.0.1" and port > 0
+    cli = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    cli.connect((host, port))
+    conn, _peer = srv.accept()
+    cli.sendall(b"ping-stage5")
+    assert conn.recv(64) == b"ping-stage5"
+    conn.sendall(b"pong-stage5")
+    assert cli.recv(64) == b"pong-stage5"
+    conn.close()
+    cli.close()
+    srv.close()
+"#
+    let test_file = std.path.join(root, "test_t24_os_sock.py")
+    std.sys.write_text(test_file, good_py)?
+
+    let self_exe = btest.shim.get_self_exe()
+    let run_cli = self_exe.ends_with("/btest") || self_exe == "btest"
+    let rss_mb: u64 = btest.shim.Shim.peak_rss_kb() / 1024
+
+    if run_cli {
+        let cmd = std.sys.argv_command([
+            self_exe.clone(), "pytest", test_file.clone(),
+            "--repo", root.clone(), "--engine", "bpy", "--no-cache", "--json"
+        ])
+        cmd.stdout = .Capture
+        cmd.stderr = .Capture
+        let out = std.sys.Process.run(cmd) catch {
+            std.sys.Nonzero { output, .. } => return .Err("T24 clean CLI run failed: ${output.stderr}"),
+            std.sys.IoError { kind, .. } => return .Err("T24 CLI io error: ${kind.message()}"),
+        }
+        let led = std.json.decode<Stage4LedgerCheck>(out.stdout.trim()) catch {
+            std.json.Bad { .. } => return .Err("T24 invalid ledger JSON: ${out.stderr}"),
+        }
+        if led.libpython_loaded { return .Err("CRITICAL: libpython_loaded=true in T24!") }
+        if led.vexec_python_real != 0 { return .Err("CRITICAL: python3 spawned in T24!") }
+        if led.tests_passed != 2 || led.tests_failed != 0 || led.tests_errors != 0 {
+            return .Err("T24 expected 2/2 pass, got p=${led.tests_passed} f=${led.tests_failed} e=${led.tests_errors}")
+        }
+        if led.peak_rss_kb > 15360 {
+            return .Err("T24 RSS exceeded 15 MB: ${led.peak_rss_kb} KB")
+        }
+        rss_mb = led.peak_rss_kb / 1024
+
+        // Deliberate mutation: expect wrong socket echo -> MUST fail (0 false greens!)
+        std.sys.write_text(test_file, good_py.replace("== b\"pong-stage5\"", "== b\"wrong-echo\""))?
+        let mcmd = std.sys.argv_command([
+            self_exe, "pytest", test_file,
+            "--repo", root, "--engine", "bpy", "--no-cache", "--json"
+        ])
+        mcmd.stdout = .Capture
+        mcmd.stderr = .Capture
+        let m_ok = try {
+            let _ = std.sys.Process.run(mcmd)?
+            true
+        } catch {
+            std.sys.Nonzero { .. } => false
+            std.sys.IoError { .. } => false
+        }
+        if m_ok { return .Err("FALSE GREEN: T24 mutated socket assertion passed!") }
+    } else {
+        let out = btest.engine.bpy_run_pytest_file(btest.bpy.PytestFileRequest {
+            repo: root.clone(),
+            module_name: "test_t24_os_sock",
+            rel_path: "test_t24_os_sock.py",
+            cache_key: "t24-clean",
+            invalidated_by: [],
+            pg_url: "",
+            no_conftest: true,
+        })
+        match out {
+            btest.bpy.BpyModuleOutcome.Executed(res) => {
+                if !res.ok || res.passed != 2 { return .Err("in-proc T24 clean failed: p=${res.passed} f=${res.failed} e=${res.errors}") }
+            }
+            btest.bpy.BpyModuleOutcome.Fallback(w) => return .Err("in-proc T24 unexpected fallback: $w"),
+        }
+        std.sys.write_text(test_file, good_py.replace("== b\"pong-stage5\"", "== b\"wrong-echo\""))?
+        let mout = btest.engine.bpy_run_pytest_file(btest.bpy.PytestFileRequest {
+            repo: root,
+            module_name: "test_t24_os_sock",
+            rel_path: "test_t24_os_sock.py",
+            cache_key: "t24-mut",
+            invalidated_by: [],
+            pg_url: "",
+            no_conftest: true,
+        })
+        if mout is btest.bpy.BpyModuleOutcome.Executed(mres) && mres.ok {
+            return .Err("FALSE GREEN: in-proc T24 mutated socket assertion passed!")
+        }
+    }
+
+    .Ok("threading+real-fcntl.flock-contention+os.open/fdopen/pipe/dup/fstat+loopback-TCP-socket (2/2 pass, 1/1 defect caught, libpy=false, 0 py3 spawns, rss=${rss_mb}MB)")
+}
+
 pub fn run_all_torture_checks() -> u8 needs { btest.sandbox_pool.PoolShim, btest.shim.Shim, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let all_ok = true
     let passed_count: u64 = 0
 
-    std.sys.Stdio.write_out("btest torture-check (21 adversarial correctness suites: Stage 1-3 + Stage 4A/4B/4C)\n")?
+    std.sys.Stdio.write_out("btest torture-check (24 adversarial correctness suites: Stage 1-3 + Stage 4A/4B/4C + Stage 5)\n")?
 
     match run_torture_1_state_bleed()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [1/21]  PASS state-bleed (12 orders):     $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [1/21]  FAIL state-bleed (12 orders):     $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [1/24]  PASS state-bleed (12 orders):     $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [1/24]  FAIL state-bleed (12 orders):     $msg") }
     }
 
     match run_torture_2_seatbelt_isolation()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [2/21]  PASS seatbelt-pool isolation:     $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [2/21]  FAIL seatbelt-pool isolation:     $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [2/24]  PASS seatbelt-pool isolation:     $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [2/24]  FAIL seatbelt-pool isolation:     $msg") }
     }
 
     match run_torture_3_cache_invalidation()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [3/21]  PASS bsqlite non-py invalidation: $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [3/21]  FAIL bsqlite non-py invalidation: $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [3/24]  PASS bsqlite non-py invalidation: $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [3/24]  FAIL bsqlite non-py invalidation: $msg") }
     }
 
     match run_torture_4_posix_locks()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [4/21]  PASS posix fcntl lock isolation:  $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [4/21]  FAIL posix fcntl lock isolation:  $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [4/24]  PASS posix fcntl lock isolation:  $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [4/24]  FAIL posix fcntl lock isolation:  $msg") }
     }
 
     match run_torture_5_bpy_zero_cpython_loaded()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [5/21]  PASS bpy zero-CPython + <30MB:    $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [5/21]  FAIL bpy zero-CPython + <30MB:    $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [5/24]  PASS bpy zero-CPython + <30MB:    $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [5/24]  FAIL bpy zero-CPython + <30MB:    $msg") }
     }
 
     match run_torture_6_bpy_zero_false_greens_mutations()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [6/21]  PASS bpy 20/20 mutations caught:  $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [6/21]  FAIL bpy 20/20 mutations caught:  $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [6/24]  PASS bpy 20/20 mutations caught:  $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [6/24]  FAIL bpy 20/20 mutations caught:  $msg") }
     }
 
     match run_torture_7_bpy_auto_fallback_on_c_ext()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [7/21]  PASS bpy auto C-ext fallback:     $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [7/21]  FAIL bpy auto C-ext fallback:     $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [7/24]  PASS bpy auto C-ext fallback:     $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [7/24]  FAIL bpy auto C-ext fallback:     $msg") }
     }
 
     match run_torture_8_bpy_pyc_marshal_and_stdlib_parity()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [8/21]  PASS bpy .pyc marshal + parity:   $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [8/21]  FAIL bpy .pyc marshal + parity:   $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [8/24]  PASS bpy .pyc marshal + parity:   $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [8/24]  FAIL bpy .pyc marshal + parity:   $msg") }
     }
 
     match run_torture_9_stage3_aot_compile_parity_and_speedup()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [9/21]  PASS stage3 aot parity+speedup:   $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [9/21]  FAIL stage3 aot parity+speedup:   $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [9/24]  PASS stage3 aot parity+speedup:   $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [9/24]  FAIL stage3 aot parity+speedup:   $msg") }
     }
 
     match run_torture_10_stage3_chaos_detclock_and_crash_prover()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [10/21] PASS stage3 chaos DetClock+Crash: $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [10/21] FAIL stage3 chaos DetClock+Crash: $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [10/24] PASS stage3 chaos DetClock+Crash: $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [10/24] FAIL stage3 chaos DetClock+Crash: $msg") }
     }
 
     match run_torture_11_stage3_watch_live_gate_zero_ms_hit()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [11/21] PASS stage3 watch 0ms live gate:  $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [11/21] FAIL stage3 watch 0ms live gate:  $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [11/24] PASS stage3 watch 0ms live gate:  $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [11/24] FAIL stage3 watch 0ms live gate:  $msg") }
     }
 
     match run_torture_12_stage3_all_engines_zero_false_greens()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [12/21] PASS stage3 all-engine 0-FG:      $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [12/21] FAIL stage3 all-engine 0-FG:      $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [12/24] PASS stage3 all-engine 0-FG:      $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [12/24] FAIL stage3 all-engine 0-FG:      $msg") }
     }
 
     match run_torture_13_e2b_shard_and_portable_warm_cache()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [13/21] PASS stage4a e2b shard+warm pack: $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [13/21] FAIL stage4a e2b shard+warm pack: $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [13/24] PASS stage4a e2b shard+warm pack: $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [13/24] FAIL stage4a e2b shard+warm pack: $msg") }
     }
 
     match run_torture_14_pure_blood_pytest_and_15_defects()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [14/21] PASS stage4a pytest + 15 defects: $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [14/21] FAIL stage4a pytest + 15 defects: $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [14/24] PASS stage4a pytest + 15 defects: $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [14/24] FAIL stage4a pytest + 15 defects: $msg") }
     }
 
     match run_torture_15_pure_blood_pg_wire_v3_scram_and_pool()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [15/21] PASS stage4a pg-v3 SCRAM+pool:    $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [15/21] FAIL stage4a pg-v3 SCRAM+pool:    $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [15/24] PASS stage4a pg-v3 SCRAM+pool:    $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [15/24] FAIL stage4a pg-v3 SCRAM+pool:    $msg") }
     }
 
     match run_torture_16_readonly_memory_discovery_parity_and_doctor_e2b()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [16/21] PASS stage4a memory+doctor --e2b: $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [16/21] FAIL stage4a memory+doctor --e2b: $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [16/24] PASS stage4a memory+doctor --e2b: $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [16/24] FAIL stage4a memory+doctor --e2b: $msg") }
     }
 
     match run_torture_17_selftests_runner_gauntlet()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [17/21] PASS stage4b selftests gauntlet:  $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [17/21] FAIL stage4b selftests gauntlet:  $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [17/24] PASS stage4b selftests gauntlet:  $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [17/24] FAIL stage4b selftests gauntlet:  $msg") }
     }
 
     match run_torture_18_bwrap_pool_isolation_gauntlet()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [18/21] PASS stage4b bwrap_pool isolate:  $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [18/21] FAIL stage4b bwrap_pool isolate:  $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [18/24] PASS stage4b bwrap_pool isolate:  $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [18/24] FAIL stage4b bwrap_pool isolate:  $msg") }
     }
 
     match run_torture_19_canary_scheduling_and_cache_gauntlet()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [19/21] PASS stage4b canary sched+cache:  $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [19/21] FAIL stage4b canary sched+cache:  $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [19/24] PASS stage4b canary sched+cache:  $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [19/24] FAIL stage4b canary sched+cache:  $msg") }
     }
 
     match run_torture_20_readonly_selftests_canary_list_and_btest_off()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [20/21] PASS stage4b evals+list+BTEST_OFF:$msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [20/21] FAIL stage4b evals+list+BTEST_OFF:$msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [20/24] PASS stage4b evals+list+BTEST_OFF:$msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [20/24] FAIL stage4b evals+list+BTEST_OFF:$msg") }
     }
 
     match run_torture_21_pytest_src_layout_and_pg_errors_gauntlet()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [21/21] PASS stage4c src+pg-errors+hex:   $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [21/21] FAIL stage4c src+pg-errors+hex:   $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [21/24] PASS stage4c src+pg-errors+hex:   $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [21/24] FAIL stage4c src+pg-errors+hex:   $msg") }
+    }
+
+    match run_torture_22_bpy_crypto_fernet_aead_gauntlet()? {
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [22/24] PASS stage5 crypto+fernet+aead:   $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [22/24] FAIL stage5 crypto+fernet+aead:   $msg") }
+    }
+
+    match run_torture_23_bpy_regex_bt_httpx_tomllib_subprocess()? {
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [23/24] PASS stage5 re-bt+httpx+subproc:  $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [23/24] FAIL stage5 re-bt+httpx+subproc:  $msg") }
+    }
+
+    match run_torture_24_bpy_threading_fcntl_fd_socket()? {
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [24/24] PASS stage5 thread+fcntl+socket:  $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [24/24] FAIL stage5 thread+fcntl+socket:  $msg") }
     }
 
     btest.py_embed.shutdown_embedded_python()
 
     if all_ok {
-        std.sys.Stdio.write_out("  PASS: $passed_count/21 adversarial torture tests passed (Stage 1-3 + Stage 4A/4B/4C: 0 false greens)\n")?
+        std.sys.Stdio.write_out("  PASS: $passed_count/24 adversarial torture tests passed (Stage 1-3 + Stage 4A/4B/4C + Stage 5: 0 false greens)\n")?
         0
     } else {
-        std.sys.Stdio.eprintln("  FAIL: $passed_count/21 torture tests passed")
+        std.sys.Stdio.eprintln("  FAIL: $passed_count/24 torture tests passed")
         1
     }
 }
@@ -3853,6 +4376,30 @@ test "torture 21: stage4c portable src/-layout + PYTHONPATH + multi-.sql + psyco
     provide { std.sys.Host, btest.shim.Shim, std.tasks.PoolTasks } {
         let r = run_torture_21_pytest_src_layout_and_pg_errors_gauntlet()?
         if r is .Err(m) { std.sys.Stdio.eprintln("T21 ERR: $m") }
+        assert r.is_ok()
+    }
+}
+
+test "torture 22: stage5 pure-Blood cryptography Fernet+TTL+MultiFernet+AESGCM+ChaCha20+PBKDF2+HMAC+Ed25519" {
+    provide { std.sys.Host, btest.shim.Shim } {
+        let r = run_torture_22_bpy_crypto_fernet_aead_gauntlet()?
+        if r is .Err(m) { std.sys.Stdio.eprintln("T22 ERR: $m") }
+        assert r.is_ok()
+    }
+}
+
+test "torture 23: stage5 pure-Blood backtracking regex + tomllib + httpx MockTransport + in-process subprocess" {
+    provide { std.sys.Host, btest.shim.Shim } {
+        let r = run_torture_23_bpy_regex_bt_httpx_tomllib_subprocess()?
+        if r is .Err(m) { std.sys.Stdio.eprintln("T23 ERR: $m") }
+        assert r.is_ok()
+    }
+}
+
+test "torture 24: stage5 pure-Blood threading + real fcntl.flock contention + os.open/fdopen/pipe/dup + loopback TCP socket" {
+    provide { std.sys.Host, btest.shim.Shim } {
+        let r = run_torture_24_bpy_threading_fcntl_fd_socket()?
+        if r is .Err(m) { std.sys.Stdio.eprintln("T24 ERR: $m") }
         assert r.is_ok()
     }
 }

@@ -495,10 +495,194 @@ fn parse_stmt_into(mut p: Parser, mut out: Vec<Stmt>) -> Result<(), str> {
             scan += 1
         }
         if is_match_stmt {
-            return .Err("UnsupportedFeature: match/case statement at line ${p_line(p)}")
+            parse_match_stmt(mut p, mut out)?
+            return .Ok(())
         }
     }
     parse_simple_stmt_line(mut p, mut out)
+}
+
+fn match_pat_to_cond_and_binds(
+    subj: Expr,
+    pat: Expr,
+    line: u64,
+    mut conds: Vec<Expr>,
+    mut binds: Vec<Stmt>
+) {
+    match pat {
+        Expr.Name(nm) => {
+            if nm != "_" {
+                binds.push(Stmt.Assign { targets: [Expr.Name(nm.clone())], value: subj.clone(), line })
+            }
+        }
+        Expr.NoneLit => {
+            conds.push(Expr.Compare { left: Box.new(subj.clone()), ops: [CmpOp.Is], comparators: [Expr.NoneLit] })
+        }
+        Expr.BoolLit(b) => {
+            conds.push(Expr.Compare { left: Box.new(subj.clone()), ops: [CmpOp.Is], comparators: [Expr.BoolLit(b)] })
+        }
+        Expr.IntLit(_) | Expr.BigIntLit(_, _) | Expr.FloatLit(_) | Expr.StrLit(_) | Expr.BytesLit(_) | Expr.Attr { .. } => {
+            conds.push(Expr.Compare { left: Box.new(subj.clone()), ops: [CmpOp.Eq], comparators: [pat.clone()] })
+        }
+        Expr.Unary { op: UnOp.Neg, .. } => {
+            conds.push(Expr.Compare { left: Box.new(subj.clone()), ops: [CmpOp.Eq], comparators: [pat.clone()] })
+        }
+        Expr.Binary { op: BinOp.BitOr, left, right } => {
+            let c1: Vec<Expr> = []
+            let b1: Vec<Stmt> = []
+            match_pat_to_cond_and_binds(subj, left.view().to_owned(), line, mut c1, mut b1)
+            let c2: Vec<Expr> = []
+            let b2: Vec<Stmt> = []
+            match_pat_to_cond_and_binds(subj, right.view().to_owned(), line, mut c2, mut b2)
+            let e1 = if c1.is_empty() { Expr.BoolLit(true) } else if c1.len() == 1 { c1[0].clone() } else { Expr.BoolOp { is_and: true, values: c1 } }
+            let e2 = if c2.is_empty() { Expr.BoolLit(true) } else if c2.len() == 1 { c2[0].clone() } else { Expr.BoolOp { is_and: true, values: c2 } }
+            conds.push(Expr.BoolOp { is_and: false, values: [e1, e2] })
+        }
+        Expr.List(elts) | Expr.Tuple(elts) => {
+            // Check isinstance(subj, (list, tuple))
+            conds.push(Expr.Call {
+                func: Box.new(Expr.Name("isinstance")),
+                args: [
+                    CallArg { name: .None, value: subj.clone(), is_star: false, is_kwstar: false },
+                    CallArg { name: .None, value: Expr.Tuple([Expr.Name("list"), Expr.Name("tuple")]), is_star: false, is_kwstar: false },
+                ],
+            })
+            let star_idx: Option<u64> = .None
+            for i in 0u64..elts.len() {
+                if elts[i] is Expr.Starred(_) { star_idx = .Some(i); break }
+            }
+            let len_call = Expr.Call {
+                func: Box.new(Expr.Name("len")),
+                args: [CallArg { name: .None, value: subj.clone(), is_star: false, is_kwstar: false }],
+            }
+            match star_idx {
+                .None => {
+                    conds.push(Expr.Compare { left: Box.new(len_call), ops: [CmpOp.Eq], comparators: [Expr.IntLit(elts.len().to_i64())] })
+                    for i in 0u64..elts.len() {
+                        let elem_expr = Expr.Subscript { value: Box.new(subj.clone()), index: Box.new(Expr.IntLit(i.to_i64())) }
+                        match_pat_to_cond_and_binds(elem_expr, elts[i].clone(), line, mut conds, mut binds)
+                    }
+                }
+                .Some(si) => {
+                    let min_len = (elts.len() - 1).to_i64()
+                    let after_n = elts.len() - 1 - si
+                    conds.push(Expr.Compare { left: Box.new(len_call), ops: [CmpOp.GtEq], comparators: [Expr.IntLit(min_len)] })
+                    for i in 0u64..si {
+                        let elem_expr = Expr.Subscript { value: Box.new(subj.clone()), index: Box.new(Expr.IntLit(i.to_i64())) }
+                        match_pat_to_cond_and_binds(elem_expr, elts[i].clone(), line, mut conds, mut binds)
+                    }
+                    if elts[si] is Expr.Starred(inner) {
+                        if inner.view() is Expr.Name(snm) && snm != "_" {
+                            let stop_opt: Option<Box<Expr>> = if after_n == 0 { .None } else { .Some(Box.new(Expr.IntLit(-(after_n.to_i64())))) }
+                            let sl = Expr.Subscript {
+                                value: Box.new(subj.clone()),
+                                index: Box.new(Expr.Slice { start: .Some(Box.new(Expr.IntLit(si.to_i64()))), stop: stop_opt, step: .None }),
+                            }
+                            binds.push(Stmt.Assign { targets: [Expr.Name(snm.clone())], value: sl, line })
+                        }
+                    }
+                    for j in 0u64..after_n {
+                        let neg_idx = -((after_n - j).to_i64())
+                        let elem_expr = Expr.Subscript { value: Box.new(subj.clone()), index: Box.new(Expr.IntLit(neg_idx)) }
+                        match_pat_to_cond_and_binds(elem_expr, elts[si + 1 + j].clone(), line, mut conds, mut binds)
+                    }
+                }
+            }
+        }
+        Expr.Dict(entries) => {
+            conds.push(Expr.Call {
+                func: Box.new(Expr.Name("isinstance")),
+                args: [
+                    CallArg { name: .None, value: subj.clone(), is_star: false, is_kwstar: false },
+                    CallArg { name: .None, value: Expr.Name("dict"), is_star: false, is_kwstar: false },
+                ],
+            })
+            for (ko, pv) in entries {
+                if ko is .Some(ke) {
+                    conds.push(Expr.Compare { left: Box.new(ke.clone()), ops: [CmpOp.In], comparators: [subj.clone()] })
+                    let val_e = Expr.Subscript { value: Box.new(subj.clone()), index: Box.new(ke.clone()) }
+                    match_pat_to_cond_and_binds(val_e, pv, line, mut conds, mut binds)
+                }
+            }
+        }
+        Expr.Call { func, args } => {
+            conds.push(Expr.Call {
+                func: Box.new(Expr.Name("isinstance")),
+                args: [
+                    CallArg { name: .None, value: subj.clone(), is_star: false, is_kwstar: false },
+                    CallArg { name: .None, value: func.view().to_owned(), is_star: false, is_kwstar: false },
+                ],
+            })
+            for a in args {
+                if a.name is .Some(anm) {
+                    let attr_e = Expr.Attr { value: Box.new(subj.clone()), attr: anm.clone() }
+                    match_pat_to_cond_and_binds(attr_e, a.value, line, mut conds, mut binds)
+                }
+            }
+        }
+        _ => ()
+    }
+}
+
+fn parse_match_stmt(mut p: Parser, mut out: Vec<Stmt>) -> Result<(), str> {
+    let line = p_line(p)
+    let _ = p_advance(mut p) // consume `match`
+    let subject = parse_expr(mut p)?
+    let _ = p_expect(mut p, TokKind.Colon, "':' after match subject")?
+    let _ = p_expect(mut p, TokKind.Newline, "newline after match:")?
+    p_skip_newlines(mut p)
+    let _ = p_expect(mut p, TokKind.Indent, "indented case block")?
+
+    let subj_name = "__bpy_match_subj_$line"
+    let done_name = "__bpy_match_done_$line"
+    out.push(Stmt.Assign { targets: [Expr.Name(subj_name.clone())], value: subject, line })
+    out.push(Stmt.Assign { targets: [Expr.Name(done_name.clone())], value: Expr.BoolLit(false), line })
+
+    p_skip_newlines(mut p)
+    while p_peek(p) != TokKind.Dedent && p_peek(p) != TokKind.Eof {
+        let cline = p_line(p)
+        if !(p_peek(p) == TokKind.Ident && p.tokens[p.pos].text == "case") {
+            return .Err("SyntaxError at line $cline: expected 'case' inside match block")
+        }
+        let _ = p_advance(mut p) // consume `case`
+        let pat = parse_or(mut p)?
+        // Optional `as name`
+        let as_name: Option<str> = if p_eat(mut p, TokKind.KwAs) {
+            let nt = p_expect(mut p, TokKind.Ident, "identifier after 'as'")?
+            .Some(nt.text)
+        } else { .None }
+        let guard: Option<Expr> = if p_eat(mut p, TokKind.KwIf) {
+            .Some(parse_expr(mut p)?)
+        } else { .None }
+        let _ = p_expect(mut p, TokKind.Colon, "':' after case pattern")?
+        let case_body = parse_suite(mut p)?
+
+        let conds: Vec<Expr> = [Expr.Unary { op: UnOp.Not, operand: Box.new(Expr.Name(done_name.clone())) }]
+        let binds: Vec<Stmt> = []
+        match_pat_to_cond_and_binds(Expr.Name(subj_name.clone()), pat, cline, mut conds, mut binds)
+        if as_name is .Some(anm) && anm != "_" {
+            binds.push(Stmt.Assign { targets: [Expr.Name(anm)], value: Expr.Name(subj_name.clone()), line: cline })
+        }
+
+        let inner_body: Vec<Stmt> = []
+        for b in move binds { inner_body.push(move b) }
+        match guard {
+            .Some(g_expr) => {
+                let g_body: Vec<Stmt> = [Stmt.Assign { targets: [Expr.Name(done_name.clone())], value: Expr.BoolLit(true), line: cline }]
+                for s in move case_body { g_body.push(move s) }
+                inner_body.push(Stmt.If { cond: g_expr, body: g_body, orelse: [], line: cline })
+            }
+            .None => {
+                inner_body.push(Stmt.Assign { targets: [Expr.Name(done_name.clone())], value: Expr.BoolLit(true), line: cline })
+                for s in move case_body { inner_body.push(move s) }
+            }
+        }
+        let arm_cond = if conds.len() == 1 { conds[0].clone() } else { Expr.BoolOp { is_and: true, values: conds } }
+        out.push(Stmt.If { cond: arm_cond, body: inner_body, orelse: [], line: cline })
+        p_skip_newlines(mut p)
+    }
+    let _ = p_eat(mut p, TokKind.Dedent)
+    .Ok(())
 }
 
 fn parse_decorated(mut p: Parser) -> Result<Stmt, str> {
