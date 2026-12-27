@@ -2506,6 +2506,14 @@ def test_pg_unique_violation_and_rollback(pg_url):
             }
         }
 
+        if !err_msg.is_empty() {
+            for _ in 0u64..max_conns {
+                match try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) {
+                    .Ok(dfd) => std.sys.Net.close_quiet(move dfd),
+                    .Err(_) => break,
+                }
+            }
+        }
         std.tasks.Task.join_ok(move srv)
     }
 
@@ -3311,119 +3319,384 @@ pub fn run_torture_20_readonly_selftests_canary_list_and_btest_off() -> Result<s
     .Ok("$mode_tag selftests --units=${discovered.len()} (${disc_ms}ms), canary --list=8/8, BTEST_OFF=1 bypassed $btest_off_checked/4 Stage 4 cmds (0 execs)")
 }
 
+// ============================================================================
+// TORTURE TEST #21: Stage 4C Portable `src/`-Layout + `PYTHONPATH` + Multi-Statement SQL + `psycopg.errors`/`adapt` + Large Hex Gauntlet
+// ============================================================================
+pub fn run_torture_21_pytest_src_layout_and_pg_errors_gauntlet() -> Result<str, str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("btest-t21-s4c-")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let root = tmp.path()
+    let data_dir = std.path.join(root, "pgdata")
+    let proj_dir = std.path.join(root, "acme_proj")
+    let src_pkg = std.path.join(proj_dir, "src/acme_pkg")
+    let extra_lib = std.path.join(root, "extra_lib")
+    let mig_dir = std.path.join(proj_dir, "migrations")
+    let tests_dir = std.path.join(proj_dir, "tests")
+    std.sys.Fs.make_dir_all(data_dir)?
+    std.sys.Fs.make_dir_all(src_pkg)?
+    std.sys.Fs.make_dir_all(extra_lib)?
+    std.sys.Fs.make_dir_all(mig_dir)?
+    std.sys.Fs.make_dir_all(tests_dir)?
+
+    std.sys.write_text(
+        std.path.join(proj_dir, "pyproject.toml"),
+        "[project]\nname = \"acme-proj\"\nversion = \"0.1.0\"\n"
+    )?
+    std.sys.write_text(std.path.join(src_pkg, "__init__.py"), "PKG_TAG = 'acme-src'\n")?
+    std.sys.write_text(
+        std.path.join(src_pkg, "masks.py"),
+        "MASK_U64 = 0xFFFFFFFFFFFFFFFF\nSIGN_BIT = 0x8000000000000000\nUUID_BASE = 0x1111_0000_0000_4000_8000_0000_0000_0000\n\ndef apply_mask(x):\n    return x & MASK_U64\n"
+    )?
+    std.sys.write_text(
+        std.path.join(extra_lib, "env_helper.py"),
+        "FROM_PYTHONPATH = 'loaded-via-pythonpath'\n"
+    )?
+    std.sys.write_text(
+        std.path.join(mig_dir, "001_schema.sql"),
+        "CREATE TABLE widgets (id INTEGER PRIMARY KEY, sku TEXT UNIQUE NOT NULL, qty INTEGER NOT NULL CHECK (qty >= 0));\nCREATE TABLE audit_log (id INTEGER PRIMARY KEY, note TEXT NOT NULL);\n"
+    )?
+    std.sys.write_text(
+        std.path.join(mig_dir, "002_seed.sql"),
+        "INSERT INTO audit_log (id, note) VALUES (1, 'seeded');\n"
+    )?
+
+    let good_test_py = r#"import uuid
+import psycopg
+import pytest
+from psycopg import adapt, errors, pq, sql
+from acme_pkg import PKG_TAG, masks
+import env_helper
+
+def test_src_layout_pythonpath_and_hex_masks():
+    assert PKG_TAG == "acme-src"
+    assert env_helper.FROM_PYTHONPATH == "loaded-via-pythonpath"
+    assert masks.MASK_U64 == (2 ** 64) - 1
+    assert masks.apply_mask(-1) == masks.MASK_U64
+    assert masks.apply_mask(0x1234) == 0x1234
+    assert hex(masks.MASK_U64) == "0xffffffffffffffff"
+    assert masks.SIGN_BIT == (1 << 63)
+    assert str(uuid.UUID(int=masks.UUID_BASE + 42)) == "11110000-0000-4000-8000-00000000002a"
+
+def test_pg_errors_adapt_and_multi_migrations(pg_url):
+    assert issubclass(errors.CheckViolation, errors.IntegrityError)
+    assert issubclass(errors.UniqueViolation, errors.IntegrityError)
+    assert issubclass(errors.NotNullViolation, errors.IntegrityError)
+    assert issubclass(errors.ForeignKeyViolation, errors.IntegrityError)
+    assert issubclass(errors.InsufficientPrivilege, errors.ProgrammingError)
+    assert issubclass(errors.DeadlockDetected, errors.OperationalError)
+    assert issubclass(errors.SerializationFailure, errors.OperationalError)
+    assert issubclass(errors.LockNotAvailable, errors.OperationalError)
+    assert adapt.PyFormat.TEXT == "t"
+    assert pq.TransactionStatus.IDLE == 0
+    composed = sql.SQL("SELECT {} FROM {}").format(
+        sql.SQL(", ").join([sql.Identifier("sku"), sql.Identifier("qty")]),
+        sql.Identifier("widgets"),
+    )
+    assert composed.as_string(None) == 'SELECT "sku", "qty" FROM "widgets"'
+
+    with psycopg.connect(pg_url) as conn:
+        # Verify both multi-statement migrations applied & recorded
+        assert conn.execute("SELECT note FROM audit_log WHERE id = %s", (1,)).fetchone() == ("seeded",)
+        migs = conn.execute("SELECT filename FROM schema_migrations ORDER BY filename").fetchall()
+        assert len(migs) == 2
+
+        # Named %(key)s parameters + valid insert
+        conn.execute("INSERT INTO widgets (id, sku, qty) VALUES (%(id)s, %(sku)s, %(qty)s)", {"id": 1, "sku": "W1", "qty": 5})
+        conn.commit()
+
+        # CheckViolation (SQLSTATE 23514) inside savepoint transaction()
+        with pytest.raises(errors.CheckViolation), conn.transaction():
+            conn.execute("INSERT INTO widgets (id, sku, qty) VALUES (%s, %s, %s)", (2, "W2", -3))
+
+        # UniqueViolation (SQLSTATE 23505)
+        with pytest.raises(errors.UniqueViolation), conn.transaction():
+            conn.execute("INSERT INTO widgets (id, sku, qty) VALUES (%s, %s, %s)", (3, "W1", 1))
+
+        # NotNullViolation (SQLSTATE 23502)
+        with pytest.raises(errors.NotNullViolation), conn.transaction():
+            conn.execute("INSERT INTO widgets (id, sku, qty) VALUES (%s, %s, %s)", (4, None, 1))
+
+        # Original committed row survives all rolled-back savepoints
+        assert conn.execute("SELECT sku, qty FROM widgets WHERE id = %s", (1,)).fetchone() == ("W1", 5)
+"#
+    let test_file = std.path.join(tests_dir, "test_gauntlet.py")
+    std.sys.write_text(test_file, good_test_py)?
+
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let admin_dsn = "postgresql://s4c_user:s4c_secret@127.0.0.1:$port/postgres"
+
+    let self_exe = btest.shim.get_self_exe()
+    let run_cli = self_exe.ends_with("/btest") || self_exe == "btest"
+    // Connection budget:
+    //   CLI clean run (init_pg_template_pool: 2 + clone: 1 + test connect: 1 + drop: 1 = 5)
+    //   CLI mutated run (template probe hit: 1 + clone: 1 + test connect: 1 + drop: 1 = 4) -> total 9
+    //   In-proc fallback when under `blood test`: 5
+    let max_conns: u64 = if run_cli { 9 } else { 5 }
+    let cfg = btest.pg.LoopbackPgConfig {
+        user: "s4c_user",
+        password: "s4c_secret",
+        data_dir: data_dir.clone(),
+        max_connections: max_conns,
+    }
+
+    let rss_mb: u64 = btest.shim.Shim.peak_rss_kb() / 1024
+    let err_msg = ""
+    let mut_caught = false
+
+    scope {
+        let srv = fork {
+            btest.pg.serve_loopback_pg(listener, cfg)
+        }
+
+        if run_cli {
+            // 1. Clean run invoked directly on `<proj>/tests` with NO `--repo` and with PYTHONPATH!
+            let cmd = std.sys.argv_command([
+                "env", "PYTHONPATH=$extra_lib",
+                self_exe.clone(), "pytest", tests_dir.clone(),
+                "--engine", "bpy", "--pg-pool", "--pg-dsn", admin_dsn.clone(),
+                "--pg-template-name", "acme_tpl", "--no-cache", "--json"
+            ])
+            cmd.stdout = .Capture
+            cmd.stderr = .Capture
+            let r1_opt: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+            match r1_opt {
+                .Some(out) => {
+                    let led_res = try std.json.decode<Stage4LedgerCheck>(out.stdout.trim())
+                    match led_res {
+                        .Ok(led) => {
+                            if led.libpython_loaded { err_msg = "CRITICAL: libpython_loaded=true in Stage 4C gauntlet!" }
+                            else if led.vexec_python_real != 0 { err_msg = "CRITICAL: python3 spawned in Stage 4C gauntlet!" }
+                            else if led.tests_passed != 2 || led.tests_failed != 0 || led.tests_errors != 0 {
+                                err_msg = "expected 2/2 pass, got p=${led.tests_passed} f=${led.tests_failed} e=${led.tests_errors}"
+                            } else if led.peak_rss_kb > 30720 {
+                                err_msg = "RSS exceeded 30 MB: ${led.peak_rss_kb / 1024} MB"
+                            } else {
+                                rss_mb = led.peak_rss_kb / 1024
+                            }
+                        }
+                        .Err(_) => err_msg = "failed to decode T21 CLI ledger: ${out.stderr}",
+                    }
+                }
+                .None => err_msg = "T21 clean CLI run failed",
+            }
+
+            // 2. Deliberate mutation (break hex mask!) MUST fail -> 0 false greens!
+            if err_msg.is_empty() {
+                if (try std.sys.write_text(
+                    std.path.join(src_pkg, "masks.py"),
+                    "MASK_U64 = 0xFFFFFFFFFFFFFFFE\nSIGN_BIT = 0x8000000000000000\nUUID_BASE = 0x1111_0000_0000_4000_8000_0000_0000_0000\n\ndef apply_mask(x):\n    return x & MASK_U64\n"
+                )) is .Err(_) {
+                    err_msg = "failed to write mutated masks.py"
+                }
+                let mcmd = std.sys.argv_command([
+                    "env", "PYTHONPATH=$extra_lib",
+                    self_exe.clone(), "pytest", tests_dir.clone(),
+                    "--engine", "bpy", "--pg-pool", "--pg-dsn", admin_dsn.clone(),
+                    "--pg-template-name", "acme_tpl", "--no-cache", "--json"
+                ])
+                mcmd.stdout = .Capture
+                mcmd.stderr = .Capture
+                let m_ok = try {
+                    let _ = std.sys.Process.run(mcmd)?
+                    true
+                } catch {
+                    std.sys.Nonzero { .. } => false
+                    std.sys.IoError { .. } => false
+                }
+                if m_ok {
+                    err_msg = "FALSE GREEN: mutated 64-bit hex mask passed!"
+                } else {
+                    mut_caught = true
+                }
+            }
+        } else {
+            // In-proc verification under `blood test`
+            match btest.pg.init_pg_template_pool_with_opts(btest.pg.PgPoolOpts {
+                admin_dsn: admin_dsn.clone(),
+                repo: proj_dir.clone(),
+                migrations_dir: "migrations",
+                template_name: "acme_tpl",
+                init_sql: "",
+            }) {
+                .Ok(pool) => {
+                    let mp = pool
+                    match btest.pg.clone_isolated_db(mut mp, "t21") {
+                        .Ok((iso_db, iso_url)) => {
+                            let inproc_py = good_test_py
+                                .replace("import env_helper\n", "")
+                                .replace("    assert env_helper.FROM_PYTHONPATH == \"loaded-via-pythonpath\"\n", "")
+                            if (try std.sys.write_text(test_file, inproc_py)) is .Err(_) {
+                                err_msg = "failed to write inproc test_gauntlet.py"
+                            }
+                            let out = btest.engine.bpy_run_pytest_file(btest.bpy.PytestFileRequest {
+                                repo: tests_dir.clone(),
+                                module_name: "test_gauntlet",
+                                rel_path: "test_gauntlet.py",
+                                cache_key: "t21-inproc",
+                                invalidated_by: [],
+                                pg_url: iso_url,
+                                no_conftest: true,
+                            })
+                            let _ = btest.pg.drop_isolated_db(mp, iso_db)
+                            match out {
+                                btest.bpy.BpyModuleOutcome.Executed(res) => {
+                                    if !res.ok || res.passed != 2 {
+                                        err_msg = "in-proc T21 failed: p=${res.passed} f=${res.failed} e=${res.errors}"
+                                    } else {
+                                        mut_caught = true
+                                    }
+                                }
+                                btest.bpy.BpyModuleOutcome.Fallback(w) => err_msg = "T21 unexpected fallback: $w",
+                            }
+                        }
+                        .Err(m) => err_msg = "T21 clone failed: $m",
+                    }
+                }
+                .Err(m) => err_msg = "T21 init pool failed: $m",
+            }
+        }
+
+        if !err_msg.is_empty() {
+            for _ in 0u64..max_conns {
+                match try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) {
+                    .Ok(dfd) => std.sys.Net.close_quiet(move dfd),
+                    .Err(_) => break,
+                }
+            }
+        }
+        std.tasks.Task.join_ok(move srv)
+    }
+
+    if !err_msg.is_empty() {
+        return .Err(err_msg)
+    }
+    if !mut_caught {
+        return .Err("T21 mutation check did not run")
+    }
+
+    .Ok("src/+pyproject.toml+PYTHONPATH, multi-.sql+schema_migrations, Check/Unique/NotNullViolation+savepoints+adapt+0xFFFF..FFFF masks (2/2 pass, 1/1 defect caught, libpy=false, rss=${rss_mb}MB)")
+}
+
 pub fn run_all_torture_checks() -> u8 needs { btest.sandbox_pool.PoolShim, btest.shim.Shim, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let all_ok = true
     let passed_count: u64 = 0
 
-    std.sys.Stdio.write_out("btest torture-check (20 adversarial correctness suites: Stage 1-3 + Stage 4A/4B)\n")?
+    std.sys.Stdio.write_out("btest torture-check (21 adversarial correctness suites: Stage 1-3 + Stage 4A/4B/4C)\n")?
 
     match run_torture_1_state_bleed()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [1/20]  PASS state-bleed (12 orders):     $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [1/20]  FAIL state-bleed (12 orders):     $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [1/21]  PASS state-bleed (12 orders):     $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [1/21]  FAIL state-bleed (12 orders):     $msg") }
     }
 
     match run_torture_2_seatbelt_isolation()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [2/20]  PASS seatbelt-pool isolation:     $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [2/20]  FAIL seatbelt-pool isolation:     $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [2/21]  PASS seatbelt-pool isolation:     $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [2/21]  FAIL seatbelt-pool isolation:     $msg") }
     }
 
     match run_torture_3_cache_invalidation()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [3/20]  PASS bsqlite non-py invalidation: $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [3/20]  FAIL bsqlite non-py invalidation: $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [3/21]  PASS bsqlite non-py invalidation: $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [3/21]  FAIL bsqlite non-py invalidation: $msg") }
     }
 
     match run_torture_4_posix_locks()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [4/20]  PASS posix fcntl lock isolation:  $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [4/20]  FAIL posix fcntl lock isolation:  $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [4/21]  PASS posix fcntl lock isolation:  $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [4/21]  FAIL posix fcntl lock isolation:  $msg") }
     }
 
     match run_torture_5_bpy_zero_cpython_loaded()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [5/20]  PASS bpy zero-CPython + <30MB:    $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [5/20]  FAIL bpy zero-CPython + <30MB:    $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [5/21]  PASS bpy zero-CPython + <30MB:    $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [5/21]  FAIL bpy zero-CPython + <30MB:    $msg") }
     }
 
     match run_torture_6_bpy_zero_false_greens_mutations()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [6/20]  PASS bpy 20/20 mutations caught:  $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [6/20]  FAIL bpy 20/20 mutations caught:  $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [6/21]  PASS bpy 20/20 mutations caught:  $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [6/21]  FAIL bpy 20/20 mutations caught:  $msg") }
     }
 
     match run_torture_7_bpy_auto_fallback_on_c_ext()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [7/20]  PASS bpy auto C-ext fallback:     $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [7/20]  FAIL bpy auto C-ext fallback:     $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [7/21]  PASS bpy auto C-ext fallback:     $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [7/21]  FAIL bpy auto C-ext fallback:     $msg") }
     }
 
     match run_torture_8_bpy_pyc_marshal_and_stdlib_parity()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [8/20]  PASS bpy .pyc marshal + parity:   $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [8/20]  FAIL bpy .pyc marshal + parity:   $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [8/21]  PASS bpy .pyc marshal + parity:   $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [8/21]  FAIL bpy .pyc marshal + parity:   $msg") }
     }
 
     match run_torture_9_stage3_aot_compile_parity_and_speedup()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [9/20]  PASS stage3 aot parity+speedup:   $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [9/20]  FAIL stage3 aot parity+speedup:   $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [9/21]  PASS stage3 aot parity+speedup:   $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [9/21]  FAIL stage3 aot parity+speedup:   $msg") }
     }
 
     match run_torture_10_stage3_chaos_detclock_and_crash_prover()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [10/20] PASS stage3 chaos DetClock+Crash: $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [10/20] FAIL stage3 chaos DetClock+Crash: $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [10/21] PASS stage3 chaos DetClock+Crash: $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [10/21] FAIL stage3 chaos DetClock+Crash: $msg") }
     }
 
     match run_torture_11_stage3_watch_live_gate_zero_ms_hit()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [11/20] PASS stage3 watch 0ms live gate:  $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [11/20] FAIL stage3 watch 0ms live gate:  $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [11/21] PASS stage3 watch 0ms live gate:  $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [11/21] FAIL stage3 watch 0ms live gate:  $msg") }
     }
 
     match run_torture_12_stage3_all_engines_zero_false_greens()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [12/20] PASS stage3 all-engine 0-FG:      $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [12/20] FAIL stage3 all-engine 0-FG:      $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [12/21] PASS stage3 all-engine 0-FG:      $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [12/21] FAIL stage3 all-engine 0-FG:      $msg") }
     }
 
     match run_torture_13_e2b_shard_and_portable_warm_cache()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [13/20] PASS stage4a e2b shard+warm pack: $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [13/20] FAIL stage4a e2b shard+warm pack: $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [13/21] PASS stage4a e2b shard+warm pack: $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [13/21] FAIL stage4a e2b shard+warm pack: $msg") }
     }
 
     match run_torture_14_pure_blood_pytest_and_15_defects()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [14/20] PASS stage4a pytest + 15 defects: $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [14/20] FAIL stage4a pytest + 15 defects: $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [14/21] PASS stage4a pytest + 15 defects: $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [14/21] FAIL stage4a pytest + 15 defects: $msg") }
     }
 
     match run_torture_15_pure_blood_pg_wire_v3_scram_and_pool()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [15/20] PASS stage4a pg-v3 SCRAM+pool:    $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [15/20] FAIL stage4a pg-v3 SCRAM+pool:    $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [15/21] PASS stage4a pg-v3 SCRAM+pool:    $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [15/21] FAIL stage4a pg-v3 SCRAM+pool:    $msg") }
     }
 
     match run_torture_16_readonly_memory_discovery_parity_and_doctor_e2b()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [16/20] PASS stage4a memory+doctor --e2b: $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [16/20] FAIL stage4a memory+doctor --e2b: $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [16/21] PASS stage4a memory+doctor --e2b: $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [16/21] FAIL stage4a memory+doctor --e2b: $msg") }
     }
 
     match run_torture_17_selftests_runner_gauntlet()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [17/20] PASS stage4b selftests gauntlet:  $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [17/20] FAIL stage4b selftests gauntlet:  $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [17/21] PASS stage4b selftests gauntlet:  $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [17/21] FAIL stage4b selftests gauntlet:  $msg") }
     }
 
     match run_torture_18_bwrap_pool_isolation_gauntlet()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [18/20] PASS stage4b bwrap_pool isolate:  $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [18/20] FAIL stage4b bwrap_pool isolate:  $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [18/21] PASS stage4b bwrap_pool isolate:  $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [18/21] FAIL stage4b bwrap_pool isolate:  $msg") }
     }
 
     match run_torture_19_canary_scheduling_and_cache_gauntlet()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [19/20] PASS stage4b canary sched+cache:  $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [19/20] FAIL stage4b canary sched+cache:  $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [19/21] PASS stage4b canary sched+cache:  $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [19/21] FAIL stage4b canary sched+cache:  $msg") }
     }
 
     match run_torture_20_readonly_selftests_canary_list_and_btest_off()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [20/20] PASS stage4b evals+list+BTEST_OFF:$msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [20/20] FAIL stage4b evals+list+BTEST_OFF:$msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [20/21] PASS stage4b evals+list+BTEST_OFF:$msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [20/21] FAIL stage4b evals+list+BTEST_OFF:$msg") }
+    }
+
+    match run_torture_21_pytest_src_layout_and_pg_errors_gauntlet()? {
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [21/21] PASS stage4c src+pg-errors+hex:   $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [21/21] FAIL stage4c src+pg-errors+hex:   $msg") }
     }
 
     btest.py_embed.shutdown_embedded_python()
 
     if all_ok {
-        std.sys.Stdio.write_out("  PASS: $passed_count/20 adversarial torture tests passed (Stage 1-3 + Stage 4A/4B: 0 false greens)\n")?
+        std.sys.Stdio.write_out("  PASS: $passed_count/21 adversarial torture tests passed (Stage 1-3 + Stage 4A/4B/4C: 0 false greens)\n")?
         0
     } else {
-        std.sys.Stdio.eprintln("  FAIL: $passed_count/20 torture tests passed")
+        std.sys.Stdio.eprintln("  FAIL: $passed_count/21 torture tests passed")
         1
     }
 }
@@ -3572,6 +3845,14 @@ test "torture 20: stage4b read-only selftests --units discovery + canary --list 
     provide { std.sys.Host, btest.shim.Shim } {
         let r = run_torture_20_readonly_selftests_canary_list_and_btest_off()?
         if r is .Err(m) { std.sys.Stdio.eprintln("T20 ERR: $m") }
+        assert r.is_ok()
+    }
+}
+
+test "torture 21: stage4c portable src/-layout + PYTHONPATH + multi-.sql + psycopg.errors/adapt + 64/128-bit hex masks" {
+    provide { std.sys.Host, btest.shim.Shim, std.tasks.PoolTasks } {
+        let r = run_torture_21_pytest_src_layout_and_pg_errors_gauntlet()?
+        if r is .Err(m) { std.sys.Stdio.eprintln("T21 ERR: $m") }
         assert r.is_ok()
     }
 }

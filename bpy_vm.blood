@@ -32,6 +32,7 @@ fn const_to_pyval(mut vm: Vm, cv: ConstVal) -> PyVal {
         ConstVal.NoneVal => PyVal.NoneVal,
         ConstVal.BoolVal(b) => PyVal.Bool(b),
         ConstVal.IntVal(i) => PyVal.Int(i),
+        ConstVal.BigIntVal(hi, lo) => vm_make_bigint(mut vm, false, hi, lo),
         ConstVal.FloatVal(f) => PyVal.Float(f),
         ConstVal.StrVal(s) => PyVal.Str(s.clone()),
         ConstVal.BytesVal(bs) => PyVal.Bytes(bs.clone()),
@@ -1426,6 +1427,9 @@ fn vm_binop(mut vm: Vm, op: Op, a: PyVal, b: PyVal) -> Result<PyVal, VmErr> need
                         if i1.native_kind == "TimeDelta" && i2.native_kind == "TimeDelta" {
                             return vm_call_builtin_id(mut vm, "timedelta.add", .Some(a.clone()), [b.clone()], [])
                         }
+                        if i1.native_kind == "PgSqlPart" && i2.native_kind == "PgSqlPart" {
+                            return vm_call_builtin_id(mut vm, "pg.sql.part.__add__", .Some(a.clone()), [b.clone()], [])
+                        }
                     }
                     _ => ()
                 }
@@ -1496,17 +1500,46 @@ fn vm_binop(mut vm: Vm, op: Op, a: PyVal, b: PyVal) -> Result<PyVal, VmErr> need
                     for (k, v) in p2 { py_dict_set_id(mut vm, nid, k, v) }
                     return .Ok(PyVal.Obj(nid))
                 }
-                // Python 3.10+ type union `int | str` / `None | str`
+                // Python 3.10+ type union `int | str | None` / `TypingGeneric | Class`
                 (HeapObj.Class(_), HeapObj.Class(_)) if op == Op.BinOr => {
                     return .Ok(vm_make_tuple(mut vm, [a.clone(), b.clone()]))
                 }
                 _ => ()
             }
         }
-        // `T | None` or `None | T` type annotations
+        // Chained PEP 604 unions: `A | B | C`, `TypingGeneric | T`, `T | None`, `None | T`
         if op == Op.BinOr {
-            if (a is PyVal.NoneVal && b is PyVal.Obj(_)) || (b is PyVal.NoneVal && a is PyVal.Obj(_)) {
-                return .Ok(vm_make_tuple(mut vm, [a.clone(), b.clone()]))
+            let a_is_type = match a {
+                PyVal.NoneVal => true,
+                PyVal.Obj(id1) if id1 < vm.heap.len() => match vm.heap[id1] {
+                    HeapObj.Class(_) | HeapObj.Tuple(_) => true,
+                    HeapObj.Instance(i1) => i1.native_kind == "TypingGeneric",
+                    _ => false,
+                }
+                _ => false,
+            }
+            let b_is_type = match b {
+                PyVal.NoneVal => true,
+                PyVal.Obj(id2) if id2 < vm.heap.len() => match vm.heap[id2] {
+                    HeapObj.Class(_) | HeapObj.Tuple(_) => true,
+                    HeapObj.Instance(i2) => i2.native_kind == "TypingGeneric",
+                    _ => false,
+                }
+                _ => false,
+            }
+            if a_is_type && b_is_type {
+                let items: Vec<PyVal> = []
+                if a is PyVal.Obj(id1) && id1 < vm.heap.len() && vm.heap[id1] is HeapObj.Tuple(ts1) {
+                    for x in ts1 { items.push(x.clone()) }
+                } else {
+                    items.push(a.clone())
+                }
+                if b is PyVal.Obj(id2) && id2 < vm.heap.len() && vm.heap[id2] is HeapObj.Tuple(ts2) {
+                    for x in ts2 { items.push(x.clone()) }
+                } else {
+                    items.push(b.clone())
+                }
+                return .Ok(vm_make_tuple(mut vm, items))
             }
         }
     }
@@ -1588,7 +1621,68 @@ fn vm_binop(mut vm: Vm, op: Op, a: PyVal, b: PyVal) -> Result<PyVal, VmErr> need
         }
     }
 
-    // Numeric operations (int / bool / float) — overflow-safe (falls back on bigint > i64)
+    // Exact 128-bit BigInt operations when either operand is a HeapObj.BigInt
+    if (py_is_bigint_obj(vm, a) || py_is_bigint_obj(vm, b)) {
+        if py_as_bigint(vm, a) is .Some((aneg, ahi, alo)) && py_as_bigint(vm, b) is .Some((bneg, bhi, blo)) {
+            match op {
+                Op.BinAdd | Op.InplaceAdd => {
+                    if bigint_add(aneg, ahi, alo, bneg, bhi, blo) is .Some((rn, rh, rl)) {
+                        return .Ok(vm_make_bigint(mut vm, rn, rh, rl))
+                    }
+                    return .Err(vm_unsupported(mut vm, "bigint add overflow (> 128-bit)"))
+                }
+                Op.BinSub | Op.InplaceSub => {
+                    if bigint_add(aneg, ahi, alo, !bneg, bhi, blo) is .Some((rn, rh, rl)) {
+                        return .Ok(vm_make_bigint(mut vm, rn, rh, rl))
+                    }
+                    return .Err(vm_unsupported(mut vm, "bigint sub overflow (> 128-bit)"))
+                }
+                Op.BinAnd | Op.InplaceAnd if !aneg && !bneg => {
+                    return .Ok(vm_make_bigint(mut vm, false, ahi & bhi, alo & blo))
+                }
+                Op.BinAnd | Op.InplaceAnd if aneg && !bneg => {
+                    // Two's complement mask: (-x) & mask (e.g. -1 & 0xFFFFFFFFFFFFFFFF)
+                    let inv_lo = (alo ^ 0xffffffffffffffffu64).wrapping_add(1u64)
+                    let carry: u64 = if inv_lo == 0u64 { 1u64 } else { 0u64 }
+                    let inv_hi = (ahi ^ 0xffffffffffffffffu64).wrapping_add(carry)
+                    return .Ok(vm_make_bigint(mut vm, false, inv_hi & bhi, inv_lo & blo))
+                }
+                Op.BinOr | Op.InplaceOr if !aneg && !bneg => {
+                    return .Ok(vm_make_bigint(mut vm, false, ahi | bhi, alo | blo))
+                }
+                Op.BinXor | Op.InplaceXor if !aneg && !bneg => {
+                    return .Ok(vm_make_bigint(mut vm, false, ahi ^ bhi, alo ^ blo))
+                }
+                Op.BinRShift | Op.InplaceRShift if !aneg && !bneg && bhi == 0u64 => {
+                    if blo >= 128u64 { return .Ok(PyVal.Int(0)) }
+                    if blo >= 64u64 {
+                        return .Ok(vm_make_bigint(mut vm, false, 0u64, ahi >> (blo - 64u64)))
+                    }
+                    if blo == 0u64 { return .Ok(vm_make_bigint(mut vm, false, ahi, alo)) }
+                    let rlo = (alo >> blo) | (ahi << (64u64 - blo))
+                    let rhi = ahi >> blo
+                    return .Ok(vm_make_bigint(mut vm, false, rhi, rlo))
+                }
+                Op.BinLShift | Op.InplaceLShift if !aneg && !bneg && bhi == 0u64 && blo < 128u64 => {
+                    if blo == 0u64 { return .Ok(vm_make_bigint(mut vm, false, ahi, alo)) }
+                    if blo >= 64u64 {
+                        let sh = blo - 64u64
+                        if ahi == 0u64 && (sh == 0u64 || (alo >> (64u64 - sh)) == 0u64) {
+                            return .Ok(vm_make_bigint(mut vm, false, alo << sh, 0u64))
+                        }
+                    } else if (ahi >> (64u64 - blo)) == 0u64 {
+                        let rhi = (ahi << blo) | (alo >> (64u64 - blo))
+                        let rlo = alo << blo
+                        return .Ok(vm_make_bigint(mut vm, false, rhi, rlo))
+                    }
+                    return .Err(vm_unsupported(mut vm, "bigint lshift overflow (> 128-bit)"))
+                }
+                _ => return .Err(vm_unsupported(mut vm, "unsupported 128-bit bigint op")),
+            }
+        }
+    }
+
+    // Numeric operations (int / bool / float) — overflow-safe (promotes to 128-bit BigInt where exact)
     if py_as_i64(a) is .Some(ia) && py_as_i64(b) is .Some(ib) {
         let fa = ia.to_f64()
         let fb = ib.to_f64()
@@ -1631,6 +1725,12 @@ fn vm_binop(mut vm: Vm, op: Op, a: PyVal, b: PyVal) -> Result<PyVal, VmErr> need
                 if ib < 0 {
                     return .Ok(PyVal.Float(py_float_pow(fa, fb)))
                 }
+                if ia == 2 && ib >= 0 && ib <= 127 {
+                    if ib < 63 { return .Ok(PyVal.Int(1i64 << ib)) }
+                    let sh = ib.to_u64()
+                    if sh == 63u64 { return .Ok(vm_make_bigint(mut vm, false, 0u64, 0x8000000000000000u64)) }
+                    return .Ok(vm_make_bigint(mut vm, false, 1u64 << (sh - 64u64), 0u64))
+                }
                 let est = py_float_pow(if fa < 0.0 { -fa } else { fa }, fb)
                 if est > 9.0e18 { return .Err(vm_unsupported(mut vm, "bigint pow overflow (> i64)")) }
                 return .Ok(PyVal.Int(py_int_pow(ia, ib)))
@@ -1640,8 +1740,21 @@ fn vm_binop(mut vm: Vm, op: Op, a: PyVal, b: PyVal) -> Result<PyVal, VmErr> need
             Op.BinXor | Op.InplaceXor => return .Ok(PyVal.Int(ia ^ ib)),
             Op.BinLShift | Op.InplaceLShift => {
                 if ib < 0 { return .Err(vm_exc_err(mut vm, "ValueError", "negative shift count")) }
-                if ib >= 62 && ia != 0 { return .Err(vm_unsupported(mut vm, "bigint lshift overflow (> i64)")) }
-                if ib >= 63 { return .Ok(PyVal.Int(0)) }
+                if ia == 0 { return .Ok(PyVal.Int(0)) }
+                if ia > 0 && ib >= 62 && ib < 128 {
+                    let uia = ia.to_u64()
+                    let sh = ib.to_u64()
+                    if sh >= 64u64 {
+                        let s2 = sh - 64u64
+                        if s2 == 0u64 || (uia >> (64u64 - s2)) == 0u64 {
+                            return .Ok(vm_make_bigint(mut vm, false, uia << s2, 0u64))
+                        }
+                    } else {
+                        return .Ok(vm_make_bigint(mut vm, false, uia >> (64u64 - sh), uia << sh))
+                    }
+                    return .Err(vm_unsupported(mut vm, "bigint lshift overflow (> 128-bit)"))
+                }
+                if ib >= 62 { return .Err(vm_unsupported(mut vm, "bigint lshift overflow (> i64)")) }
                 let est = fa * py_float_pow(2.0, fb)
                 if est > 9.0e18 || est < -9.0e18 { return .Err(vm_unsupported(mut vm, "bigint lshift overflow (> i64)")) }
                 return .Ok(PyVal.Int(ia << ib))
@@ -2540,11 +2653,19 @@ fn vm_exec_frame(mut vm: Vm, mut frame: ExecFrame) -> Result<StepResult, VmErr> 
             }
             Op.UnaryNeg => {
                 let v = frame_pop(mut frame)
-                match v {
-                    PyVal.Int(n) => frame.stack.push(PyVal.Int(-n)),
-                    PyVal.Bool(b) => frame.stack.push(PyVal.Int(if b { -1 } else { 0 })),
-                    PyVal.Float(f) => frame.stack.push(PyVal.Float(-f)),
-                    _ => step_err = .Some(vm_exc_err(mut vm, "TypeError", "bad operand type for unary -")),
+                if py_is_bigint_obj(vm, v) {
+                    if py_as_bigint(vm, v) is .Some((neg, hi, lo)) {
+                        frame.stack.push(vm_make_bigint(mut vm, !neg, hi, lo))
+                    } else {
+                        step_err = .Some(vm_exc_err(mut vm, "TypeError", "bad operand type for unary -"))
+                    }
+                } else {
+                    match v {
+                        PyVal.Int(n) => frame.stack.push(PyVal.Int(-n)),
+                        PyVal.Bool(b) => frame.stack.push(PyVal.Int(if b { -1 } else { 0 })),
+                        PyVal.Float(f) => frame.stack.push(PyVal.Float(-f)),
+                        _ => step_err = .Some(vm_exc_err(mut vm, "TypeError", "bad operand type for unary -")),
+                    }
                 }
             }
             Op.UnaryPos => {
@@ -3486,20 +3607,15 @@ pub fn run_python_script_bpy(
     let vm = vm_create(req.repo, "__main__")
     defer Vm.close(move vm)
 
-    // Configure sys.argv and sys.path with the script's own directory first.
-    let argv_list: Vec<str> = if req.argv.is_empty() { [full_path.clone()] } else { req.argv.clone() }
-    vm.sys_argv = argv_list
-    let script_dir = std.path.parent(full_path) ?? req.repo.clone()
-    if !script_dir.is_empty() && !vm.sys_path.contains(script_dir) {
-        let new_sp: Vec<str> = [script_dir.clone()]
-        for p in vm.sys_path { new_sp.push(p.clone()) }
-        vm.sys_path = new_sp
-    }
-
     // Apply isolated per-unit environment overlay (thread-safe, no process-wide env mutation).
     for (ek, ev) in req.env_overrides {
         vm.env_overlay.insert(ek.clone(), ev.clone())
     }
+
+    // Configure sys.argv and sys.path with script dir, PYTHONPATH, and <project-root>/src.
+    let argv_list: Vec<str> = if req.argv.is_empty() { [full_path.clone()] } else { req.argv.clone() }
+    vm.sys_argv = argv_list
+    vm_populate_sys_path(mut vm, req.repo, full_path)
 
     let mod_id = vm_alloc(mut vm, move HeapObj.Module(PyModule {
         name: "__main__",
@@ -3691,6 +3807,7 @@ pub fn run_python_module_bpy(
 
     let vm = vm_create(repo, module_name)
     defer Vm.close(move vm)
+    vm_populate_sys_path(mut vm, repo, full_path)
 
     let mod_id = vm_alloc(mut vm, move HeapObj.Module(PyModule {
         name: module_name.clone(),

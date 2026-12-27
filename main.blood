@@ -2691,7 +2691,8 @@ fn collect_pytest_paths_from_args(args: Vec<str>) -> Vec<str> {
     while i < args.len() {
         let a = args[i]
         if a == "--repo" || a == "--engine" || a == "--pg-dsn" || a == "--migrations-dir"
-            || a == "--pg-image-digest" || a == "--jobs" || a == "-j" || a == "--cache-dir"
+            || a == "--pg-image-digest" || a == "--pg-template-name" || a == "--pg-init-sql"
+            || a == "--jobs" || a == "-j" || a == "--cache-dir"
             || a == "--ledger" || a == "--platform" || a == "--shard" || a == "--timings"
             || a == "--units-filter"
         {
@@ -2742,9 +2743,9 @@ priv fn run_stock_pytest_single(
     let t0 = btest.shim.Shim.now_ns()
     let py = std.sys.Env.var("BTEST_PYTHON") ?? "python3"
     let cmd_argv: Vec<str> = if !target.pg_url.is_empty() {
-        ["env", "TEST_POSTGRES_URL=${target.pg_url}", py, "-m", "pytest", "-q", "--tb=short", target.rel_path.clone()]
+        ["env", "PYTHONDONTWRITEBYTECODE=1", "TEST_POSTGRES_URL=${target.pg_url}", py, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--tb=short", target.rel_path.clone()]
     } else {
-        [py, "-m", "pytest", "-q", "--tb=short", target.rel_path.clone()]
+        ["env", "PYTHONDONTWRITEBYTECODE=1", py, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--tb=short", target.rel_path.clone()]
     }
     let cmd = std.sys.argv_command(cmd_argv)
     cmd.cwd = target.repo.clone()
@@ -2790,6 +2791,15 @@ priv fn run_stock_pytest_single(
     }
 }
 
+struct PytestPgConfig {
+    pool_flag: bool
+    dsn_raw: str
+    migrations_dir: str
+    image_digest: str
+    template_name: str
+    init_sql: str
+}
+
 priv fn execute_pytest_units(
     repo: str,
     units: Vec<(str, str)>,
@@ -2797,10 +2807,7 @@ priv fn execute_pytest_units(
     platform: str,
     cache_dir: str,
     no_cache: bool,
-    pg_pool_flag: bool,
-    pg_dsn_raw: str,
-    migrations_dir: str,
-    pg_image_digest: str,
+    pg: PytestPgConfig,
     verify_parity: bool,
     ledger_path: str,
     verbose: bool,
@@ -2808,6 +2815,12 @@ priv fn execute_pytest_units(
     no_conftest: bool,
     jobs: u64
 ) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let pg_pool_flag = pg.pool_flag
+    let pg_dsn_raw = pg.dsn_raw
+    let migrations_dir = pg.migrations_dir
+    let pg_image_digest = pg.image_digest
+    let pg_template_name = pg.template_name
+    let pg_init_sql = pg.init_sql
     let t_total0 = btest.shim.Shim.now_ns()
     let os_fp = btest.shim.get_os_fingerprint()
     let mig_hash = btest.graph.compute_migrations_hash(repo, migrations_dir)
@@ -2909,7 +2922,13 @@ priv fn execute_pytest_units(
         let cloned_db_name = ""
         if pg_pool_flag && !pg_dsn.is_empty() {
             if pg_pool_opt is .None {
-                match btest.pg.init_pg_template_pool(pg_dsn, repo, migrations_dir) {
+                match btest.pg.init_pg_template_pool_with_opts(btest.pg.PgPoolOpts {
+                    admin_dsn: pg_dsn.clone(),
+                    repo: repo.clone(),
+                    migrations_dir: migrations_dir.clone(),
+                    template_name: pg_template_name.clone(),
+                    init_sql: pg_init_sql.clone(),
+                }) {
                     .Ok(pl) => pg_pool_opt = .Some(pl),
                     .Err(msg) => {
                         std.sys.Stdio.eprintln("btest pytest --pg-pool: $msg")
@@ -3233,10 +3252,14 @@ fn cmd_shard(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys
         platform,
         cache_dir,
         no_cache,
-        false,
-        "",
-        "",
-        "",
+        PytestPgConfig {
+            pool_flag: false,
+            dsn_raw: "",
+            migrations_dir: "",
+            image_digest: "",
+            template_name: "",
+            init_sql: "",
+        },
         false,
         ledger_path,
         verbose,
@@ -3254,6 +3277,8 @@ fn cmd_pytest(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sy
     let pg_dsn = find_flag(args, "--pg-dsn") ?? ""
     let migrations_dir = find_flag(args, "--migrations-dir") ?? ""
     let pg_image_digest = find_flag(args, "--pg-image-digest") ?? ""
+    let pg_template_name = find_flag(args, "--pg-template-name") ?? ""
+    let pg_init_sql = find_flag(args, "--pg-init-sql") ?? ""
     let no_cache = has_flag(args, "--no-cache")
     let no_conftest = has_flag(args, "--noconftest") || has_flag(args, "--no-conftest")
     let cache_dir = find_flag(args, "--cache-dir") ?? std.path.join(
@@ -3277,9 +3302,32 @@ fn cmd_pytest(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sy
     let repo = if !repo_flag.is_empty() {
         repo_flag
     } else if paths.len() == 1 && !paths[0].ends_with(".py") {
-        paths[0].clone()
+        let cand = paths[0].clone()
+        match btest.bpy.detect_python_project_root(cand) {
+            .Some(root) => root,
+            .None => cand,
+        }
+    } else if !paths.is_empty() {
+        match btest.bpy.detect_python_project_root(paths[0]) {
+            .Some(root) => root,
+            .None => ".",
+        }
     } else {
-        "."
+        match btest.bpy.detect_python_project_root(".") {
+            .Some(root) => root,
+            .None => ".",
+        }
+    }
+
+    // Auto-detect common SQL migration directories when --pg-pool is active and --migrations-dir was omitted
+    if pg_pool && migrations_dir.is_empty() {
+        let supa_mig = std.path.join(repo, "supabase/migrations")
+        let std_mig = std.path.join(repo, "migrations")
+        if (std.sys.Fs.exists(supa_mig) catch { std.sys.IoError { .. } => false }) {
+            migrations_dir = "supabase/migrations"
+        } else if (std.sys.Fs.exists(std_mig) catch { std.sys.IoError { .. } => false }) {
+            migrations_dir = "migrations"
+        }
     }
 
     // Kill switch BTEST_OFF=1 -> instant clean bypass with 0 executions
@@ -3287,6 +3335,7 @@ fn cmd_pytest(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sy
         return emit_stage4_bypass_ledger("pytest", repo, platform, as_json, ledger_path)?
     }
 
+    let abs_repo = btest.shim.get_realpath(repo)
     let rel_files: Vec<str> = []
     if paths.is_empty() {
         let tdir = std.path.join(repo, "tests")
@@ -3297,17 +3346,27 @@ fn cmd_pytest(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sy
         }
     } else {
         for p in paths {
+            let abs_p = btest.shim.get_realpath(p)
             if p.ends_with(".py") {
                 if p.starts_with(repo) && p.len() > repo.len() + 1 && p.byte(repo.len()) == '/' {
                     rel_files.push(p[(repo.len() + 1)..p.len()].clone())
+                } else if !abs_repo.is_empty() && abs_p.starts_with(abs_repo) && abs_p.len() > abs_repo.len() + 1 && abs_p.byte(abs_repo.len()) == '/' {
+                    rel_files.push(abs_p[(abs_repo.len() + 1)..abs_p.len()].clone())
                 } else {
                     rel_files.push(p.clone())
                 }
-            } else if p == repo {
-                collect_py_files_in_dir(repo, "", 0, mut rel_files)
+            } else if p == repo || (!abs_repo.is_empty() && abs_p == abs_repo) {
+                let tdir = std.path.join(repo, "tests")
+                if (std.sys.Fs.exists(tdir) catch { std.sys.IoError { .. } => false }) {
+                    collect_py_files_in_dir(repo, "tests", 0, mut rel_files)
+                } else {
+                    collect_py_files_in_dir(repo, "", 0, mut rel_files)
+                }
             } else {
                 let rel_d = if p.starts_with(repo) && p.len() > repo.len() + 1 && p.byte(repo.len()) == '/' {
                     p[(repo.len() + 1)..p.len()].clone()
+                } else if !abs_repo.is_empty() && abs_p.starts_with(abs_repo) && abs_p.len() > abs_repo.len() + 1 && abs_p.byte(abs_repo.len()) == '/' {
+                    abs_p[(abs_repo.len() + 1)..abs_p.len()].clone()
                 } else {
                     p.clone()
                 }
@@ -3337,10 +3396,14 @@ fn cmd_pytest(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sy
         platform,
         cache_dir,
         no_cache,
-        pg_pool,
-        pg_dsn,
-        migrations_dir,
-        pg_image_digest,
+        PytestPgConfig {
+            pool_flag: pg_pool,
+            dsn_raw: pg_dsn,
+            migrations_dir,
+            image_digest: pg_image_digest,
+            template_name: pg_template_name,
+            init_sql: pg_init_sql,
+        },
         verify_parity,
         ledger_path,
         verbose,

@@ -133,6 +133,7 @@ pub enum HeapObj {
     Property { fget: PyVal, fset: PyVal, fdel: PyVal },
     StaticMethod(PyVal),
     ClassMethod(PyVal),
+    BigInt { neg: bool, hi: u64, lo: u64 },
 }
 
 pub struct PgCursorState {
@@ -494,6 +495,7 @@ pub fn py_type_name(vm: Vm, v: PyVal) -> str {
                 HeapObj.Property { .. } => "property",
                 HeapObj.StaticMethod(_) => "staticmethod",
                 HeapObj.ClassMethod(_) => "classmethod",
+                HeapObj.BigInt { .. } => "int",
             }
         }
     }
@@ -601,6 +603,7 @@ pub fn py_truthy(vm: Vm, v: PyVal) -> bool {
                 HeapObj.Dict(ps) => !ps.is_empty(),
                 HeapObj.Set { items, .. } => !items.is_empty(),
                 HeapObj.Range { start, stop, step } => range_len(start, stop, step) > 0,
+                HeapObj.BigInt { hi, lo, .. } => hi != 0u64 || lo != 0u64,
                 HeapObj.Instance(inst) => {
                     if inst.native_kind == "Path" { return true }
                     if inst.native_kind == "Deque" {
@@ -629,6 +632,146 @@ pub fn range_len(start: i64, stop: i64, step: i64) -> u64 {
     } else {
         0
     }
+}
+
+pub fn py_as_bigint(vm: Vm, v: PyVal) -> Option<(bool, u64, u64)> {
+    match v {
+        PyVal.Int(n) => {
+            if n >= 0 { .Some((false, 0u64, n.to_u64())) }
+            else if n == -9223372036854775807 - 1 { .Some((true, 0u64, 0x8000000000000000u64)) }
+            else { .Some((true, 0u64, (-n).to_u64())) }
+        }
+        PyVal.Bool(b) => .Some((false, 0u64, if b { 1u64 } else { 0u64 })),
+        PyVal.Obj(id) if id < vm.heap.len() => {
+            if vm.heap[id] is HeapObj.BigInt { neg, hi, lo } {
+                .Some((neg, hi, lo))
+            } else { .None }
+        }
+        _ => .None,
+    }
+}
+
+pub fn py_is_bigint_obj(vm: Vm, v: PyVal) -> bool {
+    v is PyVal.Obj(id) && id < vm.heap.len() && vm.heap[id] is HeapObj.BigInt { .. }
+}
+
+pub fn vm_make_bigint(mut vm: Vm, neg: bool, hi: u64, lo: u64) -> PyVal {
+    if hi == 0u64 && lo == 0u64 { return PyVal.Int(0) }
+    if !neg && hi == 0u64 && lo <= 0x7fffffffffffffffu64 {
+        return PyVal.Int(lo.to_i64())
+    }
+    if neg && hi == 0u64 && lo <= 0x7fffffffffffffffu64 {
+        return PyVal.Int(-(lo.to_i64()))
+    }
+    if neg && hi == 0u64 && lo == 0x8000000000000000u64 {
+        return PyVal.Int(-9223372036854775807 - 1)
+    }
+    vm_alloc_val(mut vm, move HeapObj.BigInt { neg, hi, lo })
+}
+
+pub fn u128_add(ahi: u64, alo: u64, bhi: u64, blo: u64) -> Option<(u64, u64)> {
+    let lo = alo.wrapping_add(blo)
+    let carry: u64 = if lo < alo { 1u64 } else { 0u64 }
+    let hi_sum = ahi.wrapping_add(bhi)
+    if hi_sum < ahi { return .None }
+    let hi = hi_sum.wrapping_add(carry)
+    if hi < hi_sum { return .None }
+    .Some((hi, lo))
+}
+
+pub fn u128_sub(ahi: u64, alo: u64, bhi: u64, blo: u64) -> (u64, u64) {
+    let borrow: u64 = if alo < blo { 1u64 } else { 0u64 }
+    let lo = alo.wrapping_sub(blo)
+    let hi = ahi.wrapping_sub(bhi).wrapping_sub(borrow)
+    (hi, lo)
+}
+
+pub fn u128_cmp(ahi: u64, alo: u64, bhi: u64, blo: u64) -> i64 {
+    if ahi < bhi { return -1 }
+    if ahi > bhi { return 1 }
+    if alo < blo { return -1 }
+    if alo > blo { return 1 }
+    0
+}
+
+priv fn bigint_cmp(aneg: bool, ahi: u64, alo: u64, bneg: bool, bhi: u64, blo: u64) -> i64 {
+    let az = ahi == 0u64 && alo == 0u64
+    let bz = bhi == 0u64 && blo == 0u64
+    if az && bz { return 0 }
+    if aneg != bneg { return if aneg { -1 } else { 1 } }
+    let mc = u128_cmp(ahi, alo, bhi, blo)
+    if aneg { -mc } else { mc }
+}
+
+priv fn bigint_add(aneg: bool, ahi: u64, alo: u64, bneg: bool, bhi: u64, blo: u64) -> Option<(bool, u64, u64)> {
+    if aneg == bneg {
+        let .Some((hi, lo)) = u128_add(ahi, alo, bhi, blo) else { return .None }
+        return .Some((aneg, hi, lo))
+    }
+    let c = u128_cmp(ahi, alo, bhi, blo)
+    if c == 0 { return .Some((false, 0u64, 0u64)) }
+    if c > 0 {
+        let (hi, lo) = u128_sub(ahi, alo, bhi, blo)
+        .Some((aneg, hi, lo))
+    } else {
+        let (hi, lo) = u128_sub(bhi, blo, ahi, alo)
+        .Some((bneg, hi, lo))
+    }
+}
+
+pub fn bigint_to_hex32(hi: u64, lo: u64) -> str {
+    let digits = "0123456789abcdef"
+    let buf: Vec<u8> = []
+    let shift: u64 = 60
+    for _ in 0u64..16u64 {
+        buf.push(digits.byte((hi >> shift) & 0xfu64))
+        if shift >= 4 { shift -= 4 }
+    }
+    shift = 60
+    for _ in 0u64..16u64 {
+        buf.push(digits.byte((lo >> shift) & 0xfu64))
+        if shift >= 4 { shift -= 4 }
+    }
+    btest.discover.decode_utf8_ascii_fallback(buf.view_of())
+}
+
+pub fn bigint_to_hex_str(neg: bool, hi: u64, lo: u64) -> str {
+    if hi == 0u64 && lo == 0u64 { return "0x0" }
+    let full = bigint_to_hex32(hi, lo)
+    let i: u64 = 0
+    while i + 1 < full.len() && full.byte(i) == '0' { i += 1 }
+    let trimmed = full[i..full.len()].clone()
+    if neg { "-0x$trimmed" } else { "0x$trimmed" }
+}
+
+pub fn bigint_to_dec_str(neg: bool, hi_in: u64, lo_in: u64) -> str {
+    if hi_in == 0u64 && lo_in == 0u64 { return "0" }
+    let hi = hi_in
+    let lo = lo_in
+    let rev: Vec<u8> = []
+    while hi != 0u64 || lo != 0u64 {
+        // Divide (hi:lo) by 10 using 32-bit chunks
+        let w3 = hi >> 32u64
+        let w2 = hi & 0xffffffffu64
+        let w1 = lo >> 32u64
+        let w0 = lo & 0xffffffffu64
+        let rem: u64 = 0
+        let q3 = w3 / 10u64; rem = w3 % 10u64
+        let t2 = (rem << 32u64) | w2; let q2 = t2 / 10u64; rem = t2 % 10u64
+        let t1 = (rem << 32u64) | w1; let q1 = t1 / 10u64; rem = t1 % 10u64
+        let t0 = (rem << 32u64) | w0; let q0 = t0 / 10u64; rem = t0 % 10u64
+        rev.push((48u64 + rem).to_u8())
+        hi = (q3 << 32u64) | q2
+        lo = (q1 << 32u64) | q0
+    }
+    let out: Vec<u8> = []
+    if neg { out.push('-') }
+    let j = rev.len()
+    while j > 0 {
+        j -= 1
+        out.push(rev[j])
+    }
+    btest.discover.decode_utf8_ascii_fallback(out.view_of())
 }
 
 pub fn py_as_i64(v: PyVal) -> Option<i64> {
@@ -662,6 +805,11 @@ pub fn py_is_same(a: PyVal, b: PyVal) -> bool {
 }
 
 pub fn py_eq_simple(vm: Vm, a: PyVal, b: PyVal) -> bool {
+    if (py_is_bigint_obj(vm, a) || py_is_bigint_obj(vm, b)) {
+        if py_as_bigint(vm, a) is .Some((an, ah, al)) && py_as_bigint(vm, b) is .Some((bn, bh, bl)) {
+            return bigint_cmp(an, ah, al, bn, bh, bl) == 0
+        }
+    }
     match (a, b) {
         (PyVal.NoneVal, PyVal.NoneVal) => true,
         (PyVal.Bool(x), PyVal.Bool(y)) => x == y,
@@ -757,6 +905,13 @@ pub fn py_eq_simple(vm: Vm, a: PyVal, b: PyVal) -> bool {
                         let t2 = attrs_get(i2.attrs.view_of(), "_us") ?? PyVal.Int(0)
                         return py_eq_simple(vm, t1, t2)
                     }
+                    if (i1.native_kind == "Uuid" || i1.native_kind == "UuidObj")
+                        && (i2.native_kind == "Uuid" || i2.native_kind == "UuidObj")
+                    {
+                        let u1 = attrs_get(i1.attrs.view_of(), "hex") ?? PyVal.Str("")
+                        let u2 = attrs_get(i2.attrs.view_of(), "hex") ?? PyVal.Str("")
+                        return py_eq_simple(vm, u1, u2)
+                    }
                     if i1.native_kind == "SimpleNamespace" && i2.native_kind == "SimpleNamespace" {
                         if i1.attrs.len() != i2.attrs.len() { return false }
                         for (k, v) in i1.attrs {
@@ -823,6 +978,11 @@ pub fn py_eq_simple(vm: Vm, a: PyVal, b: PyVal) -> bool {
 }
 
 pub fn py_cmp_simple(vm: Vm, a: PyVal, b: PyVal) -> Option<i64> {
+    if (py_is_bigint_obj(vm, a) || py_is_bigint_obj(vm, b)) {
+        if py_as_bigint(vm, a) is .Some((an, ah, al)) && py_as_bigint(vm, b) is .Some((bn, bh, bl)) {
+            return .Some(bigint_cmp(an, ah, al, bn, bh, bl))
+        }
+    }
     if py_as_f64(a) is .Some(fa) && py_as_f64(b) is .Some(fb) {
         if py_as_i64(a) is .Some(ia) && py_as_i64(b) is .Some(ib) {
             return .Some(if ia < ib { -1 } else if ia > ib { 1 } else { 0 })
@@ -1006,6 +1166,7 @@ fn py_repr_depth(vm: Vm, v: PyVal, depth: u64) -> str {
                 HeapObj.Range { start, stop, step } => {
                     if step == 1 { "range($start, $stop)" } else { "range($start, $stop, $step)" }
                 }
+                HeapObj.BigInt { neg, hi, lo } => bigint_to_dec_str(neg, hi, lo),
                 HeapObj.Slice { start, stop, step } => {
                     let a = match start { .Some(n) => std.text.show(n), .None => "None" }
                     let b = match stop { .Some(n) => std.text.show(n), .None => "None" }
@@ -1049,8 +1210,13 @@ pub fn py_str(vm: Vm, v: PyVal) -> str {
                             return s.clone()
                         }
                     }
-                    if inst.native_kind == "Uuid" {
+                    if inst.native_kind == "Uuid" || inst.native_kind == "UuidObj" {
                         if attrs_get(inst.attrs.view_of(), "_str") is .Some(PyVal.Str(s)) {
+                            return s.clone()
+                        }
+                    }
+                    if inst.native_kind == "PgSqlPart" {
+                        if attrs_get(inst.attrs.view_of(), "text") is .Some(PyVal.Str(s)) {
                             return s.clone()
                         }
                     }

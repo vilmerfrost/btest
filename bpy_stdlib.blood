@@ -221,8 +221,13 @@ pub fn vm_postprocess_enum_class(mut vm: Vm, cls_id: u64) {
     } else { false }
     if !is_enum { return () }
 
+    let is_int_enum = if vm.heap[cls_id] is HeapObj.Class(c) {
+        let ie_id = vm.builtin_classes.lookup("IntEnum") ?? 0
+        c.mro.contains(ie_id)
+    } else { false }
     let orig_attrs: Vec<(str, PyVal)> = if vm.heap[cls_id] is HeapObj.Class(c) { c.attrs.clone() } else { [] }
     let members: Vec<PyVal> = []
+    let member_pairs: Vec<(PyVal, PyVal)> = []
     let auto_counter: i64 = 1
     let new_attrs: Vec<(str, PyVal)> = []
 
@@ -241,25 +246,40 @@ pub fn vm_postprocess_enum_class(mut vm: Vm, cls_id: u64) {
             new_attrs.push((k, v))
             continue
         }
+        let phrase_val: Option<PyVal> = .None
         let member_val = if v is PyVal.Obj(vid) && vid < vm.heap.len() {
-            if vm.heap[vid] is HeapObj.Instance(inst) && inst.native_kind == "EnumAuto" {
-                let av = PyVal.Int(auto_counter)
-                auto_counter += 1
-                av
-            } else { v }
+            match vm.heap[vid] {
+                HeapObj.Instance(inst) if inst.native_kind == "EnumAuto" => {
+                    let av = PyVal.Int(auto_counter)
+                    auto_counter += 1
+                    av
+                }
+                HeapObj.Tuple(ts) if is_int_enum && !ts.is_empty() => {
+                    if ts.len() >= 2 { phrase_val = .Some(ts[1].clone()) }
+                    ts[0].clone()
+                }
+                _ => v,
+            }
         } else { v }
 
+        let inst_attrs: Vec<(str, PyVal)> = [("name", PyVal.Str(k.clone())), ("value", member_val)]
+        if phrase_val is .Some(pv) {
+            inst_attrs.push(("phrase", pv))
+        }
         let inst = vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
             class_id: cls_id,
-            attrs: [("name", PyVal.Str(k.clone())), ("value", member_val)],
+            attrs: inst_attrs,
             native_kind: "EnumMember",
             native_idx: 0,
         }))
         members.push(inst.clone())
+        member_pairs.push((PyVal.Str(k.clone()), inst.clone()))
         new_attrs.push((k, inst))
     }
     let mlist = vm_make_list(mut vm, members)
+    let mdict = vm_make_dict(mut vm, member_pairs)
     attrs_set(mut new_attrs, "_members", mlist)
+    attrs_set(mut new_attrs, "__members__", mdict)
     vm_class_set_attrs(mut vm, cls_id, new_attrs)
 }
 
@@ -954,6 +974,26 @@ fn call_core_builtin(
                 let s = btest.discover.decode_utf8_ascii_fallback(bs.view_of()).trim()
                 return parse_int_radix(mut vm, s, base_opt ?? 10)
             }
+            PyVal.Obj(oid) if oid < vm.heap.len() => {
+                match vm.heap[oid] {
+                    HeapObj.BigInt { .. } => return .Ok(pos_args[0].clone()),
+                    HeapObj.Instance(inst) => {
+                        if inst.native_kind == "EnumMember" {
+                            if attrs_get(inst.attrs.view_of(), "value") is .Some(vv) {
+                                if py_as_i64(vv) is .Some(n) { return .Ok(PyVal.Int(n)) }
+                                if vv is PyVal.Obj(vvid) && vvid < vm.heap.len() && vm.heap[vvid] is HeapObj.Tuple(ts) && !ts.is_empty() {
+                                    if py_as_i64(ts[0]) is .Some(n) { return .Ok(PyVal.Int(n)) }
+                                }
+                            }
+                        }
+                        if py_class_lookup_attr(vm, inst.class_id, "__int__") is .Some(ifn) {
+                            return vm_call(mut vm, ifn, [pos_args[0].clone()], [])
+                        }
+                        return .Err(vm_exc_err(mut vm, "TypeError", "int() argument must be a string or a number"))
+                    }
+                    _ => return .Err(vm_exc_err(mut vm, "TypeError", "int() argument must be a string or a number")),
+                }
+            }
             _ => return .Err(vm_exc_err(mut vm, "TypeError", "int() argument must be a string or a number")),
         }
     }
@@ -1319,7 +1359,14 @@ fn call_core_builtin(
             _ => return .Err(vm_exc_err(mut vm, "TypeError", "ord() expected string of length 1")),
         }
     }
-    if id == "builtin.hex" { return .Ok(PyVal.Str(py_format_with_spec(vm, pos_args[0], "#x"))) }
+    if id == "builtin.hex" {
+        if py_is_bigint_obj(vm, pos_args[0]) {
+            if py_as_bigint(vm, pos_args[0]) is .Some((neg, hi, lo)) {
+                return .Ok(PyVal.Str(bigint_to_hex_str(neg, hi, lo)))
+            }
+        }
+        return .Ok(PyVal.Str(py_format_with_spec(vm, pos_args[0], "#x")))
+    }
     if id == "builtin.oct" { return .Ok(PyVal.Str(py_format_with_spec(vm, pos_args[0], "#o"))) }
     if id == "builtin.bin" { return .Ok(PyVal.Str(py_format_with_spec(vm, pos_args[0], "#b"))) }
     if id == "builtin.format" {

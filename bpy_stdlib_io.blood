@@ -471,6 +471,9 @@ pub fn vm_native_instance_getattr(
     if nk == "ArgParser" {
         return .Ok(.Some(vm_make_bound_builtin(mut vm, "argparse.Parser.$attr", obj)))
     }
+    if nk == "ArgSubParsers" {
+        return .Ok(.Some(vm_make_bound_builtin(mut vm, "argparse.SubParsers.$attr", obj)))
+    }
     if nk == "Logger" {
         return .Ok(.Some(vm_make_bound_builtin(mut vm, "logging.Logger.$attr", obj)))
     }
@@ -479,8 +482,7 @@ pub fn vm_native_instance_getattr(
             if attrs_get(inst.attrs.view_of(), attr) is .Some(v) { return .Ok(.Some(v)) }
         }
     }
-    if nk == "PgConn" || nk == "PgCursor" || nk == "PgSqlPart" || nk == "PytestMark" || nk == "PytestFixtureDec"
-        || nk == "PytestMarkDec" || nk == "PytestRaisesCtx" || nk == "PytestExcInfo"
+    if nk.starts_with("Pg") || nk.starts_with("Pytest")
         || nk == "MonkeyPatch" || nk == "Capsys" || nk == "Caplog" || nk == "CaplogAtLevel"
     {
         return vm_pytest_pg_getattr(mut vm, obj, nk, nidx, attr)
@@ -589,7 +591,19 @@ pub fn vm_import_module(
         }
     }
 
+    let par_rel = path_parent_str(rel_slashes)
+    let leaf_mod = if par_rel.is_empty() || par_rel == "." {
+        rel_slashes.clone()
+    } else if rel_slashes.len() > par_rel.len() + 1 {
+        rel_slashes[(par_rel.len() + 1)..rel_slashes.len()].clone()
+    } else {
+        rel_slashes.clone()
+    }
+    let prefix_dot = "$leaf_mod."
+    let par_is_empty = par_rel.is_empty() || par_rel == "."
+
     let found_file: Option<(str, bool)> = .None
+    let found_cext: Option<str> = .None
     for base in paths_snapshot {
         let cand_py = std.path.join(base, "$rel_slashes.py")
         if (std.sys.Fs.exists(cand_py) catch { std.sys.IoError { .. } => false }) {
@@ -601,6 +615,26 @@ pub fn vm_import_module(
             found_file = .Some((cand_pkg, true))
             break
         }
+        // Detect compiled C/Rust extension shared libraries (e.g. `_rust.abi3.so`, `foo.cpython-314-darwin.so`, `foo.so`)
+        // so `--engine auto` cleanly falls back to Stage 1 embed instead of raising ModuleNotFoundError!
+        let cand_so = std.path.join(base, "$rel_slashes.so")
+        if (std.sys.Fs.exists(cand_so) catch { std.sys.IoError { .. } => false }) {
+            found_cext = .Some(cand_so)
+            break
+        }
+        let scan_dir = if par_is_empty { base.clone() } else { std.path.join(base, par_rel) }
+        let entries = std.sys.Fs.list(scan_dir) catch { std.sys.IoError { .. } => [] }
+        for ent in entries {
+            if ent.kind != .Dir && ent.name.starts_with(prefix_dot) && (ent.name.ends_with(".so") || ent.name.ends_with(".pyd")) {
+                found_cext = .Some(std.path.join(scan_dir, ent.name))
+                break
+            }
+        }
+        if found_cext.is_some() { break }
+    }
+
+    if found_cext is .Some(_) {
+        return .Err(vm_unsupported(mut vm, "C-extension binary module '$full_name' requires Stage 1 embed"))
     }
 
     let .Some((fpath, is_pkg)) = found_file else {
@@ -609,6 +643,9 @@ pub fn vm_import_module(
 
     // If dotted package import `a.b`, import parent `a` first
     let top_mod_id: Option<u64> = .None
+    let par_mod_id: Option<u64> = .None
+    let child_attr_name = ""
+    let parent_pkg_name = ""
     if (try full_name.find(".")) is .Ok(dot) {
         let last_dot = dot
         let scan = dot + 1
@@ -617,7 +654,10 @@ pub fn vm_import_module(
             scan += 1
         }
         let par_name = full_name[0..last_dot].clone()
+        parent_pkg_name = par_name.clone()
+        child_attr_name = full_name[(last_dot + 1)..full_name.len()].clone()
         let _ = vm_import_module(mut vm, par_name, 0, from_mod_id, true)?
+        par_mod_id = vm.modules.lookup(par_name)
         let top_name = full_name[0..dot].clone()
         top_mod_id = vm.modules.lookup(top_name)
     }
@@ -626,7 +666,7 @@ pub fn vm_import_module(
         std.sys.IoError { .. } => return .Err(vm_exc_err(mut vm, "ImportError", "cannot read module file '$fpath'"))
     }
     let src = btest.discover.decode_utf8_ascii_fallback(raw.view_of())
-    let pkg_name = if is_pkg { full_name.clone() } else if (try full_name.find(".")) is .Ok(d) { full_name[0..d].clone() } else { "" }
+    let pkg_name = if is_pkg { full_name.clone() } else { parent_pkg_name }
     let mid = vm_alloc(mut vm, move HeapObj.Module(PyModule {
         name: full_name.clone(),
         file: fpath.clone(),
@@ -638,6 +678,9 @@ pub fn vm_import_module(
         ],
     }))
     vm.modules.insert(full_name.clone(), mid)
+    if par_mod_id is .Some(pmid) && !child_attr_name.is_empty() {
+        vm_mod_set(mut vm, pmid, child_attr_name, PyVal.Obj(mid))
+    }
 
     if vm_exec_source_in_module(mut vm, src, fpath, mid) is .Err(e) {
         let _ = vm.modules.remove(full_name)
@@ -954,14 +997,23 @@ fn vm_build_stdlib_module(mut vm: Vm, name: str) -> Option<u64> needs { std.sys.
         ]))
     }
     if name == "contextlib" {
+        let obj_c = vm.builtin_classes.lookup("object") ?? 0
+        let acm_cls = vm_reg_class(mut vm, "AbstractContextManager", [obj_c], "contextlib")
+        let aacm_cls = vm_reg_class(mut vm, "AbstractAsyncContextManager", [obj_c], "contextlib")
+        let cdec_cls = vm_reg_class(mut vm, "ContextDecorator", [obj_c], "contextlib")
         return .Some(vm_make_mod(mut vm, "contextlib", [
             ("contextmanager", vm_make_builtin(mut vm, "contextlib.contextmanager")),
+            ("asynccontextmanager", vm_make_builtin(mut vm, "contextlib.contextmanager")),
             ("redirect_stdout", vm_make_builtin(mut vm, "contextlib.redirect_stdout")),
             ("redirect_stderr", vm_make_builtin(mut vm, "contextlib.redirect_stderr")),
             ("suppress", vm_make_builtin(mut vm, "contextlib.suppress")),
             ("nullcontext", vm_make_builtin(mut vm, "contextlib.nullcontext")),
             ("closing", vm_make_builtin(mut vm, "contextlib.closing")),
             ("ExitStack", vm_make_builtin(mut vm, "contextlib.ExitStack")),
+            ("AsyncExitStack", vm_make_builtin(mut vm, "contextlib.ExitStack")),
+            ("AbstractContextManager", PyVal.Obj(acm_cls)),
+            ("AbstractAsyncContextManager", PyVal.Obj(aacm_cls)),
+            ("ContextDecorator", PyVal.Obj(cdec_cls)),
         ]))
     }
     if name == "types" {
@@ -1008,6 +1060,14 @@ fn vm_build_stdlib_module(mut vm: Vm, name: str) -> Option<u64> needs { std.sys.
             ("PathEntryFinder", PyVal.Obj(obj_cls)),
         ]))
     }
+    if name == "importlib.resources" {
+        return .Some(vm_make_mod(mut vm, "importlib.resources", [
+            ("files", vm_make_builtin(mut vm, "trap.importlib.resources.files")),
+            ("as_file", vm_make_builtin(mut vm, "contextlib.nullcontext")),
+            ("read_text", vm_make_builtin(mut vm, "trap.importlib.resources.read_text")),
+            ("read_bytes", vm_make_builtin(mut vm, "trap.importlib.resources.read_bytes")),
+        ]))
+    }
     if name == "importlib" {
         let u_mid = vm_build_stdlib_module(mut vm, "importlib.util") ?? 0
         vm.modules.insert("importlib.util", u_mid)
@@ -1015,10 +1075,16 @@ fn vm_build_stdlib_module(mut vm: Vm, name: str) -> Option<u64> needs { std.sys.
         vm.modules.insert("importlib.machinery", m_mid)
         let a_mid = vm_build_stdlib_module(mut vm, "importlib.abc") ?? 0
         vm.modules.insert("importlib.abc", a_mid)
+        let r_mid = vm_build_stdlib_module(mut vm, "importlib.resources") ?? 0
+        vm.modules.insert("importlib.resources", r_mid)
+        let md_mid = vm_build_stdlib_module(mut vm, "importlib.metadata") ?? 0
+        vm.modules.insert("importlib.metadata", md_mid)
         return .Some(vm_make_mod(mut vm, "importlib", [
             ("util", PyVal.Obj(u_mid)),
             ("machinery", PyVal.Obj(m_mid)),
             ("abc", PyVal.Obj(a_mid)),
+            ("resources", PyVal.Obj(r_mid)),
+            ("metadata", PyVal.Obj(md_mid)),
             ("import_module", vm_make_builtin(mut vm, "importlib.import_module")),
             ("reload", vm_make_builtin(mut vm, "importlib.reload")),
         ]))

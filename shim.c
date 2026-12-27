@@ -1345,6 +1345,189 @@ static int32_t btest_bwrap_exec_op(
     }
 }
 
+static void btest_bwrap_serve_fd(int sock_fd) {
+    unsigned char hdr[4];
+    unsigned char phdr[16];
+    char p1[PATH_MAX];
+    char p2[PATH_MAX];
+    for (;;) {
+        if (read_exact(sock_fd, hdr, sizeof(hdr)) != 0) break;
+        uint32_t flen = read_u32_le(hdr);
+        if (flen < 16u || flen > BTEST_SB_MAX_FRAME) break;
+        if (read_exact(sock_fd, phdr, sizeof(phdr)) != 0) break;
+        uint32_t pop = read_u32_le(phdr);
+        uint32_t arg = read_u32_le(phdr + 4);
+        uint32_t l1  = read_u32_le(phdr + 8);
+        uint32_t l2  = read_u32_le(phdr + 12);
+        if ((uint64_t)16u + (uint64_t)l1 + (uint64_t)l2 != (uint64_t)flen) break;
+        if (l1 >= PATH_MAX || l2 >= PATH_MAX) break;
+        if (l1 > 0 && read_exact(sock_fd, p1, l1) != 0) break;
+        p1[l1] = '\0';
+        if (l2 > 0 && read_exact(sock_fd, p2, l2) != 0) break;
+        p2[l2] = '\0';
+        if (pop == BTEST_PROBE_SHUTDOWN) break;
+
+        int32_t res = btest_bwrap_exec_op(pop, arg, p1, p2);
+        unsigned char resp[8];
+        write_u32_le(resp, 4u);
+        write_u32_le(resp + 4, (uint32_t)res);
+        if (write_exact(sock_fd, resp, sizeof(resp)) != 0) break;
+    }
+    close(sock_fd);
+    _exit(0);
+}
+
+// Persistent micro-worker entrypoint when launched via `/usr/bin/bwrap` (e.g. Ubuntu 24.04 AppArmor
+// where bare unshare(CLONE_NEWUSER) returns EPERM but `/usr/bin/bwrap` is permitted by AppArmor).
+__attribute__((constructor))
+static void btest_bwrap_worker_ctor(void) {
+    const char *fd_env = getenv("BTEST_BWRAP_WORKER_FD");
+    if (!fd_env || !fd_env[0]) return;
+    int fd = atoi(fd_env);
+    unsetenv("BTEST_BWRAP_WORKER_FD");
+    if (fd < 3) _exit(1);
+    unsigned char ack[4];
+    write_u32_le(ack, 0u);
+    if (write_exact(fd, ack, sizeof(ack)) != 0) {
+        close(fd);
+        _exit(1);
+    }
+    btest_bwrap_serve_fd(fd);
+}
+
+static void btest_bwrap_exec_via_binary(
+    int sock_fd,
+    const unsigned char *plan_buf,
+    size_t plan_len,
+    const char *self_exe
+) {
+    if (!plan_buf || plan_len < 20 || !self_exe || !self_exe[0]) _exit(1);
+    size_t pos = 0;
+    uint32_t flags = read_u32_le(plan_buf + pos); pos += 4;
+    uint32_t cwd_len = read_u32_le(plan_buf + pos); pos += 4;
+    if (cwd_len >= PATH_MAX || pos + cwd_len + 4 > plan_len) _exit(1);
+    char *cwd = (char *)malloc(cwd_len + 1u);
+    if (!cwd) _exit(1);
+    if (cwd_len > 0) memcpy(cwd, plan_buf + pos, cwd_len);
+    cwd[cwd_len] = '\0';
+    pos += cwd_len;
+
+    // Max argv entries: base(8) + ro(3*128) + rw(3*128) + tmpfs(2*128) + flags(12) + cmd(4)
+    const size_t max_argv = 1088u;
+    char **argv = (char **)calloc(max_argv, sizeof(char *));
+    if (!argv) _exit(1);
+    size_t argc = 0;
+    argv[argc++] = (char *)"/usr/bin/bwrap";
+    argv[argc++] = (char *)"--die-with-parent";
+    argv[argc++] = (char *)"--bind";
+    argv[argc++] = (char *)"/";
+    argv[argc++] = (char *)"/";
+
+    if (flags & 1u) {
+        argv[argc++] = (char *)"--unshare-net";
+    }
+    if (flags & 2u) {
+        argv[argc++] = (char *)"--unshare-pid";
+    }
+
+    // ro_binds
+    uint32_t ro_count = read_u32_le(plan_buf + pos); pos += 4;
+    if (ro_count > BTEST_BWRAP_MAX_MOUNTS) _exit(1);
+    for (uint32_t i = 0; i < ro_count; i++) {
+        if (pos + 4 > plan_len) _exit(1);
+        uint32_t slen = read_u32_le(plan_buf + pos); pos += 4;
+        if (slen >= PATH_MAX || pos + slen + 4 > plan_len) _exit(1);
+        char *src = (char *)malloc(slen + 1u);
+        if (!src) _exit(1);
+        memcpy(src, plan_buf + pos, slen); src[slen] = '\0'; pos += slen;
+        uint32_t dlen = read_u32_le(plan_buf + pos); pos += 4;
+        if (dlen >= PATH_MAX || pos + dlen > plan_len) _exit(1);
+        char *dst = (char *)malloc(dlen + 1u);
+        if (!dst) _exit(1);
+        memcpy(dst, plan_buf + pos, dlen); dst[dlen] = '\0'; pos += dlen;
+        if (argc + 3 >= max_argv) _exit(1);
+        argv[argc++] = (char *)"--ro-bind";
+        argv[argc++] = src;
+        argv[argc++] = dst;
+    }
+
+    // rw_binds
+    if (pos + 4 <= plan_len) {
+        uint32_t rw_count = read_u32_le(plan_buf + pos); pos += 4;
+        if (rw_count > BTEST_BWRAP_MAX_MOUNTS) _exit(1);
+        for (uint32_t i = 0; i < rw_count; i++) {
+            if (pos + 4 > plan_len) _exit(1);
+            uint32_t slen = read_u32_le(plan_buf + pos); pos += 4;
+            if (slen >= PATH_MAX || pos + slen + 4 > plan_len) _exit(1);
+            char *src = (char *)malloc(slen + 1u);
+            if (!src) _exit(1);
+            memcpy(src, plan_buf + pos, slen); src[slen] = '\0'; pos += slen;
+            uint32_t dlen = read_u32_le(plan_buf + pos); pos += 4;
+            if (dlen >= PATH_MAX || pos + dlen > plan_len) _exit(1);
+            char *dst = (char *)malloc(dlen + 1u);
+            if (!dst) _exit(1);
+            memcpy(dst, plan_buf + pos, dlen); dst[dlen] = '\0'; pos += dlen;
+            if (argc + 3 >= max_argv) _exit(1);
+            argv[argc++] = (char *)"--bind";
+            argv[argc++] = src;
+            argv[argc++] = dst;
+        }
+    }
+
+    // tmpfs mounts
+    if (pos + 4 <= plan_len) {
+        uint32_t tf_count = read_u32_le(plan_buf + pos); pos += 4;
+        if (tf_count > BTEST_BWRAP_MAX_MOUNTS) _exit(1);
+        for (uint32_t i = 0; i < tf_count; i++) {
+            if (pos + 4 > plan_len) _exit(1);
+            uint32_t plen = read_u32_le(plan_buf + pos); pos += 4;
+            if (plen >= PATH_MAX || pos + plen > plan_len) _exit(1);
+            char *tp = (char *)malloc(plen + 1u);
+            if (!tp) _exit(1);
+            memcpy(tp, plan_buf + pos, plen); tp[plen] = '\0'; pos += plen;
+            if (argc + 2 >= max_argv) _exit(1);
+            argv[argc++] = (char *)"--tmpfs";
+            argv[argc++] = tp;
+        }
+    }
+
+    if (cwd_len > 0 && argc + 2 < max_argv) {
+        argv[argc++] = (char *)"--chdir";
+        argv[argc++] = cwd;
+    }
+
+    // Move sock_fd to a dedicated high FD (63) without FD_CLOEXEC so it survives execv("/usr/bin/bwrap")
+    // cleanly without colliding with low FDs.
+    int target_fd = 63;
+    if (sock_fd != target_fd) {
+        if (dup2(sock_fd, target_fd) < 0) _exit(1);
+        close(sock_fd);
+        sock_fd = target_fd;
+    }
+    int fl = fcntl(sock_fd, F_GETFD);
+    if (fl >= 0) (void)fcntl(sock_fd, F_SETFD, fl & ~FD_CLOEXEC);
+
+    char fd_str[32];
+    snprintf(fd_str, sizeof(fd_str), "%d", sock_fd);
+    if (argc + 5 >= max_argv) _exit(1);
+    argv[argc++] = (char *)"--setenv";
+    argv[argc++] = (char *)"BTEST_BWRAP_WORKER_FD";
+    argv[argc++] = fd_str;
+    argv[argc++] = (char *)"--";
+    argv[argc++] = (char *)self_exe;
+    argv[argc] = NULL;
+
+    // Silence bwrap stderr noise if it fails; parent reads EOF on sock_fd
+    int devnull = open("/dev/null", O_WRONLY);
+    if (devnull >= 0) {
+        (void)dup2(devnull, STDERR_FILENO);
+        if (devnull > 2) close(devnull);
+    }
+
+    execv("/usr/bin/bwrap", argv);
+    _exit(127);
+}
+
 static void btest_bwrap_worker_loop(
     int sock_fd,
     const unsigned char *plan_buf,
@@ -1448,35 +1631,53 @@ static void btest_bwrap_worker_loop(
         _exit(0);
     }
 
-    unsigned char hdr[4];
-    unsigned char phdr[16];
-    char p1[PATH_MAX];
-    char p2[PATH_MAX];
-    for (;;) {
-        if (read_exact(sock_fd, hdr, sizeof(hdr)) != 0) break;
-        uint32_t flen = read_u32_le(hdr);
-        if (flen < 16u || flen > BTEST_SB_MAX_FRAME) break;
-        if (read_exact(sock_fd, phdr, sizeof(phdr)) != 0) break;
-        uint32_t pop = read_u32_le(phdr);
-        uint32_t arg = read_u32_le(phdr + 4);
-        uint32_t l1  = read_u32_le(phdr + 8);
-        uint32_t l2  = read_u32_le(phdr + 12);
-        if ((uint64_t)16u + (uint64_t)l1 + (uint64_t)l2 != (uint64_t)flen) break;
-        if (l1 >= PATH_MAX || l2 >= PATH_MAX) break;
-        if (l1 > 0 && read_exact(sock_fd, p1, l1) != 0) break;
-        p1[l1] = '\0';
-        if (l2 > 0 && read_exact(sock_fd, p2, l2) != 0) break;
-        p2[l2] = '\0';
-        if (pop == BTEST_PROBE_SHUTDOWN) break;
+    btest_bwrap_serve_fd(sock_fd);
+}
 
-        int32_t res = btest_bwrap_exec_op(pop, arg, p1, p2);
-        unsigned char resp[8];
-        write_u32_le(resp, 4u);
-        write_u32_le(resp + 4, (uint32_t)res);
-        if (write_exact(sock_fd, resp, sizeof(resp)) != 0) break;
+static int32_t btest_bwrap_pool_open_via_bwrap(int slot_idx, const unsigned char *plan_ptr, size_t plan_len) {
+    if (access("/usr/bin/bwrap", X_OK) != 0) return BTEST_BWRAP_ERR_NO_USERNS;
+    char self_exe[PATH_MAX];
+    ssize_t elen = readlink("/proc/self/exe", self_exe, sizeof(self_exe) - 1u);
+    if (elen <= 0 || (size_t)elen >= sizeof(self_exe)) return BTEST_BWRAP_ERR_INTERNAL;
+    self_exe[elen] = '\0';
+
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return BTEST_BWRAP_ERR_INTERNAL;
+    (void)set_cloexec(sv[0]);
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(sv[0]); close(sv[1]);
+        return BTEST_BWRAP_ERR_INTERNAL;
     }
-    close(sock_fd);
-    _exit(0);
+    if (pid == 0) {
+        close(sv[0]);
+        btest_bwrap_exec_via_binary(sv[1], plan_ptr, plan_len, self_exe);
+        _exit(127);
+    }
+    close(sv[1]);
+    unsigned char ack[4];
+    if (read_exact(sv[0], ack, sizeof(ack)) != 0) {
+        close(sv[0]);
+        int st = 0;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        return BTEST_BWRAP_ERR_NO_USERNS;
+    }
+    int32_t init_rc = (int32_t)read_u32_le(ack);
+    if (init_rc != 0) {
+        close(sv[0]);
+        int st = 0;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        return init_rc;
+    }
+    BwrapWorkerSlot *slot = &g_bwrap_workers[slot_idx];
+    uint32_t next_gen = slot->gen + 1u;
+    if (next_gen == 0u || next_gen > 0x00FFFFFFu) next_gen = 1u;
+    slot->gen = next_gen;
+    slot->fd = sv[0];
+    slot->pid = pid;
+    slot->active = 1;
+    return (int32_t)((slot->gen << 6) | (uint32_t)slot_idx);
 }
 
 static int32_t btest_bwrap_pool_open(const unsigned char *plan_ptr, size_t plan_len) {
@@ -1518,6 +1719,13 @@ static int32_t btest_bwrap_pool_open(const unsigned char *plan_ptr, size_t plan_
         close(sv[0]);
         int st = 0;
         while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        // Ubuntu 24.04 AppArmor (`apparmor_restrict_unprivileged_userns=1`) denies raw unshare/mount
+        // to ordinary binaries while permitting `/usr/bin/bwrap`. Fall back to launching the same
+        // persistent micro-worker through `/usr/bin/bwrap` so probes stay persistent with 1:1 parity!
+        if ((init_rc == BTEST_BWRAP_ERR_NO_USERNS || init_rc == BTEST_BWRAP_ERR_MOUNT) &&
+            access("/usr/bin/bwrap", X_OK) == 0) {
+            return btest_bwrap_pool_open_via_bwrap(slot_idx, plan_ptr, plan_len);
+        }
         return init_rc;
     }
     BwrapWorkerSlot *slot = &g_bwrap_workers[slot_idx];

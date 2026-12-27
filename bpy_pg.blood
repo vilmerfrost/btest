@@ -30,6 +30,8 @@ pub enum PgVal {
     Text(str),
     JsonText(str),
     Bytea(Vec<u8>),
+    Uuid(str),
+    Array(Vec<PgVal>),
 }
 
 pub struct PgColumn {
@@ -62,12 +64,60 @@ pub linear struct PgConn {
 }
 
 pub fn sqlstate_to_psycopg_exc(code: str) -> str {
+    // Class 23 — Integrity Constraint Violation
+    if code == "23001" { return "RestrictViolation" }
+    if code == "23502" { return "NotNullViolation" }
+    if code == "23503" { return "ForeignKeyViolation" }
     if code == "23505" { return "UniqueViolation" }
+    if code == "23514" { return "CheckViolation" }
+    if code == "23P01" { return "ExclusionViolation" }
     if code.starts_with("23") { return "IntegrityError" }
-    if code.starts_with("42") { return "ProgrammingError" }
+    // Class 22 — Data Exception
+    if code == "22001" { return "StringDataRightTruncation" }
+    if code == "22003" { return "NumericValueOutOfRange" }
+    if code == "22007" { return "InvalidDatetimeFormat" }
+    if code == "22023" { return "InvalidParameterValue" }
+    if code == "22P02" { return "InvalidTextRepresentation" }
     if code.starts_with("22") { return "DataError" }
-    if code.starts_with("08") || code.starts_with("28") || code.starts_with("57") || code.starts_with("53") {
+    // Class 42 — Syntax Error or Access Rule Violation
+    if code == "42501" { return "InsufficientPrivilege" }
+    if code == "42601" { return "SyntaxError" }
+    if code == "42703" { return "UndefinedColumn" }
+    if code == "42704" { return "UndefinedObject" }
+    if code == "42710" { return "DuplicateObject" }
+    if code == "42883" { return "UndefinedFunction" }
+    if code == "42P01" { return "UndefinedTable" }
+    if code == "42P04" { return "DuplicateDatabase" }
+    if code == "42P07" { return "DuplicateTable" }
+    if code == "42P10" { return "InvalidColumnReference" }
+    if code.starts_with("42") { return "ProgrammingError" }
+    // Class 40 — Transaction Rollback
+    if code == "40001" { return "SerializationFailure" }
+    if code == "40P01" { return "DeadlockDetected" }
+    // Class 55 / 57 — Object Not In Prerequisite State / Operator Intervention
+    if code == "55P03" { return "LockNotAvailable" }
+    if code == "57014" { return "QueryCanceled" }
+    if code == "57P01" { return "AdminShutdown" }
+    // Class 25 — Invalid Transaction State
+    if code == "25001" { return "ActiveSqlTransaction" }
+    if code == "25P02" { return "InFailedSqlTransaction" }
+    // Class 2B — Dependent Privilege Descriptors Still Exist
+    if code == "2BP01" { return "DependentObjectsStillExist" }
+    // Class P0 — PL/pgSQL Error
+    if code == "P0001" { return "RaiseException" }
+    if code == "P0002" { return "NoDataFound" }
+    // Class 3D / 3F — Invalid Catalog / Schema
+    if code == "3F000" { return "InvalidSchemaName" }
+    // Class 0A — Feature Not Supported
+    if code == "0A000" { return "FeatureNotSupported" }
+    if code.starts_with("08") || code.starts_with("28") || code.starts_with("57") || code.starts_with("53") || code.starts_with("40") || code.starts_with("55") {
         return "OperationalError"
+    }
+    if code.starts_with("25") || code.starts_with("2B") || code.starts_with("3F") {
+        return "ProgrammingError"
+    }
+    if code.starts_with("P0") {
+        return "DatabaseError"
     }
     "Error"
 }
@@ -717,8 +767,73 @@ pub fn PgConn.close(move c: PgConn) needs { std.sys.Net } {
     std.sys.Net.close_quiet(move fd)
 }
 
+fn parse_pg_array_text(txt: str, elem_oid: u32) -> Vec<PgVal> {
+    let out: Vec<PgVal> = []
+    let t = txt.trim()
+    if !t.starts_with("{") || !t.ends_with("}") {
+        return out
+    }
+    let inner = t[1..(t.len() - 1)].clone()
+    if inner.is_empty() { return out }
+    let i: u64 = 0
+    let n = inner.len()
+    while i < n {
+        if inner.byte(i) == '"' {
+            i += 1
+            let buf = std.bytes.Bytes.new()
+            while i < n {
+                let c = inner.byte(i)
+                if c == '\\' && i + 1 < n {
+                    buf.push_byte(inner.byte(i + 1))
+                    i += 2
+                    continue
+                }
+                if c == '"' {
+                    i += 1
+                    break
+                }
+                buf.push_byte(c)
+                i += 1
+            }
+            out.push(decode_pg_text_cell(elem_oid, buf.view_of()))
+            while i < n && inner.byte(i) != ',' { i += 1 }
+            if i < n && inner.byte(i) == ',' { i += 1 }
+        } else {
+            let start = i
+            while i < n && inner.byte(i) != ',' { i += 1 }
+            let elem = inner[start..i].clone()
+            if elem == "NULL" {
+                out.push(PgVal.Null)
+            } else {
+                out.push(decode_pg_text_cell(elem_oid, std.bytes.of_str(elem).view_of()))
+            }
+            if i < n && inner.byte(i) == ',' { i += 1 }
+        }
+    }
+    out
+}
+
+fn pg_array_elem_oid(oid: u32) -> Option<u32> {
+    if oid == 1000 { return .Some(16) }   // bool[]
+    if oid == 1005 { return .Some(21) }   // int2[]
+    if oid == 1007 { return .Some(23) }   // int4[]
+    if oid == 1009 { return .Some(25) }   // text[]
+    if oid == 1014 { return .Some(1042) } // bpchar[]
+    if oid == 1015 { return .Some(1043) } // varchar[]
+    if oid == 1016 { return .Some(20) }   // int8[]
+    if oid == 1021 { return .Some(700) }  // float4[]
+    if oid == 1022 { return .Some(701) }  // float8[]
+    if oid == 2951 { return .Some(2950) } // uuid[]
+    if oid == 3807 { return .Some(3802) } // jsonb[]
+    if oid == 199 { return .Some(114) }   // json[]
+    .None
+}
+
 fn decode_pg_text_cell(oid: u32, raw: [u8]) -> PgVal {
     let txt = btest.discover.decode_utf8_ascii_fallback(raw)
+    if pg_array_elem_oid(oid) is .Some(eoid) {
+        return PgVal.Array(parse_pg_array_text(txt, eoid))
+    }
     if oid == 16 {
         return PgVal.Bool(txt == "t" || txt == "true" || txt == "1")
     }
@@ -732,6 +847,9 @@ fn decode_pg_text_cell(oid: u32, raw: [u8]) -> PgVal {
     }
     if oid == 114 || oid == 3802 {
         return PgVal.JsonText(txt)
+    }
+    if oid == 2950 {
+        return PgVal.Uuid(txt)
     }
     if oid == 17 && txt.starts_with("\\x") {
         let hex_part = txt[2..txt.len()].clone()
@@ -953,15 +1071,43 @@ fn collect_sorted_sql_files(dir: str) -> Vec<str> needs { std.sys.Fs } {
     out
 }
 
+pub struct PgPoolOpts {
+    pub admin_dsn: str
+    pub repo: str
+    pub migrations_dir: str
+    pub template_name: str
+    pub init_sql: str
+}
+
 pub fn init_pg_template_pool(
     admin_dsn_str: str,
     repo: str,
     migrations_dir: str
 ) -> Result<PgTemplatePool, str> needs { btest.shim.Shim, std.sys.Fs, std.sys.Net } {
-    let admin_dsn = parse_pg_dsn(admin_dsn_str)?
+    init_pg_template_pool_with_opts(PgPoolOpts {
+        admin_dsn: admin_dsn_str.clone(),
+        repo: repo.clone(),
+        migrations_dir: migrations_dir.clone(),
+        template_name: "",
+        init_sql: "",
+    })
+}
+
+pub fn init_pg_template_pool_with_opts(
+    opts: PgPoolOpts
+) -> Result<PgTemplatePool, str> needs { btest.shim.Shim, std.sys.Fs, std.sys.Net } {
+    let admin_dsn = parse_pg_dsn(opts.admin_dsn)?
+    let repo = opts.repo
+    let migrations_dir = opts.migrations_dir
+    let template_name_override = opts.template_name
+    let init_sql = opts.init_sql
     let mig_hash = btest.graph.compute_migrations_hash(repo, migrations_dir)
     let short_hash = if mig_hash.len() >= 12 { mig_hash[0..12].clone() } else { mig_hash.clone() }
-    let tpl_db = "btest_tpl_$short_hash"
+    let tpl_db = if !template_name_override.trim().is_empty() {
+        template_name_override.trim()
+    } else {
+        "btest_tpl_$short_hash"
+    }
 
     let need_migrate = false
     {
@@ -981,25 +1127,32 @@ pub fn init_pg_template_pool(
             if conn.simple_query("CREATE DATABASE $tpl_db") is .Err(e) {
                 return .Err("pg-pool CREATE DATABASE $tpl_db failed: ${e.message}")
             }
+            let _ = conn.simple_query("ALTER DATABASE $tpl_db WITH IS_TEMPLATE true")
             need_migrate = true
         }
     }
 
     // Apply SQL migrations once into template DB (after admin conn closed)
-    if need_migrate && !migrations_dir.is_empty() {
-        let abs_mig = if migrations_dir.starts_with("/") {
+    if need_migrate && (!migrations_dir.is_empty() || !init_sql.trim().is_empty()) {
+        let abs_mig = if migrations_dir.is_empty() {
+            ""
+        } else if migrations_dir.starts_with("/") {
             migrations_dir.clone()
         } else {
             std.path.join(repo, migrations_dir)
         }
         let sql_files = collect_sorted_sql_files(abs_mig)
-        if !sql_files.is_empty() {
+        if !sql_files.is_empty() || !init_sql.trim().is_empty() {
             let tpl_conn_res = PgConn.connect(dsn_with_database(admin_dsn, tpl_db), true)
             let tpl_conn = match move tpl_conn_res {
                 .Ok(c) => move c,
                 .Err(e) => return .Err("pg-pool connect to template DB failed: ${e.message}"),
             }
             defer PgConn.close(move tpl_conn)
+            // Ensure standard schema_migrations ledger table exists before replaying SQL files
+            let _ = tpl_conn.simple_query(
+                "CREATE TABLE IF NOT EXISTS schema_migrations (filename TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+            )
             for fname in sql_files {
                 let full = std.path.join(abs_mig, fname)
                 let sql_txt = std.sys.Fs.read_text(full) catch {
@@ -1010,6 +1163,15 @@ pub fn init_pg_template_pool(
                     if tpl_conn.simple_query(sql_txt) is .Err(e) {
                         return .Err("pg-pool migration '$fname' failed: ${e.message}")
                     }
+                    let _ = tpl_conn.execute(
+                        "INSERT INTO schema_migrations (filename) VALUES (%s) ON CONFLICT (filename) DO NOTHING",
+                        [.Some(fname.clone())]
+                    )
+                }
+            }
+            if !init_sql.trim().is_empty() {
+                if tpl_conn.simple_query(init_sql) is .Err(e) {
+                    return .Err("pg-pool --pg-init-sql failed: ${e.message}")
                 }
             }
         }
@@ -1174,13 +1336,26 @@ fn srv_db_file(data_dir: str, db_name: str) -> str {
     std.path.join(data_dir, "$db_name.sqlite")
 }
 
-fn srv_bsqlite_err_sqlstate(msg: str) -> str {
+fn srv_bsqlite_err_sqlstate(db: bsqlite.Database, msg: str) -> str {
+    if db.last_constraint_kind() is .Some(ck) {
+        match ck {
+            bsqlite.ConstraintKind.Check => return "23514",
+            bsqlite.ConstraintKind.NotNull => return "23502",
+            bsqlite.ConstraintKind.ForeignKey => return "23503",
+            bsqlite.ConstraintKind.Unique | bsqlite.ConstraintKind.PrimaryKey | bsqlite.ConstraintKind.RowId => return "23505",
+            bsqlite.ConstraintKind.DataType => return "22P02",
+            bsqlite.ConstraintKind.Trigger => return "P0001",
+        }
+    }
     let u = btest.bpy.str_to_upper(msg)
     if u.contains("NOT NULL") {
         return "23502"
     }
     if u.contains("FOREIGN KEY") {
         return "23503"
+    }
+    if u.contains("CHECK") {
+        return "23514"
     }
     if u.contains("UNIQUE") || u.contains("PRIMARY KEY") || u.contains("DUPLICATE") || u.contains("CONSTRAINT") {
         return "23505"
@@ -1275,13 +1450,37 @@ fn srv_exec_sql(
         return srv_send_cmd_complete(fd, "DROP DATABASE")
     }
 
-    // Transaction commands
+    // Handle `ALTER DATABASE ...` cleanly on loopback server
+    if upper.starts_with("ALTER DATABASE ") {
+        return srv_send_cmd_complete(fd, "ALTER DATABASE")
+    }
+
+    // Transaction & savepoint commands
     if upper == "BEGIN" || upper.starts_with("BEGIN ") {
         if (try db.exec("BEGIN")) is .Err(_) {
             // Nested BEGIN ignored cleanly
         }
         tx_status = 'T'
         return srv_send_cmd_complete(fd, "BEGIN")
+    }
+    if upper.starts_with("SAVEPOINT ") {
+        if (try db.exec(sql)) is .Err(_) {
+            // Savepoint outside active SQLite tx ignored cleanly
+        }
+        return srv_send_cmd_complete(fd, "SAVEPOINT")
+    }
+    if upper.starts_with("RELEASE SAVEPOINT ") {
+        if (try db.exec(sql)) is .Err(_) {
+            // Already released
+        }
+        return srv_send_cmd_complete(fd, "RELEASE")
+    }
+    if upper.starts_with("ROLLBACK TO SAVEPOINT ") {
+        if (try db.exec(sql)) is .Err(_) {
+            // Savepoint rollback ignored outside tx
+        }
+        if tx_status == 'E' { tx_status = 'T' }
+        return srv_send_cmd_complete(fd, "ROLLBACK")
     }
     if upper == "COMMIT" {
         if (try db.exec("COMMIT")) is .Err(_) {
@@ -1309,7 +1508,7 @@ fn srv_exec_sql(
                 e => {
                     if tx_status == 'T' { tx_status = 'E' }
                     let msg = bsqlite.error_text(e)
-                    let code = srv_bsqlite_err_sqlstate(msg)
+                    let code = srv_bsqlite_err_sqlstate(db, msg)
                     return srv_send_error(fd, code, msg)
                 }
             }
@@ -1343,7 +1542,7 @@ fn srv_exec_sql(
                 e => {
                     if tx_status == 'T' { tx_status = 'E' }
                     let msg = bsqlite.error_text(e)
-                    let code = srv_bsqlite_err_sqlstate(msg)
+                    let code = srv_bsqlite_err_sqlstate(db, msg)
                     return srv_send_error(fd, code, msg)
                 }
             }
@@ -1352,7 +1551,7 @@ fn srv_exec_sql(
                 e => {
                     if tx_status == 'T' { tx_status = 'E' }
                     let msg = bsqlite.error_text(e)
-                    let code = srv_bsqlite_err_sqlstate(msg)
+                    let code = srv_bsqlite_err_sqlstate(db, msg)
                     return srv_send_error(fd, code, msg)
                 }
             }
@@ -1395,7 +1594,7 @@ fn srv_exec_sql(
             e => {
                 if tx_status == 'T' { tx_status = 'E' }
                 let msg = bsqlite.error_text(e)
-                let code = srv_bsqlite_err_sqlstate(msg)
+                let code = srv_bsqlite_err_sqlstate(db, msg)
                 return srv_send_error(fd, code, msg)
             }
         }
@@ -1404,7 +1603,7 @@ fn srv_exec_sql(
             e => {
                 if tx_status == 'T' { tx_status = 'E' }
                 let msg = bsqlite.error_text(e)
-                let code = srv_bsqlite_err_sqlstate(msg)
+                let code = srv_bsqlite_err_sqlstate(db, msg)
                 return srv_send_error(fd, code, msg)
             }
         }
@@ -1704,6 +1903,99 @@ test "pure-Blood Postgres Wire v3 client + SCRAM-SHA-256 + Extended Query + pg-p
             // 5. Drop isolated DB (conn #6)
             assert drop_isolated_db(pool, iso_name).is_ok()
 
+            std.tasks.Task.join_ok(move srv)
+        }
+    }
+}
+
+test "stage4c SQLSTATE hierarchy, array OID decoding and multi-statement migrations" {
+    assert sqlstate_to_psycopg_exc("23514") == "CheckViolation"
+    assert sqlstate_to_psycopg_exc("23502") == "NotNullViolation"
+    assert sqlstate_to_psycopg_exc("23503") == "ForeignKeyViolation"
+    assert sqlstate_to_psycopg_exc("23505") == "UniqueViolation"
+    assert sqlstate_to_psycopg_exc("22P02") == "InvalidTextRepresentation"
+    assert sqlstate_to_psycopg_exc("42P01") == "UndefinedTable"
+    assert sqlstate_to_psycopg_exc("42P04") == "DuplicateDatabase"
+    assert sqlstate_to_psycopg_exc("42710") == "DuplicateObject"
+    assert sqlstate_to_psycopg_exc("42501") == "InsufficientPrivilege"
+    assert sqlstate_to_psycopg_exc("40P01") == "DeadlockDetected"
+    assert sqlstate_to_psycopg_exc("40001") == "SerializationFailure"
+    assert sqlstate_to_psycopg_exc("55P03") == "LockNotAvailable"
+
+    // Array OID text decoding
+    let arr_txt = parse_pg_array_text("{\"search_path=pg_catalog\",\"a\\\"b\",plain}", 25)
+    assert arr_txt.len() == 3
+    assert arr_txt[0] is PgVal.Text("search_path=pg_catalog")
+    assert arr_txt[1] is PgVal.Text("a\"b")
+    assert arr_txt[2] is PgVal.Text("plain")
+    let arr_empty = parse_pg_array_text("{}", 2950)
+    assert arr_empty.is_empty()
+    let arr_int = parse_pg_array_text("{10,20,NULL}", 23)
+    assert arr_int.len() == 3
+    assert arr_int[0] is PgVal.Int(10)
+    assert arr_int[2] is PgVal.Null
+
+    // Multi-statement SQL migration + schema_migrations ledger over real loopback TCP
+    provide { std.sys.Host, btest.shim.Shim, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("btest-pg-multi-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let data_dir = std.path.join(tmp.path(), "pgdata")
+        let mig_dir = std.path.join(tmp.path(), "migrations")
+        std.sys.Fs.make_dir_all(data_dir)?
+        std.sys.Fs.make_dir_all(mig_dir)?
+        std.sys.write_text(
+            std.path.join(mig_dir, "001_multi.sql"),
+            "CREATE TABLE accounts (id INTEGER PRIMARY KEY, balance INTEGER NOT NULL CHECK (balance >= 0));\nCREATE TABLE events (id INTEGER PRIMARY KEY, tag TEXT NOT NULL);\n"
+        )?
+
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let cfg = LoopbackPgConfig {
+            user: "mig_user",
+            password: "mig_password",
+            data_dir: data_dir.clone(),
+            max_connections: 5,
+        }
+        scope {
+            let srv = fork { serve_loopback_pg(listener, cfg) }
+            let admin_url = "postgresql://mig_user:mig_password@127.0.0.1:$port/postgres"
+            let pool_res = init_pg_template_pool_with_opts(PgPoolOpts {
+                admin_dsn: admin_url,
+                repo: tmp.path(),
+                migrations_dir: mig_dir,
+                template_name: "custom_tpl",
+                init_sql: "",
+            })
+            assert pool_res.is_ok()
+            if pool_res is .Ok(pool) {
+                assert pool.template_db == "custom_tpl"
+                let mp = pool
+                let cl = clone_isolated_db(mut mp, "m1")
+                assert cl.is_ok()
+                if cl is .Ok((iso_name, iso_url)) {
+                    if parse_pg_dsn(iso_url) is .Ok(id) {
+                        if PgConn.connect(id, false) is .Ok(conn) {
+                            defer PgConn.close(move conn)
+                            // CheckViolation (23514) on negative balance
+                            let bad = conn.execute("INSERT INTO accounts (id, balance) VALUES (%s, %s)", [.Some("1"), .Some("-5")])
+                            assert bad.is_err()
+                            if bad is .Err(pe) {
+                                assert pe.sqlstate == "23514"
+                                assert pe.exc_class == "CheckViolation"
+                            }
+                            assert conn.rollback().is_ok()
+                            // schema_migrations tracked 001_multi.sql
+                            let migs = conn.execute("SELECT filename FROM schema_migrations", [])
+                            assert migs.is_ok()
+                            if migs is .Ok(qr) {
+                                assert qr.rows.len() == 1
+                            }
+                        } else { assert false }
+                    }
+                    assert drop_isolated_db(mp, iso_name).is_ok()
+                }
+            }
             std.tasks.Task.join_ok(move srv)
         }
     }
