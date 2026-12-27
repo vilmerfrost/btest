@@ -77,6 +77,8 @@ pub fn vm_make_stringio(mut vm: Vm, init: str) -> PyVal {
         pos: 0,
         closed: false,
         dirty: false,
+        existed_before: false,
+        fsynced: false,
     })
     let cls_id = vm.builtin_classes.lookup("StringIO") ?? 0
     vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
@@ -99,6 +101,8 @@ pub fn vm_make_bytesio(mut vm: Vm, init: Vec<u8>) -> PyVal {
         pos: 0,
         closed: false,
         dirty: false,
+        existed_before: false,
+        fsynced: false,
     })
     let cls_id = vm.builtin_classes.lookup("BytesIO") ?? 0
     vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
@@ -126,17 +130,37 @@ pub fn vm_open_file(mut vm: Vm, pos_args: Vec<PyVal>, kw_args: Vec<(str, PyVal)>
     let pos: u64 = 0
 
     if is_create_excl {
-        let ex = std.sys.Fs.exists(abs_p) catch { std.sys.IoError { .. } => false }
+        let ex = if vm.chaos.enabled {
+            chaos_vfs_exists(vm.chaos, abs_p)
+        } else {
+            std.sys.Fs.exists(abs_p) catch { std.sys.IoError { .. } => false }
+        }
         if ex { return .Err(vm_exc_err(mut vm, "FileExistsError", "File exists: '$abs_p'")) }
     }
 
+    let existed_before = false
     if is_write {
-        // Truncate/create immediately
-        std.sys.Fs.write(abs_p, []) catch {
-            std.sys.IoError { .. } => return .Err(vm_exc_err(mut vm, "OSError", "cannot open file for write: '$abs_p'"))
+        if vm.chaos.enabled {
+            let prev = chaos_vfs_read(vm.chaos, abs_p) ?? []
+            existed_before = !prev.is_empty()
+            chaos_on_open_write(mut vm.chaos, abs_p, existed_before, prev)
+            chaos_vfs_write(mut vm.chaos, abs_p, [])
+        } else {
+            // Truncate/create immediately
+            std.sys.Fs.write(abs_p, []) catch {
+                std.sys.IoError { .. } => return .Err(vm_exc_err(mut vm, "OSError", "cannot open file for write: '$abs_p'"))
+            }
         }
     } else if is_append {
-        let existing = std.sys.Fs.read(abs_p) catch { std.sys.IoError { .. } => [] }
+        let existing = if vm.chaos.enabled {
+            chaos_vfs_read(vm.chaos, abs_p) ?? []
+        } else {
+            std.sys.Fs.read(abs_p) catch { std.sys.IoError { .. } => [] }
+        }
+        if vm.chaos.enabled {
+            existed_before = !existing.is_empty()
+            chaos_on_open_write(mut vm.chaos, abs_p, existed_before, existing)
+        }
         if is_binary {
             bytes_buf = existing
             pos = bytes_buf.len()
@@ -146,8 +170,15 @@ pub fn vm_open_file(mut vm: Vm, pos_args: Vec<PyVal>, kw_args: Vec<(str, PyVal)>
         }
     } else {
         // Read mode
-        let raw = std.sys.Fs.read(abs_p) catch {
-            std.sys.IoError { .. } => return .Err(vm_exc_err(mut vm, "FileNotFoundError", "No such file or directory: '$abs_p'"))
+        let raw = if vm.chaos.enabled {
+            match chaos_vfs_read(vm.chaos, abs_p) {
+                .Some(b) => b,
+                .None => return .Err(vm_exc_err(mut vm, "FileNotFoundError", "No such file or directory: '$abs_p'")),
+            }
+        } else {
+            std.sys.Fs.read(abs_p) catch {
+                std.sys.IoError { .. } => return .Err(vm_exc_err(mut vm, "FileNotFoundError", "No such file or directory: '$abs_p'"))
+            }
         }
         if is_binary {
             bytes_buf = raw
@@ -167,6 +198,8 @@ pub fn vm_open_file(mut vm: Vm, pos_args: Vec<PyVal>, kw_args: Vec<(str, PyVal)>
         pos,
         closed: false,
         dirty: is_write,
+        existed_before,
+        fsynced: false,
     })
     let cls_id = vm.builtin_classes.lookup("object") ?? 0
     .Ok(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
@@ -186,8 +219,12 @@ fn io_flush_idx(mut vm: Vm, idx: u64) -> Result<(), VmErr> needs { std.sys.Fs } 
     } else {
         std.bytes.of_str(vm.io_buffers[idx].text_buf)
     }
-    std.sys.Fs.write(p, data) catch {
-        std.sys.IoError { .. } => return .Err(vm_exc_err(mut vm, "OSError", "failed to flush file"))
+    if vm.chaos.enabled {
+        chaos_vfs_write(mut vm.chaos, p, data)
+    } else {
+        std.sys.Fs.write(p, data) catch {
+            std.sys.IoError { .. } => return .Err(vm_exc_err(mut vm, "OSError", "failed to flush file"))
+        }
     }
     vm.io_buffers[idx].dirty = false
     .Ok(())
@@ -761,6 +798,7 @@ fn vm_build_stdlib_module(mut vm: Vm, name: str) -> Option<u64> needs { std.sys.
             ("rmdir", vm_make_builtin(mut vm, "os.rmdir")),
             ("rename", vm_make_builtin(mut vm, "os.rename")),
             ("replace", vm_make_builtin(mut vm, "os.rename")),
+            ("fsync", vm_make_builtin(mut vm, "os.fsync")),
             ("symlink", vm_make_builtin(mut vm, "os.symlink")),
             ("readlink", vm_make_builtin(mut vm, "os.readlink")),
             ("chmod", vm_make_builtin(mut vm, "os.chmod")),
@@ -1885,13 +1923,47 @@ fn call_io_method(mut vm: Vm, id: str, bound_self: Option<PyVal>, pos_args: Vec<
     if id == "io.__enter__" { return .Ok(bound_self.clone() ?? PyVal.NoneVal) }
     if id == "io.__exit__" {
         let _ = io_flush_idx(mut vm, idx)
+        if !vm.io_buffers[idx].closed && !vm.io_buffers[idx].is_mem && vm.chaos.enabled {
+            let m = vm.io_buffers[idx].mode.clone()
+            if m.contains("w") || m.contains("a") || m.contains("x") {
+                let p = vm.io_buffers[idx].path.clone()
+                let cur: Vec<u8> = if vm.io_buffers[idx].is_binary {
+                    vm.io_buffers[idx].bytes_buf.clone()
+                } else {
+                    std.bytes.of_str(vm.io_buffers[idx].text_buf)
+                }
+                let ex_before = vm.io_buffers[idx].existed_before
+                let fsynced = vm.io_buffers[idx].fsynced
+                chaos_on_write_complete(mut vm.chaos, p, cur, WriteDurabilityFlags { in_place_overwrite: ex_before, fsynced })
+            }
+        }
         vm.io_buffers[idx].closed = true
         return .Ok(PyVal.Bool(false))
     }
     if id == "io.close" {
         io_flush_idx(mut vm, idx)?
+        if !vm.io_buffers[idx].closed && !vm.io_buffers[idx].is_mem && vm.chaos.enabled {
+            let m = vm.io_buffers[idx].mode.clone()
+            if m.contains("w") || m.contains("a") || m.contains("x") {
+                let p = vm.io_buffers[idx].path.clone()
+                let cur: Vec<u8> = if vm.io_buffers[idx].is_binary {
+                    vm.io_buffers[idx].bytes_buf.clone()
+                } else {
+                    std.bytes.of_str(vm.io_buffers[idx].text_buf)
+                }
+                let ex_before = vm.io_buffers[idx].existed_before
+                let fsynced = vm.io_buffers[idx].fsynced
+                chaos_on_write_complete(mut vm.chaos, p, cur, WriteDurabilityFlags { in_place_overwrite: ex_before, fsynced })
+            }
+        }
         vm.io_buffers[idx].closed = true
         return .Ok(PyVal.NoneVal)
+    }
+    if id == "io.fileno" {
+        if vm.io_buffers[idx].is_mem {
+            return .Err(vm_exc_err(mut vm, "OSError", "StringIO/BytesIO has no fileno"))
+        }
+        return .Ok(PyVal.Int((1000u64 + idx).to_i64()))
     }
     if id == "io.flush" {
         io_flush_idx(mut vm, idx)?
@@ -2112,16 +2184,25 @@ fn call_pathlib_method(
         return .Ok(vm_make_path_obj(mut vm, rel))
     }
     if id == "pathlib.Path.exists" {
+        if vm.chaos.enabled {
+            return .Ok(PyVal.Bool(chaos_vfs_exists(vm.chaos, abs_p)))
+        }
         let mode: u64 = 0; let sz: u64 = 0; let mt: i64 = 0
         let rc = btest.shim.Shim.fs_stat_info(std.bytes.of_str(abs_p).view_of(), 1, mut mode, mut sz, mut mt)
         return .Ok(PyVal.Bool(rc == 0))
     }
     if id == "pathlib.Path.is_file" {
+        if vm.chaos.enabled {
+            return .Ok(PyVal.Bool(chaos_vfs_read(vm.chaos, abs_p).is_some()))
+        }
         let mode: u64 = 0; let sz: u64 = 0; let mt: i64 = 0
         let rc = btest.shim.Shim.fs_stat_info(std.bytes.of_str(abs_p).view_of(), 1, mut mode, mut sz, mut mt)
         return .Ok(PyVal.Bool(rc == 0 && (mode & 0o170000u64) == 0o100000u64))
     }
     if id == "pathlib.Path.is_dir" {
+        if vm.chaos.enabled && vm.chaos.vdirs.contains(abs_p) {
+            return .Ok(PyVal.Bool(true))
+        }
         let mode: u64 = 0; let sz: u64 = 0; let mt: i64 = 0
         let rc = btest.shim.Shim.fs_stat_info(std.bytes.of_str(abs_p).view_of(), 1, mut mode, mut sz, mut mt)
         return .Ok(PyVal.Bool(rc == 0 && (mode & 0o170000u64) == 0o040000u64))
@@ -2132,29 +2213,60 @@ fn call_pathlib_method(
         return .Ok(PyVal.Bool(rc == 0 && (mode & 0o170000u64) == 0o120000u64))
     }
     if id == "pathlib.Path.read_text" {
-        let raw = std.sys.Fs.read(abs_p) catch {
-            std.sys.IoError { .. } => return .Err(vm_exc_err(mut vm, "FileNotFoundError", "No such file: '$abs_p'"))
+        let raw = if vm.chaos.enabled {
+            match chaos_vfs_read(vm.chaos, abs_p) {
+                .Some(b) => b,
+                .None => return .Err(vm_exc_err(mut vm, "FileNotFoundError", "No such file: '$abs_p'")),
+            }
+        } else {
+            std.sys.Fs.read(abs_p) catch {
+                std.sys.IoError { .. } => return .Err(vm_exc_err(mut vm, "FileNotFoundError", "No such file: '$abs_p'"))
+            }
         }
         return .Ok(PyVal.Str(btest.discover.decode_utf8_ascii_fallback(raw.view_of())))
     }
     if id == "pathlib.Path.read_bytes" {
-        let raw = std.sys.Fs.read(abs_p) catch {
-            std.sys.IoError { .. } => return .Err(vm_exc_err(mut vm, "FileNotFoundError", "No such file: '$abs_p'"))
+        let raw = if vm.chaos.enabled {
+            match chaos_vfs_read(vm.chaos, abs_p) {
+                .Some(b) => b,
+                .None => return .Err(vm_exc_err(mut vm, "FileNotFoundError", "No such file: '$abs_p'")),
+            }
+        } else {
+            std.sys.Fs.read(abs_p) catch {
+                std.sys.IoError { .. } => return .Err(vm_exc_err(mut vm, "FileNotFoundError", "No such file: '$abs_p'"))
+            }
         }
         return .Ok(PyVal.Bytes(raw))
     }
     if id == "pathlib.Path.write_text" {
         let txt = py_str(vm, pos_args[0])
-        std.sys.write_text(abs_p, txt) catch {
-            std.sys.IoError { .. } => return .Err(vm_exc_err(mut vm, "OSError", "failed to write '$abs_p'"))
+        if vm.chaos.enabled {
+            let prev = chaos_vfs_read(vm.chaos, abs_p) ?? []
+            let ex_before = !prev.is_empty()
+            chaos_on_open_write(mut vm.chaos, abs_p, ex_before, prev)
+            let data = std.bytes.of_str(txt)
+            chaos_vfs_write(mut vm.chaos, abs_p, data)
+            chaos_on_write_complete(mut vm.chaos, abs_p, data, WriteDurabilityFlags { in_place_overwrite: ex_before, fsynced: false })
+        } else {
+            std.sys.write_text(abs_p, txt) catch {
+                std.sys.IoError { .. } => return .Err(vm_exc_err(mut vm, "OSError", "failed to write '$abs_p'"))
+            }
         }
         return .Ok(PyVal.Int(txt.len().to_i64()))
     }
     if id == "pathlib.Path.write_bytes" {
         let bs = match pos_args[0] { PyVal.Bytes(b) => b.clone(), _ => std.bytes.of_str(py_str(vm, pos_args[0])) }
         let n = bs.len()
-        std.sys.Fs.write(abs_p, bs) catch {
-            std.sys.IoError { .. } => return .Err(vm_exc_err(mut vm, "OSError", "failed to write '$abs_p'"))
+        if vm.chaos.enabled {
+            let prev = chaos_vfs_read(vm.chaos, abs_p) ?? []
+            let ex_before = !prev.is_empty()
+            chaos_on_open_write(mut vm.chaos, abs_p, ex_before, prev)
+            chaos_vfs_write(mut vm.chaos, abs_p, bs)
+            chaos_on_write_complete(mut vm.chaos, abs_p, bs, WriteDurabilityFlags { in_place_overwrite: ex_before, fsynced: false })
+        } else {
+            std.sys.Fs.write(abs_p, bs) catch {
+                std.sys.IoError { .. } => return .Err(vm_exc_err(mut vm, "OSError", "failed to write '$abs_p'"))
+            }
         }
         return .Ok(PyVal.Int(n.to_i64()))
     }
@@ -2170,6 +2282,13 @@ fn call_pathlib_method(
     if id == "pathlib.Path.mkdir" {
         let parents = py_truthy(vm, attrs_get(kw_args.view_of(), "parents") ?? PyVal.Bool(false))
         let exist_ok = py_truthy(vm, attrs_get(kw_args.view_of(), "exist_ok") ?? PyVal.Bool(false))
+        if vm.chaos.enabled {
+            if !exist_ok && chaos_vfs_exists(vm.chaos, abs_p) {
+                return .Err(vm_exc_err(mut vm, "FileExistsError", "File exists: '$abs_p'"))
+            }
+            chaos_vfs_mkdir(mut vm.chaos, abs_p)
+            return .Ok(PyVal.NoneVal)
+        }
         let exists = std.sys.Fs.exists(abs_p) catch { std.sys.IoError { .. } => false }
         if exists {
             if exist_ok { return .Ok(PyVal.NoneVal) }
@@ -2188,6 +2307,13 @@ fn call_pathlib_method(
     }
     if id == "pathlib.Path.unlink" {
         let missing_ok = py_truthy(vm, attrs_get(kw_args.view_of(), "missing_ok") ?? PyVal.Bool(false))
+        if vm.chaos.enabled {
+            let ok = chaos_vfs_unlink(mut vm.chaos, abs_p)
+            if !ok && !missing_ok {
+                return .Err(vm_exc_err(mut vm, "FileNotFoundError", "unlink failed: '$abs_p'"))
+            }
+            return .Ok(PyVal.NoneVal)
+        }
         let rc = btest.shim.Shim.fs_unlink(std.bytes.of_str(abs_p).view_of())
         if rc != 0 && !(missing_ok && rc == 2) {
             return .Err(vm_exc_err(mut vm, if rc == 2 { "FileNotFoundError" } else { "OSError" }, "unlink failed: '$abs_p'"))
@@ -2221,6 +2347,12 @@ fn call_pathlib_method(
     if id == "pathlib.Path.rename" || id == "pathlib.Path.replace" {
         let dst_raw = py_str(vm, pos_args[0])
         let dst = resolve_path_abs(vm, dst_raw)
+        if vm.chaos.enabled {
+            if !chaos_vfs_rename(mut vm.chaos, abs_p, dst) {
+                return .Err(vm_exc_err(mut vm, "FileNotFoundError", "rename failed"))
+            }
+            return .Ok(vm_make_path_obj(mut vm, dst_raw))
+        }
         let rc = btest.shim.Shim.fs_rename(std.bytes.of_str(abs_p).view_of(), std.bytes.of_str(dst).view_of())
         if rc != 0 { return .Err(vm_exc_err(mut vm, "OSError", "rename failed")) }
         return .Ok(vm_make_path_obj(mut vm, dst_raw))
@@ -2387,12 +2519,22 @@ fn call_os_fs_builtin(
     }
     if id == "os.unlink" {
         let p = resolve_path_abs(vm, py_str(vm, pos_args[0]))
+        if vm.chaos.enabled {
+            if !chaos_vfs_unlink(mut vm.chaos, p) {
+                return .Err(vm_exc_err(mut vm, "FileNotFoundError", "unlink failed: '$p'"))
+            }
+            return .Ok(PyVal.NoneVal)
+        }
         let rc = btest.shim.Shim.fs_unlink(std.bytes.of_str(p).view_of())
         if rc != 0 { return .Err(vm_exc_err(mut vm, if rc == 2 { "FileNotFoundError" } else { "OSError" }, "unlink failed: '$p'")) }
         return .Ok(PyVal.NoneVal)
     }
     if id == "os.rmdir" {
         let p = resolve_path_abs(vm, py_str(vm, pos_args[0]))
+        if vm.chaos.enabled {
+            chaos_vfs_rmtree(mut vm.chaos, p)
+            return .Ok(PyVal.NoneVal)
+        }
         let rc = btest.shim.Shim.fs_rmdir(std.bytes.of_str(p).view_of())
         if rc != 0 { return .Err(vm_exc_err(mut vm, "OSError", "rmdir failed: '$p'")) }
         return .Ok(PyVal.NoneVal)
@@ -2400,8 +2542,34 @@ fn call_os_fs_builtin(
     if id == "os.rename" {
         let s = resolve_path_abs(vm, py_str(vm, pos_args[0]))
         let d = resolve_path_abs(vm, py_str(vm, pos_args[1]))
+        if vm.chaos.enabled {
+            if !chaos_vfs_rename(mut vm.chaos, s, d) {
+                return .Err(vm_exc_err(mut vm, "FileNotFoundError", "rename failed"))
+            }
+            return .Ok(PyVal.NoneVal)
+        }
         let rc = btest.shim.Shim.fs_rename(std.bytes.of_str(s).view_of(), std.bytes.of_str(d).view_of())
         if rc != 0 { return .Err(vm_exc_err(mut vm, "OSError", "rename failed")) }
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "os.fsync" {
+        let fd = py_as_i64(pos_args[0]) ?? -1
+        if fd >= 1000 {
+            let idx = (fd - 1000).to_u64()
+            if idx < vm.io_buffers.len() {
+                io_flush_idx(mut vm, idx)?
+                vm.io_buffers[idx].fsynced = true
+                if vm.chaos.enabled && !vm.io_buffers[idx].is_mem {
+                    let p = vm.io_buffers[idx].path.clone()
+                    let cur: Vec<u8> = if vm.io_buffers[idx].is_binary {
+                        vm.io_buffers[idx].bytes_buf.clone()
+                    } else {
+                        std.bytes.of_str(vm.io_buffers[idx].text_buf)
+                    }
+                    chaos_on_fsync(mut vm.chaos, p, cur)
+                }
+            }
+        }
         return .Ok(PyVal.NoneVal)
     }
     if id == "os.symlink" {
@@ -2592,11 +2760,16 @@ fn call_os_fs_builtin(
     }
     if id == "tempfile.mkdtemp" || id == "tempfile.TemporaryDirectory" {
         let pref = match attrs_get(kw_args.view_of(), "prefix") { .Some(v) => py_str(vm, v), .None => "bpy-tmp-" }
-        let td = std.r#test.TempDir.with_prefix(pref) catch {
-            std.sys.IoError { .. } => return .Err(vm_exc_err(mut vm, "OSError", "failed to create temp dir"))
+        let path = if vm.chaos.enabled {
+            chaos_vfs_mkdtemp(mut vm.chaos, pref)
+        } else {
+            let td = std.r#test.TempDir.with_prefix(pref) catch {
+                std.sys.IoError { .. } => return .Err(vm_exc_err(mut vm, "OSError", "failed to create temp dir"))
+            }
+            let kp = std.r#test.TempDir.keep(move td)
+            vm.temp_dirs.push(kp.clone())
+            kp
         }
-        let path = std.r#test.TempDir.keep(move td)
-        vm.temp_dirs.push(path.clone())
         if id == "tempfile.mkdtemp" {
             return .Ok(PyVal.Str(path))
         }
@@ -2617,7 +2790,11 @@ fn call_os_fs_builtin(
     if id == "tempfile.TempDir.__exit__" || id == "tempfile.TempDir.cleanup" {
         if bound_self is .Some(PyVal.Obj(oid)) && oid < vm.heap.len() && vm.heap[oid] is HeapObj.Instance(inst) {
             if attrs_get(inst.attrs.view_of(), "name") is .Some(PyVal.Str(p)) {
-                let _ = btest.shim.Shim.fs_rmtree(std.bytes.of_str(p).view_of())
+                if vm.chaos.enabled {
+                    chaos_vfs_rmtree(mut vm.chaos, p)
+                } else {
+                    let _ = btest.shim.Shim.fs_rmtree(std.bytes.of_str(p).view_of())
+                }
             }
         }
         return .Ok(PyVal.Bool(false))

@@ -1,0 +1,630 @@
+namespace btest.live_watch
+
+// Stage 3 Pillar 3C: `btest watch` — Speculative `<500 ms` Live Gate Daemon.
+//
+// Uses Blood `pkg/watch` (macOS FSEvents / Linux inotify) at `<30 MB` idle RSS.
+// On any `.py` or non-`.py` dependency edit:
+//   1. Queries `graph.blood` + `bsqlite` skip-cache to find ONLY transitively affected test modules,
+//   2. Re-runs ONLY those affected tests,
+//   3. Updates the shared `btest-cache.sqlite` skip-cache so a subsequent `btest run` gets an
+//      instant `0.0 ms` exec warm cache hit,
+//   4. Atomically writes `watch_status.json` (`pass`/`fail`, `affected_modules`, `elapsed_ms`,
+//      `tree_hash`, `failure_capsule`, `peak_rss_kb`).
+// Honors `BTEST_OFF=1` cleanly.
+
+pub struct WatchOpts {
+    pub repo: str
+    pub engine: btest.engine.EngineKind
+    pub platform: str
+    pub debounce_ms: u64
+    pub status_file: str
+    pub cache_dir: str
+    pub once: bool
+    pub max_cycles: u64
+    pub as_json: bool
+}
+
+@derive(std.Json)
+pub struct WatchStatus {
+    pub schema: str
+    pub repo: str
+    pub status: str
+    pub cycle: u64
+    pub engine: str
+    pub tree_hash: str
+    pub changed_files: Vec<str>
+    pub affected_modules: Vec<str>
+    pub total_modules: u64
+    pub skipped_modules: u64
+    pub tests_passed: u64
+    pub tests_failed: u64
+    pub tests_errors: u64
+    pub tests_skipped: u64
+    pub elapsed_ms: u64
+    pub elapsed_us: u64
+    pub peak_rss_kb: u64
+    pub failure_capsule: str
+}
+
+pub fn compute_sb_fingerprint(repo: str) -> str needs { std.sys.Fs } {
+    let lib_dir = std.path.join(repo, "config/lib")
+    let entries = std.sys.Fs.list(lib_dir) catch {
+        std.sys.IoError { .. } => return "none"
+    }
+    let names: Vec<str> = []
+    for e in entries {
+        if e.name.ends_with(".sb") {
+            names.push(e.name.clone())
+        }
+    }
+    if names.is_empty() {
+        return "none"
+    }
+    names.sort()
+    let combined = std.bytes.Bytes.new()
+    for name in names {
+        let p = std.path.join(lib_dir, name)
+        let data = std.sys.Fs.read(p) catch {
+            std.sys.IoError { .. } => continue
+        }
+        combined.push_str(name)
+        combined.push_byte(0u8)
+        combined.push_bytes(data.view_of())
+        combined.push_byte(0u8)
+    }
+    btest.graph.hex_u64(btest.discover.fnv1a_bytes(combined.view_of()))
+}
+
+pub struct EnvContractOpts {
+    pub repo: str
+    pub engine: btest.engine.EngineKind
+    pub platform: str
+    pub darwin_only: bool
+    pub no_vexec: bool
+    pub no_network: bool
+    pub py_tag: str
+}
+
+pub fn build_env_contract(opts: EnvContractOpts) -> str needs { btest.shim.Shim, std.sys.Fs } {
+    let sb_fp = compute_sb_fingerprint(opts.repo)
+    let env_h = btest.graph.hex_u64(btest.shim.Shim.env_hash())
+    "py=${opts.py_tag}|eng=${btest.engine.engine_name(opts.engine)}|plat=${opts.platform}|darwin_only=${opts.darwin_only}|vexec=${!opts.no_vexec}|nonet=${opts.no_network}|sb=$sb_fp|env=$env_h"
+}
+
+struct WatchFilter {
+    repo_abs: str
+    status_file: str
+    cache_dir: str
+}
+
+fn is_relevant_watch_path(abs_path: str, filter: WatchFilter) -> Option<str> {
+    if abs_path == filter.status_file || abs_path.starts_with("${filter.status_file}.tmp") {
+        return .None
+    }
+    if !filter.cache_dir.is_empty() && (abs_path == filter.cache_dir || abs_path.starts_with("${filter.cache_dir}/")) {
+        return .None
+    }
+    if abs_path.contains("/.git/")
+        || abs_path.contains("/__pycache__/")
+        || abs_path.contains("/.blood/")
+        || abs_path.ends_with(".pyc")
+        || abs_path.ends_with(".tmp")
+        || abs_path.ends_with(".sqlite")
+        || abs_path.ends_with(".sqlite-journal")
+        || abs_path.ends_with(".sqlite-wal")
+        || abs_path.ends_with(".DS_Store")
+    {
+        return .None
+    }
+
+    let rel = if abs_path.starts_with("${filter.repo_abs}/") {
+        abs_path[(filter.repo_abs.len() + 1)..abs_path.len()].clone()
+    } else {
+        abs_path.clone()
+    }
+    let segs = rel.split("/")
+    let base = if segs.is_empty() { rel.clone() } else { segs[segs.len() - 1].clone() }
+    if base.starts_with(".") {
+        return .None
+    }
+
+    if base.ends_with(".py")
+        || base.ends_with(".json")
+        || base.ends_with(".toml")
+        || base.ends_with(".sh")
+        || base.ends_with(".sql")
+        || base.ends_with(".sb")
+        || base.ends_with(".yaml")
+        || base.ends_with(".yml")
+        || base.ends_with(".cfg")
+        || base.ends_with(".ini")
+        || base.ends_with(".conf")
+        || base.ends_with(".rules")
+        || base.ends_with(".plist")
+        || base.ends_with(".env")
+        || rel.starts_with("fixtures/")
+        || rel.starts_with("tests/fixtures/")
+    {
+        return .Some(rel)
+    }
+    .None
+}
+
+fn write_status_atomic(status_file: str, st: WatchStatus) needs { btest.shim.Shim, std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.path.parent(status_file)) is .Ok(par) && !par.is_empty() {
+        std.sys.Fs.make_dir_all(par)?
+    }
+    let payload = "${std.json.encode(st)}\n"
+    let tmp = "$status_file.tmp.${btest.shim.Shim.now_ns()}"
+    std.sys.write_text(tmp, payload)?
+    let rc = btest.shim.Shim.fs_rename(std.bytes.of_str(tmp).view_of(), std.bytes.of_str(status_file).view_of())
+    if rc != 0 {
+        let _ = btest.shim.Shim.fs_unlink(std.bytes.of_str(tmp).view_of())
+        std.sys.write_text(status_file, payload)?
+    }
+}
+
+fn extract_failure_capsule(res: btest.py_embed.ModuleRunResult) -> str {
+    for tc in res.tests {
+        if tc.status == "fail" || tc.status == "error" {
+            let first_line = ""
+            for ln in tc.detail.lines() {
+                let t = ln.trim()
+                if !t.is_empty() { first_line = t }
+            }
+            if first_line.is_empty() {
+                return "${tc.id}: ${tc.status}"
+            }
+            return "${tc.id}: $first_line"
+        }
+    }
+    "${res.module}: failed"
+}
+
+fn run_watch_cycle(
+    opts: WatchOpts,
+    repo_abs: str,
+    cycle: u64,
+    changed_files: Vec<str>,
+    mut cache_db: btest.graph.CacheDb,
+    mut prev_failed: Set<str>,
+    mut embed_booted: bool,
+    mut embed_host: Option<btest.py_embed.PythonHostInfo>
+) -> WatchStatus needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let t0 = btest.shim.Shim.now_ns()
+
+    // 1. Discover & build exact transitive dependency graph
+    let disc = btest.discover.discover_repo_parallel(repo_abs, opts.platform)?
+    let graph = btest.graph.build_dep_graph(repo_abs)?
+    let os_fp = btest.shim.get_os_fingerprint()
+
+    if opts.engine == btest.engine.EngineKind.Embed && embed_host is .None {
+        embed_host = .Some(btest.py_embed.discover_python_host()?)
+    }
+    let py_tag = match embed_host {
+        .Some(h) if opts.engine == btest.engine.EngineKind.Embed => h.version.clone(),
+        _ => "bpy-0.1.0",
+    }
+    let env_contract = build_env_contract(EnvContractOpts {
+        repo: repo_abs.clone(),
+        engine: opts.engine,
+        platform: opts.platform.clone(),
+        darwin_only: false,
+        no_vexec: false,
+        no_network: false,
+        py_tag,
+    })
+
+    // 2. Compute per-module exact dependency keys & tree_hash; identify ONLY affected modules
+    let tree_buf = std.bytes.Bytes.new()
+    let affected_mods: Vec<str> = []
+    let skipped_mods: u64 = 0
+    let tests_passed: u64 = 0
+    let tests_failed: u64 = 0
+    let tests_errors: u64 = 0
+    let tests_skipped: u64 = 0
+    let failure_capsule = ""
+    let next_failed = Set.new<str>()
+
+    for m in disc.modules {
+        let (key, deps) = btest.graph.compute_module_deps(graph, m.path, env_contract, os_fp)
+        tree_buf.push_str(m.name)
+        tree_buf.push_byte(':')
+        tree_buf.push_str(key)
+        tree_buf.push_byte('\n')
+
+        let proof = cache_db.lookup(m.name, key, deps) catch {
+            e => {
+                std.sys.Stdio.eprintln("btest watch: cache lookup warning (${m.name}): ${bsqlite.error_text(e)}")
+                btest.graph.CacheProof {
+                    module: m.name.clone(),
+                    cache_key: key.clone(),
+                    hit: false,
+                    invalidated_by: ["cache_error"],
+                    dep_count: deps.len(),
+                    deps,
+                }
+            }
+        }
+
+        if proof.hit && !prev_failed.contains(m.name) {
+            skipped_mods += 1
+            tests_passed += m.test_count
+            continue
+        }
+
+        // Module is affected (cold, dep changed, or previously failed) -> execute ONLY this module!
+        affected_mods.push(m.name.clone())
+
+        let res_opt: Option<btest.py_embed.ModuleRunResult> = .None
+        let need_embed = opts.engine == btest.engine.EngineKind.Embed
+
+        if opts.engine == btest.engine.EngineKind.Aot {
+            match btest.engine.aot_run_module(btest.bpy.AotRunRequest {
+                repo: repo_abs.clone(),
+                module_name: m.name.clone(),
+                rel_path: m.path.clone(),
+                cache_dir: opts.cache_dir.clone(),
+                cache_key: key.clone(),
+                invalidated_by: proof.invalidated_by.clone(),
+            }) {
+                btest.bpy.AotModuleOutcome.Executed { result, .. } => res_opt = .Some(result),
+                btest.bpy.AotModuleOutcome.Fallback(_) => (),
+            }
+        }
+
+        if res_opt is .None && (opts.engine == btest.engine.EngineKind.Bpy || opts.engine == btest.engine.EngineKind.Auto || opts.engine == btest.engine.EngineKind.Aot) {
+            match btest.engine.bpy_run_module(btest.bpy.BpyRunRequest {
+                repo: repo_abs.clone(),
+                module_name: m.name.clone(),
+                rel_path: m.path.clone(),
+                cache_key: key.clone(),
+                invalidated_by: proof.invalidated_by.clone(),
+            }) {
+                btest.bpy.BpyModuleOutcome.Executed(r) => res_opt = .Some(r),
+                btest.bpy.BpyModuleOutcome.Fallback(why) => {
+                    if opts.engine == btest.engine.EngineKind.Auto {
+                        need_embed = true
+                    } else {
+                        res_opt = .Some(btest.py_embed.ModuleRunResult {
+                            module: m.name.clone(),
+                            ok: false,
+                            passed: 0,
+                            failed: 0,
+                            errors: 1,
+                            skipped: 0,
+                            duration_us: 0,
+                            path_mutated: false,
+                            sigaction_leaked: false,
+                            vexec_inproc: 0,
+                            vexec_real: 0,
+                            vexec_python_real: 0,
+                            vexec_sandbox_pool_hits: 0,
+                            cached_pass: false,
+                            cache_key: key.clone(),
+                            invalidated_by: proof.invalidated_by.clone(),
+                            tests: [btest.py_embed.TestCaseOutcome {
+                                id: m.name.clone(),
+                                status: "error",
+                                duration_us: 0,
+                                detail: "bpy unsupported in watch mode: $why",
+                            }],
+                        })
+                    }
+                }
+            }
+        }
+
+        if res_opt is .None && need_embed {
+            if embed_host is .None {
+                embed_host = .Some(btest.py_embed.discover_python_host()?)
+            }
+            if !embed_booted {
+                if embed_host is .Some(h) {
+                    let booted = btest.py_embed.boot_embedded_python(btest.py_embed.EmbedConfig {
+                        host: btest.py_embed.PythonHostInfo {
+                            lib_path: h.lib_path.clone(),
+                            exe_path: h.exe_path.clone(),
+                            version: h.version.clone(),
+                        },
+                        repo: repo_abs.clone(),
+                        vexec_enabled: true,
+                        no_network: false,
+                    })
+                    if booted is .Ok(_) {
+                        embed_booted = true
+                    }
+                }
+            }
+            if embed_booted {
+                let r = btest.py_embed.run_module_inproc(btest.py_embed.RunTarget {
+                    repo: repo_abs.clone(),
+                    module_name: m.name.clone(),
+                    script_path: std.path.join(repo_abs, m.path),
+                    home_dir: "",
+                    cow_dir: repo_abs.clone(),
+                    cache_key: key.clone(),
+                    invalidated_by: proof.invalidated_by.clone(),
+                })
+                res_opt = .Some(r)
+            }
+        }
+
+        if res_opt is .Some(res) {
+            tests_passed += res.passed
+            tests_failed += res.failed
+            tests_errors += res.errors
+            tests_skipped += res.skipped
+            if res.ok {
+                cache_db.record_pass(
+                    res.module,
+                    key,
+                    proof.deps,
+                    res.passed + res.skipped,
+                    res.duration_us,
+                    btest.shim.Shim.now_ns()
+                ) catch {
+                    e => std.sys.Stdio.eprintln("btest watch: cache record warning (${res.module}): ${bsqlite.error_text(e)}")
+                }
+            } else {
+                let _ = next_failed.insert(res.module.clone())
+                cache_db.invalidate(res.module) catch {
+                    e => std.sys.Stdio.eprintln("btest watch: cache invalidate warning (${res.module}): ${bsqlite.error_text(e)}")
+                }
+                if failure_capsule.is_empty() {
+                    failure_capsule = extract_failure_capsule(res)
+                }
+            }
+        }
+    }
+
+    prev_failed = next_failed
+    let tree_hash = btest.graph.hex_u64(btest.discover.fnv1a_bytes(tree_buf.view_of()))
+    let t1 = btest.shim.Shim.now_ns()
+    let elapsed_us: u64 = if t1 > t0 { ((t1 - t0) / 1000).to_u64() } else { 0 }
+    let ok = tests_failed == 0 && tests_errors == 0 && prev_failed.is_empty()
+
+    WatchStatus {
+        schema: "btest.watch_status.v1",
+        repo: repo_abs.clone(),
+        status: if ok { "pass" } else { "fail" },
+        cycle,
+        engine: btest.engine.engine_name(opts.engine),
+        tree_hash,
+        changed_files: changed_files.clone(),
+        affected_modules: affected_mods,
+        total_modules: disc.modules.len(),
+        skipped_modules: skipped_mods,
+        tests_passed,
+        tests_failed,
+        tests_errors,
+        tests_skipped,
+        elapsed_ms: elapsed_us / 1000,
+        elapsed_us,
+        peak_rss_kb: btest.shim.Shim.peak_rss_kb(),
+        failure_capsule,
+    }
+}
+
+fn emit_watch_line(st: WatchStatus, as_json: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if as_json {
+        std.sys.Stdio.write_out("${std.json.encode(st)}\n")?
+    } else {
+        let badge = if st.status == "pass" { "PASS" } else { "FAIL" }
+        let aff = if st.affected_modules.is_empty() { "0 (all cached)" } else { "${st.affected_modules.len()} [${std.text.join(st.affected_modules, ",")}]" }
+        std.sys.Stdio.write_out(
+            "[watch cycle=${st.cycle}] $badge  affected=$aff  skipped=${st.skipped_modules}  tests=${st.tests_passed}p/${st.tests_failed}f/${st.tests_errors}e  elapsed=${st.elapsed_us / 1000}.${(st.elapsed_us % 1000) / 10}ms  rss=${st.peak_rss_kb / 1024}MB  tree=${st.tree_hash}\n"
+        )?
+        if !st.failure_capsule.is_empty() {
+            std.sys.Stdio.eprintln("  LIVE-FAIL ${st.failure_capsule}")
+        }
+    }
+}
+
+pub fn run_watch_daemon(
+    opts: WatchOpts
+) -> u8 needs { btest.shim.Shim, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let repo_abs = std.path.resolve(opts.repo) catch {
+        std.sys.IoError { .. } => opts.repo.clone()
+    }
+    let status_file = if opts.status_file.is_empty() {
+        std.path.join(opts.cache_dir, "watch_status.json")
+    } else {
+        opts.status_file.clone()
+    }
+
+    // Non-negotiable kill switch: BTEST_OFF=1 bypasses the watch daemon and runs stock python3 once cleanly.
+    if (std.sys.Env.var("BTEST_OFF") ?? "") == "1" {
+        let t0 = btest.shim.Shim.now_ns()
+        let py = std.sys.Env.var("BTEST_PYTHON") ?? "python3"
+        let cmd = std.sys.argv_command([py, "-m", "unittest", "discover", "-s", std.path.join(repo_abs, "tests"), "-p", "test_*.py"])
+        let st = std.sys.Process.run_status(cmd)?
+        let ok = st.status == (std.sys.Exit.Code { code: 0 })
+        let el_us: u64 = ((btest.shim.Shim.now_ns() - t0) / 1000).to_u64()
+        let ws = WatchStatus {
+            schema: "btest.watch_status.v1",
+            repo: repo_abs.clone(),
+            status: if ok { "pass" } else { "fail" },
+            cycle: 0,
+            engine: "stock-python3(BTEST_OFF=1)",
+            tree_hash: "btest-off",
+            changed_files: [],
+            affected_modules: [],
+            total_modules: 0,
+            skipped_modules: 0,
+            tests_passed: 0,
+            tests_failed: if ok { 0 } else { 1 },
+            tests_errors: 0,
+            tests_skipped: 0,
+            elapsed_ms: el_us / 1000,
+            elapsed_us: el_us,
+            peak_rss_kb: btest.shim.Shim.peak_rss_kb(),
+            failure_capsule: if ok { "" } else { "stock python3 unittest failed under BTEST_OFF=1" },
+        }
+        write_status_atomic(status_file, ws)?
+        emit_watch_line(ws, opts.as_json)?
+        return if ok { 0 } else { 1 }
+    }
+
+    std.sys.Fs.make_dir_all(opts.cache_dir)?
+    let cache_file = std.path.join(opts.cache_dir, "btest-cache.sqlite")
+    let cache_db = btest.graph.CacheDb.open(cache_file) catch {
+        e => {
+            std.sys.Stdio.eprintln("btest watch: cache open failed: ${bsqlite.error_text(e)}")
+            return 1
+        }
+    }
+    defer btest.graph.CacheDb.close(move cache_db)
+
+    let prev_failed = Set.new<str>()
+    let embed_booted = false
+    let embed_host: Option<btest.py_embed.PythonHostInfo> = .None
+
+    // Open kernel watcher BEFORE Cycle 0 so edits made right after Cycle 0 are never missed!
+    let watcher = watch.Watch.open(watch.Config {
+        ignore: [
+            ".git", ".blood", "__pycache__", ".pytest_cache", ".mypy_cache",
+            ".ruff_cache", "node_modules", "*.pyc", "*.tmp", "*.sqlite",
+            "*.sqlite-journal", "*.sqlite-wal", "*.sqlite-shm", ".DS_Store",
+        ],
+        coalesce_ms: opts.debounce_ms,
+        gitignore: false,
+    })?
+    defer watch.Watch.close(move watcher)
+
+    let root_id_opt = watcher.attach(repo_abs)
+    if root_id_opt is .None {
+        std.sys.Stdio.eprintln("btest watch: failed to attach watcher to '$repo_abs'")
+        return 1
+    }
+
+    // Cycle 0: Initial warm/baseline verification & atomic watch_status.json publish
+    let cycle: u64 = 0
+    let st0 = run_watch_cycle(
+        opts,
+        repo_abs,
+        cycle,
+        [],
+        mut cache_db,
+        mut prev_failed,
+        mut embed_booted,
+        mut embed_host
+    )?
+    write_status_atomic(status_file, st0)?
+    emit_watch_line(st0, opts.as_json)?
+    let last_ok = st0.status == "pass"
+
+    if opts.once || (opts.max_cycles > 0 && (cycle + 1) >= opts.max_cycles) {
+        if embed_booted { btest.py_embed.shutdown_embedded_python() }
+        return if last_ok { 0 } else { 1 }
+    }
+
+    let wfilter = WatchFilter {
+        repo_abs: repo_abs.clone(),
+        status_file: status_file.clone(),
+        cache_dir: opts.cache_dir.clone(),
+    }
+    // Live FSEvents / inotify speculative event loop
+    let events: Vec<watch.Event> = []
+    loop {
+        events.clear()
+        let n = watcher.next_batch(mut events, 200u64) catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if n == 0 {
+            continue
+        }
+        let changed: Vec<str> = []
+        let seen = Set.new<str>()
+        for ev in events {
+            if is_relevant_watch_path(ev.path, wfilter) is .Some(rel) {
+                if seen.insert(rel.clone()) {
+                    changed.push(rel)
+                }
+            }
+        }
+        if changed.is_empty() {
+            continue
+        }
+        changed.sort()
+        cycle += 1
+        let st = run_watch_cycle(
+            opts,
+            repo_abs,
+            cycle,
+            changed,
+            mut cache_db,
+            mut prev_failed,
+            mut embed_booted,
+            mut embed_host
+        )?
+        write_status_atomic(status_file, st)?
+        emit_watch_line(st, opts.as_json)?
+        last_ok = st.status == "pass"
+
+        if opts.max_cycles > 0 && (cycle + 1) >= opts.max_cycles {
+            break
+        }
+    }
+
+    if embed_booted { btest.py_embed.shutdown_embedded_python() }
+    if last_ok { 0 } else { 1 }
+}
+
+test "watch --once computes exact affected modules and writes atomic watch_status.json" {
+    provide { std.sys.Host, std.os.Libc, btest.shim.Shim, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("btest-watch-unit-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.path.resolve(td.path())?
+        let lib_dir = std.path.join(root, "lib")
+        let tests_dir = std.path.join(root, "tests")
+        let cache_dir = std.path.join(root, "cache")
+        let status_file = std.path.join(cache_dir, "watch_status.json")
+        std.sys.Fs.make_dir_all(lib_dir)?
+        std.sys.Fs.make_dir_all(tests_dir)?
+        std.sys.Fs.make_dir_all(cache_dir)?
+
+        std.sys.write_text(std.path.join(lib_dir, "helper_a.py"), "VAL = 10\n")?
+        std.sys.write_text(std.path.join(lib_dir, "helper_b.py"), "VAL = 20\n")?
+        std.sys.write_text(std.path.join(tests_dir, "test_a.py"), "import os, sys, unittest\nsys.path.insert(0, os.path.join(os.getcwd(), 'lib'))\nimport helper_a\nclass T(unittest.TestCase):\n    def test_a(self): self.assertEqual(helper_a.VAL, 10)\n")?
+        std.sys.write_text(std.path.join(tests_dir, "test_b.py"), "import os, sys, unittest\nsys.path.insert(0, os.path.join(os.getcwd(), 'lib'))\nimport helper_b\nclass T(unittest.TestCase):\n    def test_b(self): self.assertEqual(helper_b.VAL, 20)\n")?
+
+        let rc = run_watch_daemon(WatchOpts {
+            repo: root.clone(),
+            engine: btest.engine.EngineKind.Bpy,
+            platform: "darwin",
+            debounce_ms: 50,
+            status_file: status_file.clone(),
+            cache_dir: cache_dir.clone(),
+            once: true,
+            max_cycles: 1,
+            as_json: true,
+        })?
+        assert(rc == 0)
+        let raw = std.sys.Fs.read_text(status_file)?
+        let st = std.json.decode<WatchStatus>(raw.trim())?
+        assert(st.status == "pass")
+        assert(st.total_modules == 2)
+        assert(st.affected_modules.len() == 2)
+        assert(st.tests_passed == 2)
+
+        // Second --once run with no edits -> 0 affected, 2 skipped (warm cache hit!)
+        let rc2 = run_watch_daemon(WatchOpts {
+            repo: root,
+            engine: btest.engine.EngineKind.Bpy,
+            platform: "darwin",
+            debounce_ms: 50,
+            status_file: status_file.clone(),
+            cache_dir,
+            once: true,
+            max_cycles: 1,
+            as_json: true,
+        })?
+        assert(rc2 == 0)
+        let raw2 = std.sys.Fs.read_text(status_file)?
+        let st2 = std.json.decode<WatchStatus>(raw2.trim())?
+        assert(st2.status == "pass")
+        assert(st2.affected_modules.is_empty())
+        assert(st2.skipped_modules == 2)
+    }
+}

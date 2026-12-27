@@ -3191,26 +3191,13 @@ fn vm_exec_frame(mut vm: Vm, mut frame: ExecFrame) -> Result<StepResult, VmErr> 
     }
 }
 
-pub fn vm_exec_source_in_module(
+pub fn vm_exec_unit_in_module(
     mut vm: Vm,
-    src: str,
-    filename: str,
+    cu: CodeUnit,
     mod_id: u64
 ) -> Result<PyVal, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
-    let cu = match compile_python_module(src, filename) {
-        .Ok(u) => u,
-        .Err(msg) => {
-            if msg.starts_with("UnsupportedFeature:") {
-                return .Err(vm_unsupported(mut vm, msg))
-            }
-            if msg.starts_with("IndentationError") {
-                return .Err(vm_exc_err(mut vm, "IndentationError", msg))
-            }
-            return .Err(vm_exc_err(mut vm, "SyntaxError", msg))
-        }
-    }
     let uid = vm.units.len()
-    vm.units.push(cu)
+    vm.units.push(cu.clone())
     let frame = ExecFrame {
         code_unit_id: uid,
         code_id: 0,
@@ -3230,6 +3217,27 @@ pub fn vm_exec_source_in_module(
     }
 }
 
+pub fn vm_exec_source_in_module(
+    mut vm: Vm,
+    src: str,
+    filename: str,
+    mod_id: u64
+) -> Result<PyVal, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+    let cu = match compile_python_module(src, filename) {
+        .Ok(u) => u,
+        .Err(msg) => {
+            if msg.starts_with("UnsupportedFeature:") {
+                return .Err(vm_unsupported(mut vm, msg))
+            }
+            if msg.starts_with("IndentationError") {
+                return .Err(vm_exc_err(mut vm, "IndentationError", msg))
+            }
+            return .Err(vm_exc_err(mut vm, "SyntaxError", msg))
+        }
+    }
+    vm_exec_unit_in_module(mut vm, cu, mod_id)
+}
+
 pub fn vm_eval_expr_in_module(
     mut vm: Vm,
     src: str,
@@ -3245,7 +3253,7 @@ pub fn vm_eval_expr_in_module(
         }
     }
     let uid = vm.units.len()
-    vm.units.push(cu)
+    vm.units.push(cu.clone())
     let frame = ExecFrame {
         code_unit_id: uid,
         code_id: 0,
@@ -3296,6 +3304,74 @@ pub struct BpyRunRequest {
     pub rel_path: str
     pub cache_key: str
     pub invalidated_by: Vec<str>
+}
+
+pub fn run_compiled_bpy_with_chaos(
+    req: BpyRunRequest,
+    full_path: str,
+    unit: CodeUnit,
+    move chaos: ChaosState
+) -> Result<(btest.py_embed.ModuleRunResult, ChaosState), str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+    let t0 = btest.shim.Shim.now_ns()
+    let vm = vm_create(req.repo, req.module_name)
+    vm.chaos = move chaos
+    defer Vm.close(move vm)
+
+    let mod_id = vm_alloc(mut vm, move HeapObj.Module(PyModule {
+        name: req.module_name.clone(),
+        file: full_path.clone(),
+        attrs: [
+            ("__name__", PyVal.Str(req.module_name.clone())),
+            ("__file__", PyVal.Str(full_path.clone())),
+            ("__package__", PyVal.Str("")),
+            ("__doc__", PyVal.NoneVal),
+        ],
+    }))
+    vm.modules.insert(req.module_name.clone(), mod_id)
+
+    match vm_exec_unit_in_module(mut vm, unit, mod_id) {
+        .Ok(_) => ()
+        .Err(VmErr.Unsupported(reason)) => return .Err(reason),
+        .Err(VmErr.PyExc(ex)) => {
+            if vm.unsupported_reason is .Some(ur) {
+                return .Err(ur.clone())
+            }
+            let dur_us: u64 = if btest.shim.Shim.now_ns() > t0 {
+                ((btest.shim.Shim.now_ns() - t0) / 1000).to_u64()
+            } else { 0 }
+            let detail = format_py_exception(vm, ex)
+            let err_res = btest.py_embed.ModuleRunResult {
+                module: req.module_name.clone(),
+                ok: false,
+                passed: 0,
+                failed: 0,
+                errors: 1,
+                skipped: 0,
+                duration_us: dur_us,
+                path_mutated: false,
+                sigaction_leaked: false,
+                vexec_inproc: 0,
+                vexec_real: 0,
+                vexec_python_real: 0,
+                vexec_sandbox_pool_hits: 0,
+                cached_pass: false,
+                cache_key: req.cache_key.clone(),
+                invalidated_by: req.invalidated_by.clone(),
+                tests: [btest.py_embed.TestCaseOutcome {
+                    id: req.module_name.clone(),
+                    status: "error",
+                    duration_us: dur_us,
+                    detail,
+                }],
+            }
+            return .Ok((err_res, vm.chaos.clone()))
+        }
+    }
+
+    match vm_run_loaded_module_tests(mut vm, mod_id, req.module_name, req.cache_key, req.invalidated_by, t0) {
+        BpyModuleOutcome.Executed(res) => .Ok((res, vm.chaos.clone())),
+        BpyModuleOutcome.Fallback(why) => .Err(why),
+    }
 }
 
 pub fn run_python_module_bpy(
@@ -3382,6 +3458,18 @@ pub fn run_python_module_bpy(
             })
         }
     }
+
+    vm_run_loaded_module_tests(mut vm, mod_id, module_name, cache_key, invalidated_by, t0)
+}
+
+fn vm_run_loaded_module_tests(
+    mut vm: Vm,
+    mod_id: u64,
+    module_name: str,
+    cache_key: str,
+    invalidated_by: Vec<str>,
+    t0: i64
+) -> BpyModuleOutcome needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
 
     // Discover & run unittest.TestCase subclasses in the module!
     let outcomes: Vec<btest.py_embed.TestCaseOutcome> = []

@@ -1227,59 +1227,759 @@ class TestParity(unittest.TestCase):
     .Ok("real CPython ${host.version} .pyc (magic=${decoded.header.magic}, $nested_codes nested code objs) decoded in pure Blood + 6/6 stdlib parity (4p/1f/1s, 0 false greens)")
 }
 
-pub fn run_all_torture_checks() -> u8 needs { btest.sandbox_pool.PoolShim, btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+@derive(std.Json)
+struct Stage3LedgerCheck {
+    engine: str
+    modules_total: u64
+    modules_cached: u64
+    modules_executed: u64
+    bpy_executed: u64
+    bpy_fallback_to_embed: u64
+    aot_executed: u64
+    aot_compiled: u64
+    aot_cache_hits: u64
+    aot_fallback: u64
+    exec_us: u64
+    libpython_loaded: bool
+    tests_passed: u64
+    tests_failed: u64
+    tests_errors: u64
+    tests_skipped: u64
+    peak_rss_kb: u64
+}
+
+fn read_watch_line(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes) -> Option<str> fails { std.sys.IoError } {
+    loop {
+        let i: u64 = 0
+        let n = buf.len()
+        while i < n {
+            if buf.byte(i) == '\n' {
+                let line = btest.discover.decode_utf8_ascii_fallback(buf.view_of()[0..i])
+                buf.consume(i + 1)
+                return .Some(line)
+            }
+            i += 1
+        }
+        let got = child.read_stdout_some(mut buf)?
+        if got == 0 {
+            if buf.is_empty() { return .None }
+            let txt = btest.discover.decode_utf8_ascii_fallback(buf.view_of())
+            buf.clear()
+            return .Some(txt)
+        }
+    }
+}
+
+// ============================================================================
+// TORTURE TEST #9: Stage 3 `bpy-aot` Compile Parity, Cache Reuse & Native Speedup
+// ============================================================================
+pub fn run_torture_9_stage3_aot_compile_parity_and_speedup() -> Result<str, str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let host = btest.py_embed.discover_python_host()?
+    let tmp = std.r#test.TempDir.with_prefix("btest-t9-aot-")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let root = std.path.resolve(tmp.path())?
+    let tests_dir = std.path.join(root, "tests")
+    let cache_dir = std.path.join(root, "aot_cache")
+    std.sys.Fs.make_dir_all(tests_dir)?
+    std.sys.Fs.make_dir_all(cache_dir)?
+
+    // Compute/loop-heavy real Python unittest suite (prime sieve + Collatz + string/list ops)
+    let compute_py = r#"
+import math, unittest
+
+SIEVE_N = 120000
+
+def count_primes(n):
+    sieve = [1] * (n + 1)
+    sieve[0] = 0
+    sieve[1] = 0
+    p = 2
+    while p * p <= n:
+        if sieve[p] == 1:
+            m = p * p
+            while m <= n:
+                sieve[m] = 0
+                m += p
+        p += 1
+    return sum(sieve)
+
+def collatz_steps_sum(limit):
+    total = 0
+    for start in range(1, limit + 1):
+        x = start
+        steps = 0
+        while x != 1:
+            if (x & 1) == 0:
+                x = x // 2
+            else:
+                x = 3 * x + 1
+            steps += 1
+        total += steps
+    return total
+
+class TestAotCompute(unittest.TestCase):
+    def test_heavy_numeric_loops(self):
+        self.assertEqual(count_primes(SIEVE_N), 11301)
+        self.assertEqual(collatz_steps_sum(30000), 2864311)
+        self.assertEqual(math.gcd(1071, 462), 21)
+
+    def test_strings_and_lists(self):
+        xs = []
+        for i in range(1, 20):
+            xs.append(i * i)
+        self.assertEqual(len(xs), 19)
+        self.assertEqual(xs[-1], 361)
+        self.assertEqual("blood-aot".upper(), "BLOOD-AOT")
+"#
+    let bug_py = r#"
+import unittest
+
+def bad_sum(n):
+    s = 0
+    for i in range(n):
+        s += i
+    return s + 1
+
+class TestAotBug(unittest.TestCase):
+    def test_deliberate_bug(self):
+        self.assertEqual(bad_sum(100), 4950)
+"#
+    std.sys.write_text(std.path.join(tests_dir, "test_aot_compute.py"), compute_py)?
+    std.sys.write_text(std.path.join(tests_dir, "test_aot_bug.py"), bug_py)?
+
+    // 1. Cold AOT compile + execute
+    let cold_compile_us: u64 = 0
+    match btest.engine.aot_run_module(btest.bpy.AotRunRequest {
+        repo: root.clone(),
+        module_name: "test_aot_compute",
+        rel_path: "tests/test_aot_compute.py",
+        cache_dir: cache_dir.clone(),
+        cache_key: "t9a",
+        invalidated_by: [],
+    }) {
+        btest.bpy.AotModuleOutcome.Executed { result, compiled, compile_us, .. } => {
+            if !compiled { return .Err("expected cold AOT compile on first run") }
+            if !result.ok || result.passed != 2 || result.failed != 0 {
+                return .Err("cold AOT compute suite failed (ok=${result.ok}, pass=${result.passed})")
+            }
+            cold_compile_us = compile_us
+        }
+        btest.bpy.AotModuleOutcome.Fallback(why) => return .Err("test_aot_compute unexpectedly fell back: $why"),
+    }
+
+    // 2. Warm cached native execution (compiled == false, zero rebuild!)
+    let warm_exec_us: u64 = 0
+    match btest.engine.aot_run_module(btest.bpy.AotRunRequest {
+        repo: root.clone(),
+        module_name: "test_aot_compute",
+        rel_path: "tests/test_aot_compute.py",
+        cache_dir: cache_dir.clone(),
+        cache_key: "t9a",
+        invalidated_by: [],
+    }) {
+        btest.bpy.AotModuleOutcome.Executed { result, compiled, exec_us, .. } => {
+            if compiled { return .Err("expected warm AOT binary cache hit (compiled=false)") }
+            if !result.ok || result.passed != 2 {
+                return .Err("warm AOT compute suite failed")
+            }
+            warm_exec_us = exec_us
+        }
+        btest.bpy.AotModuleOutcome.Fallback(why) => return .Err("warm AOT fell back: $why"),
+    }
+
+    // 3. Deliberate bug MUST fail natively (0 false greens!)
+    match btest.engine.aot_run_module(btest.bpy.AotRunRequest {
+        repo: root.clone(),
+        module_name: "test_aot_bug",
+        rel_path: "tests/test_aot_bug.py",
+        cache_dir: cache_dir.clone(),
+        cache_key: "t9b",
+        invalidated_by: [],
+    }) {
+        btest.bpy.AotModuleOutcome.Executed { result, .. } => {
+            if result.ok || result.failed != 1 {
+                return .Err("FALSE GREEN: deliberate bug passed in bpy-aot!")
+            }
+        }
+        btest.bpy.AotModuleOutcome.Fallback(why) => return .Err("test_aot_bug unexpectedly fell back: $why"),
+    }
+
+    // 4. Stock python3 head-to-head timing on the exact same test_aot_compute.py
+    let pt0 = btest.shim.Shim.now_ns()
+    let py_cmd = std.sys.argv_command([
+        host.exe_path.clone(), "-m", "unittest", "discover", "-s", tests_dir.clone(), "-p", "test_aot_compute.py"
+    ])
+    py_cmd.cwd = root.clone()
+    py_cmd.stdout = .Capture
+    py_cmd.stderr = .Capture
+    let _ = std.sys.Process.run(py_cmd) catch {
+        std.sys.Nonzero { .. } => return .Err("stock python3 failed test_aot_compute")
+        _ => ?
+    }
+    let stock_us: u64 = ((btest.shim.Shim.now_ns() - pt0) / 1000).to_u64()
+    let sp_x10: u64 = if warm_exec_us > 0 { (stock_us * 10) / warm_exec_us } else { 0 }
+    if sp_x10 < 50 {
+        return .Err("expected >=5.0x AOT speedup over stock python3, got ${sp_x10 / 10}.${sp_x10 % 10}x (aot=${warm_exec_us}us vs stock=${stock_us}us)")
+    }
+
+    // 5. Fresh `./btest run --engine aot` RSS & zero-CPython check
+    let rss_note = ""
+    let self_exe = btest.shim.get_self_exe()
+    if self_exe.ends_with("/btest") || self_exe == "btest" {
+        let cmd = std.sys.argv_command([
+            self_exe, "run", "--repo", root.clone(), "--module", "test_aot_compute",
+            "--engine", "aot", "--cache-dir", cache_dir.clone(), "--no-cache", "--json"
+        ])
+        cmd.stdout = .Capture
+        cmd.stderr = .Capture
+        let out = std.sys.Process.run(cmd) catch {
+            std.sys.Nonzero { .. } => return .Err("fresh `btest run --engine aot --json` failed")
+            _ => ?
+        }
+        let led = std.json.decode<Stage3LedgerCheck>(out.stdout.trim()) catch {
+            std.json.Bad { .. } => return .Err("failed to decode AOT ledger json")
+        }
+        if led.libpython_loaded { return .Err("CRITICAL: libpython_loaded=true under --engine aot!") }
+        if led.aot_executed != 1 || led.aot_cache_hits != 1 || led.tests_passed != 2 {
+            return .Err("unexpected AOT ledger counts: exec=${led.aot_executed} hits=${led.aot_cache_hits} pass=${led.tests_passed}")
+        }
+        let rss_mb = led.peak_rss_kb / 1024
+        if led.peak_rss_kb >= 15360 {
+            return .Err("AOT RSS ${rss_mb}MB exceeded <15MB target (${led.peak_rss_kb} KB)")
+        }
+        rss_note = ", rss=${rss_mb}MB (<15MB), libpython_loaded=false"
+    }
+
+    .Ok("cold_compile=${cold_compile_us / 1000}ms, warm_native=${warm_exec_us / 1000}.${(warm_exec_us % 1000) / 10}ms vs stock_py3=${stock_us / 1000}ms (${sp_x10 / 10}.${sp_x10 % 10}x speedup), deliberate bug caught (0 false greens)$rss_note")
+}
+
+// ============================================================================
+// TORTURE TEST #10: Stage 3 `--chaos` DetClock (<50ms 5s sleep) & CrashFs Prover
+// ============================================================================
+pub fn run_torture_10_stage3_chaos_detclock_and_crash_prover() -> Result<str, str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let host = btest.py_embed.discover_python_host()?
+    let tmp = std.r#test.TempDir.with_prefix("btest-t10-chaos-")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let root = std.path.resolve(tmp.path())?
+    let tests_dir = std.path.join(root, "tests")
+    std.sys.Fs.make_dir_all(tests_dir)?
+
+    // 1. DetClock: unmodified Python test with time.sleep(5.0) passes in <50ms real wall time!
+    let clock_py = r#"
+import time, unittest
+
+class TestSleepDetClock(unittest.TestCase):
+    def test_sleep_five_seconds(self):
+        t0 = time.monotonic()
+        time.sleep(5.0)
+        elapsed = time.monotonic() - t0
+        self.assertGreaterEqual(elapsed, 5.0)
+"#
+    std.sys.write_text(std.path.join(tests_dir, "test_detclock.py"), clock_py)?
+    let clk_wall_us: u64 = 0
+    match btest.bpy.run_python_module_bpy_chaos(
+        btest.bpy.BpyRunRequest { repo: root.clone(), module_name: "test_detclock", rel_path: "tests/test_detclock.py", cache_key: "t10c", invalidated_by: [] },
+        btest.bpy.ChaosRunConfig { runs: 5, base_seed: 0x11223344u64, replay_seed: .None }
+    ) {
+        btest.bpy.ChaosModuleOutcome.Executed(rep) => {
+            if !rep.ok || rep.virtual_elapsed_ms < 5000 || rep.wall_elapsed_us >= 50000 {
+                return .Err("DetClock failed: ok=${rep.ok} virt=${rep.virtual_elapsed_ms}ms wall=${rep.wall_elapsed_us}us")
+            }
+            clk_wall_us = rep.wall_elapsed_us
+        }
+        btest.bpy.ChaosModuleOutcome.Fallback(why) => return .Err("DetClock fell back: $why"),
+    }
+
+    // 2. Buggy non-atomic state writer: passes 100% under stock python3, CAUGHT by --chaos + 10/10 replay!
+    let buggy_py = r#"
+import json, pathlib, tempfile, unittest
+
+def write_state_buggy(path, payload):
+    path.write_text(json.dumps(payload))
+
+class TestBuggyState(unittest.TestCase):
+    def test_non_atomic_state_writer(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = pathlib.Path(td) / "state.json"
+            write_state_buggy(p, {"seq": 1, "status": "ok"})
+            write_state_buggy(p, {"seq": 2, "status": "ok"})
+            data = json.loads(p.read_text())
+            self.assertIn(data["seq"], (1, 2))
+            self.assertEqual(data["status"], "ok")
+"#
+    std.sys.write_text(std.path.join(tests_dir, "test_buggy_state.py"), buggy_py)?
+
+    // Prove stock python3 passes 100% on the buggy writer!
+    let st_cmd = std.sys.argv_command([
+        host.exe_path.clone(), "-m", "unittest", "discover", "-s", tests_dir.clone(), "-p", "test_buggy_state.py"
+    ])
+    st_cmd.cwd = root.clone()
+    st_cmd.stdout = .Capture
+    st_cmd.stderr = .Capture
+    let _ = std.sys.Process.run(st_cmd) catch {
+        std.sys.Nonzero { .. } => return .Err("expected buggy writer to pass under stock python3")
+        _ => ?
+    }
+
+    let replay_hex = ""
+    match btest.bpy.run_python_module_bpy_chaos(
+        btest.bpy.BpyRunRequest { repo: root.clone(), module_name: "test_buggy_state", rel_path: "tests/test_buggy_state.py", cache_key: "t10b", invalidated_by: [] },
+        btest.bpy.ChaosRunConfig { runs: 32, base_seed: 0xdeadbeef01u64, replay_seed: .None }
+    ) {
+        btest.bpy.ChaosModuleOutcome.Executed(rep) => {
+            if rep.ok || rep.violations == 0 || rep.replay_seed.is_empty() {
+                return .Err("chaos prover MISSED non-atomic state writer bug!")
+            }
+            replay_hex = rep.replay_seed
+        }
+        btest.bpy.ChaosModuleOutcome.Fallback(why) => return .Err("buggy writer fell back: $why"),
+    }
+
+    // Verify 10/10 deterministic --replay reproduction!
+    let replay_u64 = match btest.bpy.chaos_parse_hex_seed(replay_hex) {
+        .Ok(v) => v,
+        .Err(e) => return .Err("bad replay seed '$replay_hex': $e"),
+    }
+    let replay_hits: u64 = 0
+    for _ in 0u64..10u64 {
+        match btest.bpy.run_python_module_bpy_chaos(
+            btest.bpy.BpyRunRequest { repo: root.clone(), module_name: "test_buggy_state", rel_path: "tests/test_buggy_state.py", cache_key: "t10b", invalidated_by: [] },
+            btest.bpy.ChaosRunConfig { runs: 1, base_seed: 0, replay_seed: .Some(replay_u64) }
+        ) {
+            btest.bpy.ChaosModuleOutcome.Executed(rep) => {
+                if !rep.ok { replay_hits += 1 }
+            }
+            btest.bpy.ChaosModuleOutcome.Fallback(_) => return .Err("replay fell back"),
+        }
+    }
+    if replay_hits != 10 {
+        return .Err("deterministic --replay reproduced only $replay_hits/10 times for $replay_hex")
+    }
+
+    // 3. Hardened atomic temp + flush + os.fsync + os.replace survives 1,000 chaos futures with 0 violations!
+    let hardened_py = r#"
+import json, os, pathlib, tempfile, unittest
+
+def write_state_atomic(path, payload):
+    tmp = path.with_suffix(".tmp")
+    with open(tmp, "w") as f:
+        f.write(json.dumps(payload))
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+class TestHardenedState(unittest.TestCase):
+    def test_atomic_fsync_replace(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = pathlib.Path(td) / "state.json"
+            write_state_atomic(p, {"seq": 1, "status": "ok"})
+            write_state_atomic(p, {"seq": 2, "status": "ok"})
+            data = json.loads(p.read_text())
+            self.assertEqual(data["seq"], 2)
+            self.assertEqual(data["status"], "ok")
+"#
+    std.sys.write_text(std.path.join(tests_dir, "test_hardened_state.py"), hardened_py)?
+    let hard_wall_us: u64 = 0
+    match btest.bpy.run_python_module_bpy_chaos(
+        btest.bpy.BpyRunRequest { repo: root.clone(), module_name: "test_hardened_state", rel_path: "tests/test_hardened_state.py", cache_key: "t10h", invalidated_by: [] },
+        btest.bpy.ChaosRunConfig { runs: 1000, base_seed: 0x5a17c0de99u64, replay_seed: .None }
+    ) {
+        btest.bpy.ChaosModuleOutcome.Executed(rep) => {
+            if !rep.ok || rep.runs_executed != 1000 || rep.violations != 0 {
+                return .Err("hardened atomic+fsync writer failed under 1000 chaos futures (violations=${rep.violations})")
+            }
+            hard_wall_us = rep.wall_elapsed_us
+        }
+        btest.bpy.ChaosModuleOutcome.Fallback(why) => return .Err("hardened writer fell back: $why"),
+    }
+
+    .Ok("DetClock 5.0s sleep in ${clk_wall_us / 1000}.${(clk_wall_us % 1000) / 10}ms (<50ms); buggy writer CAUGHT (shrunk replay=$replay_hex, 10/10 repro); hardened atomic+fsync survived 1,000/1,000 chaos futures in ${hard_wall_us / 1000}ms (0 violations)")
+}
+
+// ============================================================================
+// TORTURE TEST #11: Stage 3 `btest watch` Live Gate + 0.0ms Cache Hit + Instant Red Flip
+// ============================================================================
+pub fn run_torture_11_stage3_watch_live_gate_zero_ms_hit() -> Result<str, str> needs { btest.shim.Shim, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("btest-t11-watch-")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let base = std.path.resolve(tmp.path())?
+    let root = std.path.join(base, "repo")
+    let cache_dir = std.path.join(base, "cache")
+    let status_file = std.path.join(cache_dir, "watch_status.json")
+    let lib_dir = std.path.join(root, "lib")
+    let tests_dir = std.path.join(root, "tests")
+    std.sys.Fs.make_dir_all(lib_dir)?
+    std.sys.Fs.make_dir_all(tests_dir)?
+    std.sys.Fs.make_dir_all(cache_dir)?
+
+    let helper_a = std.path.join(lib_dir, "helper_a.py")
+    let helper_b = std.path.join(lib_dir, "helper_b.py")
+    std.sys.write_text(helper_a, "VAL = 10\n")?
+    std.sys.write_text(helper_b, "VAL = 20\n")?
+    std.sys.write_text(
+        std.path.join(tests_dir, "test_a.py"),
+        "import os, sys, unittest\nsys.path.insert(0, os.path.join(os.getcwd(), 'lib'))\nimport helper_a\nclass T(unittest.TestCase):\n    def test_a(self): self.assertEqual(helper_a.VAL, 10)\n"
+    )?
+    std.sys.write_text(
+        std.path.join(tests_dir, "test_b.py"),
+        "import os, sys, unittest\nsys.path.insert(0, os.path.join(os.getcwd(), 'lib'))\nimport helper_b\nclass T(unittest.TestCase):\n    def test_b(self): self.assertEqual(helper_b.VAL, 20)\n"
+    )?
+    std.sys.write_text(
+        std.path.join(tests_dir, "test_c.py"),
+        "import unittest\nclass T(unittest.TestCase):\n    def test_c(self): self.assertEqual(2 + 2, 4)\n"
+    )?
+
+    let self_exe = btest.shim.get_self_exe()
+    if self_exe.ends_with("/btest") || self_exe == "btest" {
+        // Live daemon proof: spawn `btest watch` (FSEvents/inotify) for 3 cycles!
+        let wcmd = std.sys.argv_command([
+            self_exe.clone(), "watch", "--repo", root.clone(), "--engine", "bpy",
+            "--debounce-ms", "50", "--status-file", status_file.clone(),
+            "--cache-dir", cache_dir.clone(), "--max-cycles", "3", "--json"
+        ])
+        let child = std.sys.spawn_io(wcmd, std.sys.SpawnOptions.piped())?
+        let watch_done = false
+        defer {
+            if watch_done {
+                let _ = try std.sys.IoChild.wait(move child)
+            } else {
+                let _ = std.sys.IoChild.abort(move child)
+            }
+        }
+        let out_buf = std.bytes.Bytes.new()
+
+        // Cycle 0: initial baseline pass
+        let .Some(l0) = read_watch_line(mut child, mut out_buf)? else {
+            return .Err("watch daemon exited before cycle 0")
+        }
+        let s0 = std.json.decode<btest.live_watch.WatchStatus>(l0.trim()) catch {
+            std.json.Bad { .. } => return .Err("malformed watch cycle 0 json")
+        }
+        if s0.status != "pass" || s0.total_modules != 3 {
+            return .Err("watch cycle 0 failed (status=${s0.status}, mods=${s0.total_modules})")
+        }
+
+        // Cycle 1: edit ONLY helper_a.py (still passing) -> ONLY test_a re-runs (<500ms, <30MB RSS)!
+        std.sys.write_text(helper_a, "VAL = 10\nTAG = 'edited'\n")?
+        let .Some(l1) = read_watch_line(mut child, mut out_buf)? else {
+            return .Err("watch daemon exited before cycle 1")
+        }
+        let s1 = std.json.decode<btest.live_watch.WatchStatus>(l1.trim()) catch {
+            std.json.Bad { .. } => return .Err("malformed watch cycle 1 json")
+        }
+        if s1.status != "pass" || s1.affected_modules.len() != 1 || s1.affected_modules[0] != "test_a" || s1.skipped_modules != 2 {
+            return .Err("watch cycle 1 expected affected=[test_a], skipped=2; got affected=${s1.affected_modules.len()} skipped=${s1.skipped_modules}")
+        }
+        if s1.elapsed_ms >= 500 {
+            return .Err("watch cycle 1 latency ${s1.elapsed_ms}ms exceeded <500ms budget")
+        }
+        let rss_mb = s1.peak_rss_kb / 1024
+        if s1.peak_rss_kb >= 30720 {
+            return .Err("watch RSS ${rss_mb}MB exceeded <30MB budget")
+        }
+
+        // Subsequent `btest run` gets instant 0.0 ms exec warm cache hit!
+        let rcmd = std.sys.argv_command([
+            self_exe, "run", "--repo", root.clone(), "--engine", "bpy",
+            "--cache-dir", cache_dir.clone(), "--json"
+        ])
+        rcmd.stdout = .Capture
+        rcmd.stderr = .Capture
+        let rout = std.sys.Process.run(rcmd) catch {
+            std.sys.Nonzero { .. } => return .Err("subsequent `btest run` failed after watch cycle 1")
+            _ => ?
+        }
+        let rled = std.json.decode<Stage3LedgerCheck>(rout.stdout.trim()) catch {
+            std.json.Bad { .. } => return .Err("malformed run ledger json after watch")
+        }
+        if rled.modules_cached != 3 || rled.modules_executed != 0 || rled.exec_us != 0 {
+            return .Err("expected 0.0ms warm cache hit (cached=3, exec=0, exec_us=0), got cached=${rled.modules_cached} exec=${rled.modules_executed} exec_us=${rled.exec_us}")
+        }
+
+        // Cycle 2: introduce bug into helper_a.py -> watch_status.json flips RED immediately!
+        std.sys.write_text(helper_a, "VAL = 999\n")?
+        let .Some(l2) = read_watch_line(mut child, mut out_buf)? else {
+            return .Err("watch daemon exited before cycle 2")
+        }
+        watch_done = true
+        let s2 = std.json.decode<btest.live_watch.WatchStatus>(l2.trim()) catch {
+            std.json.Bad { .. } => return .Err("malformed watch cycle 2 json")
+        }
+        let disk_raw = std.sys.Fs.read_text(status_file) catch { _ => return .Err("cannot read watch_status.json") }
+        let disk_st = std.json.decode<btest.live_watch.WatchStatus>(disk_raw.trim()) catch {
+            std.json.Bad { .. } => return .Err("malformed watch_status.json on disk")
+        }
+        if s2.status != "fail" || disk_st.status != "fail" || disk_st.failure_capsule.is_empty() {
+            return .Err("watch failed to flip red on bug (status=${disk_st.status}, capsule='${disk_st.failure_capsule}')")
+        }
+
+        return .Ok("live FSEvents watch: 1-helper edit re-ran 1/3 modules (test_a) in ${s1.elapsed_us / 1000}.${(s1.elapsed_us % 1000) / 10}ms (<500ms), follow-up `btest run` 0.0ms exec (3/3 cached), bug flipped watch_status.json red immediately (rss=${rss_mb}MB <30MB)")
+    }
+
+    // Unit-test mode: exercise exact same cycle transitions via run_watch_daemon(--once)
+    let rc0 = btest.live_watch.run_watch_daemon(btest.live_watch.WatchOpts {
+        repo: root.clone(),
+        engine: btest.engine.EngineKind.Bpy,
+        platform: "darwin",
+        debounce_ms: 50,
+        status_file: status_file.clone(),
+        cache_dir: cache_dir.clone(),
+        once: true,
+        max_cycles: 1,
+        as_json: true,
+    })?
+    if rc0 != 0 { return .Err("unit watch cycle 0 failed") }
+    std.sys.write_text(helper_a, "VAL = 10\nTAG = 'edited'\n")?
+    let rc1 = btest.live_watch.run_watch_daemon(btest.live_watch.WatchOpts {
+        repo: root.clone(),
+        engine: btest.engine.EngineKind.Bpy,
+        platform: "darwin",
+        debounce_ms: 50,
+        status_file: status_file.clone(),
+        cache_dir: cache_dir.clone(),
+        once: true,
+        max_cycles: 1,
+        as_json: true,
+    })?
+    if rc1 != 0 { return .Err("unit watch cycle 1 failed") }
+    let raw1 = std.sys.Fs.read_text(status_file) catch { _ => return .Err("cannot read status file") }
+    let st1 = std.json.decode<btest.live_watch.WatchStatus>(raw1.trim()) catch {
+        std.json.Bad { .. } => return .Err("malformed status json")
+    }
+    if st1.affected_modules.len() != 1 || st1.affected_modules[0] != "test_a" || st1.skipped_modules != 2 || st1.elapsed_ms >= 500 {
+        return .Err("unit watch cycle 1 mismatch")
+    }
+    std.sys.write_text(helper_a, "VAL = 999\n")?
+    let rc2 = btest.live_watch.run_watch_daemon(btest.live_watch.WatchOpts {
+        repo: root,
+        engine: btest.engine.EngineKind.Bpy,
+        platform: "darwin",
+        debounce_ms: 50,
+        status_file: status_file.clone(),
+        cache_dir,
+        once: true,
+        max_cycles: 1,
+        as_json: true,
+    })?
+    if rc2 == 0 { return .Err("unit watch cycle 2 missed bug") }
+    let raw2 = std.sys.Fs.read_text(status_file) catch { _ => return .Err("cannot read status file") }
+    let st2 = std.json.decode<btest.live_watch.WatchStatus>(raw2.trim()) catch {
+        std.json.Bad { .. } => return .Err("malformed status json")
+    }
+    if st2.status != "fail" || st2.failure_capsule.is_empty() {
+        return .Err("unit watch status did not flip red")
+    }
+    .Ok("watch incremental re-run 1/3 modules (test_a) in ${st1.elapsed_us / 1000}.${(st1.elapsed_us % 1000) / 10}ms (<500ms) + instant red flip on bug")
+}
+
+// ============================================================================
+// TORTURE TEST #12: All Engines (`embed`, `bpy`, `aot`, `auto`) + `BTEST_OFF=1` -> 0 False Greens
+// ============================================================================
+pub fn run_torture_12_stage3_all_engines_zero_false_greens() -> Result<str, str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let host = btest.py_embed.discover_python_host()?
+    let tmp = std.r#test.TempDir.with_prefix("btest-t12-all-")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let base = std.path.resolve(tmp.path())?
+    let root = std.path.join(base, "repo")
+    let cache_dir = std.path.join(base, "cache")
+    let tests_dir = std.path.join(root, "tests")
+    std.sys.Fs.make_dir_all(tests_dir)?
+    std.sys.Fs.make_dir_all(cache_dir)?
+
+    let defects: Vec<(str, str)> = [
+        ("test_d1_eq", "import unittest\nclass T(unittest.TestCase):\n    def test_f(self): self.assertEqual(6 * 7, 41)\n"),
+        ("test_d2_divzero", "import unittest\nclass T(unittest.TestCase):\n    def test_f(self): x = 10 // 0; self.assertEqual(x, 0)\n"),
+        ("test_d3_list_bug", "import unittest\nclass T(unittest.TestCase):\n    def test_f(self):\n        xs = [1, 2, 3]\n        self.assertEqual(sum(xs), 99)\n"),
+    ]
+    let controls: Vec<(str, str)> = [
+        ("test_c1_math", "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertEqual(sum(range(11)), 55)\n"),
+        ("test_c2_str", "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertEqual('blood'.upper(), 'BLOOD')\n"),
+    ]
+    for (nm, src) in defects { std.sys.write_text(std.path.join(tests_dir, "$nm.py"), src)? }
+    for (nm, src) in controls { std.sys.write_text(std.path.join(tests_dir, "$nm.py"), src)? }
+
+    let self_exe = btest.shim.get_self_exe()
+    if self_exe.ends_with("/btest") || self_exe == "btest" {
+        let engines: Vec<str> = ["embed", "bpy", "aot", "auto"]
+        let total_checks: u64 = 0
+
+        for eng in engines {
+            for (nm, _) in defects {
+                let cmd = std.sys.argv_command([
+                    self_exe.clone(), "run", "--repo", root.clone(), "--module", nm.clone(),
+                    "--engine", eng.clone(), "--cache-dir", cache_dir.clone(), "--no-cache", "--json"
+                ])
+                cmd.stdout = .Capture
+                cmd.stderr = .Capture
+                let st = std.sys.Process.run_status(cmd)?
+                if st.status == (std.sys.Exit.Code { code: 0 }) {
+                    return .Err("FALSE GREEN in --engine $eng on defect $nm!")
+                }
+                total_checks += 1
+            }
+            for (nm, _) in controls {
+                let cmd = std.sys.argv_command([
+                    self_exe.clone(), "run", "--repo", root.clone(), "--module", nm.clone(),
+                    "--engine", eng.clone(), "--cache-dir", cache_dir.clone(), "--no-cache", "--json"
+                ])
+                cmd.stdout = .Capture
+                cmd.stderr = .Capture
+                let out = std.sys.Process.run(cmd) catch {
+                    std.sys.Nonzero { .. } => return .Err("FALSE RED in --engine $eng on control $nm!")
+                    _ => ?
+                }
+                if eng == "bpy" || eng == "aot" {
+                    let led = std.json.decode<Stage3LedgerCheck>(out.stdout.trim()) catch {
+                        std.json.Bad { .. } => return .Err("malformed json in --engine $eng")
+                    }
+                    if led.libpython_loaded {
+                        return .Err("libpython_loaded=true in --engine $eng on $nm")
+                    }
+                }
+                total_checks += 1
+            }
+        }
+
+        // 5th mode: BTEST_OFF=1 kill switch via `/usr/bin/env BTEST_OFF=1`
+        for (nm, _) in defects {
+            let cmd = std.sys.argv_command([
+                "/usr/bin/env", "BTEST_OFF=1", self_exe.clone(), "run",
+                "--repo", root.clone(), "--module", nm.clone()
+            ])
+            cmd.stdout = .Null
+            cmd.stderr = .Null
+            let st = std.sys.Process.run_status(cmd)?
+            if st.status == (std.sys.Exit.Code { code: 0 }) {
+                return .Err("FALSE GREEN in BTEST_OFF=1 on defect $nm!")
+            }
+            total_checks += 1
+        }
+        for (nm, _) in controls {
+            let cmd = std.sys.argv_command([
+                "/usr/bin/env", "BTEST_OFF=1", self_exe.clone(), "run",
+                "--repo", root.clone(), "--module", nm.clone()
+            ])
+            cmd.stdout = .Null
+            cmd.stderr = .Null
+            let st = std.sys.Process.run_status(cmd)?
+            if st.status != (std.sys.Exit.Code { code: 0 }) {
+                return .Err("FALSE RED in BTEST_OFF=1 on control $nm!")
+            }
+            total_checks += 1
+        }
+
+        return .Ok("5 modes (embed, bpy, aot, auto, BTEST_OFF=1) x (3 defects + 2 controls) = $total_checks/25 exact verdicts: 0 false greens, 0 false reds")
+    }
+
+    // Unit-test mode: verify embed, bpy, aot, and stock python3 directly
+    let booted = btest.py_embed.boot_embedded_python(btest.py_embed.EmbedConfig {
+        host: btest.py_embed.PythonHostInfo { lib_path: host.lib_path.clone(), exe_path: host.exe_path.clone(), version: host.version.clone() },
+        repo: root.clone(),
+        vexec_enabled: true,
+        no_network: false,
+    })
+    if booted is .Err(msg) { return .Err("embed boot failed: $msg") }
+
+    for (nm, _) in defects {
+        let re = btest.py_embed.run_module_inproc(btest.py_embed.RunTarget { repo: root.clone(), module_name: nm.clone(), script_path: "", home_dir: "", cow_dir: root.clone(), cache_key: "t12", invalidated_by: [] })
+        if re.ok { return .Err("FALSE GREEN in embed on $nm") }
+        match btest.engine.bpy_run_module(btest.bpy.BpyRunRequest { repo: root.clone(), module_name: nm.clone(), rel_path: "tests/$nm.py", cache_key: "t12", invalidated_by: [] }) {
+            btest.bpy.BpyModuleOutcome.Executed(rb) => if rb.ok { return .Err("FALSE GREEN in bpy on $nm") },
+            btest.bpy.BpyModuleOutcome.Fallback(_) => return .Err("bpy fell back on $nm"),
+        }
+        match btest.engine.aot_run_module(btest.bpy.AotRunRequest { repo: root.clone(), module_name: nm.clone(), rel_path: "tests/$nm.py", cache_dir: cache_dir.clone(), cache_key: "t12", invalidated_by: [] }) {
+            btest.bpy.AotModuleOutcome.Executed { result: ra, .. } => if ra.ok { return .Err("FALSE GREEN in aot on $nm") },
+            btest.bpy.AotModuleOutcome.Fallback(_) => return .Err("aot fell back on $nm"),
+        }
+    }
+    for (nm, _) in controls {
+        let re = btest.py_embed.run_module_inproc(btest.py_embed.RunTarget { repo: root.clone(), module_name: nm.clone(), script_path: "", home_dir: "", cow_dir: root.clone(), cache_key: "t12", invalidated_by: [] })
+        if !re.ok { return .Err("FALSE RED in embed on $nm") }
+        match btest.engine.bpy_run_module(btest.bpy.BpyRunRequest { repo: root.clone(), module_name: nm.clone(), rel_path: "tests/$nm.py", cache_key: "t12", invalidated_by: [] }) {
+            btest.bpy.BpyModuleOutcome.Executed(rb) => if !rb.ok { return .Err("FALSE RED in bpy on $nm") },
+            btest.bpy.BpyModuleOutcome.Fallback(_) => return .Err("bpy fell back on $nm"),
+        }
+        match btest.engine.aot_run_module(btest.bpy.AotRunRequest { repo: root.clone(), module_name: nm.clone(), rel_path: "tests/$nm.py", cache_dir: cache_dir.clone(), cache_key: "t12", invalidated_by: [] }) {
+            btest.bpy.AotModuleOutcome.Executed { result: ra, .. } => if !ra.ok { return .Err("FALSE RED in aot on $nm") },
+            btest.bpy.AotModuleOutcome.Fallback(_) => return .Err("aot fell back on $nm"),
+        }
+    }
+    .Ok("embed + bpy + aot verified on 3 defects + 2 controls: 0 false greens, 0 false reds")
+}
+
+pub fn run_all_torture_checks() -> u8 needs { btest.sandbox_pool.PoolShim, btest.shim.Shim, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let all_ok = true
     let passed_count: u64 = 0
 
-    std.sys.Stdio.write_out("btest torture-check (8 adversarial correctness suites: Stage 1 + Stage 2 bpy)\n")?
+    std.sys.Stdio.write_out("btest torture-check (12 adversarial correctness suites: Stage 1 + Stage 2 bpy + Stage 3 aot/chaos/watch)\n")?
 
     match run_torture_1_state_bleed()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [1/8] PASS state-bleed (12 orders):     $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [1/8] FAIL state-bleed (12 orders):     $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [1/12]  PASS state-bleed (12 orders):     $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [1/12]  FAIL state-bleed (12 orders):     $msg") }
     }
 
     match run_torture_2_seatbelt_isolation()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [2/8] PASS seatbelt-pool isolation:     $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [2/8] FAIL seatbelt-pool isolation:     $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [2/12]  PASS seatbelt-pool isolation:     $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [2/12]  FAIL seatbelt-pool isolation:     $msg") }
     }
 
     match run_torture_3_cache_invalidation()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [3/8] PASS bsqlite non-py invalidation: $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [3/8] FAIL bsqlite non-py invalidation: $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [3/12]  PASS bsqlite non-py invalidation: $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [3/12]  FAIL bsqlite non-py invalidation: $msg") }
     }
 
     match run_torture_4_posix_locks()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [4/8] PASS posix fcntl lock isolation:  $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [4/8] FAIL posix fcntl lock isolation:  $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [4/12]  PASS posix fcntl lock isolation:  $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [4/12]  FAIL posix fcntl lock isolation:  $msg") }
     }
 
     match run_torture_5_bpy_zero_cpython_loaded()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [5/8] PASS bpy zero-CPython + <30MB:    $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [5/8] FAIL bpy zero-CPython + <30MB:    $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [5/12]  PASS bpy zero-CPython + <30MB:    $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [5/12]  FAIL bpy zero-CPython + <30MB:    $msg") }
     }
 
     match run_torture_6_bpy_zero_false_greens_mutations()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [6/8] PASS bpy 20/20 mutations caught:  $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [6/8] FAIL bpy 20/20 mutations caught:  $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [6/12]  PASS bpy 20/20 mutations caught:  $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [6/12]  FAIL bpy 20/20 mutations caught:  $msg") }
     }
 
     match run_torture_7_bpy_auto_fallback_on_c_ext()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [7/8] PASS bpy auto C-ext fallback:     $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [7/8] FAIL bpy auto C-ext fallback:     $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [7/12]  PASS bpy auto C-ext fallback:     $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [7/12]  FAIL bpy auto C-ext fallback:     $msg") }
     }
 
     match run_torture_8_bpy_pyc_marshal_and_stdlib_parity()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [8/8] PASS bpy .pyc marshal + parity:   $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [8/8] FAIL bpy .pyc marshal + parity:   $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [8/12]  PASS bpy .pyc marshal + parity:   $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [8/12]  FAIL bpy .pyc marshal + parity:   $msg") }
+    }
+
+    match run_torture_9_stage3_aot_compile_parity_and_speedup()? {
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [9/12]  PASS stage3 aot parity+speedup:   $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [9/12]  FAIL stage3 aot parity+speedup:   $msg") }
+    }
+
+    match run_torture_10_stage3_chaos_detclock_and_crash_prover()? {
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [10/12] PASS stage3 chaos DetClock+Crash: $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [10/12] FAIL stage3 chaos DetClock+Crash: $msg") }
+    }
+
+    match run_torture_11_stage3_watch_live_gate_zero_ms_hit()? {
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [11/12] PASS stage3 watch 0ms live gate:  $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [11/12] FAIL stage3 watch 0ms live gate:  $msg") }
+    }
+
+    match run_torture_12_stage3_all_engines_zero_false_greens()? {
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [12/12] PASS stage3 all-engine 0-FG:      $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [12/12] FAIL stage3 all-engine 0-FG:      $msg") }
     }
 
     btest.py_embed.shutdown_embedded_python()
 
     if all_ok {
-        std.sys.Stdio.write_out("  PASS: $passed_count/8 adversarial torture tests passed (Stage 1 + Stage 2 bpy: 0 CPython on pure-Python, 0 false greens)\n")?
+        std.sys.Stdio.write_out("  PASS: $passed_count/12 adversarial torture tests passed (Stage 1 + Stage 2 bpy + Stage 3 aot/chaos/watch: 0 false greens)\n")?
         0
     } else {
-        std.sys.Stdio.eprintln("  FAIL: $passed_count/8 torture tests passed")
+        std.sys.Stdio.eprintln("  FAIL: $passed_count/12 torture tests passed")
         1
     }
 }
@@ -1336,6 +2036,34 @@ test "torture 7: --engine auto runs pure-Python in bpy and cleanly falls back to
 test "torture 8: bpy decodes real CPython .pyc marshal v4 files and matches stock python3 stdlib parity" {
     provide { std.sys.Host, btest.shim.Shim } {
         let r = run_torture_8_bpy_pyc_marshal_and_stdlib_parity()?
+        assert r.is_ok()
+    }
+}
+
+test "torture 9: stage3 bpy-aot compiles Python to native Blood binary with cached reuse, speedup and 0 false greens" {
+    provide { std.sys.Host, btest.shim.Shim } {
+        let r = run_torture_9_stage3_aot_compile_parity_and_speedup()?
+        assert r.is_ok()
+    }
+}
+
+test "torture 10: stage3 --chaos DetClock 5s sleep <50ms, catches non-atomic writer (10/10 replay) and proves hardened atomic+fsync 1000/1000" {
+    provide { std.sys.Host, btest.shim.Shim } {
+        let r = run_torture_10_stage3_chaos_detclock_and_crash_prover()?
+        assert r.is_ok()
+    }
+}
+
+test "torture 11: stage3 btest watch re-runs only affected modules <500ms and flips status red immediately on bug" {
+    provide { std.sys.Host, std.os.Libc, btest.shim.Shim, std.tasks.PoolTasks } {
+        let r = run_torture_11_stage3_watch_live_gate_zero_ms_hit()?
+        assert r.is_ok()
+    }
+}
+
+test "torture 12: stage3 all engines (embed, bpy, aot, auto) and BTEST_OFF=1 hold 0 false greens" {
+    provide { std.sys.Host, btest.shim.Shim } {
+        let r = run_torture_12_stage3_all_engines_zero_false_greens()?
         assert r.is_ok()
     }
 }

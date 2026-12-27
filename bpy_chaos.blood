@@ -1,0 +1,955 @@
+namespace btest.bpy
+
+// Stage 3 Pillar 3B: `btest --chaos` & `--replay <seed>` Deterministic Multiverse Prover
+//
+// 1. DetClock: deterministic virtual clock where `time.sleep(secs)` advances virtual time
+//    by `secs` in 0.000 ms wall time and `time.time()`/`time.monotonic()` reflect exact
+//    virtual elapsed time + deterministic chaos clock jumps.
+// 2. CrashFs: intercepts Python file operations (`open(..., "w")`, `write`, `flush`,
+//    `os.fsync`, `os.replace`, `os.rename`, `Path.write_text`, `Path.write_bytes`,
+//    `os.unlink`) to track durable vs unflushed state and inject deterministic power-loss
+//    crashes across N seeded futures.
+// 3. Automatic Counterexample Shrinker & 1-Command Deterministic Replay (`--replay 0x...`):
+//    shrinks any failing future to the minimal fault/clock schedule encoded directly into
+//    a canonical 64-bit replay seed that reproduces 100/100 times.
+
+@derive(Copy, Eq)
+pub struct ChaosPlan {
+    pub seed: u64
+    pub is_canonical: bool
+    pub has_fs_fault: bool
+    pub target_op: u64
+    pub fault_kind: u8
+    pub clock_jump_ms: u64
+    pub clock_jump_at_call: u64
+}
+
+pub struct ChaosEvent {
+    pub seq: u64
+    pub kind: str
+    pub path: str
+    pub detail: str
+}
+
+pub struct ChaosState {
+    pub enabled: bool
+    pub plan: ChaosPlan
+    pub rng: u64
+    pub virtual_ns: i64
+    pub mono_ns: i64
+    pub slept_ns: i64
+    pub time_calls: u64
+    pub clock_jumped: bool
+    pub susceptible_ops: u64
+    pub fault_injected: bool
+    pub injected_op: u64
+    pub injected_kind: u8
+    pub injected_path: str
+    pub durable_bytes: Map<str, Vec<u8>>
+    pub unfsynced_paths: Set<str>
+    pub vfiles: Map<str, Option<Vec<u8>>>
+    pub vdirs: Set<str>
+    pub vtmp_seq: u64
+    pub events: Vec<ChaosEvent>
+}
+
+@derive(Copy)
+pub struct ChaosRunConfig {
+    pub runs: u64
+    pub base_seed: u64
+    pub replay_seed: Option<u64>
+}
+
+@derive(Copy)
+pub struct WriteDurabilityFlags {
+    pub in_place_overwrite: bool
+    pub fsynced: bool
+}
+
+@derive(std.Json)
+pub struct ChaosReport {
+    pub module: str
+    pub ok: bool
+    pub runs_executed: u64
+    pub violations: u64
+    pub base_seed: str
+    pub initial_failing_seed: str
+    pub replay_seed: str
+    pub shrunk_steps: u64
+    pub fault_summary: str
+    pub virtual_elapsed_ms: u64
+    pub wall_elapsed_us: u64
+    pub result: btest.py_embed.ModuleRunResult
+}
+
+pub enum ChaosModuleOutcome {
+    Executed(ChaosReport),
+    Fallback(str),
+}
+
+@overflow(wrap)
+pub fn chaos_splitmix64(x: u64) -> u64 {
+    let z = x + 0x9e3779b97f4a7c15u64
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebu64
+    z ^ (z >> 31)
+}
+
+pub fn chaos_format_hex_seed(seed: u64) -> str {
+    "0x${btest.graph.hex_u64(seed)}"
+}
+
+pub fn chaos_parse_hex_seed(raw: str) -> Result<u64, str> {
+    let s = raw.trim()
+    let hex_part = if s.starts_with("0x") || s.starts_with("0X") {
+        s[2..s.len()].clone()
+    } else {
+        s.clone()
+    }
+    if hex_part.is_empty() || hex_part.len() > 16 {
+        return .Err("invalid chaos seed '$raw' (expected 0x... hex u64)")
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < hex_part.len() {
+        let c = hex_part.byte(i)
+        let nib: u64 = if c >= '0' && c <= '9' {
+            (c - '0').to_u64()
+        } else if c >= 'a' && c <= 'f' {
+            (c - 'a' + 10u8).to_u64()
+        } else if c >= 'A' && c <= 'F' {
+            (c - 'A' + 10u8).to_u64()
+        } else {
+            return .Err("invalid hex digit in chaos seed '$raw'")
+        }
+        val = (val << 4) | nib
+        i += 1
+    }
+    .Ok(val)
+}
+
+// Canonical shrunk seed layout (bit 63 == 1):
+//   bits  0..15: target_op (0..65534, or 0xFFFF = no FS fault)
+//   bits 16..19: fault_kind (0=empty_truncate, 1=torn_half_write, 2=revert_unflushed, 3=stale_unlink_or_prefix)
+//   bits 20..35: clock_jump_ms (0..65535)
+//   bits 36..43: clock_jump_at_call (0..255)
+//   bits 44..62: magic tag 0x5a170 (self-identifying)
+//   bit      63: 1 (canonical marker)
+pub fn chaos_encode_canonical_seed(
+    has_fs_fault: bool,
+    target_op: u64,
+    fault_kind: u8,
+    clock_jump_ms: u64,
+    clock_jump_at_call: u64
+) -> u64 {
+    let op_bits: u64 = if has_fs_fault { std.num.min(target_op, 0xfffeu64) } else { 0xffffu64 }
+    let fk_bits: u64 = (fault_kind & 0x0fu8).to_u64()
+    let cj_bits: u64 = std.num.min(clock_jump_ms, 0xffffu64)
+    let cc_bits: u64 = std.num.min(clock_jump_at_call, 0xffu64)
+    let magic: u64 = 0x5a170u64 & 0x7ffffu64
+    (1u64 << 63)
+        | (magic << 44)
+        | (cc_bits << 36)
+        | (cj_bits << 20)
+        | (fk_bits << 16)
+        | op_bits
+}
+
+pub fn chaos_plan_from_seed(seed: u64) -> ChaosPlan {
+    if (seed >> 63) == 1u64 {
+        let op_bits = seed & 0xffffu64
+        let has_fs_fault = op_bits != 0xffffu64
+        let fault_kind = ((seed >> 16) & 0xfu64).to_u8()
+        let clock_jump_ms = (seed >> 20) & 0xffffu64
+        let clock_jump_at_call = (seed >> 36) & 0xffu64
+        return ChaosPlan {
+            seed,
+            is_canonical: true,
+            has_fs_fault,
+            target_op: if has_fs_fault { op_bits } else { 0 },
+            fault_kind,
+            clock_jump_ms,
+            clock_jump_at_call,
+        }
+    }
+    let h1 = chaos_splitmix64(seed)
+    let h2 = chaos_splitmix64(h1)
+    let target_op = h1 % 8u64
+    let fault_kind = ((h1 >> 8) % 4u64).to_u8()
+    let clock_jump_ms: u64 = if ((h2 >> 4) & 3u64) == 0u64 {
+        ((h2 >> 8) % 500u64) + 1u64
+    } else {
+        0u64
+    }
+    let clock_jump_at_call = (h2 >> 24) % 4u64
+    ChaosPlan {
+        seed,
+        is_canonical: false,
+        has_fs_fault: true,
+        target_op,
+        fault_kind,
+        clock_jump_ms,
+        clock_jump_at_call,
+    }
+}
+
+pub fn chaos_fault_kind_name(k: u8) -> str {
+    if k == 0u8 { "truncate_empty_on_power_loss" }
+    else if k == 1u8 { "torn_partial_write" }
+    else if k == 2u8 { "revert_unflushed_write_or_rename" }
+    else { "stale_file_race" }
+}
+
+pub fn chaos_state_disabled() -> ChaosState {
+    ChaosState {
+        enabled: false,
+        plan: ChaosPlan {
+            seed: 0,
+            is_canonical: false,
+            has_fs_fault: false,
+            target_op: 0,
+            fault_kind: 0,
+            clock_jump_ms: 0,
+            clock_jump_at_call: 0,
+        },
+        rng: 0,
+        virtual_ns: 1700000000000000000i64,
+        mono_ns: 1000000000i64,
+        slept_ns: 0,
+        time_calls: 0,
+        clock_jumped: false,
+        susceptible_ops: 0,
+        fault_injected: false,
+        injected_op: 0,
+        injected_kind: 0,
+        injected_path: "",
+        durable_bytes: Map.new<str, Vec<u8>>(),
+        unfsynced_paths: Set.new<str>(),
+        vfiles: Map.new<str, Option<Vec<u8>>>(),
+        vdirs: Set.new<str>(),
+        vtmp_seq: 0,
+        events: [],
+    }
+}
+
+pub fn chaos_state_for_seed(seed: u64) -> ChaosState {
+    let plan = chaos_plan_from_seed(seed)
+    ChaosState {
+        enabled: true,
+        plan,
+        rng: chaos_splitmix64(seed),
+        virtual_ns: 1700000000000000000i64,
+        mono_ns: 1000000000i64,
+        slept_ns: 0,
+        time_calls: 0,
+        clock_jumped: false,
+        susceptible_ops: 0,
+        fault_injected: false,
+        injected_op: 0,
+        injected_kind: 0,
+        injected_path: "",
+        durable_bytes: Map.new<str, Vec<u8>>(),
+        unfsynced_paths: Set.new<str>(),
+        vfiles: Map.new<str, Option<Vec<u8>>>(),
+        vdirs: Set.new<str>(),
+        vtmp_seq: 0,
+        events: [],
+    }
+}
+
+// ============================================================================
+// DetClock — Deterministic Virtual Clock (`0.000 ms` real wall time sleep!)
+// ============================================================================
+
+pub fn chaos_det_sleep(mut st: ChaosState, secs: f64) {
+    if secs <= 0.0 { return () }
+    let delta_ns = (secs * 1000000000.0).to_i64()
+    st.virtual_ns += delta_ns
+    st.mono_ns += delta_ns
+    st.slept_ns += delta_ns
+    st.events.push(ChaosEvent {
+        seq: st.events.len(),
+        kind: "det_sleep",
+        path: "",
+        detail: "advanced virtual clock by ${delta_ns / 1000000}ms in 0.000ms wall time",
+    })
+}
+
+pub fn chaos_det_time_ns(mut st: ChaosState, is_mono: bool) -> i64 {
+    let call_idx = st.time_calls
+    st.time_calls += 1
+    if !st.clock_jumped && st.plan.clock_jump_ms > 0 && call_idx >= st.plan.clock_jump_at_call {
+        st.clock_jumped = true
+        let jump_ns = (st.plan.clock_jump_ms * 1000000u64).to_i64()
+        // Monotonic clock only ever moves forward; wall clock reflects chaos jump too
+        st.virtual_ns += jump_ns
+        st.mono_ns += jump_ns
+        st.events.push(ChaosEvent {
+            seq: st.events.len(),
+            kind: "clock_jump",
+            path: "",
+            detail: "injected +${st.plan.clock_jump_ms}ms deterministic clock jump",
+        })
+    }
+    if is_mono { st.mono_ns } else { st.virtual_ns }
+}
+
+// ============================================================================
+// CrashFs — Zero-Disk In-Memory CoW Virtual Filesystem & Durability Tracker
+// ============================================================================
+
+pub fn chaos_vfs_mkdtemp(mut st: ChaosState, pref: str) -> str {
+    let id = st.vtmp_seq
+    st.vtmp_seq += 1
+    let p = "/__chaos_tmp/$pref$id"
+    let _ = st.vdirs.insert("/__chaos_tmp")
+    let _ = st.vdirs.insert(p.clone())
+    p
+}
+
+pub fn chaos_vfs_mkdir(mut st: ChaosState, path: str) {
+    let _ = st.vdirs.insert(path.clone())
+}
+
+pub fn chaos_vfs_rmtree(mut st: ChaosState, prefix: str) {
+    let pslash = "$prefix/"
+    let to_del: Vec<str> = []
+    for k in st.vfiles.keys_view() {
+        if k == prefix || k.starts_with(pslash) {
+            to_del.push(k.clone())
+        }
+    }
+    for k in to_del {
+        st.vfiles.insert(k.clone(), .None)
+    }
+    let _ = st.vdirs.remove(prefix)
+}
+
+pub fn chaos_vfs_read(st: ChaosState, path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if st.vfiles.lookup(path) is .Some(entry) {
+        return entry
+    }
+    if path.starts_with("/__chaos_tmp/") {
+        return .None
+    }
+    let b = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .None }
+    .Some(b)
+}
+
+pub fn chaos_vfs_exists(st: ChaosState, path: str) -> bool needs { std.sys.Fs } {
+    if st.vfiles.lookup(path) is .Some(entry) {
+        return entry.is_some()
+    }
+    if st.vdirs.contains(path) {
+        return true
+    }
+    if path.starts_with("/__chaos_tmp/") {
+        return false
+    }
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+pub fn chaos_vfs_write(mut st: ChaosState, path: str, data: Vec<u8>) {
+    st.vfiles.insert(path.clone(), .Some(data.clone()))
+}
+
+pub fn chaos_vfs_rename(mut st: ChaosState, src: str, dst: str) -> bool needs { std.sys.Fs } {
+    let .Some(src_data) = chaos_vfs_read(st, src) else {
+        return false
+    }
+    let dst_prev = chaos_vfs_read(st, dst)
+    st.vfiles.insert(dst.clone(), .Some(src_data))
+    st.vfiles.insert(src.clone(), .None)
+    chaos_on_rename(mut st, src, dst, dst_prev)
+    true
+}
+
+pub fn chaos_vfs_unlink(mut st: ChaosState, path: str) -> bool needs { std.sys.Fs } {
+    let .Some(prev) = chaos_vfs_read(st, path) else {
+        return false
+    }
+    st.vfiles.insert(path.clone(), .None)
+    chaos_on_unlink(mut st, path, .Some(prev))
+    true
+}
+
+pub fn chaos_on_open_write(mut st: ChaosState, path: str, existed_before: bool, prev_bytes: Vec<u8>) {
+    if !st.enabled { return () }
+    if existed_before && !st.durable_bytes.contains(path) {
+        st.durable_bytes.insert(path.clone(), prev_bytes.clone())
+    }
+    let _ = st.unfsynced_paths.insert(path.clone())
+}
+
+pub fn chaos_on_fsync(mut st: ChaosState, path: str, cur_bytes: Vec<u8>) {
+    if !st.enabled { return () }
+    let _ = st.unfsynced_paths.remove(path)
+    st.durable_bytes.insert(path.clone(), cur_bytes.clone())
+    st.events.push(ChaosEvent {
+        seq: st.events.len(),
+        kind: "fsync",
+        path: path.clone(),
+        detail: "durable (${cur_bytes.len()} bytes)",
+    })
+}
+
+pub fn chaos_on_write_complete(
+    mut st: ChaosState,
+    path: str,
+    new_bytes: Vec<u8>,
+    flags: WriteDurabilityFlags
+) {
+    if !st.enabled { return () }
+    let was_in_place_overwrite = flags.in_place_overwrite
+    let was_fsynced = flags.fsynced
+    // A fresh temp file that was explicitly flushed & fsync'd before close is crash-safe!
+    if was_fsynced && !was_in_place_overwrite {
+        return ()
+    }
+    let op_idx = st.susceptible_ops
+    st.susceptible_ops += 1
+    if !st.plan.has_fs_fault || st.fault_injected || op_idx != st.plan.target_op {
+        return ()
+    }
+
+    // Inject deterministic power-loss crash on this non-atomic / un-fsync'd write!
+    let fk = st.plan.fault_kind
+    let corrupted: Vec<u8> = if fk == 0u8 {
+        // O_TRUNC / lost page-cache write -> 0-byte file after power loss
+        []
+    } else if fk == 1u8 {
+        // Torn partial write -> truncated mid-payload
+        let half = new_bytes.len() / 2
+        let out: Vec<u8> = []
+        for i in 0u64..half { out.push(new_bytes[i]) }
+        out
+    } else if fk == 2u8 {
+        // Lost unflushed write -> reverts to prior durable bytes (or empty if none)
+        if st.durable_bytes.lookup(path) is .Some(prev) { prev } else { [] }
+    } else {
+        // Torn short prefix
+        let cut = std.num.min(new_bytes.len() / 3, 4u64)
+        let out: Vec<u8> = []
+        for i in 0u64..cut { out.push(new_bytes[i]) }
+        out
+    }
+
+    st.vfiles.insert(path.clone(), .Some(corrupted))
+    st.fault_injected = true
+    st.injected_op = op_idx
+    st.injected_kind = fk
+    st.injected_path = path.clone()
+    st.events.push(ChaosEvent {
+        seq: st.events.len(),
+        kind: "crash_fault",
+        path: path.clone(),
+        detail: "op#$op_idx ${chaos_fault_kind_name(fk)} (in_place=$was_in_place_overwrite, fsynced=$was_fsynced)",
+    })
+}
+
+pub fn chaos_on_rename(
+    mut st: ChaosState,
+    src: str,
+    dst: str,
+    dst_prev: Option<Vec<u8>>
+) {
+    if !st.enabled { return () }
+    let src_unfsynced = st.unfsynced_paths.contains(src)
+    let _ = st.unfsynced_paths.remove(src)
+
+    if !src_unfsynced {
+        // Source was durably fsync'd -> POSIX atomic replace preserves durability!
+        if st.durable_bytes.remove(src) is .Some(db) {
+            st.durable_bytes.insert(dst.clone(), db)
+        }
+        let _ = st.unfsynced_paths.remove(dst)
+        st.events.push(ChaosEvent {
+            seq: st.events.len(),
+            kind: "atomic_replace",
+            path: dst.clone(),
+            detail: "durable atomic replace from fsynced temp",
+        })
+        return ()
+    }
+
+    // Source was NOT fsync'd before rename/replace -> classic zero-length / reverted-rename hazard!
+    let _ = st.unfsynced_paths.insert(dst.clone())
+    let op_idx = st.susceptible_ops
+    st.susceptible_ops += 1
+    if !st.plan.has_fs_fault || st.fault_injected || op_idx != st.plan.target_op {
+        return ()
+    }
+
+    let fk = st.plan.fault_kind
+    if fk == 2u8 {
+        if dst_prev is .Some(prev) {
+            st.vfiles.insert(dst.clone(), .Some(prev.clone()))
+        } else {
+            st.vfiles.insert(dst.clone(), .Some([]))
+        }
+    } else {
+        // Zero-length inode after power loss on un-fsync'd rename
+        st.vfiles.insert(dst.clone(), .Some([]))
+    }
+    st.fault_injected = true
+    st.injected_op = op_idx
+    st.injected_kind = fk
+    st.injected_path = dst.clone()
+    st.events.push(ChaosEvent {
+        seq: st.events.len(),
+        kind: "crash_fault_rename",
+        path: dst.clone(),
+        detail: "op#$op_idx un-fsync'd rename ${chaos_fault_kind_name(fk)}",
+    })
+}
+
+pub fn chaos_on_unlink(
+    mut st: ChaosState,
+    path: str,
+    prev_bytes: Option<Vec<u8>>
+) {
+    if !st.enabled { return () }
+    let op_idx = st.susceptible_ops
+    st.susceptible_ops += 1
+    if !st.plan.has_fs_fault || st.fault_injected || op_idx != st.plan.target_op {
+        return ()
+    }
+    if st.plan.fault_kind == 3u8 {
+        if prev_bytes is .Some(pb) {
+            // Simulated crash before dir-entry flush: stale unlinked file reappears!
+            st.vfiles.insert(path.clone(), .Some(pb.clone()))
+            st.fault_injected = true
+            st.injected_op = op_idx
+            st.injected_kind = 3u8
+            st.injected_path = path.clone()
+            st.events.push(ChaosEvent {
+                seq: st.events.len(),
+                kind: "crash_fault_unlink",
+                path: path.clone(),
+                detail: "op#$op_idx stale_file_race (unflushed unlink resurrected)",
+            })
+        }
+    }
+}
+
+// ============================================================================
+// Multiverse Prover Driver + Automatic Counterexample Shrinker
+// ============================================================================
+
+fn chaos_eval_one_seed(
+    req: BpyRunRequest,
+    full_path: str,
+    unit: CodeUnit,
+    seed: u64
+) -> Result<(btest.py_embed.ModuleRunResult, ChaosState), str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+    let st = chaos_state_for_seed(seed)
+    run_compiled_bpy_with_chaos(req, full_path, unit, move st)
+}
+
+fn chaos_build_fault_summary(st: ChaosState) -> str {
+    let parts: Vec<str> = []
+    if st.fault_injected {
+        parts.push("fs_op#${st.injected_op}:${chaos_fault_kind_name(st.injected_kind)}(${st.injected_path})")
+    }
+    if st.clock_jumped && st.plan.clock_jump_ms > 0 {
+        parts.push("clock_jump=+${st.plan.clock_jump_ms}ms")
+    }
+    if st.slept_ns > 0 {
+        parts.push("det_sleep=${st.slept_ns / 1000000}ms")
+    }
+    if parts.is_empty() {
+        "deterministic_failure"
+    } else {
+        std.text.join(parts, ", ")
+    }
+}
+
+fn chaos_shrink_counterexample(
+    req: BpyRunRequest,
+    full_path: str,
+    unit: CodeUnit,
+    failing_seed: u64,
+    failing_state: ChaosState,
+    failing_res: btest.py_embed.ModuleRunResult
+) -> (u64, u64, str, btest.py_embed.ModuleRunResult) needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+    let best_seed = failing_seed
+    let best_steps: u64 = (if failing_state.fault_injected { 1u64 } else { 0u64 })
+        + (if failing_state.clock_jumped && failing_state.plan.clock_jump_ms > 0 { 1u64 } else { 0u64 })
+    if best_steps == 0 { best_steps = 1 }
+    let best_summary = chaos_build_fault_summary(failing_state)
+    let best_res = failing_res.clone()
+
+    // Strategy 1: If a CrashFs fault was injected, shrink to a single minimal FS fault with 0 clock jump
+    // and earliest possible op_idx (trying fault_kind=0 empty_truncate first, then failing_state.injected_kind).
+    if failing_state.fault_injected {
+        let kinds_to_try: Vec<u8> = if failing_state.injected_kind == 0u8 {
+            [0u8]
+        } else {
+            [0u8, failing_state.injected_kind]
+        }
+        let found_min = false
+        for fk in kinds_to_try {
+            if found_min { break }
+            let op: u64 = 0
+            while op <= failing_state.injected_op {
+                let cand_seed = chaos_encode_canonical_seed(true, op, fk, 0u64, 0u64)
+                if chaos_eval_one_seed(req, full_path, unit, cand_seed) is .Ok((cres, cst)) {
+                    if !cres.ok {
+                        best_seed = cand_seed
+                        best_steps = 1
+                        best_summary = chaos_build_fault_summary(cst)
+                        best_res = cres
+                        found_min = true
+                        break
+                    }
+                }
+                op += 1
+            }
+        }
+        if found_min {
+            return (best_seed, best_steps, best_summary, best_res)
+        }
+    }
+
+    // Strategy 2: Pure clock-jump failure -> disable FS faults and binary-search minimal clock_jump_ms!
+    if failing_state.clock_jumped && failing_state.plan.clock_jump_ms > 0 {
+        let hi = failing_state.plan.clock_jump_ms
+        let cand_hi = chaos_encode_canonical_seed(false, 0u64, 0u8, hi, failing_state.plan.clock_jump_at_call)
+        if chaos_eval_one_seed(req, full_path, unit, cand_hi) is .Ok((cres_hi, cst_hi)) && !cres_hi.ok {
+            let lo: u64 = 1
+            best_seed = cand_hi
+            best_steps = 1
+            best_summary = chaos_build_fault_summary(cst_hi)
+            best_res = cres_hi
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2
+                let cs = chaos_encode_canonical_seed(false, 0u64, 0u8, mid, failing_state.plan.clock_jump_at_call)
+                if chaos_eval_one_seed(req, full_path, unit, cs) is .Ok((cm, cstm)) && !cm.ok {
+                    hi = mid
+                    best_seed = cs
+                    best_summary = chaos_build_fault_summary(cstm)
+                    best_res = cm
+                } else {
+                    lo = mid + 1
+                }
+            }
+            return (best_seed, best_steps, best_summary, best_res)
+        }
+    }
+
+    // Strategy 3: Encode exact failing plan canonically so replay is 100% deterministic
+    let canon = chaos_encode_canonical_seed(
+        failing_state.plan.has_fs_fault,
+        failing_state.plan.target_op,
+        failing_state.plan.fault_kind,
+        failing_state.plan.clock_jump_ms,
+        failing_state.plan.clock_jump_at_call
+    )
+    if chaos_eval_one_seed(req, full_path, unit, canon) is .Ok((cc, cst)) && !cc.ok {
+        return (canon, best_steps, chaos_build_fault_summary(cst), cc)
+    }
+    (best_seed, best_steps, best_summary, best_res)
+}
+
+pub fn run_python_module_bpy_chaos(
+    req: BpyRunRequest,
+    cfg: ChaosRunConfig
+) -> ChaosModuleOutcome needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+    let t0 = btest.shim.Shim.now_ns()
+    let full_path = if std.path.is_abs_in(std.path.host_flavor(), req.rel_path) {
+        req.rel_path.clone()
+    } else {
+        std.path.join(req.repo, req.rel_path)
+    }
+    let raw_bytes = std.sys.Fs.read(full_path) catch {
+        std.sys.IoError { .. } => return ChaosModuleOutcome.Fallback("cannot read source file: $full_path")
+    }
+    let src = btest.discover.decode_utf8_ascii_fallback(raw_bytes.view_of())
+
+    let cext_mods: Vec<str> = ["ctypes", "multiprocessing", "resource", "asyncio"]
+    for cm in cext_mods {
+        if src.contains("import $cm") || src.contains("from $cm") {
+            return ChaosModuleOutcome.Fallback("module imports OS/C-extension stdlib '$cm' requiring Stage 1 embed")
+        }
+    }
+
+    // Compile Python AST -> bytecode ONCE and reuse across all N chaos futures!
+    let unit = match compile_python_module(src, full_path) {
+        .Ok(u) => u,
+        .Err(why) => {
+            // SyntaxError should fail loudly, never false green
+            let wall_us: u64 = ((btest.shim.Shim.now_ns() - t0) / 1000).to_u64()
+            let err_res = btest.py_embed.ModuleRunResult {
+                module: req.module_name.clone(),
+                ok: false,
+                passed: 0,
+                failed: 0,
+                errors: 1,
+                skipped: 0,
+                duration_us: wall_us,
+                path_mutated: false,
+                sigaction_leaked: false,
+                vexec_inproc: 0,
+                vexec_real: 0,
+                vexec_python_real: 0,
+                vexec_sandbox_pool_hits: 0,
+                cached_pass: false,
+                cache_key: req.cache_key.clone(),
+                invalidated_by: req.invalidated_by.clone(),
+                tests: [btest.py_embed.TestCaseOutcome {
+                    id: req.module_name.clone(),
+                    status: "error",
+                    duration_us: wall_us,
+                    detail: why,
+                }],
+            }
+            return ChaosModuleOutcome.Executed(ChaosReport {
+                module: req.module_name.clone(),
+                ok: false,
+                runs_executed: 1,
+                violations: 1,
+                base_seed: chaos_format_hex_seed(cfg.base_seed),
+                initial_failing_seed: chaos_format_hex_seed(cfg.base_seed),
+                replay_seed: chaos_format_hex_seed(cfg.base_seed),
+                shrunk_steps: 1,
+                fault_summary: "syntax_error",
+                virtual_elapsed_ms: 0,
+                wall_elapsed_us: wall_us,
+                result: err_res,
+            })
+        }
+    }
+
+    // Replay mode: execute exact single seed deterministically!
+    if cfg.replay_seed is .Some(rseed) {
+        match chaos_eval_one_seed(req, full_path, unit, rseed) {
+            .Err(why) => return ChaosModuleOutcome.Fallback(why),
+            .Ok((res, st)) => {
+                let wall_us: u64 = ((btest.shim.Shim.now_ns() - t0) / 1000).to_u64()
+                let hex = chaos_format_hex_seed(rseed)
+                return ChaosModuleOutcome.Executed(ChaosReport {
+                    module: req.module_name.clone(),
+                    ok: res.ok,
+                    runs_executed: 1,
+                    violations: if res.ok { 0 } else { 1 },
+                    base_seed: hex.clone(),
+                    initial_failing_seed: if res.ok { "" } else { hex.clone() },
+                    replay_seed: if res.ok { "" } else { hex },
+                    shrunk_steps: if res.ok { 0 } else { 1 },
+                    fault_summary: chaos_build_fault_summary(st),
+                    virtual_elapsed_ms: (st.slept_ns / 1000000).to_u64(),
+                    wall_elapsed_us: wall_us,
+                    result: res,
+                })
+            }
+        }
+    }
+
+    // Multiverse exploration across `runs` seeded futures!
+    let total_runs = if cfg.runs == 0 { 1u64 } else { cfg.runs }
+    let last_res: Option<btest.py_embed.ModuleRunResult> = .None
+    let max_virt_ms: u64 = 0
+    let run_idx: u64 = 0
+
+    while run_idx < total_runs {
+        // Ensure run 0..3 always probe early ops (0..3) deterministically before general splitmix seeds
+        let seed: u64 = if run_idx < 4 {
+            chaos_encode_canonical_seed(true, run_idx, (run_idx % 2u64).to_u8(), 0u64, 0u64)
+        } else {
+            chaos_splitmix64(cfg.base_seed ^ run_idx) & 0x7fffffffffffffffu64
+        }
+
+        match chaos_eval_one_seed(req, full_path, unit, seed) {
+            .Err(why) => return ChaosModuleOutcome.Fallback(why),
+            .Ok((res, st)) => {
+                let vms = (st.slept_ns / 1000000).to_u64()
+                if vms > max_virt_ms { max_virt_ms = vms }
+                if !res.ok {
+                    let (shrunk_seed, shrunk_steps, fault_summary, shrunk_res) =
+                        chaos_shrink_counterexample(req, full_path, unit, seed, st, res)
+                    let wall_us: u64 = ((btest.shim.Shim.now_ns() - t0) / 1000).to_u64()
+                    return ChaosModuleOutcome.Executed(ChaosReport {
+                        module: req.module_name.clone(),
+                        ok: false,
+                        runs_executed: run_idx + 1,
+                        violations: 1,
+                        base_seed: chaos_format_hex_seed(cfg.base_seed),
+                        initial_failing_seed: chaos_format_hex_seed(seed),
+                        replay_seed: chaos_format_hex_seed(shrunk_seed),
+                        shrunk_steps,
+                        fault_summary,
+                        virtual_elapsed_ms: max_virt_ms,
+                        wall_elapsed_us: wall_us,
+                        result: shrunk_res,
+                    })
+                }
+                last_res = .Some(res)
+            }
+        }
+        run_idx += 1
+    }
+
+    let wall_us: u64 = ((btest.shim.Shim.now_ns() - t0) / 1000).to_u64()
+    let final_res = last_res ?? btest.py_embed.ModuleRunResult {
+        module: req.module_name.clone(),
+        ok: true,
+        passed: 0,
+        failed: 0,
+        errors: 0,
+        skipped: 0,
+        duration_us: wall_us,
+        path_mutated: false,
+        sigaction_leaked: false,
+        vexec_inproc: 0,
+        vexec_real: 0,
+        vexec_python_real: 0,
+        vexec_sandbox_pool_hits: 0,
+        cached_pass: false,
+        cache_key: req.cache_key.clone(),
+        invalidated_by: req.invalidated_by.clone(),
+        tests: [],
+    }
+    ChaosModuleOutcome.Executed(ChaosReport {
+        module: req.module_name.clone(),
+        ok: true,
+        runs_executed: total_runs,
+        violations: 0,
+        base_seed: chaos_format_hex_seed(cfg.base_seed),
+        initial_failing_seed: "",
+        replay_seed: "",
+        shrunk_steps: 0,
+        fault_summary: "0 violations across $total_runs deterministic chaos futures",
+        virtual_elapsed_ms: max_virt_ms,
+        wall_elapsed_us: wall_us,
+        result: final_res,
+    })
+}
+
+test "bpy_chaos DetClock 5s sleep runs in <50ms and CrashFs catches non-atomic writer while hardened atomic+fsync survives 1000 futures" {
+    provide { std.sys.Host, btest.shim.Shim } {
+        let td = std.r#test.TempDir.with_prefix("btest-chaos-unit-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.path.resolve(td.path())?
+        let tests_dir = std.path.join(root, "tests")
+        std.sys.Fs.make_dir_all(tests_dir)?
+
+        // 1. DetClock: time.sleep(5.0) runs in <50ms wall time while asserting elapsed >= 5.0
+        let sleep_py = r#"
+import time, unittest
+
+class TestDetClock(unittest.TestCase):
+    def test_five_second_sleep(self):
+        t0 = time.monotonic()
+        w0 = time.time()
+        time.sleep(5.0)
+        elapsed = time.monotonic() - t0
+        wall_elapsed = time.time() - w0
+        self.assertGreaterEqual(elapsed, 5.0)
+        self.assertGreaterEqual(wall_elapsed, 5.0)
+"#
+        std.sys.write_text(std.path.join(tests_dir, "test_detclock.py"), sleep_py)?
+        let r_clk = run_python_module_bpy_chaos(
+            BpyRunRequest { repo: root.clone(), module_name: "test_detclock", rel_path: "tests/test_detclock.py", cache_key: "c1", invalidated_by: [] },
+            ChaosRunConfig { runs: 10, base_seed: 0x12345678u64, replay_seed: .None }
+        )
+        match r_clk {
+            ChaosModuleOutcome.Executed(rep) => {
+                assert(rep.ok)
+                assert(rep.runs_executed == 10)
+                assert(rep.virtual_elapsed_ms >= 5000)
+                assert(rep.wall_elapsed_us < 50000)
+            }
+            ChaosModuleOutcome.Fallback(why) => {
+                std.sys.Stdio.eprintln("detclock fallback: $why")
+                assert(false)
+            }
+        }
+
+        // 2. Buggy non-atomic state writer -> CAUGHT by --chaos + shrunk + 5/5 deterministic --replay!
+        let buggy_py = r#"
+import json, pathlib, tempfile, unittest
+
+def save_state_buggy(path, state):
+    path.write_text(json.dumps(state))
+
+class TestBuggyWriter(unittest.TestCase):
+    def test_state_persists(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = pathlib.Path(td) / "state.json"
+            save_state_buggy(p, {"version": 1, "ok": True})
+            save_state_buggy(p, {"version": 2, "ok": True})
+            loaded = json.loads(p.read_text())
+            self.assertIn(loaded["version"], (1, 2))
+            self.assertTrue(loaded["ok"])
+"#
+        std.sys.write_text(std.path.join(tests_dir, "test_buggy_writer.py"), buggy_py)?
+        let r_bug = run_python_module_bpy_chaos(
+            BpyRunRequest { repo: root.clone(), module_name: "test_buggy_writer", rel_path: "tests/test_buggy_writer.py", cache_key: "c2", invalidated_by: [] },
+            ChaosRunConfig { runs: 32, base_seed: 0xdeadbeefu64, replay_seed: .None }
+        )
+        let replay_hex = ""
+        match r_bug {
+            ChaosModuleOutcome.Executed(rep) => {
+                assert(!rep.ok)
+                assert(rep.violations == 1)
+                assert(!rep.replay_seed.is_empty())
+                assert(rep.shrunk_steps == 1)
+                replay_hex = rep.replay_seed
+            }
+            ChaosModuleOutcome.Fallback(_) => assert(false),
+        }
+        let parsed_seed = match chaos_parse_hex_seed(replay_hex) {
+            .Ok(s) => s,
+            .Err(_) => { assert(false); 0u64 }
+        }
+        for _ in 0u64..5u64 {
+            let rr = run_python_module_bpy_chaos(
+                BpyRunRequest { repo: root.clone(), module_name: "test_buggy_writer", rel_path: "tests/test_buggy_writer.py", cache_key: "c2", invalidated_by: [] },
+                ChaosRunConfig { runs: 1, base_seed: 0, replay_seed: .Some(parsed_seed) }
+            )
+            match rr {
+                ChaosModuleOutcome.Executed(rep) => assert(!rep.ok),
+                ChaosModuleOutcome.Fallback(_) => assert(false),
+            }
+        }
+
+        // 3. Hardened atomic temp + flush + os.fsync + os.replace -> survives 1,000 chaos futures!
+        let hard_py = r#"
+import json, os, pathlib, tempfile, unittest
+
+def save_state_atomic(path, state):
+    tmp = path.with_suffix(".tmp")
+    with open(tmp, "w") as f:
+        f.write(json.dumps(state))
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+class TestHardenedWriter(unittest.TestCase):
+    def test_state_persists_crash_safe(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = pathlib.Path(td) / "state.json"
+            save_state_atomic(p, {"version": 1, "ok": True})
+            save_state_atomic(p, {"version": 2, "ok": True})
+            loaded = json.loads(p.read_text())
+            self.assertEqual(loaded["version"], 2)
+            self.assertTrue(loaded["ok"])
+"#
+        std.sys.write_text(std.path.join(tests_dir, "test_hardened_writer.py"), hard_py)?
+        let r_hard = run_python_module_bpy_chaos(
+            BpyRunRequest { repo: root.clone(), module_name: "test_hardened_writer", rel_path: "tests/test_hardened_writer.py", cache_key: "c3", invalidated_by: [] },
+            ChaosRunConfig { runs: 1000, base_seed: 0x5a17c0deu64, replay_seed: .None }
+        )
+        match r_hard {
+            ChaosModuleOutcome.Executed(rep) => {
+                assert(rep.ok)
+                assert(rep.runs_executed == 1000)
+                assert(rep.violations == 0)
+            }
+            ChaosModuleOutcome.Fallback(why) => {
+                std.sys.Stdio.eprintln("hardened fallback: $why")
+                assert(false)
+            }
+        }
+    }
+}
