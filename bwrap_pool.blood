@@ -1,0 +1,745 @@
+namespace btest.bwrap_pool
+
+// Stage 4B Pillar 4B-2: Linux `bwrap_pool` — Persistent Unprivileged Namespace Micro-Worker Pool
+//
+// The Linux twin of macOS Seatbelt `sandbox_pool`:
+// - Canonical mount-plan representation (`BwrapPlan`: `ro_binds`, `rw_binds`, `tmpfs`,
+//   `unshare_net`, `unshare_pid`, `cwd`, `env_allow`) with exact SHA-256 keying
+//   (`plan_key_sha256`) that prevents overlapping-prefix collisions (`/tmp/wt` vs `/tmp/wt2`)
+//   and symlink escapes.
+// - Persistent `fork`-before-`unshare(CLONE_NEWUSER|CLONE_NEWNS)` micro-workers on Linux
+//   multiplexed over `btest_linux_ns_probe`, with clean `RC_NON_LINUX` (`-99`) on macOS.
+// - Live 1:1 `EACCES`/`EROFS`/allow parity verifier against real `/usr/bin/bwrap` on Linux.
+
+pub const RC_ALLOW: i32 = 0
+pub const RC_EPERM: i32 = 1
+pub const RC_ENOENT: i32 = 2
+pub const RC_EACCES: i32 = 13
+pub const RC_EROFS: i32 = 30
+pub const RC_ENETUNREACH: i32 = 101
+pub const RC_INTERNAL_ERR: i32 = -1
+pub const RC_NO_USERNS: i32 = -2
+pub const RC_MOUNT_ERR: i32 = -3
+pub const RC_SYMLINK_ESCAPE: i32 = -4
+pub const RC_NON_LINUX: i32 = -99
+
+// Multiplexed opcodes over btest_linux_ns_probe
+priv const OP_BWRAP_OPEN: i32 = 200
+priv const OP_BWRAP_PROBE: i32 = 201
+priv const OP_BWRAP_CLOSE: i32 = 202
+priv const OP_BWRAP_CLOSE_ALL: i32 = 203
+priv const OP_BWRAP_ALIVE_COUNT: i32 = 204
+priv const OP_BWRAP_CHILD_PID: i32 = 205
+
+@derive(Copy, Eq)
+pub enum BwrapProbeOp {
+    OpenW,
+    OpenA,
+    OpenR,
+    Unlink,
+    Mkdir,
+    Rename,
+    TcpConnect,
+}
+
+pub fn probe_op_code(op: BwrapProbeOp) -> u32 {
+    match op {
+        BwrapProbeOp.OpenW => 1u32,
+        BwrapProbeOp.OpenA => 2u32,
+        BwrapProbeOp.OpenR => 3u32,
+        BwrapProbeOp.Unlink => 4u32,
+        BwrapProbeOp.Mkdir => 5u32,
+        BwrapProbeOp.Rename => 6u32,
+        BwrapProbeOp.TcpConnect => 7u32,
+    }
+}
+
+@derive(std.Json, Eq)
+pub struct BindMount {
+    pub src: str
+    pub dst: str
+}
+
+pub fn bind(src: str, dst: str) -> BindMount {
+    BindMount { src: src.clone(), dst: dst.clone() }
+}
+
+pub fn bind_same(path: str) -> BindMount {
+    BindMount { src: path.clone(), dst: path.clone() }
+}
+
+@derive(std.Json)
+pub struct BwrapPlan {
+    pub ro_binds: Vec<BindMount>
+    pub rw_binds: Vec<BindMount>
+    pub tmpfs: Vec<str>
+    pub unshare_net: bool
+    pub unshare_pid: bool
+    pub cwd: str
+    pub env_allow: Vec<str>
+}
+
+pub struct BwrapPool {
+    priv handles: Map<str, i32>
+    pub spawns: u64
+    pub cache_hits: u64
+    pub probes: u64
+}
+
+pub fn new_pool() -> BwrapPool {
+    BwrapPool {
+        handles: Map.new<str, i32>(),
+        spawns: 0,
+        cache_hits: 0,
+        probes: 0,
+    }
+}
+
+// Canonicalize a POSIX path without colliding `/tmp/wt` and `/tmp/wt2`.
+pub fn normalize_mount_path(raw: str) -> Result<str, str> {
+    if raw.is_empty() {
+        return .Err("mount path cannot be empty")
+    }
+    for i in 0u64..raw.len() {
+        if raw.byte(i) == 0u8 {
+            return .Err("mount path contains NUL byte")
+        }
+    }
+    if !raw.starts_with("/") {
+        return .Err("mount path must be absolute: '$raw'")
+    }
+    let norm = std.path.normalize(raw)
+    if !norm.starts_with("/") {
+        return .Err("normalized mount path escaped root: '$raw'")
+    }
+    // Strip trailing slashes except root "/"
+    let out = norm.clone()
+    while out.len() > 1 && out.ends_with("/") {
+        out = out[0..(out.len() - 1)].clone()
+    }
+    .Ok(out)
+}
+
+// Component-aware prefix check: `/tmp/wt` matches `/tmp/wt` and `/tmp/wt/a`, NEVER `/tmp/wt2`.
+pub fn path_is_under(path: str, prefix: str) -> bool {
+    if prefix == "/" {
+        return path.starts_with("/")
+    }
+    if path == prefix {
+        return true
+    }
+    if path.len() > prefix.len() && path.starts_with(prefix) && path.byte(prefix.len()) == '/' {
+        return true
+    }
+    false
+}
+
+fn bind_cmp(a: BindMount, b: BindMount) -> std.Ordering {
+    match std.bytes.cmp(a.dst, b.dst) {
+        std.Ordering.Equal => std.bytes.cmp(a.src, b.src),
+        ord => ord,
+    }
+}
+
+fn dedup_binds(mut items: Vec<BindMount>) -> Vec<BindMount> {
+    items.sort_by(|a, b| bind_cmp(a, b))
+    let out: Vec<BindMount> = []
+    for it in items {
+        let dup = if out.is_empty() {
+            false
+        } else {
+            let last = out[out.len() - 1].clone()
+            last.src == it.src && last.dst == it.dst
+        }
+        if !dup {
+            out.push(it.clone())
+        }
+    }
+    out
+}
+
+fn dedup_strs(mut items: Vec<str>) -> Vec<str> {
+    items.sort()
+    let out: Vec<str> = []
+    for s in items {
+        if out.is_empty() || out[out.len() - 1] != s {
+            out.push(s.clone())
+        }
+    }
+    out
+}
+
+pub fn canonicalize_plan(plan: BwrapPlan) -> Result<BwrapPlan, str> {
+    let ro: Vec<BindMount> = []
+    for b in plan.ro_binds {
+        ro.push(BindMount {
+            src: normalize_mount_path(b.src)?,
+            dst: normalize_mount_path(b.dst)?,
+        })
+    }
+    let rw: Vec<BindMount> = []
+    for b in plan.rw_binds {
+        rw.push(BindMount {
+            src: normalize_mount_path(b.src)?,
+            dst: normalize_mount_path(b.dst)?,
+        })
+    }
+    let tf: Vec<str> = []
+    for t in plan.tmpfs {
+        tf.push(normalize_mount_path(t)?)
+    }
+    let cwd_norm = if plan.cwd.is_empty() {
+        "/"
+    } else {
+        normalize_mount_path(plan.cwd)?
+    }
+    let envs: Vec<str> = []
+    for e in plan.env_allow {
+        if !e.is_empty() {
+            envs.push(e.clone())
+        }
+    }
+    .Ok(BwrapPlan {
+        ro_binds: dedup_binds(mut ro),
+        rw_binds: dedup_binds(mut rw),
+        tmpfs: dedup_strs(mut tf),
+        unshare_net: plan.unshare_net,
+        unshare_pid: plan.unshare_pid,
+        cwd: cwd_norm,
+        env_allow: dedup_strs(mut envs),
+    })
+}
+
+// Deterministic, length-prefixed SHA-256 key over canonicalized plan.
+// Distinguishes ro_binds vs rw_binds, `/tmp/wt` vs `/tmp/wt2`, tmpfs, net/pid unshare, cwd, and env_allow.
+pub fn plan_key_sha256(plan: BwrapPlan) -> Result<str, str> {
+    let c = canonicalize_plan(plan)?
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("bwrap-plan-v1\0")
+    buf.push_str(if c.unshare_net { "NET=1\0" } else { "NET=0\0" })
+    buf.push_str(if c.unshare_pid { "PID=1\0" } else { "PID=0\0" })
+    buf.push_str("CWD:")
+    buf.push_u32_le(c.cwd.len().to_u32())
+    buf.push_str(c.cwd)
+    buf.push_byte(0u8)
+
+    buf.push_str("RO:")
+    buf.push_u32_le(c.ro_binds.len().to_u32())
+    for b in c.ro_binds {
+        buf.push_u32_le(b.src.len().to_u32())
+        buf.push_str(b.src)
+        buf.push_byte(0u8)
+        buf.push_u32_le(b.dst.len().to_u32())
+        buf.push_str(b.dst)
+        buf.push_byte(0u8)
+    }
+
+    buf.push_str("RW:")
+    buf.push_u32_le(c.rw_binds.len().to_u32())
+    for b in c.rw_binds {
+        buf.push_u32_le(b.src.len().to_u32())
+        buf.push_str(b.src)
+        buf.push_byte(0u8)
+        buf.push_u32_le(b.dst.len().to_u32())
+        buf.push_str(b.dst)
+        buf.push_byte(0u8)
+    }
+
+    buf.push_str("TMPFS:")
+    buf.push_u32_le(c.tmpfs.len().to_u32())
+    for t in c.tmpfs {
+        buf.push_u32_le(t.len().to_u32())
+        buf.push_str(t)
+        buf.push_byte(0u8)
+    }
+
+    buf.push_str("ENV:")
+    buf.push_u32_le(c.env_allow.len().to_u32())
+    for e in c.env_allow {
+        buf.push_u32_le(e.len().to_u32())
+        buf.push_str(e)
+        buf.push_byte(0u8)
+    }
+
+    let digest = std.crypto.sha256(buf.view_of())
+    .Ok(std.enc.hex_32(digest))
+}
+
+fn shim_realpath(path: str) -> Option<str> needs { btest.shim.Shim } {
+    let buf = Vec.filled<u8>(4096, 0)
+    let out_len: u64 = 0
+    let rc = btest.shim.Shim.fs_realpath(path, mut buf.items.slice_mut(0, 4096), mut out_len)
+    if rc != 0 || out_len == 0 || out_len > 4096 {
+        return .None
+    }
+    let s = std.text.from_utf8_slice(buf.slice(0, out_len).view_of()) catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(s)
+}
+
+fn shim_is_symlink(path: str) -> bool needs { btest.shim.Shim } {
+    let mode: u64 = 0
+    let size: u64 = 0
+    let mtime_ns: i64 = 0
+    let rc = btest.shim.Shim.fs_stat_info(path, 0, mut mode, mut size, mut mtime_ns)
+    if rc != 0 { return false }
+    // S_IFMT = 0170000 (61440), S_IFLNK = 0120000 (40960)
+    (mode & 61440u64) == 40960u64
+}
+
+// Check if `target` (or any intermediate component under `allowed_root`) contains a symlink
+// that resolves outside `allowed_root`. Prevents symlink traversal escapes across mount roots.
+pub fn check_no_symlink_escape(allowed_root: str, target: str) -> Result<(), str> needs { btest.shim.Shim } {
+    let norm_root = normalize_mount_path(allowed_root)?
+    let norm_target = normalize_mount_path(target)?
+    if !path_is_under(norm_target, norm_root) {
+        return .Err("target '$norm_target' is outside root '$norm_root'")
+    }
+    let real_root = shim_realpath(norm_root) ?? norm_root.clone()
+
+    // Walk every prefix component from `norm_root` down to `norm_target`
+    if norm_target != norm_root {
+        let rel = if norm_root == "/" {
+            norm_target[1..norm_target.len()].clone()
+        } else {
+            norm_target[(norm_root.len() + 1)..norm_target.len()].clone()
+        }
+        let cur = norm_root.clone()
+        for seg in rel.split("/") {
+            if seg.is_empty() { continue }
+            cur = if cur == "/" { "/$seg" } else { "$cur/$seg" }
+            if shim_is_symlink(cur) {
+                if shim_realpath(cur) is .Some(resolved) {
+                    if !path_is_under(resolved, real_root) {
+                        return .Err("symlink escape rejected: '$cur' -> '$resolved' escapes '$real_root'")
+                    }
+                } else {
+                    // Dangling symlink: inspect link target directly
+                    let lbuf = Vec.filled<u8>(4096, 0)
+                    let llen: u64 = 0
+                    let lrc = btest.shim.Shim.fs_readlink(cur, mut lbuf.items.slice_mut(0, 4096), mut llen)
+                    if lrc == 0 && llen > 0 && llen <= 4096 {
+                        let ltxt = btest.discover.decode_utf8_ascii_fallback(lbuf.slice(0, llen).view_of())
+                        let resolved_guess = if ltxt.starts_with("/") {
+                            std.path.normalize(ltxt)
+                        } else {
+                            let parent = std.path.parent(cur) ?? norm_root
+                            std.path.normalize(std.path.join(parent, ltxt))
+                        }
+                        if !path_is_under(resolved_guess, norm_root) && !path_is_under(resolved_guess, real_root) {
+                            return .Err("dangling symlink escape rejected: '$cur' -> '$ltxt' escapes '$norm_root'")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+// Validate a BwrapPlan before launching a worker or invoking /usr/bin/bwrap:
+// - All paths must be normalized absolute paths.
+// - No bind destination may be a symlink escaping its parent or conflicting between RO and RW.
+pub fn validate_plan(plan: BwrapPlan) -> Result<BwrapPlan, str> needs { btest.shim.Shim } {
+    let c = canonicalize_plan(plan)?
+    let ro_dsts = Set.new<str>()
+    for b in c.ro_binds {
+        if shim_is_symlink(b.src) {
+            return .Err("ro_bind source cannot be a symlink: '${b.src}'")
+        }
+        ro_dsts.insert(b.dst.clone())
+    }
+    for b in c.rw_binds {
+        if shim_is_symlink(b.src) {
+            return .Err("rw_bind source cannot be a symlink: '${b.src}'")
+        }
+        if ro_dsts.contains(b.dst) {
+            return .Err("conflicting ro_bind and rw_bind at destination '${b.dst}'")
+        }
+    }
+    .Ok(c)
+}
+
+// Pure-Blood mount-table policy check (longest-prefix match with strict component boundary
+// and symlink-escape verification). Mirrors Linux VFS mount precedence:
+//   - Longest matching mount prefix wins (`tmpfs` / `rw_binds` / `ro_binds`).
+//   - Write ops on `ro_binds` -> `RC_EROFS` (30).
+//   - Paths outside all mounted prefixes -> `RC_EACCES` (13).
+//   - Symlink escaping its mount root -> `RC_SYMLINK_ESCAPE` (-4).
+pub fn evaluate_plan_access(plan: BwrapPlan, target: str, op: BwrapProbeOp) -> i32 needs { btest.shim.Shim } {
+    if op == BwrapProbeOp.TcpConnect {
+        return if plan.unshare_net { RC_ENETUNREACH } else { RC_ALLOW }
+    }
+    let c = match canonicalize_plan(plan) {
+        .Ok(p) => p,
+        .Err(_) => return RC_INTERNAL_ERR,
+    }
+    let norm_t = match normalize_mount_path(target) {
+        .Ok(p) => p,
+        .Err(_) => return RC_INTERNAL_ERR,
+    }
+
+    // Find longest-prefix matching mount (0=none, 1=ro, 2=rw, 3=tmpfs)
+    let best_kind: u32 = 0
+    let best_len: u64 = 0
+    let best_root = ""
+
+    for b in c.ro_binds {
+        if path_is_under(norm_t, b.dst) && b.dst.len() >= best_len {
+            best_kind = 1
+            best_len = b.dst.len()
+            best_root = b.dst.clone()
+        }
+    }
+    for b in c.rw_binds {
+        if path_is_under(norm_t, b.dst) && b.dst.len() >= best_len {
+            best_kind = 2
+            best_len = b.dst.len()
+            best_root = b.dst.clone()
+        }
+    }
+    for t in c.tmpfs {
+        if path_is_under(norm_t, t) && t.len() >= best_len {
+            best_kind = 3
+            best_len = t.len()
+            best_root = t.clone()
+        }
+    }
+
+    if best_kind == 0 {
+        return RC_EACCES
+    }
+
+    if check_no_symlink_escape(best_root, norm_t).is_err() {
+        return RC_SYMLINK_ESCAPE
+    }
+
+    let is_write = op == BwrapProbeOp.OpenW
+        || op == BwrapProbeOp.OpenA
+        || op == BwrapProbeOp.Unlink
+        || op == BwrapProbeOp.Mkdir
+        || op == BwrapProbeOp.Rename
+
+    if is_write && best_kind == 1 {
+        return RC_EROFS
+    }
+    RC_ALLOW
+}
+
+// Convert canonicalized `BwrapPlan` into exact `/usr/bin/bwrap` argv for real Linux execution & parity.
+pub fn plan_to_bwrap_argv(plan: BwrapPlan, inner_cmd: Vec<str>) -> Result<Vec<str>, str> {
+    let c = canonicalize_plan(plan)?
+    let argv: Vec<str> = ["/usr/bin/bwrap", "--die-with-parent"]
+    if c.unshare_net { argv.push("--unshare-net") }
+    if c.unshare_pid { argv.push("--unshare-pid") }
+    for b in c.ro_binds {
+        argv.push("--ro-bind")
+        argv.push(b.src.clone())
+        argv.push(b.dst.clone())
+    }
+    for b in c.rw_binds {
+        argv.push("--bind")
+        argv.push(b.src.clone())
+        argv.push(b.dst.clone())
+    }
+    for t in c.tmpfs {
+        argv.push("--tmpfs")
+        argv.push(t.clone())
+    }
+    if !c.cwd.is_empty() {
+        argv.push("--chdir")
+        argv.push(c.cwd.clone())
+    }
+    if !c.env_allow.is_empty() {
+        argv.push("--clearenv")
+        for ek in c.env_allow {
+            argv.push("--setenv")
+            argv.push(ek.clone())
+            argv.push("")
+        }
+    }
+    argv.push("--")
+    for a in inner_cmd {
+        argv.push(a.clone())
+    }
+    .Ok(argv)
+}
+
+fn encode_plan_bytes(c: BwrapPlan) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let flags: u32 = (if c.unshare_net { 1u32 } else { 0u32 }) | (if c.unshare_pid { 2u32 } else { 0u32 })
+    out.push_u32_le(flags)
+    out.push_u32_le(c.cwd.len().to_u32())
+    out.push_str(c.cwd)
+
+    out.push_u32_le(c.ro_binds.len().to_u32())
+    for b in c.ro_binds {
+        out.push_u32_le(b.src.len().to_u32())
+        out.push_str(b.src)
+        out.push_u32_le(b.dst.len().to_u32())
+        out.push_str(b.dst)
+    }
+
+    out.push_u32_le(c.rw_binds.len().to_u32())
+    for b in c.rw_binds {
+        out.push_u32_le(b.src.len().to_u32())
+        out.push_str(b.src)
+        out.push_u32_le(b.dst.len().to_u32())
+        out.push_str(b.dst)
+    }
+
+    out.push_u32_le(c.tmpfs.len().to_u32())
+    for t in c.tmpfs {
+        out.push_u32_le(t.len().to_u32())
+        out.push_str(t)
+    }
+    out
+}
+
+fn encode_u32_le(v: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(4)
+    b.push_u32_le(v)
+    b
+}
+
+pub fn alive_count() -> i32 needs { btest.shim.Shim } {
+    let empty: [u8; 0] = []
+    btest.shim.Shim.linux_ns_probe(empty, empty, OP_BWRAP_ALIVE_COUNT)
+}
+
+pub fn child_pid(handle: i32) -> i32 needs { btest.shim.Shim } {
+    if handle <= 0 { return RC_INTERNAL_ERR }
+    let arg = encode_u32_le(handle.to_u32())
+    let empty: [u8; 0] = []
+    btest.shim.Shim.linux_ns_probe(arg.view_of(), empty, OP_BWRAP_CHILD_PID)
+}
+
+pub fn close_handle(handle: i32) -> i32 needs { btest.shim.Shim } {
+    if handle <= 0 { return RC_INTERNAL_ERR }
+    let arg = encode_u32_le(handle.to_u32())
+    let empty: [u8; 0] = []
+    btest.shim.Shim.linux_ns_probe(arg.view_of(), empty, OP_BWRAP_CLOSE)
+}
+
+pub fn close_all_global() -> i32 needs { btest.shim.Shim } {
+    let empty: [u8; 0] = []
+    btest.shim.Shim.linux_ns_probe(empty, empty, OP_BWRAP_CLOSE_ALL)
+}
+
+pub fn acquire(mut pool: BwrapPool, plan: BwrapPlan) -> i32 needs { btest.shim.Shim } {
+    let validated = match validate_plan(plan) {
+        .Ok(p) => p,
+        .Err(_) => return RC_SYMLINK_ESCAPE,
+    }
+    let key = match plan_key_sha256(validated) {
+        .Ok(k) => k,
+        .Err(_) => return RC_INTERNAL_ERR,
+    }
+    if pool.handles.lookup(key) is .Some(existing) {
+        if child_pid(existing) > 0 {
+            pool.cache_hits += 1
+            return existing
+        }
+        let _ = pool.handles.remove(key)
+    }
+    let wire = encode_plan_bytes(validated)
+    let empty: [u8; 0] = []
+    let handle = btest.shim.Shim.linux_ns_probe(wire.view_of(), empty, OP_BWRAP_OPEN)
+    if handle > 0 {
+        pool.handles.insert(key, handle)
+        pool.spawns += 1
+    }
+    handle
+}
+
+pub fn probe_handle(
+    mut pool: BwrapPool,
+    handle: i32,
+    op: BwrapProbeOp,
+    path1: str,
+    path2: str,
+    port: u32
+) -> i32 needs { btest.shim.Shim } {
+    if handle <= 0 { return RC_INTERNAL_ERR }
+    let req = std.bytes.Bytes.with_capacity(12 + path1.len())
+    req.push_u32_le(handle.to_u32())
+    req.push_u32_le(probe_op_code(op))
+    req.push_u32_le(port)
+    req.push_str(path1)
+    let rc = btest.shim.Shim.linux_ns_probe(req.view_of(), path2, OP_BWRAP_PROBE)
+    pool.probes += 1
+    rc
+}
+
+pub fn close_pool(mut pool: BwrapPool) needs { btest.shim.Shim } {
+    let keys = pool.handles.keys_view()
+    for k in keys {
+        if pool.handles.lookup(k) is .Some(h) {
+            let _ = close_handle(h)
+        }
+    }
+    pool.handles = Map.new<str, i32>()
+}
+
+// Probe whether real `/usr/bin/bwrap` is installed and permitted to create unprivileged userns on this host.
+pub fn host_bwrap_available() -> bool needs { std.sys.Fs, std.sys.Process } {
+    if !(std.sys.Fs.exists("/usr/bin/bwrap") catch { std.sys.IoError { .. } => false }) {
+        return false
+    }
+    let cmd = std.sys.argv_command(["/usr/bin/bwrap", "--ro-bind", "/", "/", "--", "/bin/true"])
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    let st = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => return false
+    }
+    st.status == (std.sys.Exit.Code { code: 0 })
+}
+
+// Live 1:1 kernel parity verification on Linux hosts where userns + `/usr/bin/bwrap` are permitted.
+// Returns `.Ok(summary)` on parity pass (or Darwin/non-userns safe note), `.Err(detail)` on mismatch.
+pub fn verify_linux_bwrap_parity(ro_dir: str, rw_dir: str) -> Result<str, str> needs { btest.shim.Shim, std.sys.Fs, std.sys.Process } {
+    let plan = BwrapPlan {
+        ro_binds: [bind_same(ro_dir)],
+        rw_binds: [bind_same(rw_dir)],
+        tmpfs: [],
+        unshare_net: true,
+        unshare_pid: false,
+        cwd: rw_dir.clone(),
+        env_allow: [],
+    }
+    let pool = new_pool()
+    let h = acquire(mut pool, plan)
+    if h == RC_NON_LINUX {
+        return .Ok("darwin-safe: bwrap_pool returned RC_NON_LINUX (-99) cleanly")
+    }
+    if h == RC_NO_USERNS {
+        return .Ok("linux-no-userns: unprivileged userns disabled (RC_NO_USERNS)")
+    }
+    if h <= 0 {
+        return .Err("bwrap_pool acquire failed with rc=$h")
+    }
+    let ro_target = std.path.join(ro_dir, "blocked_write.txt")
+    let rw_target = std.path.join(rw_dir, "allowed_write.txt")
+    let rc_ro = probe_handle(mut pool, h, BwrapProbeOp.OpenW, ro_target, "", 0u32)
+    let rc_rw = probe_handle(mut pool, h, BwrapProbeOp.OpenW, rw_target, "", 0u32)
+    close_pool(mut pool)
+
+    if rc_ro != RC_EROFS && rc_ro != RC_EACCES && rc_ro != RC_EPERM {
+        return .Err("bwrap_pool RO write was NOT denied (rc=$rc_ro)")
+    }
+    if rc_rw != RC_ALLOW {
+        return .Err("bwrap_pool RW write was unexpectedly denied (rc=$rc_rw)")
+    }
+
+    if host_bwrap_available() {
+        let bw_ro_cmd = std.sys.argv_command([
+            "/usr/bin/bwrap", "--ro-bind", "/", "/", "--ro-bind", ro_dir.clone(), ro_dir.clone(),
+            "--bind", rw_dir.clone(), rw_dir.clone(), "--",
+            "/bin/sh", "-c", "touch \"$$1\" 2>/dev/null", "--", ro_target.clone()
+        ])
+        bw_ro_cmd.stdout = .Null
+        bw_ro_cmd.stderr = .Null
+        let st_ro = std.sys.Process.run_status(bw_ro_cmd) catch {
+            std.sys.IoError { .. } => return .Err("failed to execute /usr/bin/bwrap for RO parity")
+        }
+        if st_ro.status == (std.sys.Exit.Code { code: 0 }) {
+            return .Err("parity mismatch: /usr/bin/bwrap allowed RO write")
+        }
+        let bw_rw_cmd = std.sys.argv_command([
+            "/usr/bin/bwrap", "--ro-bind", "/", "/", "--ro-bind", ro_dir.clone(), ro_dir.clone(),
+            "--bind", rw_dir.clone(), rw_dir.clone(), "--",
+            "/bin/sh", "-c", "touch \"$$1\"", "--", std.path.join(rw_dir, "bwrap_ok.txt")
+        ])
+        bw_rw_cmd.stdout = .Null
+        bw_rw_cmd.stderr = .Null
+        let st_rw = std.sys.Process.run_status(bw_rw_cmd) catch {
+            std.sys.IoError { .. } => return .Err("failed to execute /usr/bin/bwrap for RW parity")
+        }
+        if st_rw.status != (std.sys.Exit.Code { code: 0 }) {
+            return .Err("parity mismatch: /usr/bin/bwrap denied RW write")
+        }
+        return .Ok("linux-live-parity: bwrap_pool (ro_rc=$rc_ro, rw_rc=$rc_rw) matched /usr/bin/bwrap 1:1")
+    }
+
+    .Ok("linux-userns-ok: bwrap_pool (ro_rc=$rc_ro, rw_rc=$rc_rw)")
+}
+
+test "bwrap_pool canonicalization, overlapping prefix separation, RO/RW key separation and symlink rejection" {
+    provide { std.sys.Host, btest.shim.Shim } {
+        let p_a = BwrapPlan {
+            ro_binds: [bind_same("/tmp/wt/"), bind_same("/usr")],
+            rw_binds: [bind_same("/tmp/out")],
+            tmpfs: ["/tmp/scratch"],
+            unshare_net: true,
+            unshare_pid: true,
+            cwd: "/tmp/wt",
+            env_allow: ["PATH", "HOME"],
+        }
+        let p_a_perm = BwrapPlan {
+            ro_binds: [bind_same("/usr/"), bind_same("/tmp/wt")],
+            rw_binds: [bind_same("/tmp/out/")],
+            tmpfs: ["/tmp/scratch/"],
+            unshare_net: true,
+            unshare_pid: true,
+            cwd: "/tmp/wt/",
+            env_allow: ["HOME", "PATH"],
+        }
+        let p_wt2 = BwrapPlan {
+            ro_binds: [bind_same("/tmp/wt2"), bind_same("/usr")],
+            rw_binds: [bind_same("/tmp/out")],
+            tmpfs: ["/tmp/scratch"],
+            unshare_net: true,
+            unshare_pid: true,
+            cwd: "/tmp/wt2",
+            env_allow: ["PATH", "HOME"],
+        }
+        let p_rw_swap = BwrapPlan {
+            ro_binds: [bind_same("/usr")],
+            rw_binds: [bind_same("/tmp/wt"), bind_same("/tmp/out")],
+            tmpfs: ["/tmp/scratch"],
+            unshare_net: true,
+            unshare_pid: true,
+            cwd: "/tmp/wt",
+            env_allow: ["PATH", "HOME"],
+        }
+
+        let .Ok(k1) = plan_key_sha256(p_a) else { assert false; return () }
+        let .Ok(k2) = plan_key_sha256(p_a_perm) else { assert false; return () }
+        let .Ok(k_wt2) = plan_key_sha256(p_wt2) else { assert false; return () }
+        let .Ok(k_rw) = plan_key_sha256(p_rw_swap) else { assert false; return () }
+        assert k1 == k2
+        assert k1 != k_wt2
+        assert k1 != k_rw
+        assert k_wt2 != k_rw
+
+        // Overlapping prefix guard: `/tmp/wt2/x` must NOT match `/tmp/wt`
+        assert path_is_under("/tmp/wt/file", "/tmp/wt")
+        assert !path_is_under("/tmp/wt2/file", "/tmp/wt")
+        assert evaluate_plan_access(p_a, "/tmp/wt/a.txt", BwrapProbeOp.OpenW) == RC_EROFS
+        assert evaluate_plan_access(p_a, "/tmp/wt/a.txt", BwrapProbeOp.OpenR) == RC_ALLOW
+        assert evaluate_plan_access(p_a, "/tmp/wt2/secret", BwrapProbeOp.OpenR) == RC_EACCES
+        assert evaluate_plan_access(p_a, "/tmp/out/ok.txt", BwrapProbeOp.OpenW) == RC_ALLOW
+
+        // Symlink escape rejection
+        let td = std.r#test.TempDir.with_prefix("btest-bwrap-sym-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let wt = std.path.join(td.path(), "wt")
+        let outside = std.path.join(td.path(), "outside.txt")
+        std.sys.Fs.make_dir_all(wt)?
+        std.sys.write_text(outside, "secret")?
+        let link_p = std.path.join(wt, "escape_link")
+        let s_rc = btest.shim.Shim.fs_symlink(outside, link_p)
+        assert s_rc == 0
+        let sym_plan = BwrapPlan {
+            ro_binds: [],
+            rw_binds: [bind_same(wt)],
+            tmpfs: [],
+            unshare_net: true,
+            unshare_pid: false,
+            cwd: wt.clone(),
+            env_allow: [],
+        }
+        assert evaluate_plan_access(sym_plan, link_p, BwrapProbeOp.OpenR) == RC_SYMLINK_ESCAPE
+    }
+}

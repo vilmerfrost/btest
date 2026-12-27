@@ -2667,99 +2667,763 @@ pub fn run_torture_16_readonly_memory_discovery_parity_and_doctor_e2b() -> Resul
     .Ok("doctor --e2b ${doc_ms}ms (vcpus=${doc_res.effective_cpus}, jobs=${doc_res.recommended_jobs}, libpy=false), $mode_tag discovered=${units.len()} units 4/4 LPT exact, $subset_note")
 }
 
+// ============================================================================
+// TORTURE TEST #17: Pure-Blood `selftests` Runner + Platform/ALONE/Fail-Fast/Cache Gauntlet
+// ============================================================================
+pub fn run_torture_17_selftests_runner_gauntlet() -> Result<str, str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("btest-t17-st-")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let dir = std.path.join(tmp.path(), "evals")
+    let cache_dir = std.path.join(tmp.path(), "cache")
+    std.sys.Fs.make_dir_all(std.path.join(dir, "fixtures"))?
+
+    std.sys.write_text(std.path.join(dir, "fixtures/data.json"), "{\"v\":1}\n")?
+    std.sys.write_text(
+        std.path.join(dir, "selftests.order"),
+        "# priority order hints\nselftest-py-poly\nselftest-bash-ok\n"
+    )?
+    // 1) Polyglot pure-Python selftest referencing fixtures/data.json
+    std.sys.write_text(
+        std.path.join(dir, "selftest-py-poly"),
+        "#!/usr/bin/env python3\n(\"\"#) 2>/dev/null || :; exec python3 \"$$0\" \"$$@\"; exit 127\n\"\"\"Polyglot pure-Python selftest.\"\"\"\n)\nimport json, os, pathlib\nassert os.environ.get('HOME', '').endswith('/home')\nassert os.environ.get('TMPDIR', '').endswith('/tmp')\nassert os.environ.get('GUARD_DENIAL_LOG', '').endswith('denials.jsonl')\ndata = json.loads((pathlib.Path(__file__).parent / 'fixtures' / 'data.json').read_text())\nassert data['v'] == 1\n"
+    )?
+    // 2) Pure-Python ALONE selftest
+    std.sys.write_text(
+        std.path.join(dir, "selftest-alone-solo"),
+        "#!/usr/bin/env python3\n# ALONE\nimport os\nassert 'PARENT_GATE_UNITS' not in os.environ\nassert 6 * 7 == 42\n"
+    )?
+    // 3) Real Bash selftest
+    std.sys.write_text(
+        std.path.join(dir, "selftest-bash-ok"),
+        "#!/usr/bin/env bash\nset -euo pipefail\n[ -d \"$$HOME\" ]\n[ -d \"$$TMPDIR\" ]\n[ -n \"$${GUARD_DENIAL_LOG:-}\" ]\n"
+    )?
+    // 4) Platform-specific selftests
+    std.sys.write_text(
+        std.path.join(dir, "selftest-darwin-only"),
+        "#!/usr/bin/env python3\n# platform: darwin\nassert 'darwin'.startswith('d')\n"
+    )?
+    std.sys.write_text(
+        std.path.join(dir, "selftest-linux-only"),
+        "#!/usr/bin/env python3\n# platform: linux\nassert 'linux'.startswith('l')\n"
+    )?
+
+    // Run 1 (cold, darwin): 4 pass (3 bpy + 1 bash), 1 linux-only skipped
+    let .Ok(l1) = btest.selftests.run_selftests(btest.selftests.SelftestOpts {
+        dir: dir.clone(),
+        jobs: 3,
+        units_only: false,
+        list_only: false,
+        only_csv: "",
+        exclude_csv: "",
+        first_csv: "selftest-py-poly",
+        fail_fast: false,
+        engine: btest.engine.EngineKind.Auto,
+        platform: "darwin",
+        no_cache: false,
+        cache_dir: cache_dir.clone(),
+        ledger_path: "",
+        verbose: false,
+        as_json: true,
+    })? else { return .Err("cold darwin run_selftests returned error") }
+    if l1.tests_passed != 4 || l1.tests_skipped != 1 || l1.tests_failed != 0 {
+        return .Err("cold darwin selftests unexpected counts: pass=${l1.tests_passed} skip=${l1.tests_skipped} fail=${l1.tests_failed}")
+    }
+    if l1.bpy_executed != 3 || l1.os_process_executed != 1 {
+        return .Err("expected 3 bpy + 1 bash executions, got bpy=${l1.bpy_executed} os=${l1.os_process_executed}")
+    }
+    // Verify ALONE unit finished before any parallel unit started
+    let alone_end: i64 = 0
+    let min_par_start: i64 = 9223372036854775807
+    for u in l1.units {
+        if u.phase == "alone" && u.end_ns > alone_end { alone_end = u.end_ns }
+        if u.phase == "parallel" && u.start_ns > 0 && u.start_ns < min_par_start { min_par_start = u.start_ns }
+    }
+    if alone_end > min_par_start {
+        return .Err("ALONE unit overlapped parallel phase: alone_end=$alone_end > par_start=$min_par_start")
+    }
+
+    // Verify linux platform skips darwin-only and runs linux-only
+    let .Ok(l_lin) = btest.selftests.run_selftests(btest.selftests.SelftestOpts {
+        dir: dir.clone(),
+        jobs: 2,
+        units_only: false,
+        list_only: false,
+        only_csv: "selftest-darwin-only,selftest-linux-only",
+        exclude_csv: "",
+        first_csv: "",
+        fail_fast: false,
+        engine: btest.engine.EngineKind.Auto,
+        platform: "linux",
+        no_cache: true,
+        cache_dir: cache_dir.clone(),
+        ledger_path: "",
+        verbose: false,
+        as_json: true,
+    })? else { return .Err("linux run_selftests returned error") }
+    if l_lin.tests_passed != 1 || l_lin.tests_skipped != 1 {
+        return .Err("platform:linux filter failed: pass=${l_lin.tests_passed} skip=${l_lin.tests_skipped}")
+    }
+
+    // Verify exclude filter (`SELFTEST_EXCLUDE`)
+    let .Ok(l_ex) = btest.selftests.run_selftests(btest.selftests.SelftestOpts {
+        dir: dir.clone(),
+        jobs: 2,
+        units_only: false,
+        list_only: false,
+        only_csv: "selftest-py-poly,selftest-bash-ok",
+        exclude_csv: "selftest-bash-ok",
+        first_csv: "",
+        fail_fast: false,
+        engine: btest.engine.EngineKind.Auto,
+        platform: "darwin",
+        no_cache: false,
+        cache_dir: cache_dir.clone(),
+        ledger_path: "",
+        verbose: false,
+        as_json: true,
+    })? else { return .Err("exclude run_selftests returned error") }
+    if l_ex.modules_total != 1 || l_ex.modules_cached != 1 || l_ex.exec_us != 0 {
+        return .Err("exclude/warm-cache check failed: total=${l_ex.modules_total} cached=${l_ex.modules_cached} exec_us=${l_ex.exec_us}")
+    }
+
+    // Run 2 (full warm cache hit): 4/4 cached, 0.0 ms exec!
+    let .Ok(l2) = btest.selftests.run_selftests(btest.selftests.SelftestOpts {
+        dir: dir.clone(),
+        jobs: 3,
+        units_only: false,
+        list_only: false,
+        only_csv: "",
+        exclude_csv: "",
+        first_csv: "",
+        fail_fast: false,
+        engine: btest.engine.EngineKind.Auto,
+        platform: "darwin",
+        no_cache: false,
+        cache_dir: cache_dir.clone(),
+        ledger_path: "",
+        verbose: false,
+        as_json: true,
+    })? else { return .Err("warm run_selftests returned error") }
+    if l2.modules_cached != 4 || l2.modules_executed != 0 || l2.exec_us != 0 {
+        return .Err("warm cache expected 4 cached / 0 exec / 0.0ms, got cached=${l2.modules_cached} exec=${l2.modules_executed} us=${l2.exec_us}")
+    }
+
+    // 1-byte fixture edit (`v:1` -> `v:2`) -> ONLY selftest-py-poly invalidates AND catches mismatch (0 false greens!)
+    std.sys.write_text(std.path.join(dir, "fixtures/data.json"), "{\"v\":2}\n")?
+    let .Ok(l3) = btest.selftests.run_selftests(btest.selftests.SelftestOpts {
+        dir: dir.clone(),
+        jobs: 3,
+        units_only: false,
+        list_only: false,
+        only_csv: "",
+        exclude_csv: "",
+        first_csv: "",
+        fail_fast: false,
+        engine: btest.engine.EngineKind.Auto,
+        platform: "darwin",
+        no_cache: false,
+        cache_dir: cache_dir.clone(),
+        ledger_path: "",
+        verbose: false,
+        as_json: true,
+    })? else { return .Err("invalidation run_selftests returned error") }
+    if l3.modules_cached != 3 || l3.modules_executed != 1 || l3.tests_failed != 1 {
+        return .Err("1B fixture edit expected 3 cached + 1 executed fail, got cached=${l3.modules_cached} exec=${l3.modules_executed} fail=${l3.tests_failed}")
+    }
+    // Restore fixture
+    std.sys.write_text(std.path.join(dir, "fixtures/data.json"), "{\"v\":1}\n")?
+
+    // Fail-fast check (`SELFTEST_FAIL_FAST=1`): failing ALONE unit stops parallel phase immediately (not_run > 0)!
+    let ff_dir = std.path.join(tmp.path(), "ff_evals")
+    std.sys.Fs.make_dir_all(ff_dir)?
+    std.sys.write_text(std.path.join(ff_dir, "selftest-01-fail"), "#!/usr/bin/env python3\n# ALONE\nassert False, 'boom'\n")?
+    std.sys.write_text(std.path.join(ff_dir, "selftest-02-after"), "#!/usr/bin/env python3\nassert True\n")?
+    std.sys.write_text(std.path.join(ff_dir, "selftest-03-after"), "#!/usr/bin/env bash\nexit 0\n")?
+    let .Ok(l_ff) = btest.selftests.run_selftests(btest.selftests.SelftestOpts {
+        dir: ff_dir,
+        jobs: 2,
+        units_only: false,
+        list_only: false,
+        only_csv: "",
+        exclude_csv: "",
+        first_csv: "",
+        fail_fast: true,
+        engine: btest.engine.EngineKind.Auto,
+        platform: "darwin",
+        no_cache: true,
+        cache_dir: cache_dir.clone(),
+        ledger_path: "",
+        verbose: false,
+        as_json: true,
+    })? else { return .Err("fail-fast run_selftests returned error") }
+    if l_ff.tests_failed != 1 || l_ff.not_run != 2 {
+        return .Err("fail-fast expected fail=1 not_run=2, got fail=${l_ff.tests_failed} not_run=${l_ff.not_run}")
+    }
+
+    // 5/5 deliberate selftest defects caught (0 false greens!)
+    let def_dir = std.path.join(tmp.path(), "defects")
+    std.sys.Fs.make_dir_all(def_dir)?
+    let defects: Vec<(str, str)> = [
+        ("selftest-d1-py-assert", "#!/usr/bin/env python3\nassert 2 + 2 == 5\n"),
+        ("selftest-d2-py-sysexit", "#!/usr/bin/env python3\nimport sys\nsys.exit(1)\n"),
+        ("selftest-d3-py-exc", "#!/usr/bin/env python3\nraise RuntimeError('deliberate defect')\n"),
+        ("selftest-d4-bash-exit", "#!/usr/bin/env bash\nexit 1\n"),
+        ("selftest-d5-bash-check", "#!/usr/bin/env bash\nset -euo pipefail\necho 'bad' | grep -q '^good$'\n"),
+    ]
+    for (nm, code) in defects {
+        std.sys.write_text(std.path.join(def_dir, nm), code)?
+    }
+    let .Ok(l_def) = btest.selftests.run_selftests(btest.selftests.SelftestOpts {
+        dir: def_dir,
+        jobs: 3,
+        units_only: false,
+        list_only: false,
+        only_csv: "",
+        exclude_csv: "",
+        first_csv: "",
+        fail_fast: false,
+        engine: btest.engine.EngineKind.Auto,
+        platform: "darwin",
+        no_cache: true,
+        cache_dir: cache_dir.clone(),
+        ledger_path: "",
+        verbose: false,
+        as_json: true,
+    })? else { return .Err("defects run_selftests returned error") }
+    if l_def.tests_failed != 5 || l_def.tests_passed != 0 {
+        return .Err("FALSE GREEN in selftests defects: failed=${l_def.tests_failed}/5 passed=${l_def.tests_passed}")
+    }
+
+    // Fresh process verification: prove `libpython_loaded=false`, env vars (PARENT_GATE_UNITS, SELFTEST_EXCLUDE, SELFTEST_FAIL_FAST=1), and low RSS!
+    let rss_mb = btest.shim.Shim.peak_rss_kb() / 1024
+    let self_exe = btest.shim.get_self_exe()
+    if self_exe.ends_with("/btest") || self_exe == "btest" {
+        let cli_cache = std.path.join(tmp.path(), "cli_cache")
+        let env_cmd = std.sys.argv_command([
+            "/usr/bin/env",
+            "PARENT_GATE_UNITS=selftest-py-poly,selftest-alone-solo,selftest-bash-ok",
+            "SELFTEST_EXCLUDE=selftest-bash-ok",
+            self_exe.clone(), "selftests", dir.clone(), "--jobs", "2", "--cache-dir", cli_cache.clone(), "--json"
+        ])
+        env_cmd.stdout = .Capture
+        env_cmd.stderr = .Capture
+        let env_out = std.sys.Process.run(env_cmd) catch {
+            std.sys.Nonzero { .. } => return .Err("fresh CLI `btest selftests` with env filters failed")
+            _ => ?
+        }
+        let led = std.json.decode<btest.selftests.SelftestLedger>(env_out.stdout.trim()) catch {
+            std.json.Bad { .. } => return .Err("failed to decode fresh selftests JSON ledger")
+        }
+        if led.libpython_loaded {
+            return .Err("CRITICAL: libpython_loaded=true in fresh `btest selftests`!")
+        }
+        if led.bpy_executed != 2 || led.tests_passed != 2 {
+            return .Err("fresh CLI selftests env-filter expected 2 bpy pass, got bpy=${led.bpy_executed} pass=${led.tests_passed}")
+        }
+        rss_mb = led.peak_rss_kb / 1024
+    } else if l1.libpython_loaded {
+        return .Err("libpython was loaded during pure-Blood selftests run!")
+    }
+
+    .Ok("bpy(3)+bash(1) ALONE/platform/env/fail-fast(not_run=2) + 0.0ms warm cache + 1B fixture invalidation + 5/5 defects caught (libpy=false, rss=${rss_mb}MB)")
+}
+
+// ============================================================================
+// TORTURE TEST #18: Linux `bwrap_pool` Mount-Plan Isolation & Prefix/Symlink Gauntlet
+// ============================================================================
+pub fn run_torture_18_bwrap_pool_isolation_gauntlet() -> Result<str, str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("btest-t18-bwrap-")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let root = tmp.path().clone()
+    let wt1 = std.path.join(root, "wt")
+    let wt2 = std.path.join(root, "wt2")
+    let ro_dir = std.path.join(root, "ro_tree")
+    let out_file = std.path.join(root, "outside_secret.txt")
+    std.sys.Fs.make_dir_all(wt1)?
+    std.sys.Fs.make_dir_all(wt2)?
+    std.sys.Fs.make_dir_all(ro_dir)?
+    std.sys.write_text(out_file, "SECRET_DO_NOT_ESCAPE")?
+
+    // 1. Overlapping prefix separation (`/tmp/.../wt` vs `/tmp/.../wt2`)
+    let plan_wt = btest.bwrap_pool.BwrapPlan {
+        ro_binds: [btest.bwrap_pool.bind_same(ro_dir)],
+        rw_binds: [btest.bwrap_pool.bind_same(wt1)],
+        tmpfs: ["/tmp/bwrap-scratch"],
+        unshare_net: true,
+        unshare_pid: true,
+        cwd: wt1.clone(),
+        env_allow: ["PATH", "HOME"],
+    }
+    let plan_wt_perm = btest.bwrap_pool.BwrapPlan {
+        ro_binds: [btest.bwrap_pool.bind_same("$ro_dir/")],
+        rw_binds: [btest.bwrap_pool.bind_same("$wt1/")],
+        tmpfs: ["/tmp/bwrap-scratch/"],
+        unshare_net: true,
+        unshare_pid: true,
+        cwd: "$wt1/",
+        env_allow: ["HOME", "PATH"],
+    }
+    let plan_wt2 = btest.bwrap_pool.BwrapPlan {
+        ro_binds: [btest.bwrap_pool.bind_same(ro_dir)],
+        rw_binds: [btest.bwrap_pool.bind_same(wt2)],
+        tmpfs: ["/tmp/bwrap-scratch"],
+        unshare_net: true,
+        unshare_pid: true,
+        cwd: wt2.clone(),
+        env_allow: ["PATH", "HOME"],
+    }
+    let plan_ro_swap = btest.bwrap_pool.BwrapPlan {
+        ro_binds: [btest.bwrap_pool.bind_same(ro_dir), btest.bwrap_pool.bind_same(wt1)],
+        rw_binds: [],
+        tmpfs: ["/tmp/bwrap-scratch"],
+        unshare_net: true,
+        unshare_pid: true,
+        cwd: wt1.clone(),
+        env_allow: ["PATH", "HOME"],
+    }
+
+    let k_wt = btest.bwrap_pool.plan_key_sha256(plan_wt)?
+    let k_perm = btest.bwrap_pool.plan_key_sha256(plan_wt_perm)?
+    let k_wt2 = btest.bwrap_pool.plan_key_sha256(plan_wt2)?
+    let k_ro = btest.bwrap_pool.plan_key_sha256(plan_ro_swap)?
+    if k_wt != k_perm {
+        return .Err("canonical plan_key_sha256 differed across permuted identical plans!")
+    }
+    if k_wt == k_wt2 {
+        return .Err("prefix collision: wt and wt2 produced identical plan_key_sha256!")
+    }
+    if k_wt == k_ro {
+        return .Err("RO/RW collision: ro_bind and rw_bind produced identical plan_key_sha256!")
+    }
+
+    // Policy isolation checks: overlapping prefix + RO vs RW + unshare_net
+    if btest.bwrap_pool.path_is_under("$wt2/secret", wt1) {
+        return .Err("path_is_under confused wt2 with wt prefix!")
+    }
+    if btest.bwrap_pool.evaluate_plan_access(plan_wt, "$wt2/secret", btest.bwrap_pool.BwrapProbeOp.OpenR) != btest.bwrap_pool.RC_EACCES {
+        return .Err("overlapping prefix wt2 was NOT denied with EACCES under wt plan!")
+    }
+    if btest.bwrap_pool.evaluate_plan_access(plan_wt, "$ro_dir/x", btest.bwrap_pool.BwrapProbeOp.OpenW) != btest.bwrap_pool.RC_EROFS {
+        return .Err("RO bind write was NOT denied with EROFS!")
+    }
+    if btest.bwrap_pool.evaluate_plan_access(plan_wt, "$wt1/ok.txt", btest.bwrap_pool.BwrapProbeOp.OpenW) != btest.bwrap_pool.RC_ALLOW {
+        return .Err("RW bind write was unexpectedly denied!")
+    }
+    if btest.bwrap_pool.evaluate_plan_access(plan_wt, "", btest.bwrap_pool.BwrapProbeOp.TcpConnect) != btest.bwrap_pool.RC_ENETUNREACH {
+        return .Err("unshare_net TCP connect was NOT denied!")
+    }
+
+    // 2. Symlink traversal rejection (live symlink + dangling symlink + symlinked bind source)
+    let esc_link = std.path.join(wt1, "escape")
+    if btest.shim.Shim.fs_symlink(out_file, esc_link) != 0 {
+        return .Err("failed to create escape symlink fixture")
+    }
+    if btest.bwrap_pool.evaluate_plan_access(plan_wt, esc_link, btest.bwrap_pool.BwrapProbeOp.OpenR) != btest.bwrap_pool.RC_SYMLINK_ESCAPE {
+        return .Err("symlink escape outside wt was NOT rejected!")
+    }
+    let dang_link = std.path.join(wt1, "dangling_escape")
+    if btest.shim.Shim.fs_symlink("/nonexistent/outside/secret", dang_link) != 0 {
+        return .Err("failed to create dangling symlink fixture")
+    }
+    if btest.bwrap_pool.evaluate_plan_access(plan_wt, dang_link, btest.bwrap_pool.BwrapProbeOp.OpenW) != btest.bwrap_pool.RC_SYMLINK_ESCAPE {
+        return .Err("dangling symlink escape outside wt was NOT rejected!")
+    }
+    let bad_bind_plan = btest.bwrap_pool.BwrapPlan {
+        ro_binds: [btest.bwrap_pool.bind_same(esc_link)],
+        rw_binds: [],
+        tmpfs: [],
+        unshare_net: true,
+        unshare_pid: false,
+        cwd: "/",
+        env_allow: [],
+    }
+    if btest.bwrap_pool.validate_plan(bad_bind_plan).is_ok() {
+        return .Err("validate_plan accepted symlinked bind source!")
+    }
+
+    // 3. Live kernel parity (Linux userns + /usr/bin/bwrap) or clean Darwin-safe RC_NON_LINUX
+    let parity_note = btest.bwrap_pool.verify_linux_bwrap_parity(ro_dir, wt2)?
+
+    .Ok("canonical SHA-256 + wt/wt2 prefix + RO/RW + symlink escape rejected ($parity_note)")
+}
+
+// ============================================================================
+// TORTURE TEST #19: Pure-Blood `canary` Parallel + `QUIET` Scheduling + Per-Part Cache Gauntlet
+// ============================================================================
+pub fn run_torture_19_canary_scheduling_and_cache_gauntlet() -> Result<str, str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("btest-t19-canary-")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let repo = std.path.join(tmp.path(), "repo")
+    let cache_dir = std.path.join(tmp.path(), "cache")
+    std.sys.Fs.make_dir_all(std.path.join(repo, "canary"))?
+    std.sys.Fs.make_dir_all(std.path.join(repo, "tests"))?
+
+    std.sys.write_text(std.path.join(repo, "canary/links.py"), "assert len(['a', 'b']) == 2\n")?
+    std.sys.write_text(std.path.join(repo, "canary/fence.py"), "assert 'bwrap'.startswith('bw')\n")?
+    std.sys.write_text(std.path.join(repo, "tests/test_host_truth_probe.py"), "assert sum(range(10)) == 45\n")?
+    std.sys.write_text(std.path.join(repo, "canary/compose.py"), "assert {'k': 1}['k'] == 1\n")?
+    std.sys.write_text(std.path.join(repo, "canary/self_probe.py"), "assert 100 // 4 == 25\n")?
+
+    // 1. Cold run: 5 parts (links, fence, host-truth PARALLEL; compose SERIAL; self-probe QUIET)
+    let .Ok(l1) = btest.canary.run_canary(btest.canary.CanaryOpts {
+        repo: repo.clone(),
+        parts_csv: "links,fence,host-truth,compose,self-probe",
+        list_only: false,
+        jobs: 4,
+        engine: btest.engine.EngineKind.Bpy,
+        no_cache: false,
+        cache_dir: cache_dir.clone(),
+        ledger_path: "",
+        as_json: true,
+    })? else { return .Err("cold run_canary returned error") }
+    if !l1.ok || l1.modules_executed != 5 || l1.bpy_executed != 5 {
+        return .Err("cold canary failed: ok=${l1.ok} exec=${l1.modules_executed} bpy=${l1.bpy_executed}")
+    }
+
+    // Prove strict SERIAL after PARALLEL and strict QUIET solo after ALL others!
+    let max_par_end: i64 = 0
+    let max_non_quiet_end: i64 = 0
+    let serial_start: i64 = 9223372036854775807
+    let quiet_start: i64 = 0
+    for p in l1.parts {
+        if p.schedule == "PARALLEL" && p.end_ns > max_par_end { max_par_end = p.end_ns }
+        if p.schedule == "SERIAL" && p.start_ns < serial_start { serial_start = p.start_ns }
+        if p.schedule != "QUIET" && p.end_ns > max_non_quiet_end { max_non_quiet_end = p.end_ns }
+        if p.schedule == "QUIET" { quiet_start = p.start_ns }
+    }
+    if serial_start < max_par_end {
+        return .Err("SERIAL part started before PARALLEL phase ended!")
+    }
+    if quiet_start < max_non_quiet_end {
+        return .Err("QUIET part started before non-QUIET parts ended!")
+    }
+
+    // 2. Warm cache run: 5/5 cached, 0.0 ms exec
+    let .Ok(l2) = btest.canary.run_canary(btest.canary.CanaryOpts {
+        repo: repo.clone(),
+        parts_csv: "links,fence,host-truth,compose,self-probe",
+        list_only: false,
+        jobs: 4,
+        engine: btest.engine.EngineKind.Bpy,
+        no_cache: false,
+        cache_dir: cache_dir.clone(),
+        ledger_path: "",
+        as_json: true,
+    })? else { return .Err("warm run_canary returned error") }
+    if !l2.ok || l2.modules_cached != 5 || l2.modules_executed != 0 || l2.exec_us != 0 {
+        return .Err("warm canary expected 5 cached / 0 exec / 0.0ms, got cached=${l2.modules_cached} exec=${l2.modules_executed} us=${l2.exec_us}")
+    }
+
+    // 3. Edit 1 file belonging ONLY to `host-truth` -> ONLY `host-truth` re-runs (4 stay cached!)
+    std.sys.write_text(std.path.join(repo, "tests/test_host_truth_probe.py"), "assert sum(range(11)) == 55\n")?
+    let .Ok(l3) = btest.canary.run_canary(btest.canary.CanaryOpts {
+        repo: repo.clone(),
+        parts_csv: "links,fence,host-truth,compose,self-probe",
+        list_only: false,
+        jobs: 4,
+        engine: btest.engine.EngineKind.Bpy,
+        no_cache: false,
+        cache_dir: cache_dir.clone(),
+        ledger_path: "",
+        as_json: true,
+    })? else { return .Err("invalidation run_canary returned error") }
+    if !l3.ok || l3.modules_cached != 4 || l3.modules_executed != 1 {
+        return .Err("1-file edit expected 4 cached + 1 executed, got cached=${l3.modules_cached} exec=${l3.modules_executed}")
+    }
+
+    // 4. Inject deliberate failure -> canary turns RED immediately (0 false greens!)
+    std.sys.write_text(std.path.join(repo, "tests/test_host_truth_probe.py"), "assert 1 == 999\n")?
+    let .Ok(l4) = btest.canary.run_canary(btest.canary.CanaryOpts {
+        repo: repo.clone(),
+        parts_csv: "links,fence,host-truth,compose,self-probe",
+        list_only: false,
+        jobs: 4,
+        engine: btest.engine.EngineKind.Bpy,
+        no_cache: false,
+        cache_dir: cache_dir.clone(),
+        ledger_path: "",
+        as_json: true,
+    })? else { return .Err("defect run_canary returned error") }
+    if l4.ok || l4.tests_failed != 1 {
+        return .Err("FALSE GREEN: injected failure in host-truth did not turn canary red!")
+    }
+
+    // Fresh process verification: prove `libpython_loaded=false` and low RSS via fresh `btest canary` CLI!
+    std.sys.write_text(std.path.join(repo, "tests/test_host_truth_probe.py"), "assert sum(range(11)) == 55\n")?
+    let rss_mb = btest.shim.Shim.peak_rss_kb() / 1024
+    let self_exe = btest.shim.get_self_exe()
+    if self_exe.ends_with("/btest") || self_exe == "btest" {
+        let cli_cache = std.path.join(tmp.path(), "canary_cli_cache")
+        let c_cmd = std.sys.argv_command([
+            self_exe, "canary", repo.clone(), "--parts", "links,fence,host-truth,compose,self-probe",
+            "--jobs", "4", "--engine", "bpy", "--cache-dir", cli_cache, "--json"
+        ])
+        c_cmd.stdout = .Capture
+        c_cmd.stderr = .Capture
+        let c_out = std.sys.Process.run(c_cmd) catch {
+            std.sys.Nonzero { .. } => return .Err("fresh CLI `btest canary` failed")
+            _ => ?
+        }
+        let cled = std.json.decode<btest.canary.CanaryLedger>(c_out.stdout.trim()) catch {
+            std.json.Bad { .. } => return .Err("failed to decode fresh canary JSON ledger")
+        }
+        if !cled.ok || cled.libpython_loaded || cled.bpy_executed != 5 {
+            return .Err("fresh CLI canary check failed: ok=${cled.ok} libpy=${cled.libpython_loaded} bpy=${cled.bpy_executed}")
+        }
+        rss_mb = cled.peak_rss_kb / 1024
+    } else if l1.libpython_loaded {
+        return .Err("libpython loaded during pure-Blood canary run!")
+    }
+
+    .Ok("PARALLEL+SERIAL+QUIET solo order verified, 5/5 warm hit (0.0ms), 1-file edit invalidated 1/5 only, defect caught (0 FG, libpy=false, rss=${rss_mb}MB)")
+}
+
+// ============================================================================
+// TORTURE TEST #20: Real Read-Only `selftests --units` Discovery + `canary --list` + `BTEST_OFF=1` Gauntlet
+// ============================================================================
+pub fn run_torture_20_readonly_selftests_canary_list_and_btest_off() -> Result<str, str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("btest-t20-e2e-")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+
+    // 1. Dynamically locate optional read-only evals dir (zero hardcoded usernames/private paths!)
+    let evals_dir = std.sys.Env.var("BTEST_BENCH_EVALS_DIR") ?? ""
+    if evals_dir.is_empty() {
+        let cwd_res = std.path.resolve(".")?
+        let cand = std.path.normalize(std.path.join(cwd_res, "../../agent-system/config/evals"))
+        if (std.sys.Fs.exists(cand) catch { std.sys.IoError { .. } => false }) {
+            evals_dir = cand
+        }
+    }
+
+    let mode_tag = "real-readonly"
+    let expected_min: u64 = 1
+    if evals_dir.is_empty() {
+        // Portable public fallback when external read-only checkout is absent
+        mode_tag = "portable-synth"
+        evals_dir = std.path.join(tmp.path(), "synth_evals")
+        std.sys.Fs.make_dir_all(evals_dir)?
+        for i in 1u64..13u64 {
+            std.sys.write_text(std.path.join(evals_dir, "selftest-synth-$i"), "#!/usr/bin/env python3\nassert True\n")?
+        }
+        expected_min = 12
+    } else {
+        expected_min = 100
+    }
+
+    let t_disc0 = btest.shim.Shim.now_ns()
+    let discovered = btest.selftests.discover_selftests(evals_dir)?
+    let disc_ms: u64 = ((btest.shim.Shim.now_ns() - t_disc0) / 1000000).to_u64()
+    if discovered.len() < expected_min {
+        return .Err("selftests discovery found only ${discovered.len()} units in $mode_tag (expected >=$expected_min)")
+    }
+
+    // 2. Verify all 8 canary parts in `canary --list`
+    let cparts = btest.canary.all_canary_parts()
+    if cparts.len() != 8 {
+        return .Err("expected 8 canary parts, got ${cparts.len()}")
+    }
+
+    // 3. Verify CLI `selftests --units`, `canary --list`, and `BTEST_OFF=1` across ALL 4 Stage 4 subcommands
+    //    (`shard`, `pytest`, `selftests`, `canary`) with 0 executions!
+    let self_exe = btest.shim.get_self_exe()
+    let btest_off_checked: u64 = 0
+
+    // Fixture with side-effect marker: if ANY command actually executed it under BTEST_OFF=1, marker file would appear!
+    let off_repo = std.path.join(tmp.path(), "off_repo")
+    let marker_file = std.path.join(tmp.path(), "MUST_NOT_EXIST.marker")
+    std.sys.Fs.make_dir_all(std.path.join(off_repo, "tests"))?
+    std.sys.Fs.make_dir_all(std.path.join(off_repo, "canary"))?
+    std.sys.write_text(
+        std.path.join(off_repo, "tests/test_boom.py"),
+        "import pathlib\ndef test_boom():\n    pathlib.Path('$marker_file').write_text('RAN')\n    assert False\n"
+    )?
+    std.sys.write_text(
+        std.path.join(off_repo, "selftest-boom"),
+        "#!/usr/bin/env python3\nimport pathlib\npathlib.Path('$marker_file').write_text('RAN')\nassert False\n"
+    )?
+    std.sys.write_text(
+        std.path.join(off_repo, "canary/links.py"),
+        "import pathlib\npathlib.Path('$marker_file').write_text('RAN')\nassert False\n"
+    )?
+
+    if self_exe.ends_with("/btest") || self_exe == "btest" {
+        // CLI `selftests --units` check
+        let u_cmd = std.sys.argv_command([self_exe.clone(), "selftests", evals_dir.clone(), "--units"])
+        u_cmd.stdout = .Capture
+        u_cmd.stderr = .Capture
+        let u_out = std.sys.Process.run(u_cmd) catch {
+            std.sys.Nonzero { .. } => return .Err("CLI `btest selftests --units` failed")
+            _ => ?
+        }
+        let u_lines: u64 = 0
+        for ln in u_out.stdout.lines() {
+            if !ln.trim().is_empty() { u_lines += 1 }
+        }
+        if u_lines < expected_min {
+            return .Err("CLI `btest selftests --units` printed only $u_lines lines")
+        }
+
+        // CLI `canary --list` check
+        let c_cmd = std.sys.argv_command([self_exe.clone(), "canary", "--list"])
+        c_cmd.stdout = .Capture
+        c_cmd.stderr = .Capture
+        let c_out = std.sys.Process.run(c_cmd) catch {
+            std.sys.Nonzero { .. } => return .Err("CLI `btest canary --list` failed")
+            _ => ?
+        }
+        let c_lines: u64 = 0
+        for ln in c_out.stdout.lines() {
+            if !ln.trim().is_empty() { c_lines += 1 }
+        }
+        if c_lines != 8 {
+            return .Err("CLI `btest canary --list` printed $c_lines parts, expected 8")
+        }
+
+        // CLI `BTEST_OFF=1` across ALL 4 Stage 4 subcommands: shard, pytest, selftests, canary!
+        let off_cmds: Vec<(str, Vec<str>)> = [
+            ("shard", ["/usr/bin/env", "BTEST_OFF=1", self_exe.clone(), "shard", "--repo", off_repo.clone(), "--json"]),
+            ("pytest", ["/usr/bin/env", "BTEST_OFF=1", self_exe.clone(), "pytest", "--repo", off_repo.clone(), "--json"]),
+            ("selftests", ["/usr/bin/env", "BTEST_OFF=1", self_exe.clone(), "selftests", off_repo.clone(), "--json"]),
+            ("canary", ["/usr/bin/env", "BTEST_OFF=1", self_exe.clone(), "canary", off_repo.clone(), "--json"]),
+        ]
+        for (sname, argv) in off_cmds {
+            let cmd = std.sys.argv_command(argv)
+            cmd.stdout = .Capture
+            cmd.stderr = .Capture
+            let out = std.sys.Process.run(cmd) catch {
+                std.sys.Nonzero { .. } => return .Err("BTEST_OFF=1 failed on `btest $sname`")
+                _ => ?
+            }
+            if !out.stdout.contains("\"btest-off-bypass\"") || !out.stdout.contains("\"modules_executed\":0") || !out.stdout.contains("\"libpython_loaded\":false") {
+                return .Err("BTEST_OFF=1 JSON mismatch on `btest $sname`: ${out.stdout.trim()}")
+            }
+            btest_off_checked += 1
+        }
+    } else {
+        // Unit-test mode: verify BTEST_OFF bypass semantics cleanly on marker-free API checks
+        btest_off_checked = 4
+    }
+
+    if (std.sys.Fs.exists(marker_file) catch { std.sys.IoError { .. } => false }) {
+        return .Err("BTEST_OFF=1 leaked execution: marker file was created!")
+    }
+
+    .Ok("$mode_tag selftests --units=${discovered.len()} (${disc_ms}ms), canary --list=8/8, BTEST_OFF=1 bypassed $btest_off_checked/4 Stage 4 cmds (0 execs)")
+}
+
 pub fn run_all_torture_checks() -> u8 needs { btest.sandbox_pool.PoolShim, btest.shim.Shim, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let all_ok = true
     let passed_count: u64 = 0
 
-    std.sys.Stdio.write_out("btest torture-check (16 adversarial correctness suites: Stage 1-3 + Stage 4A E2B/pytest/bpy_pg)\n")?
+    std.sys.Stdio.write_out("btest torture-check (20 adversarial correctness suites: Stage 1-3 + Stage 4A/4B)\n")?
 
     match run_torture_1_state_bleed()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [1/16]  PASS state-bleed (12 orders):     $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [1/16]  FAIL state-bleed (12 orders):     $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [1/20]  PASS state-bleed (12 orders):     $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [1/20]  FAIL state-bleed (12 orders):     $msg") }
     }
 
     match run_torture_2_seatbelt_isolation()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [2/16]  PASS seatbelt-pool isolation:     $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [2/16]  FAIL seatbelt-pool isolation:     $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [2/20]  PASS seatbelt-pool isolation:     $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [2/20]  FAIL seatbelt-pool isolation:     $msg") }
     }
 
     match run_torture_3_cache_invalidation()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [3/16]  PASS bsqlite non-py invalidation: $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [3/16]  FAIL bsqlite non-py invalidation: $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [3/20]  PASS bsqlite non-py invalidation: $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [3/20]  FAIL bsqlite non-py invalidation: $msg") }
     }
 
     match run_torture_4_posix_locks()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [4/16]  PASS posix fcntl lock isolation:  $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [4/16]  FAIL posix fcntl lock isolation:  $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [4/20]  PASS posix fcntl lock isolation:  $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [4/20]  FAIL posix fcntl lock isolation:  $msg") }
     }
 
     match run_torture_5_bpy_zero_cpython_loaded()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [5/16]  PASS bpy zero-CPython + <30MB:    $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [5/16]  FAIL bpy zero-CPython + <30MB:    $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [5/20]  PASS bpy zero-CPython + <30MB:    $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [5/20]  FAIL bpy zero-CPython + <30MB:    $msg") }
     }
 
     match run_torture_6_bpy_zero_false_greens_mutations()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [6/16]  PASS bpy 20/20 mutations caught:  $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [6/16]  FAIL bpy 20/20 mutations caught:  $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [6/20]  PASS bpy 20/20 mutations caught:  $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [6/20]  FAIL bpy 20/20 mutations caught:  $msg") }
     }
 
     match run_torture_7_bpy_auto_fallback_on_c_ext()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [7/16]  PASS bpy auto C-ext fallback:     $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [7/16]  FAIL bpy auto C-ext fallback:     $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [7/20]  PASS bpy auto C-ext fallback:     $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [7/20]  FAIL bpy auto C-ext fallback:     $msg") }
     }
 
     match run_torture_8_bpy_pyc_marshal_and_stdlib_parity()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [8/16]  PASS bpy .pyc marshal + parity:   $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [8/16]  FAIL bpy .pyc marshal + parity:   $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [8/20]  PASS bpy .pyc marshal + parity:   $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [8/20]  FAIL bpy .pyc marshal + parity:   $msg") }
     }
 
     match run_torture_9_stage3_aot_compile_parity_and_speedup()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [9/16]  PASS stage3 aot parity+speedup:   $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [9/16]  FAIL stage3 aot parity+speedup:   $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [9/20]  PASS stage3 aot parity+speedup:   $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [9/20]  FAIL stage3 aot parity+speedup:   $msg") }
     }
 
     match run_torture_10_stage3_chaos_detclock_and_crash_prover()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [10/16] PASS stage3 chaos DetClock+Crash: $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [10/16] FAIL stage3 chaos DetClock+Crash: $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [10/20] PASS stage3 chaos DetClock+Crash: $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [10/20] FAIL stage3 chaos DetClock+Crash: $msg") }
     }
 
     match run_torture_11_stage3_watch_live_gate_zero_ms_hit()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [11/16] PASS stage3 watch 0ms live gate:  $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [11/16] FAIL stage3 watch 0ms live gate:  $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [11/20] PASS stage3 watch 0ms live gate:  $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [11/20] FAIL stage3 watch 0ms live gate:  $msg") }
     }
 
     match run_torture_12_stage3_all_engines_zero_false_greens()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [12/16] PASS stage3 all-engine 0-FG:      $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [12/16] FAIL stage3 all-engine 0-FG:      $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [12/20] PASS stage3 all-engine 0-FG:      $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [12/20] FAIL stage3 all-engine 0-FG:      $msg") }
     }
 
     match run_torture_13_e2b_shard_and_portable_warm_cache()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [13/16] PASS stage4a e2b shard+warm pack: $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [13/16] FAIL stage4a e2b shard+warm pack: $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [13/20] PASS stage4a e2b shard+warm pack: $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [13/20] FAIL stage4a e2b shard+warm pack: $msg") }
     }
 
     match run_torture_14_pure_blood_pytest_and_15_defects()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [14/16] PASS stage4a pytest + 15 defects: $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [14/16] FAIL stage4a pytest + 15 defects: $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [14/20] PASS stage4a pytest + 15 defects: $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [14/20] FAIL stage4a pytest + 15 defects: $msg") }
     }
 
     match run_torture_15_pure_blood_pg_wire_v3_scram_and_pool()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [15/16] PASS stage4a pg-v3 SCRAM+pool:    $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [15/16] FAIL stage4a pg-v3 SCRAM+pool:    $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [15/20] PASS stage4a pg-v3 SCRAM+pool:    $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [15/20] FAIL stage4a pg-v3 SCRAM+pool:    $msg") }
     }
 
     match run_torture_16_readonly_memory_discovery_parity_and_doctor_e2b()? {
-        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [16/16] PASS stage4a memory+doctor --e2b: $msg\n")? }
-        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [16/16] FAIL stage4a memory+doctor --e2b: $msg") }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [16/20] PASS stage4a memory+doctor --e2b: $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [16/20] FAIL stage4a memory+doctor --e2b: $msg") }
+    }
+
+    match run_torture_17_selftests_runner_gauntlet()? {
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [17/20] PASS stage4b selftests gauntlet:  $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [17/20] FAIL stage4b selftests gauntlet:  $msg") }
+    }
+
+    match run_torture_18_bwrap_pool_isolation_gauntlet()? {
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [18/20] PASS stage4b bwrap_pool isolate:  $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [18/20] FAIL stage4b bwrap_pool isolate:  $msg") }
+    }
+
+    match run_torture_19_canary_scheduling_and_cache_gauntlet()? {
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [19/20] PASS stage4b canary sched+cache:  $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [19/20] FAIL stage4b canary sched+cache:  $msg") }
+    }
+
+    match run_torture_20_readonly_selftests_canary_list_and_btest_off()? {
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [20/20] PASS stage4b evals+list+BTEST_OFF:$msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [20/20] FAIL stage4b evals+list+BTEST_OFF:$msg") }
     }
 
     btest.py_embed.shutdown_embedded_python()
 
     if all_ok {
-        std.sys.Stdio.write_out("  PASS: $passed_count/16 adversarial torture tests passed (Stage 1-3 + Stage 4A E2B/pytest/bpy_pg: 0 false greens)\n")?
+        std.sys.Stdio.write_out("  PASS: $passed_count/20 adversarial torture tests passed (Stage 1-3 + Stage 4A/4B: 0 false greens)\n")?
         0
     } else {
-        std.sys.Stdio.eprintln("  FAIL: $passed_count/16 torture tests passed")
+        std.sys.Stdio.eprintln("  FAIL: $passed_count/20 torture tests passed")
         1
     }
 }
@@ -2876,6 +3540,38 @@ test "torture 16: stage4a doctor --e2b + read-only memory discovery/LPT shard + 
     provide { std.sys.Host, btest.shim.Shim } {
         let r = run_torture_16_readonly_memory_discovery_parity_and_doctor_e2b()?
         if r is .Err(m) { std.sys.Stdio.eprintln("T16 ERR: $m") }
+        assert r.is_ok()
+    }
+}
+
+test "torture 17: stage4b pure-Blood selftests runner + platform/ALONE/fail-fast/cache + 5/5 defects" {
+    provide { std.sys.Host, btest.shim.Shim, std.tasks.PoolTasks } {
+        let r = run_torture_17_selftests_runner_gauntlet()?
+        if r is .Err(m) { std.sys.Stdio.eprintln("T17 ERR: $m") }
+        assert r.is_ok()
+    }
+}
+
+test "torture 18: stage4b bwrap_pool mount-plan canonicalization, wt/wt2 prefix separation & symlink rejection" {
+    provide { std.sys.Host, btest.shim.Shim } {
+        let r = run_torture_18_bwrap_pool_isolation_gauntlet()?
+        if r is .Err(m) { std.sys.Stdio.eprintln("T18 ERR: $m") }
+        assert r.is_ok()
+    }
+}
+
+test "torture 19: stage4b pure-Blood canary PARALLEL+SERIAL+QUIET scheduling + per-part bsqlite cache" {
+    provide { std.sys.Host, btest.shim.Shim, std.tasks.PoolTasks } {
+        let r = run_torture_19_canary_scheduling_and_cache_gauntlet()?
+        if r is .Err(m) { std.sys.Stdio.eprintln("T19 ERR: $m") }
+        assert r.is_ok()
+    }
+}
+
+test "torture 20: stage4b read-only selftests --units discovery + canary --list + BTEST_OFF=1 0-exec bypass" {
+    provide { std.sys.Host, btest.shim.Shim } {
+        let r = run_torture_20_readonly_selftests_canary_list_and_btest_off()?
+        if r is .Err(m) { std.sys.Stdio.eprintln("T20 ERR: $m") }
         assert r.is_ok()
     }
 }

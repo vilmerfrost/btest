@@ -3451,6 +3451,213 @@ pub fn run_compiled_bpy_with_chaos(
     }
 }
 
+pub struct BpyScriptRequest {
+    pub repo: str
+    pub label: str
+    pub script_path: str
+    pub argv: Vec<str>
+    pub env_overrides: Vec<(str, Option<str>)>
+    pub cache_key: str
+    pub invalidated_by: Vec<str>
+}
+
+pub fn run_python_script_bpy(
+    req: BpyScriptRequest
+) -> BpyModuleOutcome needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net } {
+    let t0 = btest.shim.Shim.now_ns()
+    let full_path = if std.path.is_abs_in(std.path.host_flavor(), req.script_path) {
+        req.script_path.clone()
+    } else {
+        std.path.join(req.repo, req.script_path)
+    }
+    let raw_bytes = std.sys.Fs.read(full_path) catch {
+        std.sys.IoError { .. } => return BpyModuleOutcome.Fallback("cannot read script file: $full_path")
+    }
+    let src = btest.discover.decode_utf8_ascii_fallback(raw_bytes.view_of())
+
+    // Fast pre-check for hard C-extension / process-pool modules that require OS process execution.
+    let cext_mods: Vec<str> = ["ctypes", "multiprocessing", "resource", "pty", "termios"]
+    for cm in cext_mods {
+        if src.contains("import $cm") || src.contains("from $cm") {
+            return BpyModuleOutcome.Fallback("script imports OS/C-extension stdlib '$cm'")
+        }
+    }
+
+    let vm = vm_create(req.repo, "__main__")
+    defer Vm.close(move vm)
+
+    // Configure sys.argv and sys.path with the script's own directory first.
+    let argv_list: Vec<str> = if req.argv.is_empty() { [full_path.clone()] } else { req.argv.clone() }
+    vm.sys_argv = argv_list
+    let script_dir = std.path.parent(full_path) ?? req.repo.clone()
+    if !script_dir.is_empty() && !vm.sys_path.contains(script_dir) {
+        let new_sp: Vec<str> = [script_dir.clone()]
+        for p in vm.sys_path { new_sp.push(p.clone()) }
+        vm.sys_path = new_sp
+    }
+
+    // Apply isolated per-unit environment overlay (thread-safe, no process-wide env mutation).
+    for (ek, ev) in req.env_overrides {
+        vm.env_overlay.insert(ek.clone(), ev.clone())
+    }
+
+    let mod_id = vm_alloc(mut vm, move HeapObj.Module(PyModule {
+        name: "__main__",
+        file: full_path.clone(),
+        attrs: [
+            ("__name__", PyVal.Str("__main__")),
+            ("__file__", PyVal.Str(full_path.clone())),
+            ("__package__", PyVal.Str("")),
+            ("__doc__", PyVal.NoneVal),
+        ],
+    }))
+    vm.modules.insert("__main__", mod_id)
+
+    match vm_exec_source_in_module(mut vm, src, full_path, mod_id) {
+        .Ok(_) => {
+            // If the script defined unittest.TestCase subclasses, execute them too so unittest.main() scripts have 0 false greens.
+            let tc_cls_id = vm.builtin_classes.lookup("TestCase") ?? 0
+            let has_tc = false
+            let mod_attrs: Vec<(str, PyVal)> = if vm.heap[mod_id] is HeapObj.Module(m) { m.attrs.clone() } else { [] }
+            for (_, aval) in mod_attrs {
+                if aval is PyVal.Obj(cid) && cid < vm.heap.len() {
+                    if vm.heap[cid] is HeapObj.Class(cls) {
+                        if cls.id != tc_cls_id && cls.mro.contains(tc_cls_id) {
+                            has_tc = true
+                            break
+                        }
+                    }
+                }
+            }
+            if has_tc {
+                return vm_run_loaded_module_tests(mut vm, mod_id, req.label, req.cache_key, req.invalidated_by, t0)
+            }
+            let dur_us: u64 = if btest.shim.Shim.now_ns() > t0 {
+                ((btest.shim.Shim.now_ns() - t0) / 1000).to_u64()
+            } else { 0 }
+            return BpyModuleOutcome.Executed(btest.py_embed.ModuleRunResult {
+                module: req.label.clone(),
+                ok: true,
+                passed: 1,
+                failed: 0,
+                errors: 0,
+                skipped: 0,
+                duration_us: dur_us,
+                path_mutated: false,
+                sigaction_leaked: false,
+                vexec_inproc: 0,
+                vexec_real: 0,
+                vexec_python_real: 0,
+                vexec_sandbox_pool_hits: 0,
+                cached_pass: false,
+                cache_key: req.cache_key.clone(),
+                invalidated_by: req.invalidated_by.clone(),
+                tests: [btest.py_embed.TestCaseOutcome {
+                    id: req.label.clone(),
+                    status: "pass",
+                    duration_us: dur_us,
+                    detail: "",
+                }],
+            })
+        }
+        .Err(VmErr.Unsupported(reason)) => return BpyModuleOutcome.Fallback(reason),
+        .Err(VmErr.PyExc(ex)) => {
+            if vm.unsupported_reason is .Some(ur) {
+                return BpyModuleOutcome.Fallback(ur.clone())
+            }
+            let dur_us: u64 = if btest.shim.Shim.now_ns() > t0 {
+                ((btest.shim.Shim.now_ns() - t0) / 1000).to_u64()
+            } else { 0 }
+            // Handle sys.exit(...) cleanly
+            if py_exc_matches(vm, ex, PyVal.Str("SystemExit")) {
+                let exit_ok = true
+                let exit_detail = ""
+                if ex is PyVal.Obj(ex_id) && ex_id < vm.heap.len() {
+                    if vm.heap[ex_id] is HeapObj.ExceptionObj(eobj) {
+                        if !eobj.args.is_empty() {
+                            match eobj.args[0] {
+                                PyVal.NoneVal => exit_ok = true,
+                                PyVal.Int(code) => {
+                                    if code != 0 {
+                                        exit_ok = false
+                                        exit_detail = "SystemExit($code)"
+                                    }
+                                }
+                                PyVal.Bool(b) => {
+                                    if b {
+                                        exit_ok = false
+                                        exit_detail = "SystemExit(1)"
+                                    }
+                                }
+                                PyVal.Str(s) => {
+                                    if !s.is_empty() {
+                                        exit_ok = false
+                                        exit_detail = "SystemExit($s)"
+                                    }
+                                }
+                                _ => {
+                                    exit_ok = false
+                                    exit_detail = format_py_exception(vm, ex)
+                                }
+                            }
+                        }
+                    }
+                }
+                return BpyModuleOutcome.Executed(btest.py_embed.ModuleRunResult {
+                    module: req.label.clone(),
+                    ok: exit_ok,
+                    passed: if exit_ok { 1 } else { 0 },
+                    failed: if exit_ok { 0 } else { 1 },
+                    errors: 0,
+                    skipped: 0,
+                    duration_us: dur_us,
+                    path_mutated: false,
+                    sigaction_leaked: false,
+                    vexec_inproc: 0,
+                    vexec_real: 0,
+                    vexec_python_real: 0,
+                    vexec_sandbox_pool_hits: 0,
+                    cached_pass: false,
+                    cache_key: req.cache_key.clone(),
+                    invalidated_by: req.invalidated_by.clone(),
+                    tests: [btest.py_embed.TestCaseOutcome {
+                        id: req.label.clone(),
+                        status: if exit_ok { "pass" } else { "fail" },
+                        duration_us: dur_us,
+                        detail: exit_detail,
+                    }],
+                })
+            }
+            let is_assert = py_exc_matches(vm, ex, PyVal.Str("AssertionError"))
+            let detail = format_py_exception(vm, ex)
+            return BpyModuleOutcome.Executed(btest.py_embed.ModuleRunResult {
+                module: req.label.clone(),
+                ok: false,
+                passed: 0,
+                failed: if is_assert { 1 } else { 0 },
+                errors: if is_assert { 0 } else { 1 },
+                skipped: 0,
+                duration_us: dur_us,
+                path_mutated: false,
+                sigaction_leaked: false,
+                vexec_inproc: 0,
+                vexec_real: 0,
+                vexec_python_real: 0,
+                vexec_sandbox_pool_hits: 0,
+                cached_pass: false,
+                cache_key: req.cache_key.clone(),
+                invalidated_by: req.invalidated_by.clone(),
+                tests: [btest.py_embed.TestCaseOutcome {
+                    id: req.label.clone(),
+                    status: if is_assert { "fail" } else { "error" },
+                    duration_us: dur_us,
+                    detail,
+                }],
+            })
+        }
+    }
+}
+
 pub fn run_python_module_bpy(
     req: BpyRunRequest
 ) -> BpyModuleOutcome needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net } {

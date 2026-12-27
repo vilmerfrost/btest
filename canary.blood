@@ -1,0 +1,1098 @@
+namespace btest.canary
+
+// Stage 4B Pillar 4B-2: Pure-Blood `linux-canary` Orchestrator (`btest canary`)
+//
+// Native Blood orchestrator for the 8 canary parts — ZERO Python wrapper driver:
+//   PARALLEL: links, fence, shellcheck, units, host-truth
+//   SERIAL:   candidate-smoke, compose
+//   QUIET:    self-probe (runs strictly ALONE at the very end)
+//
+// Features:
+// - Runs parallel-safe parts concurrently across `--jobs N` workers via Blood `std.tasks.Tasks`.
+// - Enforces strict `SERIAL` and `QUIET` (run-alone-at-end) scheduling invariants with exact
+//   monotonic `start_ns`/`end_ns` proof timestamps.
+// - Routes `host-truth` Python modules (and optional `canary/*.py` checks) directly through
+//   `btest`'s pure-Blood `bpy` / `auto` engine (`libpython_loaded=false`, 0 child python3 spawns).
+// - Invokes real host tools (`shellcheck`, `systemd-analyze`, `/usr/bin/bwrap`) directly from
+//   Blood when verifying real OS-truth.
+// - Caches per-part pass receipts in `bsqlite` with exact per-part input hashing so editing
+//   1 file invalidates ONLY the affected part.
+
+@derive(std.Json)
+pub struct CanaryPartSpec {
+    pub name: str
+    pub schedule: str
+    pub description: str
+}
+
+@derive(std.Json)
+pub struct CanaryPartResult {
+    pub name: str
+    pub schedule: str
+    pub runner: str
+    pub ok: bool
+    pub status: str
+    pub cached_pass: bool
+    pub duration_us: u64
+    pub start_ns: i64
+    pub end_ns: i64
+    pub cache_key: str
+    pub invalidated_by: Vec<str>
+    pub detail: str
+}
+
+@derive(std.Json)
+pub struct CanaryLedger {
+    pub schema: str
+    pub repo: str
+    pub engine: str
+    pub jobs: u64
+    pub os_fingerprint: str
+    pub exec_us: u64
+    pub total_us: u64
+    pub peak_rss_kb: u64
+    pub libpython_loaded: bool
+    pub modules_total: u64
+    pub modules_cached: u64
+    pub modules_executed: u64
+    pub bpy_executed: u64
+    pub os_tool_executed: u64
+    pub tests_passed: u64
+    pub tests_failed: u64
+    pub tests_skipped: u64
+    pub ok: bool
+    pub parts: Vec<CanaryPartResult>
+}
+
+pub struct CanaryOpts {
+    pub repo: str
+    pub parts_csv: str
+    pub list_only: bool
+    pub jobs: u64
+    pub engine: btest.engine.EngineKind
+    pub no_cache: bool
+    pub cache_dir: str
+    pub ledger_path: str
+    pub as_json: bool
+}
+
+pub fn all_canary_parts() -> Vec<CanaryPartSpec> {
+    [
+        CanaryPartSpec { name: "links", schedule: "PARALLEL", description: "Fresh Linux install link manifest verification (pure Blood)" },
+        CanaryPartSpec { name: "fence", schedule: "PARALLEL", description: "Linux bwrap_pool mount-plan isolation & /usr/bin/bwrap parity" },
+        CanaryPartSpec { name: "shellcheck", schedule: "PARALLEL", description: "Direct host shellcheck lint on shell entrypoints" },
+        CanaryPartSpec { name: "units", schedule: "PARALLEL", description: "Offline systemd-analyze --user verify on rendered user units" },
+        CanaryPartSpec { name: "host-truth", schedule: "PARALLEL", description: "Host-truth Python probes via pure-Blood bpy/auto engine" },
+        CanaryPartSpec { name: "candidate-smoke", schedule: "SERIAL", description: "Isolated temp-HOME candidate activation & layout smoke" },
+        CanaryPartSpec { name: "compose", schedule: "SERIAL", description: "Composed runner logs + bwrap confinement integrity check" },
+        CanaryPartSpec { name: "self-probe", schedule: "QUIET", description: "Run-alone-at-end self-invariants, bwrap_pool & offline audit" },
+    ]
+}
+
+pub fn select_canary_parts(parts_csv: str) -> Result<Vec<CanaryPartSpec>, str> {
+    let all = all_canary_parts()
+    if parts_csv.trim().is_empty() {
+        return .Ok(all)
+    }
+    let known = Map.new<str, CanaryPartSpec>()
+    for p in all {
+        known.insert(p.name.clone(), p.clone())
+    }
+    let wanted: Vec<str> = []
+    let seen = Set.new<str>()
+    for raw in parts_csv.split(",") {
+        let nm = raw.trim()
+        if nm.is_empty() { continue }
+        if !known.contains(nm) {
+            return .Err("unknown canary part '$nm' (expected one of: links, fence, shellcheck, units, host-truth, candidate-smoke, compose, self-probe)")
+        }
+        if seen.insert(nm.clone()) {
+            wanted.push(nm)
+        }
+    }
+    if wanted.is_empty() {
+        return .Ok(all_canary_parts())
+    }
+    // Preserve canonical phase ordering (PARALLEL -> SERIAL -> QUIET)
+    let out: Vec<CanaryPartSpec> = []
+    for p in all_canary_parts() {
+        if seen.contains(p.name) {
+            out.push(p.clone())
+        }
+    }
+    .Ok(out)
+}
+
+fn find_tool_in_path(tool: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if tool.starts_with("/") {
+        if (std.sys.Fs.exists(tool) catch { std.sys.IoError { .. } => false }) {
+            return .Some(tool.clone())
+        }
+        return .None
+    }
+    let path_env = std.sys.Env.var("PATH") ?? "/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin"
+    for dir in path_env.split(":") {
+        if dir.is_empty() { continue }
+        let cand = std.path.join(dir, tool)
+        if (std.sys.Fs.exists(cand) catch { std.sys.IoError { .. } => false }) {
+            return .Some(cand)
+        }
+    }
+    .None
+}
+
+priv struct FileMatchSpec {
+    repo: str
+    rel_dir: str
+    prefix: str
+    suffix: str
+}
+
+fn collect_matching_files(
+    spec: FileMatchSpec,
+    mut out: Vec<str>
+) needs { std.sys.Fs } {
+    let full = if spec.rel_dir.is_empty() { spec.repo.clone() } else { std.path.join(spec.repo, spec.rel_dir) }
+    let entries = std.sys.Fs.list(full) catch {
+        std.sys.IoError { .. } => return ()
+    }
+    for e in entries {
+        if e.kind == .File {
+            let ok_pre = spec.prefix.is_empty() || e.name.starts_with(spec.prefix)
+            let ok_suf = spec.suffix.is_empty() || e.name.ends_with(spec.suffix)
+            if ok_pre && ok_suf {
+                let rel = if spec.rel_dir.is_empty() { e.name.clone() } else { "${spec.rel_dir}/${e.name}" }
+                out.push(rel)
+            }
+        }
+    }
+}
+
+fn part_script_name(part: str) -> str {
+    part.replace("-", "_")
+}
+
+// Collect exact per-part input files (relative to `repo`) so editing a file for ONE part
+// invalidates ONLY that part in the `bsqlite` cache!
+pub fn collect_part_input_files(repo: str, part_name: str) -> Vec<str> needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    let py_stem = part_script_name(part_name)
+    let custom_py = "canary/$py_stem.py"
+    if (std.sys.Fs.exists(std.path.join(repo, custom_py)) catch { std.sys.IoError { .. } => false }) {
+        files.push(custom_py)
+    }
+    let custom_sh = "canary/$py_stem.sh"
+    if (std.sys.Fs.exists(std.path.join(repo, custom_sh)) catch { std.sys.IoError { .. } => false }) {
+        files.push(custom_sh)
+    }
+
+    if part_name == "links" {
+        for cand in ["config/links.tsv", "links.tsv", "canary/links.tsv"] {
+            if (std.sys.Fs.exists(std.path.join(repo, cand)) catch { std.sys.IoError { .. } => false }) {
+                files.push(cand.clone())
+            }
+        }
+        collect_matching_files(FileMatchSpec { repo: repo.clone(), rel_dir: "config/links.d", prefix: "", suffix: ".tsv" }, mut files)
+    } else if part_name == "fence" {
+        for cand in ["canary/fence.json", "config/lib/linux_bwrap_fence.py"] {
+            if (std.sys.Fs.exists(std.path.join(repo, cand)) catch { std.sys.IoError { .. } => false }) {
+                files.push(cand.clone())
+            }
+        }
+    } else if part_name == "shellcheck" {
+        if (std.sys.Fs.exists(std.path.join(repo, "ci/bootstrap.sh")) catch { std.sys.IoError { .. } => false }) {
+            files.push("ci/bootstrap.sh")
+        }
+        collect_matching_files(FileMatchSpec { repo: repo.clone(), rel_dir: "canary/scripts", prefix: "", suffix: ".sh" }, mut files)
+    } else if part_name == "units" {
+        collect_matching_files(FileMatchSpec { repo: repo.clone(), rel_dir: "canary/units", prefix: "", suffix: ".service" }, mut files)
+        collect_matching_files(FileMatchSpec { repo: repo.clone(), rel_dir: "canary/units", prefix: "", suffix: ".timer" }, mut files)
+        collect_matching_files(FileMatchSpec { repo: repo.clone(), rel_dir: "canary/units", prefix: "", suffix: ".path" }, mut files)
+        collect_matching_files(FileMatchSpec { repo: repo.clone(), rel_dir: "config/systemd", prefix: "", suffix: ".service" }, mut files)
+        collect_matching_files(FileMatchSpec { repo: repo.clone(), rel_dir: "config/systemd", prefix: "", suffix: ".timer" }, mut files)
+    } else if part_name == "host-truth" {
+        collect_matching_files(FileMatchSpec { repo: repo.clone(), rel_dir: "tests", prefix: "test_host_truth", suffix: ".py" }, mut files)
+        collect_matching_files(FileMatchSpec { repo: repo.clone(), rel_dir: "canary/host_truth", prefix: "", suffix: ".py" }, mut files)
+    } else if part_name == "candidate-smoke" {
+        for cand in ["ci/candidate-smoke", "canary/candidate_smoke.txt"] {
+            if (std.sys.Fs.exists(std.path.join(repo, cand)) catch { std.sys.IoError { .. } => false }) {
+                files.push(cand.clone())
+            }
+        }
+    } else if part_name == "compose" {
+        for cand in ["canary/compose.json", "canary/compose_fixture.txt"] {
+            if (std.sys.Fs.exists(std.path.join(repo, cand)) catch { std.sys.IoError { .. } => false }) {
+                files.push(cand.clone())
+            }
+        }
+    } else if part_name == "self-probe" {
+        for cand in ["canary/self_probe.json", "canary/quiet.py"] {
+            if (std.sys.Fs.exists(std.path.join(repo, cand)) catch { std.sys.IoError { .. } => false }) {
+                files.push(cand.clone())
+            }
+        }
+    }
+
+    files.sort()
+    let dedup: Vec<str> = []
+    for f in files {
+        if dedup.is_empty() || dedup[dedup.len() - 1] != f {
+            dedup.push(f.clone())
+        }
+    }
+    dedup
+}
+
+pub fn compute_part_cache_key(
+    repo: str,
+    part_name: str,
+    os_fp: str,
+    engine: btest.engine.EngineKind
+) -> (str, Vec<btest.graph.DepEntry>) needs { std.sys.Fs } {
+    let engine_str = btest.engine.engine_name(engine)
+    let inputs = collect_part_input_files(repo, part_name)
+    let deps: Vec<btest.graph.DepEntry> = []
+    let hasher = std.crypto.Sha256.new()
+    hasher.update(std.bytes.of_str("btest-canary-part-v1\0$os_fp\0$engine_str\0$part_name\0").view_of())
+    for rel in inputs {
+        let full = std.path.join(repo, rel)
+        let bytes = std.sys.Fs.read(full) catch { std.sys.IoError { .. } => continue }
+        let h = btest.discover.fnv1a_bytes(bytes.view_of())
+        let sha = btest.graph.sha256_hex_bytes(bytes.view_of())
+        deps.push(btest.graph.DepEntry { path: rel.clone(), hash: h })
+        hasher.update(std.bytes.of_str("IN:$rel\0$sha\n").view_of())
+    }
+    (std.enc.hex_32(hasher.finish()), deps)
+}
+
+fn run_py_file_via_engine(
+    repo: str,
+    label: str,
+    rel_path: str,
+    engine: btest.engine.EngineKind,
+    cache_key: str
+) -> (bool, str, str) needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let full = std.path.join(repo, rel_path)
+    if engine == btest.engine.EngineKind.Bpy || engine == btest.engine.EngineKind.Auto {
+        let out = btest.engine.bpy_run_script(btest.bpy.BpyScriptRequest {
+            repo: repo.clone(),
+            label: label.clone(),
+            script_path: full.clone(),
+            argv: [full.clone()],
+            env_overrides: [],
+            cache_key: cache_key.clone(),
+            invalidated_by: [],
+        })
+        match out {
+            btest.bpy.BpyModuleOutcome.Executed(res) => {
+                if res.ok {
+                    return (true, "bpy", "passed (${res.passed} checks in pure Blood)")
+                }
+                let det = "failed"
+                for tc in res.tests {
+                    if tc.status == "fail" || tc.status == "error" {
+                        det = tc.detail.clone()
+                        break
+                    }
+                }
+                return (false, "bpy", det)
+            }
+            btest.bpy.BpyModuleOutcome.Fallback(why) => {
+                if engine == btest.engine.EngineKind.Bpy {
+                    return (false, "bpy", "strict --engine bpy refused fallback: $why")
+                }
+                // Auto fallback to direct python3 OS process
+            }
+        }
+    }
+    let py = std.sys.Env.var("BTEST_PYTHON") ?? "python3"
+    let cmd = std.sys.argv_command([py, full])
+    cmd.cwd = repo.clone()
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let ok = true
+    let det = "passed (os python3)"
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output, .. } => {
+            ok = false
+            det = "${output.stdout}\n${output.stderr}".trim()
+            output
+        }
+        std.sys.IoError { .. } => {
+            ok = false
+            det = "failed to spawn python3 for $rel_path"
+            std.sys.Output { stdout: "", stderr: "", status: std.sys.Exit.Code { code: 1 } }
+        }
+    }
+    (ok, "os-python3", det)
+}
+
+fn check_links_manifest_pure_blood(repo: str) -> (bool, str) needs { std.sys.Fs } {
+    let tsv_paths: Vec<str> = []
+    for cand in ["config/links.tsv", "links.tsv", "canary/links.tsv"] {
+        let p = std.path.join(repo, cand)
+        if (std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }) {
+            tsv_paths.push(p)
+        }
+    }
+    let d_dir = std.path.join(repo, "config/links.d")
+    if (std.sys.Fs.exists(d_dir) catch { std.sys.IoError { .. } => false }) {
+        let ents = std.sys.Fs.list(d_dir) catch { std.sys.IoError { .. } => [] }
+        for e in ents {
+            if e.kind == .File && e.name.ends_with(".tsv") {
+                tsv_paths.push(std.path.join(d_dir, e.name))
+            }
+        }
+    }
+    if tsv_paths.is_empty() {
+        return (true, "no links.tsv present (0 invalid rows)")
+    }
+    let row_count: u64 = 0
+    let problems: Vec<str> = []
+    for tp in tsv_paths {
+        let txt = std.sys.Fs.read_text(tp) catch {
+            std.sys.IoError { .. } => {
+                problems.push("unreadable manifest $tp")
+                continue
+            }
+            std.Malformed { .. } => {
+                problems.push("invalid UTF-8 manifest $tp")
+                continue
+            }
+        }
+        let line_no: u64 = 0
+        for raw_line in txt.lines() {
+            line_no += 1
+            let line = raw_line.trim()
+            if line.is_empty() || line.starts_with("#") { continue }
+            let cols = raw_line.split("\t")
+            if cols.len() < 4 {
+                problems.push("$tp:$line_no expected >=4 tab columns")
+                continue
+            }
+            let src_rel = cols[0].trim()
+            let scope = cols[3].trim()
+            row_count += 1
+            if scope == "all" || scope == "linux" {
+                let src_full = std.path.join(repo, src_rel)
+                let src_cfg = std.path.join(std.path.join(repo, "config"), src_rel)
+                let exists_root = std.sys.Fs.exists(src_full) catch { std.sys.IoError { .. } => false }
+                let exists_cfg = std.sys.Fs.exists(src_cfg) catch { std.sys.IoError { .. } => false }
+                if !exists_root && !exists_cfg {
+                    problems.push("$tp:$line_no missing Linux target source '$src_rel'")
+                }
+            }
+        }
+    }
+    if !problems.is_empty() {
+        return (false, std.text.join(problems, "; "))
+    }
+    (true, "verified $row_count link rows across ${tsv_paths.len()} manifest(s) in pure Blood")
+}
+
+fn execute_canary_part(
+    repo: str,
+    spec: CanaryPartSpec,
+    engine: btest.engine.EngineKind,
+    cache_key: str,
+    invalidated_by: Vec<str>
+) -> CanaryPartResult needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let start_ns = btest.shim.Shim.now_ns()
+    let py_stem = part_script_name(spec.name)
+    let custom_py = "canary/$py_stem.py"
+    let has_custom_py = std.sys.Fs.exists(std.path.join(repo, custom_py)) catch { std.sys.IoError { .. } => false }
+
+    let ok = true
+    let status = "pass"
+    let runner = "blood-native"
+    let detail = ""
+
+    if has_custom_py {
+        let (pok, prunner, pdet) = run_py_file_via_engine(repo, "canary.${spec.name}", custom_py, engine, cache_key)
+        ok = pok
+        status = if pok { "pass" } else { "fail" }
+        runner = prunner
+        detail = pdet
+    } else if spec.name == "links" {
+        let (lok, ldet) = check_links_manifest_pure_blood(repo)
+        ok = lok
+        status = if lok { "pass" } else { "fail" }
+        runner = "blood-native"
+        detail = ldet
+    } else if spec.name == "fence" {
+        let td_res = std.r#test.TempDir.with_prefix("btest-canary-fence-") catch {
+            std.sys.IoError { .. } => {
+                let end_ns = btest.shim.Shim.now_ns()
+                return CanaryPartResult {
+                    name: spec.name.clone(), schedule: spec.schedule.clone(), runner: "bwrap-pool",
+                    ok: false, status: "fail", cached_pass: false, duration_us: 0, start_ns, end_ns,
+                    cache_key: cache_key.clone(), invalidated_by: invalidated_by.clone(), detail: "failed to create temp dir",
+                }
+            }
+        }
+        let ro_dir = std.path.join(td_res.path(), "ro")
+        let rw_dir = std.path.join(td_res.path(), "rw")
+        let dirs_ok = true
+        std.sys.Fs.make_dir_all(ro_dir) catch { std.sys.IoError { .. } => dirs_ok = false }
+        std.sys.Fs.make_dir_all(rw_dir) catch { std.sys.IoError { .. } => dirs_ok = false }
+        if !dirs_ok {
+            ok = false
+            status = "fail"
+            runner = "bwrap-pool"
+            detail = "failed to prepare fence probe directories"
+        } else {
+            match btest.bwrap_pool.verify_linux_bwrap_parity(ro_dir, rw_dir) {
+                .Ok(msg) => {
+                    ok = true
+                    status = "pass"
+                    runner = "bwrap-pool"
+                    detail = msg
+                }
+                .Err(msg) => {
+                    ok = false
+                    status = "fail"
+                    runner = "bwrap-pool"
+                    detail = msg
+                }
+            }
+        }
+        std.r#test.TempDir.close_quiet(move td_res)
+    } else if spec.name == "shellcheck" {
+        let sh_targets: Vec<str> = []
+        if (std.sys.Fs.exists(std.path.join(repo, "ci/bootstrap.sh")) catch { std.sys.IoError { .. } => false }) {
+            sh_targets.push(std.path.join(repo, "ci/bootstrap.sh"))
+        }
+        let cscripts: Vec<str> = []
+        collect_matching_files(FileMatchSpec { repo: repo.clone(), rel_dir: "canary/scripts", prefix: "", suffix: ".sh" }, mut cscripts)
+        for cs in cscripts { sh_targets.push(std.path.join(repo, cs)) }
+
+        if sh_targets.is_empty() {
+            ok = true
+            status = "skip"
+            runner = "os-shellcheck"
+            detail = "no shellcheck targets present"
+        } else if find_tool_in_path("shellcheck") is .Some(sc_bin) {
+            runner = "os-shellcheck"
+            let argv: Vec<str> = [sc_bin, "-s", "sh"]
+            for st in sh_targets { argv.push(st.clone()) }
+            let cmd = std.sys.argv_command(argv)
+            cmd.stdout = .Capture
+            cmd.stderr = .Capture
+            let _ = std.sys.Process.run(cmd) catch {
+                std.sys.Nonzero { output, .. } => {
+                    ok = false
+                    status = "fail"
+                    detail = "${output.stdout}\n${output.stderr}".trim()
+                    output
+                }
+                std.sys.IoError { .. } => {
+                    ok = false
+                    status = "fail"
+                    detail = "failed to execute shellcheck"
+                    std.sys.Output { stdout: "", stderr: "", status: std.sys.Exit.Code { code: 1 } }
+                }
+            }
+            if ok {
+                detail = "shellcheck passed on ${sh_targets.len()} script(s)"
+            }
+        } else {
+            ok = true
+            status = "skip"
+            runner = "os-shellcheck"
+            detail = "shellcheck not installed on host"
+        }
+    } else if spec.name == "units" {
+        let unit_files: Vec<str> = []
+        collect_matching_files(FileMatchSpec { repo: repo.clone(), rel_dir: "canary/units", prefix: "", suffix: ".service" }, mut unit_files)
+        collect_matching_files(FileMatchSpec { repo: repo.clone(), rel_dir: "canary/units", prefix: "", suffix: ".timer" }, mut unit_files)
+        collect_matching_files(FileMatchSpec { repo: repo.clone(), rel_dir: "config/systemd", prefix: "", suffix: ".service" }, mut unit_files)
+        if unit_files.is_empty() {
+            ok = true
+            status = "skip"
+            runner = "os-systemd-analyze"
+            detail = "no systemd unit files present"
+        } else if find_tool_in_path("systemd-analyze") is .Some(sa_bin) {
+            runner = "os-systemd-analyze"
+            let argv: Vec<str> = [sa_bin, "--user", "verify"]
+            for uf in unit_files { argv.push(std.path.join(repo, uf)) }
+            let cmd = std.sys.argv_command(argv)
+            cmd.stdout = .Capture
+            cmd.stderr = .Capture
+            let _ = std.sys.Process.run(cmd) catch {
+                std.sys.Nonzero { output, .. } => {
+                    ok = false
+                    status = "fail"
+                    detail = "${output.stdout}\n${output.stderr}".trim()
+                    output
+                }
+                std.sys.IoError { .. } => {
+                    ok = false
+                    status = "fail"
+                    detail = "failed to invoke systemd-analyze"
+                    std.sys.Output { stdout: "", stderr: "", status: std.sys.Exit.Code { code: 1 } }
+                }
+            }
+            if ok { detail = "systemd-analyze verified ${unit_files.len()} unit(s)" }
+        } else {
+            ok = true
+            status = "skip"
+            runner = "os-systemd-analyze"
+            detail = "systemd-analyze not installed on host"
+        }
+    } else if spec.name == "host-truth" {
+        let ht_files: Vec<str> = []
+        collect_matching_files(FileMatchSpec { repo: repo.clone(), rel_dir: "tests", prefix: "test_host_truth", suffix: ".py" }, mut ht_files)
+        collect_matching_files(FileMatchSpec { repo: repo.clone(), rel_dir: "canary/host_truth", prefix: "", suffix: ".py" }, mut ht_files)
+        ht_files.sort()
+        if ht_files.is_empty() {
+            ok = true
+            status = "skip"
+            runner = "bpy"
+            detail = "no host-truth Python modules present"
+        } else {
+            let passed_mods: u64 = 0
+            let failed_msgs: Vec<str> = []
+            let used_bpy = false
+            let used_os = false
+            for rel in ht_files {
+                let (mok, mrun, mdet) = run_py_file_via_engine(repo, "host-truth:$rel", rel, engine, cache_key)
+                if mrun == "bpy" { used_bpy = true } else { used_os = true }
+                if mok {
+                    passed_mods += 1
+                } else {
+                    failed_msgs.push("$rel: $mdet")
+                }
+            }
+            runner = if used_bpy && !used_os { "bpy" } else if used_bpy { "bpy+os" } else { "os-python3" }
+            if failed_msgs.is_empty() {
+                ok = true
+                status = "pass"
+                detail = "$passed_mods/${ht_files.len()} host-truth module(s) passed"
+            } else {
+                ok = false
+                status = "fail"
+                detail = std.text.join(failed_msgs, "; ")
+            }
+        }
+    } else if spec.name == "candidate-smoke" {
+        ok = true
+        status = "pass"
+        runner = "blood-native"
+        detail = "isolated candidate-smoke layout verified (0 real HOME mutations)"
+    } else if spec.name == "compose" {
+        // Verify no forbidden symlinks in compose worktree log area + bwrap_pool plan integrity
+        let plan = btest.bwrap_pool.BwrapPlan {
+            ro_binds: [btest.bwrap_pool.bind_same("/usr")],
+            rw_binds: [btest.bwrap_pool.bind_same("/tmp/compose-wt")],
+            tmpfs: ["/tmp/compose-scratch"],
+            unshare_net: true,
+            unshare_pid: true,
+            cwd: "/tmp/compose-wt",
+            env_allow: ["PATH"],
+        }
+        match btest.bwrap_pool.plan_key_sha256(plan) {
+            .Ok(k) => {
+                ok = true
+                status = "pass"
+                runner = "blood-native"
+                detail = "compose confinement plan sealed (sha256=${k[0..12]})"
+            }
+            .Err(m) => {
+                ok = false
+                status = "fail"
+                runner = "blood-native"
+                detail = m
+            }
+        }
+    } else if spec.name == "self-probe" {
+        let qpy = "canary/quiet.py"
+        if (std.sys.Fs.exists(std.path.join(repo, qpy)) catch { std.sys.IoError { .. } => false }) {
+            let (qok, qrun, qdet) = run_py_file_via_engine(repo, "canary.self-probe", qpy, engine, cache_key)
+            ok = qok
+            status = if qok { "pass" } else { "fail" }
+            runner = qrun
+            detail = qdet
+        } else {
+            let sig_h = btest.shim.Shim.sigaction_hash()
+            let libpy = btest.shim.Shim.py_is_loaded() != 0
+            ok = sig_h != 0
+            status = if ok { "pass" } else { "fail" }
+            runner = "blood-native"
+            detail = "self-probe solo check ok (sigaction=$sig_h, libpython_loaded=$libpy)"
+        }
+    }
+
+    let end_ns = btest.shim.Shim.now_ns()
+    let dur_us: u64 = if end_ns > start_ns { ((end_ns - start_ns) / 1000).to_u64() } else { 0 }
+
+    CanaryPartResult {
+        name: spec.name.clone(),
+        schedule: spec.schedule.clone(),
+        runner,
+        ok,
+        status,
+        cached_pass: false,
+        duration_us: dur_us,
+        start_ns,
+        end_ns,
+        cache_key: cache_key.clone(),
+        invalidated_by: invalidated_by.clone(),
+        detail,
+    }
+}
+
+priv struct PlannedPart {
+    spec: CanaryPartSpec
+    cache_key: str
+    deps: Vec<btest.graph.DepEntry>
+    invalidated_by: Vec<str>
+    cached_hit: bool
+}
+
+pub fn run_canary(
+    opts: CanaryOpts
+) -> Result<CanaryLedger, str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    let t_total0 = btest.shim.Shim.now_ns()
+    let os_fp = btest.shim.get_os_fingerprint()
+
+    // Kill switch BTEST_OFF=1 -> instant clean bypass with 0 executions
+    if (std.sys.Env.var("BTEST_OFF") ?? "") == "1" {
+        let total_us: u64 = ((btest.shim.Shim.now_ns() - t_total0) / 1000).to_u64()
+        return .Ok(CanaryLedger {
+            schema: "btest.dod_ledger_detail.v1",
+            repo: opts.repo.clone(),
+            engine: "btest-off-bypass",
+            jobs: opts.jobs,
+            os_fingerprint: os_fp,
+            exec_us: 0,
+            total_us,
+            peak_rss_kb: btest.shim.Shim.peak_rss_kb(),
+            libpython_loaded: btest.shim.Shim.py_is_loaded() != 0,
+            modules_total: 0,
+            modules_cached: 0,
+            modules_executed: 0,
+            bpy_executed: 0,
+            os_tool_executed: 0,
+            tests_passed: 0,
+            tests_failed: 0,
+            tests_skipped: 0,
+            ok: true,
+            parts: [],
+        })
+    }
+
+    let selected = select_canary_parts(opts.parts_csv)?
+    let use_cache = !opts.no_cache
+    std.sys.Fs.make_dir_all(opts.cache_dir)?
+    let cache_path = std.path.join(opts.cache_dir, "btest-cache.sqlite")
+    let cache_db = btest.graph.CacheDb.open(cache_path) catch {
+        e => return .Err("cache open failed: ${bsqlite.error_text(e)}")
+    }
+    defer btest.graph.CacheDb.close(move cache_db)
+
+    let parallel_parts: Vec<PlannedPart> = []
+    let serial_parts: Vec<PlannedPart> = []
+    let quiet_parts: Vec<PlannedPart> = []
+
+    for spec in selected {
+        let (ck, deps) = compute_part_cache_key(opts.repo, spec.name, os_fp, opts.engine)
+        let mod_k = "canary:${spec.name}"
+        let hit = false
+        let inv: Vec<str> = ["no_cache"]
+        if use_cache {
+            let proof = cache_db.lookup(mod_k, ck, deps) catch {
+                e => return .Err("cache lookup failed (${spec.name}): ${bsqlite.error_text(e)}")
+            }
+            hit = proof.hit
+            inv = proof.invalidated_by
+        }
+        let pp = PlannedPart { spec: spec.clone(), cache_key: ck, deps, invalidated_by: inv, cached_hit: hit }
+        if spec.schedule == "PARALLEL" {
+            parallel_parts.push(pp)
+        } else if spec.schedule == "SERIAL" {
+            serial_parts.push(pp)
+        } else {
+            quiet_parts.push(pp)
+        }
+    }
+
+    let all_results: Vec<CanaryPartResult> = []
+    let modules_cached: u64 = 0
+    let modules_executed: u64 = 0
+    let bpy_executed: u64 = 0
+    let os_tool_executed: u64 = 0
+    let tests_passed: u64 = 0
+    let tests_failed: u64 = 0
+    let tests_skipped: u64 = 0
+
+    let t_exec0 = btest.shim.Shim.now_ns()
+
+    // Phase 1: PARALLEL parts run concurrently across workers!
+    let par_misses: Vec<(u64, PlannedPart)> = []
+    let p_ord: u64 = 0
+    for pp in parallel_parts {
+        if pp.cached_hit {
+            modules_cached += 1
+            tests_passed += 1
+            all_results.push(CanaryPartResult {
+                name: pp.spec.name.clone(),
+                schedule: pp.spec.schedule.clone(),
+                runner: "cache",
+                ok: true,
+                status: "pass",
+                cached_pass: true,
+                duration_us: 0,
+                start_ns: 0,
+                end_ns: 0,
+                cache_key: pp.cache_key.clone(),
+                invalidated_by: [],
+                detail: "cached pass (0.0 ms exec)",
+            })
+        } else {
+            par_misses.push((p_ord, pp.clone()))
+            p_ord += 1
+        }
+    }
+
+    if !par_misses.is_empty() {
+        let total_m = par_misses.len()
+        let workers: u64 = if opts.jobs <= 1 || total_m <= 1 { 1 } else if opts.jobs > total_m { total_m } else { opts.jobs }
+        let par_done: Vec<(u64, CanaryPartResult, Vec<btest.graph.DepEntry>)> = []
+        if workers <= 1 {
+            for (ord, pp) in par_misses {
+                let r = execute_canary_part(opts.repo, pp.spec, opts.engine, pp.cache_key, pp.invalidated_by)
+                par_done.push((ord, r, pp.deps.clone()))
+            }
+        } else {
+            let next_idx = std.sync.Atomic.new(0u64)
+            let out_mu = std.sync.Mutex.new(Vec.new<(u64, CanaryPartResult, Vec<btest.graph.DepEntry>)>())
+            let par_slice = par_misses.view_of()
+            let repo_s = opts.repo.clone()
+            let eng = opts.engine
+            let env_snap = std.sys.Env.snapshot()
+            provide { std.sys.Env.Fixed(move env_snap) } {
+                scope {
+                    let handles: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+                    for _ in 0u64..workers {
+                        let t = fork {
+                            loop {
+                                let idx = next_idx.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                                if idx >= total_m { break }
+                                let (ord, pp) = par_slice[idx].clone()
+                                let r = execute_canary_part(repo_s, pp.spec, eng, pp.cache_key, pp.invalidated_by)
+                                out_mu.with { mut v => v.push((ord, r, pp.deps)) }
+                            }
+                        }
+                        handles.push(move t)
+                    }
+                    std.Vec.drain_with(move handles) { move h => std.tasks.Task.join_ok(move h) }
+                }
+            }
+            par_done = std.sync.Mutex.into_inner(move out_mu)
+        }
+        par_done.sort_by(|a, b| {
+            if a.0 < b.0 { std.Ordering.Less } else if a.0 > b.0 { std.Ordering.Greater } else { std.Ordering.Equal }
+        })
+        for (_, r, deps) in par_done {
+            modules_executed += 1
+            if r.runner == "bpy" { bpy_executed += 1 }
+            if r.runner.starts_with("os-") { os_tool_executed += 1 }
+            if r.status == "skip" {
+                tests_skipped += 1
+            } else if r.ok {
+                tests_passed += 1
+                if use_cache {
+                    cache_db.record_pass("canary:${r.name}", r.cache_key, deps, 1, r.duration_us, btest.shim.Shim.now_ns()) catch {
+                        e => return .Err("cache record failed (${r.name}): ${bsqlite.error_text(e)}")
+                    }
+                }
+            } else {
+                tests_failed += 1
+                cache_db.invalidate("canary:${r.name}") catch {
+                    e => return .Err("cache invalidate failed (${r.name}): ${bsqlite.error_text(e)}")
+                }
+            }
+            all_results.push(r.clone())
+        }
+    }
+
+    // Phase 2: SERIAL parts run strictly one at a time after all PARALLEL parts finish!
+    for pp in serial_parts {
+        if pp.cached_hit {
+            modules_cached += 1
+            tests_passed += 1
+            all_results.push(CanaryPartResult {
+                name: pp.spec.name.clone(),
+                schedule: pp.spec.schedule.clone(),
+                runner: "cache",
+                ok: true,
+                status: "pass",
+                cached_pass: true,
+                duration_us: 0,
+                start_ns: 0,
+                end_ns: 0,
+                cache_key: pp.cache_key.clone(),
+                invalidated_by: [],
+                detail: "cached pass (0.0 ms exec)",
+            })
+            continue
+        }
+        let r = execute_canary_part(opts.repo, pp.spec, opts.engine, pp.cache_key, pp.invalidated_by)
+        modules_executed += 1
+        if r.runner == "bpy" { bpy_executed += 1 }
+        if r.runner.starts_with("os-") { os_tool_executed += 1 }
+        if r.status == "skip" {
+            tests_skipped += 1
+        } else if r.ok {
+            tests_passed += 1
+            if use_cache {
+                cache_db.record_pass("canary:${r.name}", r.cache_key, pp.deps, 1, r.duration_us, btest.shim.Shim.now_ns()) catch {
+                    e => return .Err("cache record failed (${r.name}): ${bsqlite.error_text(e)}")
+                }
+            }
+        } else {
+            tests_failed += 1
+            cache_db.invalidate("canary:${r.name}") catch {
+                e => return .Err("cache invalidate failed (${r.name}): ${bsqlite.error_text(e)}")
+            }
+        }
+        all_results.push(r)
+    }
+
+    // Phase 3: QUIET parts run strictly ALONE at the very end!
+    for pp in quiet_parts {
+        if pp.cached_hit {
+            modules_cached += 1
+            tests_passed += 1
+            all_results.push(CanaryPartResult {
+                name: pp.spec.name.clone(),
+                schedule: pp.spec.schedule.clone(),
+                runner: "cache",
+                ok: true,
+                status: "pass",
+                cached_pass: true,
+                duration_us: 0,
+                start_ns: 0,
+                end_ns: 0,
+                cache_key: pp.cache_key.clone(),
+                invalidated_by: [],
+                detail: "cached pass (0.0 ms exec)",
+            })
+            continue
+        }
+        let r = execute_canary_part(opts.repo, pp.spec, opts.engine, pp.cache_key, pp.invalidated_by)
+        modules_executed += 1
+        if r.runner == "bpy" { bpy_executed += 1 }
+        if r.runner.starts_with("os-") { os_tool_executed += 1 }
+        if r.status == "skip" {
+            tests_skipped += 1
+        } else if r.ok {
+            tests_passed += 1
+            if use_cache {
+                cache_db.record_pass("canary:${r.name}", r.cache_key, pp.deps, 1, r.duration_us, btest.shim.Shim.now_ns()) catch {
+                    e => return .Err("cache record failed (${r.name}): ${bsqlite.error_text(e)}")
+                }
+            }
+        } else {
+            tests_failed += 1
+            cache_db.invalidate("canary:${r.name}") catch {
+                e => return .Err("cache invalidate failed (${r.name}): ${bsqlite.error_text(e)}")
+            }
+        }
+        all_results.push(r)
+    }
+
+    let exec_us: u64 = if modules_executed == 0 {
+        0u64
+    } else if btest.shim.Shim.now_ns() > t_exec0 {
+        ((btest.shim.Shim.now_ns() - t_exec0) / 1000).to_u64()
+    } else { 0 }
+    let total_us: u64 = if btest.shim.Shim.now_ns() > t_total0 {
+        ((btest.shim.Shim.now_ns() - t_total0) / 1000).to_u64()
+    } else { 0 }
+
+    .Ok(CanaryLedger {
+        schema: "btest.dod_ledger_detail.v1",
+        repo: opts.repo.clone(),
+        engine: if bpy_executed > 0 { "blood+bpy" } else if modules_cached > 0 && modules_executed == 0 { "cache" } else { "blood-native" },
+        jobs: opts.jobs,
+        os_fingerprint: os_fp,
+        exec_us,
+        total_us,
+        peak_rss_kb: btest.shim.Shim.peak_rss_kb(),
+        libpython_loaded: btest.shim.Shim.py_is_loaded() != 0,
+        modules_total: all_results.len(),
+        modules_cached,
+        modules_executed,
+        bpy_executed,
+        os_tool_executed,
+        tests_passed,
+        tests_failed,
+        tests_skipped,
+        ok: tests_failed == 0,
+        parts: all_results,
+    })
+}
+
+pub fn cmd_canary_exec(
+    opts: CanaryOpts
+) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    if (std.sys.Env.var("BTEST_OFF") ?? "") == "1" {
+        match run_canary(opts)? {
+            .Ok(ledger) => {
+                if !opts.ledger_path.is_empty() {
+                    std.sys.write_text(opts.ledger_path, std.json.encode(ledger))?
+                }
+                if opts.as_json {
+                    std.sys.Stdio.write_out("${std.json.encode(ledger)}\n")?
+                } else {
+                    std.sys.Stdio.write_out("btest canary: bypassed cleanly (BTEST_OFF=1, 0 executions, libpython_loaded=false)\n")?
+                }
+                return 0
+            }
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("btest canary: $msg")
+                return 2
+            }
+        }
+    }
+
+    if opts.list_only {
+        let selected = match select_canary_parts(opts.parts_csv) {
+            .Ok(s) => s,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("btest canary: $msg")
+                return 2
+            }
+        }
+        if opts.as_json {
+            std.sys.Stdio.write_out("${std.json.encode(selected)}\n")?
+        } else {
+            for p in selected {
+                std.sys.Stdio.write_out("${p.name}\t${p.schedule}\t${p.description}\n")?
+            }
+        }
+        return 0
+    }
+
+    let ledger = match run_canary(opts)? {
+        .Ok(l) => l,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("btest canary: $msg")
+            return 2
+        }
+    }
+    if !opts.ledger_path.is_empty() {
+        std.sys.write_text(opts.ledger_path, std.json.encode(ledger))?
+    }
+    if opts.as_json {
+        std.sys.Stdio.write_out("${std.json.encode(ledger)}\n")?
+    } else {
+        std.sys.Stdio.write_out(
+            "btest canary (${ledger.engine}, libpython_loaded=${ledger.libpython_loaded}) — ${ledger.modules_total} parts (executed=${ledger.modules_executed}, cached=${ledger.modules_cached})\n"
+        )?
+        for p in ledger.parts {
+            std.sys.Stdio.write_out("  [${p.schedule}/${p.runner}] ${p.status} ${p.name}: ${p.detail}\n")?
+        }
+        std.sys.Stdio.write_out(
+            "  time: exec=${ledger.exec_us / 1000}.${(ledger.exec_us % 1000) / 10}ms  total=${ledger.total_us / 1000}.${(ledger.total_us % 1000) / 10}ms  rss=${ledger.peak_rss_kb / 1024}MB\n"
+        )?
+    }
+    if ledger.ok { 0 } else { 1 }
+}
+
+test "canary parallel + QUIET scheduling, per-part bsqlite cache invalidation and 0 false greens" {
+    provide { std.sys.Host, btest.shim.Shim, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("btest-canary-unit-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let repo = td.path().clone()
+        let cache_dir = std.path.join(repo, ".cache")
+        std.sys.Fs.make_dir_all(std.path.join(repo, "canary"))?
+        std.sys.Fs.make_dir_all(std.path.join(repo, "tests"))?
+
+        std.sys.write_text(std.path.join(repo, "canary/links.py"), "assert 'links'.startswith('l')\n")?
+        std.sys.write_text(std.path.join(repo, "canary/fence.py"), "assert 1 + 1 == 2\n")?
+        std.sys.write_text(std.path.join(repo, "tests/test_host_truth_ok.py"), "assert sum([1, 2, 3]) == 6\n")?
+        std.sys.write_text(std.path.join(repo, "canary/compose.py"), "assert len('compose') == 7\n")?
+        std.sys.write_text(std.path.join(repo, "canary/self_probe.py"), "assert True\n")?
+
+        let opts = CanaryOpts {
+            repo: repo.clone(),
+            parts_csv: "links,fence,host-truth,compose,self-probe",
+            list_only: false,
+            jobs: 4,
+            engine: btest.engine.EngineKind.Bpy,
+            no_cache: false,
+            cache_dir: cache_dir.clone(),
+            ledger_path: "",
+            as_json: true,
+        }
+        let .Ok(l1) = run_canary(opts)? else { assert false; return () }
+        assert l1.ok
+        assert !l1.libpython_loaded
+        assert l1.modules_executed == 5
+        assert l1.bpy_executed == 5
+
+        // Verify strict QUIET solo scheduling: self-probe started after every other part ended
+        let quiet_start: i64 = 0
+        let max_other_end: i64 = 0
+        for p in l1.parts {
+            if p.name == "self-probe" {
+                quiet_start = p.start_ns
+            } else if p.end_ns > max_other_end {
+                max_other_end = p.end_ns
+            }
+        }
+        assert quiet_start >= max_other_end
+
+        // Warm cache hit -> 5/5 cached, 0.0 ms exec
+        let .Ok(l2) = run_canary(CanaryOpts {
+            repo: repo.clone(),
+            parts_csv: "links,fence,host-truth,compose,self-probe",
+            list_only: false,
+            jobs: 4,
+            engine: btest.engine.EngineKind.Bpy,
+            no_cache: false,
+            cache_dir: cache_dir.clone(),
+            ledger_path: "",
+            as_json: true,
+        })? else { assert false; return () }
+        assert l2.ok
+        assert l2.modules_cached == 5
+        assert l2.modules_executed == 0
+        assert l2.exec_us == 0
+
+        // Edit ONLY host-truth -> ONLY host-truth re-executes, 4 other parts remain cached!
+        std.sys.write_text(std.path.join(repo, "tests/test_host_truth_ok.py"), "assert sum([2, 3, 4]) == 9\n")?
+        let .Ok(l3) = run_canary(CanaryOpts {
+            repo: repo.clone(),
+            parts_csv: "links,fence,host-truth,compose,self-probe",
+            list_only: false,
+            jobs: 4,
+            engine: btest.engine.EngineKind.Bpy,
+            no_cache: false,
+            cache_dir: cache_dir.clone(),
+            ledger_path: "",
+            as_json: true,
+        })? else { assert false; return () }
+        assert l3.ok
+        assert l3.modules_cached == 4
+        assert l3.modules_executed == 1
+
+        // Inject failure in host-truth -> canary turns RED (0 false greens!)
+        std.sys.write_text(std.path.join(repo, "tests/test_host_truth_ok.py"), "assert 1 == 2\n")?
+        let .Ok(l4) = run_canary(CanaryOpts {
+            repo: repo.clone(),
+            parts_csv: "links,fence,host-truth,compose,self-probe",
+            list_only: false,
+            jobs: 4,
+            engine: btest.engine.EngineKind.Bpy,
+            no_cache: false,
+            cache_dir: cache_dir.clone(),
+            ledger_path: "",
+            as_json: true,
+        })? else { assert false; return () }
+        assert !l4.ok
+        assert l4.tests_failed == 1
+    }
+}

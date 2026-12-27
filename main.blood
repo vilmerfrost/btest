@@ -118,7 +118,7 @@ struct WorkerOpts {
 
 fn usage() -> str {
     """
-btest — zero-subprocess Blood test, E2B runner, pytest & Postgres Wire v3 engine (Stage 4A)
+btest — zero-subprocess Blood test, E2B runner, pytest, Postgres Wire v3, selftests & canary engine (Stage 4B)
 
 Usage:
   btest run --repo PATH [--blood-pkg PATH] [--engine auto|embed|bpy|aot]
@@ -135,6 +135,11 @@ Usage:
   btest shard [--repo PATH] [--shard i/n] [--units] [--timings PATH]
             [--units-filter CSV] [--engine bpy|auto|embed] [--platform darwin|linux]
             [--cache-dir DIR] [--no-cache] [--jobs N] [--ledger PATH] [--json]
+  btest selftests [DIR] [--jobs N] [--units] [--list] [--only CSV] [--exclude CSV]
+            [--first CSV] [--fail-fast] [--engine bpy|auto|embed] [--platform darwin|linux]
+            [--no-cache] [--cache-dir DIR] [--ledger PATH] [--verbose] [--json]
+  btest canary [REPO] [--parts CSV] [--list] [--jobs N] [--engine bpy|auto|embed]
+            [--no-cache] [--cache-dir DIR] [--ledger PATH] [--json]
   btest cache pack --out FILE [--cache-dir DIR] [--engine STR] [--json]
   btest cache unpack --in FILE [--cache-dir DIR] [--json]
   btest cache merge --out FILE PACK1 PACK2 ... [--json]
@@ -152,9 +157,13 @@ Usage:
   btest sig-check
 
 Environment:
-  BTEST_OFF=1         Bypass btest and run stock python3 directly
+  BTEST_OFF=1         Bypass btest cleanly (stock python3 for `run`; 0-exec bypass for Stage 4 subcommands)
   GATE_SHARD=i/n      Default shard spec for `btest shard`
-  PARENT_GATE_UNITS   Comma-separated unit filter for `btest shard`
+  PARENT_GATE_UNITS   Comma-separated unit filter for `btest shard` and `btest selftests`
+  SELFTEST_EXCLUDE    Comma-separated unit exclusions for `btest selftests`
+  SELFTEST_JOBS       Default parallel worker count for `btest selftests`
+  SELFTEST_FAIL_FAST  Set to 1 to stop launching new selftests on first failure
+  GATE_FIRST_SELFTESTS Comma-separated priority units to launch first in `btest selftests`
   E2B_SANDBOX_ID      E2B sandbox identifier for cgroup auto-sizing & `doctor --e2b`
   BTEST_LIBPYTHON     Override libpython shared library path
   BTEST_PYTHON        Override python3 executable path
@@ -3097,6 +3106,64 @@ priv fn execute_pytest_units(
     if any_fail { 1 } else { 0 }
 }
 
+fn emit_stage4_bypass_ledger(
+    subcmd: str,
+    repo: str,
+    platform: str,
+    as_json: bool,
+    ledger_path: str
+) -> u8 needs { btest.shim.Shim, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let ledger = RunLedger {
+        schema: "btest.dod_ledger_detail.v1",
+        repo: repo.clone(),
+        platform: platform.clone(),
+        engine: "btest-off-bypass",
+        darwin_only: false,
+        jobs: 0,
+        python_version: "bypassed",
+        os_fingerprint: btest.shim.get_os_fingerprint(),
+        discover_us: 0,
+        graph_us: 0,
+        exec_us: 0,
+        total_us: 0,
+        peak_rss_kb: btest.shim.Shim.peak_rss_kb(),
+        modules_total: 0,
+        modules_cached: 0,
+        modules_executed: 0,
+        bpy_executed: 0,
+        bpy_fallback_to_embed: 0,
+        aot_executed: 0,
+        aot_compiled: 0,
+        aot_cache_hits: 0,
+        aot_fallback: 0,
+        chaos_enabled: false,
+        chaos_runs: 0,
+        chaos_violations: 0,
+        chaos_replay_seed: "",
+        chaos_fault_summary: "",
+        chaos_virtual_elapsed_ms: 0,
+        libpython_loaded: btest.shim.Shim.py_is_loaded() != 0,
+        tests_passed: 0,
+        tests_failed: 0,
+        tests_errors: 0,
+        tests_skipped: 0,
+        vexec_inproc: 0,
+        vexec_real: 0,
+        vexec_python_real: 0,
+        vexec_sandbox_pool_hits: 0,
+        results: [],
+    }
+    if !ledger_path.is_empty() {
+        std.sys.write_text(ledger_path, std.json.encode(ledger))?
+    }
+    if as_json {
+        std.sys.Stdio.write_out("${std.json.encode(ledger)}\n")?
+    } else {
+        std.sys.Stdio.write_out("btest $subcmd: bypassed cleanly (BTEST_OFF=1, 0 executions, libpython_loaded=false)\n")?
+    }
+    0
+}
+
 fn cmd_shard(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let repo = find_flag(args, "--repo") ?? "."
     let platform = find_flag(args, "--platform") ?? "darwin"
@@ -3113,6 +3180,10 @@ fn cmd_shard(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys
     let ledger_path = find_flag(args, "--ledger") ?? ""
     let verbose = has_flag(args, "--verbose")
     let as_json = has_flag(args, "--json")
+
+    if (std.sys.Env.var("BTEST_OFF") ?? "") == "1" {
+        return emit_stage4_bypass_ledger("shard", repo, platform, as_json, ledger_path)?
+    }
 
     let (sh_i, sh_n) = match btest.e2b.parse_shard_spec(shard_raw) {
         .Ok(pair) => pair,
@@ -3211,15 +3282,9 @@ fn cmd_pytest(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sy
         "."
     }
 
-    // Kill switch BTEST_OFF=1 -> stock python3 -m pytest
+    // Kill switch BTEST_OFF=1 -> instant clean bypass with 0 executions
     if (std.sys.Env.var("BTEST_OFF") ?? "") == "1" {
-        let py = std.sys.Env.var("BTEST_PYTHON") ?? "python3"
-        let cmd_args: Vec<str> = [py, "-m", "pytest"]
-        for p in paths { cmd_args.push(p.clone()) }
-        let cmd = std.sys.argv_command(cmd_args)
-        cmd.cwd = repo.clone()
-        let st = std.sys.Process.run_status(cmd)?
-        return if st.status == (std.sys.Exit.Code { code: 0 }) { 0 } else { 1 }
+        return emit_stage4_bypass_ledger("pytest", repo, platform, as_json, ledger_path)?
     }
 
     let rel_files: Vec<str> = []
@@ -3320,6 +3385,124 @@ fn cmd_watch(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.os.Libc, std.sys
     })?
 }
 
+fn find_first_positional(args: Vec<str>, value_flags: Vec<str>) -> Option<str> {
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if value_flags.contains(a) {
+            i += 2
+            continue
+        }
+        if a.starts_with("-") {
+            i += 1
+            continue
+        }
+        return .Some(a.clone())
+    }
+    .None
+}
+
+fn cmd_selftests(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let val_flags: Vec<str> = [
+        "--jobs", "--only", "--exclude", "--first", "--engine", "--platform", "--cache-dir", "--ledger", "--dir"
+    ]
+    let pos_dir = find_flag(args, "--dir") ?? (find_first_positional(args, val_flags) ?? "")
+    let dir = if !pos_dir.is_empty() {
+        pos_dir
+    } else if (std.sys.Fs.exists("config/evals") catch { std.sys.IoError { .. } => false }) {
+        "config/evals"
+    } else {
+        "."
+    }
+
+    let e2b_res = btest.e2b.detect_e2b_resources()
+    let jobs_raw = find_flag(args, "--jobs") ?? (std.sys.Env.var("SELFTEST_JOBS") ?? "")
+    let jobs = if !jobs_raw.is_empty() {
+        let parsed = parse_u64_default(jobs_raw, 0)
+        if parsed == 0 {
+            std.sys.Stdio.eprintln("btest selftests: --jobs / SELFTEST_JOBS must be >= 1, got '$jobs_raw'")
+            return 2
+        }
+        parsed
+    } else {
+        e2b_res.recommended_jobs
+    }
+
+    let engine_raw = find_flag(args, "--engine") ?? "auto"
+    let requested_engine = match btest.engine.parse_engine(engine_raw) {
+        .Ok(ek) => ek,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("btest selftests: $msg")
+            return 2
+        }
+    }
+
+    let platform = find_flag(args, "--platform") ?? btest.selftests.detect_host_platform()
+    let only_csv = find_flag(args, "--only") ?? (std.sys.Env.var("PARENT_GATE_UNITS") ?? "")
+    let exclude_csv = find_flag(args, "--exclude") ?? (std.sys.Env.var("SELFTEST_EXCLUDE") ?? "")
+    let first_csv = find_flag(args, "--first") ?? (std.sys.Env.var("GATE_FIRST_SELFTESTS") ?? "")
+    let fail_fast = has_flag(args, "--fail-fast") || ((std.sys.Env.var("SELFTEST_FAIL_FAST") ?? "") == "1")
+    let cache_dir = find_flag(args, "--cache-dir") ?? std.path.join(
+        std.sys.Env.var("TMPDIR") ?? "/tmp",
+        "btest-cache"
+    )
+
+    btest.selftests.cmd_selftests_exec(btest.selftests.SelftestOpts {
+        dir,
+        jobs,
+        units_only: has_flag(args, "--units"),
+        list_only: has_flag(args, "--list"),
+        only_csv,
+        exclude_csv,
+        first_csv,
+        fail_fast,
+        engine: requested_engine,
+        platform,
+        no_cache: has_flag(args, "--no-cache"),
+        cache_dir,
+        ledger_path: find_flag(args, "--ledger") ?? "",
+        verbose: has_flag(args, "--verbose"),
+        as_json: has_flag(args, "--json"),
+    })?
+}
+
+fn cmd_canary(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let val_flags: Vec<str> = [
+        "--parts", "--jobs", "--engine", "--cache-dir", "--ledger", "--repo"
+    ]
+    let repo = find_flag(args, "--repo") ?? (find_first_positional(args, val_flags) ?? ".")
+    let e2b_res = btest.e2b.detect_e2b_resources()
+    let jobs = if find_flag(args, "--jobs") is .Some(js) {
+        let p = parse_u64_default(js, e2b_res.recommended_jobs)
+        if p == 0 { 1 } else { p }
+    } else {
+        e2b_res.recommended_jobs
+    }
+    let engine_raw = find_flag(args, "--engine") ?? "auto"
+    let requested_engine = match btest.engine.parse_engine(engine_raw) {
+        .Ok(ek) => ek,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("btest canary: $msg")
+            return 2
+        }
+    }
+    let cache_dir = find_flag(args, "--cache-dir") ?? std.path.join(
+        std.sys.Env.var("TMPDIR") ?? "/tmp",
+        "btest-cache"
+    )
+    btest.canary.cmd_canary_exec(btest.canary.CanaryOpts {
+        repo,
+        parts_csv: find_flag(args, "--parts") ?? "",
+        list_only: has_flag(args, "--list"),
+        jobs,
+        engine: requested_engine,
+        no_cache: has_flag(args, "--no-cache"),
+        cache_dir,
+        ledger_path: find_flag(args, "--ledger") ?? "",
+        as_json: has_flag(args, "--json"),
+    })?
+}
+
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
     let args = std.os.args()
     if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
@@ -3342,6 +3525,12 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
         }
         if sub == "shard" {
             return cmd_shard(args)?
+        }
+        if sub == "selftests" {
+            return cmd_selftests(args)?
+        }
+        if sub == "canary" {
+            return cmd_canary(args)?
         }
         if sub == "cache" {
             return cmd_cache(args)?

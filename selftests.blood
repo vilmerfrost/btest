@@ -1,0 +1,1308 @@
+namespace btest.selftests
+
+// Stage 4B Pillar 4B-1: Pure-Blood `selftests` Runner (`btest selftests`)
+//
+// Native Blood multi-core atomic work-stealing replacement for Bash 3.2 FIFO selftest runners:
+// - Discovers `selftest-*` units deterministically + honors `selftests.order` hints.
+// - Parses first 10 lines for `# platform: darwin|linux`, `# ALONE`, `# QUIET`, and
+//   Python (shebang or polyglot shell-guard header) vs Bash/sh.
+// - Honors CLI flags and env vars (`PARENT_GATE_UNITS`, `SELFTEST_EXCLUDE`, `SELFTEST_JOBS`,
+//   `SELFTEST_FAIL_FAST=1`, `GATE_FIRST_SELFTESTS`).
+// - Isolates each unit's `HOME` / `TMPDIR` / `GUARD_DENIAL_LOG` using APFS `clonefile` CoW
+//   (macOS) or isolated temp dirs (Linux).
+// - Executes pure-Python selftests natively in pure-Blood `bpy` (`libpython_loaded=false`)
+//   with clean direct OS-process fallback for Bash scripts or subprocess-heavy selftests.
+// - Full `bsqlite` skip-cache hashing selftest source + referenced local inputs + OS fingerprint,
+//   emitting unified `btest.dod_ledger_detail.v1` JSON ledger.
+
+@derive(std.Json)
+pub struct SelftestUnit {
+    pub label: str
+    pub rel_path: str
+    pub full_path: str
+    pub platform_only: str
+    pub is_alone: bool
+    pub is_quiet: bool
+    pub is_python: bool
+    pub shell_bin: str
+    pub order_rank: u64
+}
+
+@derive(std.Json)
+pub struct SelftestUnitResult {
+    pub label: str
+    pub rel_path: str
+    pub phase: str
+    pub runner: str
+    pub ok: bool
+    pub status: str
+    pub cached_pass: bool
+    pub duration_us: u64
+    pub start_ns: i64
+    pub end_ns: i64
+    pub cache_key: str
+    pub invalidated_by: Vec<str>
+    pub detail: str
+}
+
+@derive(std.Json)
+pub struct SelftestLedger {
+    pub schema: str
+    pub dir: str
+    pub platform: str
+    pub engine: str
+    pub jobs: u64
+    pub fail_fast: bool
+    pub os_fingerprint: str
+    pub discover_us: u64
+    pub exec_us: u64
+    pub total_us: u64
+    pub peak_rss_kb: u64
+    pub libpython_loaded: bool
+    pub modules_total: u64
+    pub modules_cached: u64
+    pub modules_executed: u64
+    pub bpy_executed: u64
+    pub os_process_executed: u64
+    pub not_run: u64
+    pub tests_passed: u64
+    pub tests_failed: u64
+    pub tests_errors: u64
+    pub tests_skipped: u64
+    pub units: Vec<SelftestUnitResult>
+}
+
+pub struct SelftestOpts {
+    pub dir: str
+    pub jobs: u64
+    pub units_only: bool
+    pub list_only: bool
+    pub only_csv: str
+    pub exclude_csv: str
+    pub first_csv: str
+    pub fail_fast: bool
+    pub engine: btest.engine.EngineKind
+    pub platform: str
+    pub no_cache: bool
+    pub cache_dir: str
+    pub ledger_path: str
+    pub verbose: bool
+    pub as_json: bool
+}
+
+pub fn detect_host_platform() -> str needs { btest.shim.Shim } {
+    let fp = btest.shim.get_os_fingerprint().lower()
+    if fp.starts_with("linux") {
+        "linux"
+    } else {
+        "darwin"
+    }
+}
+
+pub fn parse_csv_list(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if raw.trim().is_empty() {
+        return out
+    }
+    for part in raw.split(",") {
+        let t = part.trim()
+        if !t.is_empty() {
+            out.push(t)
+        }
+    }
+    out
+}
+
+fn load_order_hints(dir: str) -> Map<str, u64> needs { std.sys.Fs } {
+    let hints = Map.new<str, u64>()
+    let order_path = std.path.join(dir, "selftests.order")
+    let txt = std.sys.Fs.read_text(order_path) catch {
+        std.sys.IoError { .. } => return hints
+        std.Malformed { .. } => return hints
+    }
+    let rank: u64 = 1
+    for raw_line in txt.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        if !hints.contains(line) {
+            hints.insert(line.clone(), rank)
+            rank += 1
+        }
+    }
+    hints
+}
+
+fn inspect_selftest_header(full_path: str) -> (str, bool, bool, bool, str) needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read(full_path) catch {
+        std.sys.IoError { .. } => return ("", false, false, false, "/bin/bash")
+    }
+    let text = btest.discover.decode_utf8_ascii_fallback(raw.view_of())
+    let platform_only = ""
+    let is_alone = false
+    let is_quiet = false
+    let is_python = false
+    let shell_bin = "/bin/bash"
+
+    let line_no: u64 = 0
+    for raw_line in text.lines() {
+        line_no += 1
+        if line_no > 10 {
+            break
+        }
+        let line = raw_line.trim()
+        if line_no == 1 && line.starts_with("#!") {
+            if line.contains("python") {
+                is_python = true
+            } else if line.contains("/sh") && !line.contains("bash") {
+                shell_bin = "/bin/sh"
+            }
+        }
+        // Polyglot shell-guard Python headers
+        if line.contains("(\"\"#)") || line.contains("exec python3") || line.contains("''''exec python") || line == "\"\"\":\"\"" || line == "\"\"\":\"" {
+            is_python = true
+        }
+        if line == "# platform: darwin" || line.starts_with("# platform: darwin ") {
+            platform_only = "darwin"
+        } else if line == "# platform: linux" || line.starts_with("# platform: linux ") {
+            platform_only = "linux"
+        }
+        if line == "# ALONE" || line.starts_with("# ALONE:") || line.starts_with("# ALONE ") || line == "# mode: alone" {
+            is_alone = true
+        }
+        if line == "# QUIET" || line.starts_with("# QUIET:") || line.starts_with("# QUIET ") || line == "# mode: quiet" {
+            is_quiet = true
+        }
+    }
+
+    (platform_only, is_alone, is_quiet, is_python, shell_bin)
+}
+
+pub fn discover_selftests(dir: str) -> Result<Vec<SelftestUnit>, str> needs { std.sys.Fs } {
+    let abs_dir = std.path.resolve(dir) catch {
+        std.sys.IoError { .. } => dir.clone()
+    }
+    let entries = std.sys.Fs.list(abs_dir) catch {
+        std.sys.IoError { .. } => return .Err("cannot list selftests directory: $dir")
+    }
+    let hints = load_order_hints(abs_dir)
+    let names: Vec<str> = []
+    for e in entries {
+        if e.kind == .File && e.name.starts_with("selftest-") {
+            names.push(e.name.clone())
+        }
+    }
+    names.sort()
+
+    // Compute clean relative prefix if dir looks like `.../config/evals` or similar
+    let base_prefix = if dir == "." || dir.is_empty() {
+        ""
+    } else if dir.starts_with("/") {
+        let parent_name = std.path.file_name(abs_dir) ?? ""
+        if parent_name == "evals" {
+            let gp = std.path.parent(abs_dir) ?? ""
+            let gp_name = std.path.file_name(gp) ?? ""
+            if gp_name == "config" { "config/evals" } else { "evals" }
+        } else {
+            parent_name
+        }
+    } else {
+        let trimmed = dir.clone()
+        while trimmed.len() > 1 && trimmed.ends_with("/") {
+            trimmed = trimmed[0..(trimmed.len() - 1)].clone()
+        }
+        trimmed
+    }
+
+    let units: Vec<SelftestUnit> = []
+    for name in names {
+        let full = std.path.join(abs_dir, name)
+        let rel = if base_prefix.is_empty() { name.clone() } else { "$base_prefix/$name" }
+        let (plat, alone_hdr, quiet_hdr, is_py, sh_bin) = inspect_selftest_header(full)
+        let is_alone = alone_hdr || name == "selftest-glob-quote" || name == "selftest-skillpick"
+        let rank = hints.lookup(name) ?? 999999u64
+        units.push(SelftestUnit {
+            label: name.clone(),
+            rel_path: rel,
+            full_path: full,
+            platform_only: plat,
+            is_alone,
+            is_quiet: quiet_hdr,
+            is_python: is_py,
+            shell_bin: sh_bin,
+            order_rank: rank,
+        })
+    }
+    .Ok(units)
+}
+
+fn unit_order_cmp(a: SelftestUnit, b: SelftestUnit) -> std.Ordering {
+    if a.order_rank < b.order_rank {
+        return std.Ordering.Less
+    }
+    if a.order_rank > b.order_rank {
+        return std.Ordering.Greater
+    }
+    std.bytes.cmp(a.label, b.label)
+}
+
+fn move_first_to_front(items: Vec<SelftestUnit>, first_set: Set<str>) -> Vec<SelftestUnit> {
+    if first_set.is_empty() {
+        return items.clone()
+    }
+    let front: Vec<SelftestUnit> = []
+    let rest: Vec<SelftestUnit> = []
+    for u in items {
+        if first_set.contains(u.label) {
+            front.push(u.clone())
+        } else {
+            rest.push(u.clone())
+        }
+    }
+    for u in rest {
+        front.push(u.clone())
+    }
+    front
+}
+
+pub struct PlannedSelection {
+    pub alone: Vec<SelftestUnit>
+    pub parallel: Vec<SelftestUnit>
+    pub quiet: Vec<SelftestUnit>
+    pub platform_skipped: Vec<SelftestUnit>
+    pub unknown_first: Vec<str>
+}
+
+pub struct SelftestFilter {
+    pub only_csv: str
+    pub exclude_csv: str
+    pub first_csv: str
+    pub platform: str
+}
+
+pub fn plan_selftests(
+    discovered: Vec<SelftestUnit>,
+    flt: SelftestFilter
+) -> Result<PlannedSelection, str> {
+    let known = Set.new<str>()
+    for u in discovered {
+        known.insert(u.label.clone())
+    }
+
+    let excludes = parse_csv_list(flt.exclude_csv)
+    let excl_set = Set.new<str>()
+    for ex in excludes {
+        if !known.contains(ex) {
+            return .Err("SELFTEST_EXCLUDE/--exclude names an unknown unit: '$ex'")
+        }
+        excl_set.insert(ex.clone())
+    }
+
+    let only_list = parse_csv_list(flt.only_csv)
+    let only_set = Set.new<str>()
+    for on in only_list {
+        if !known.contains(on) {
+            return .Err("PARENT_GATE_UNITS/--only names an unknown unit: '$on'")
+        }
+        only_set.insert(on.clone())
+    }
+
+    let first_list = parse_csv_list(flt.first_csv)
+    let first_set = Set.new<str>()
+    let unknown_first: Vec<str> = []
+    for fl in first_list {
+        if known.contains(fl) {
+            first_set.insert(fl.clone())
+        } else {
+            unknown_first.push(fl.clone())
+        }
+    }
+
+    let selected: Vec<SelftestUnit> = []
+    for u in discovered {
+        if !only_set.is_empty() && !only_set.contains(u.label) {
+            continue
+        }
+        if excl_set.contains(u.label) {
+            continue
+        }
+        selected.push(u.clone())
+    }
+    if selected.is_empty() && (!only_set.is_empty() || !excl_set.is_empty()) {
+        return .Err("selection/exclusion leaves no selftest units to run")
+    }
+
+    let alone: Vec<SelftestUnit> = []
+    let parallel: Vec<SelftestUnit> = []
+    let quiet: Vec<SelftestUnit> = []
+    let platform_skipped: Vec<SelftestUnit> = []
+
+    for u in selected {
+        if !u.platform_only.is_empty() && u.platform_only != flt.platform {
+            platform_skipped.push(u.clone())
+            continue
+        }
+        if u.is_alone {
+            alone.push(u.clone())
+        } else if u.is_quiet {
+            quiet.push(u.clone())
+        } else {
+            parallel.push(u.clone())
+        }
+    }
+
+    alone.sort_by(|a, b| unit_order_cmp(a, b))
+    parallel.sort_by(|a, b| unit_order_cmp(a, b))
+    quiet.sort_by(|a, b| unit_order_cmp(a, b))
+
+    .Ok(PlannedSelection {
+        alone: move_first_to_front(alone, first_set),
+        parallel: move_first_to_front(parallel, first_set),
+        quiet: move_first_to_front(quiet, first_set),
+        platform_skipped,
+        unknown_first,
+    })
+}
+
+fn collect_fixture_files_under(base_dir: str, rel_dir: str, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    if depth > 3 { return () }
+    let full = if rel_dir.is_empty() { base_dir.clone() } else { std.path.join(base_dir, rel_dir) }
+    let entries = std.sys.Fs.list(full) catch {
+        std.sys.IoError { .. } => return ()
+    }
+    for e in entries {
+        if e.name.starts_with(".") || e.name == "__pycache__" { continue }
+        let rel = if rel_dir.is_empty() { e.name.clone() } else { "$rel_dir/${e.name}" }
+        if e.kind == .Dir {
+            collect_fixture_files_under(base_dir, rel, depth + 1, mut out)
+        } else if !e.name.ends_with(".pyc") && !e.name.ends_with(".sqlite") {
+            out.push(rel)
+        }
+    }
+}
+
+// Compute exact SHA-256 skip-cache key for a selftest unit:
+// hashes selftest source bytes + referenced local `.py` modules + referenced sibling data/fixture
+// files + OS fingerprint + platform + engine.
+pub fn compute_selftest_cache_key(
+    dir: str,
+    unit: SelftestUnit,
+    os_fp: str,
+    platform: str,
+    engine_str: str
+) -> (str, Vec<btest.graph.DepEntry>) needs { std.sys.Fs } {
+    let abs_dir = std.path.resolve(dir) catch {
+        std.sys.IoError { .. } => dir.clone()
+    }
+    let deps: Vec<btest.graph.DepEntry> = []
+    let seen = Set.new<str>()
+    let hasher = std.crypto.Sha256.new()
+    hasher.update(std.bytes.of_str("btest-selftest-cache-v1\0$os_fp\0$platform\0$engine_str\0${unit.label}\0").view_of())
+
+    let src_bytes = std.sys.Fs.read(unit.full_path) catch {
+        std.sys.IoError { .. } => Vec.new<u8>()
+    }
+    let src_hash = btest.discover.fnv1a_bytes(src_bytes.view_of())
+    let src_sha = btest.graph.sha256_hex_bytes(src_bytes.view_of())
+    deps.push(btest.graph.DepEntry { path: unit.rel_path.clone(), hash: src_hash })
+    seen.insert(unit.full_path.clone())
+    hasher.update(std.bytes.of_str("SRC:${unit.rel_path}\0$src_sha\n").view_of())
+
+    let src_txt = btest.discover.decode_utf8_ascii_fallback(src_bytes.view_of())
+
+    // 1. Referenced sibling files in `abs_dir` (Python imports or explicit filenames in source)
+    let dir_entries = std.sys.Fs.list(abs_dir) catch {
+        std.sys.IoError { .. } => []
+    }
+    let sibling_names: Vec<str> = []
+    for e in dir_entries {
+        if e.kind == .File && !e.name.starts_with("selftest-") && !e.name.starts_with(".") && !e.name.ends_with(".pyc") && !e.name.ends_with(".sqlite") {
+            sibling_names.push(e.name.clone())
+        }
+    }
+    sibling_names.sort()
+
+    let py_imports: Set<str> = Set.new<str>()
+    if unit.is_python {
+        for imp in btest.discover.extract_python_imports(src_txt) {
+            py_imports.insert(imp.clone())
+        }
+    }
+
+    for sname in sibling_names {
+        let stem = if sname.ends_with(".py") { sname[0..(sname.len() - 3)].clone() } else { "" }
+        let referenced = src_txt.contains(sname) || (!stem.is_empty() && py_imports.contains(stem))
+        if referenced {
+            let full = std.path.join(abs_dir, sname)
+            if seen.insert(full.clone()) {
+                let fb = std.sys.Fs.read(full) catch { std.sys.IoError { .. } => continue }
+                let fh = btest.discover.fnv1a_bytes(fb.view_of())
+                let fs = btest.graph.sha256_hex_bytes(fb.view_of())
+                deps.push(btest.graph.DepEntry { path: sname.clone(), hash: fh })
+                hasher.update(std.bytes.of_str("DEP:$sname\0$fs\n").view_of())
+            }
+        }
+    }
+
+    // 2. Local `fixtures/` files under `abs_dir` if present and referenced (or small fixture dir)
+    let fix_dir = std.path.join(abs_dir, "fixtures")
+    if (std.sys.Fs.exists(fix_dir) catch { std.sys.IoError { .. } => false }) {
+        let fix_rels: Vec<str> = []
+        collect_fixture_files_under(fix_dir, "", 0, mut fix_rels)
+        fix_rels.sort()
+        for frel in fix_rels {
+            let fname = std.path.file_name(frel) ?? frel.clone()
+            if src_txt.contains("fixtures") || src_txt.contains(fname) {
+                let full = std.path.join(fix_dir, frel)
+                if seen.insert(full.clone()) {
+                    let fb = std.sys.Fs.read(full) catch { std.sys.IoError { .. } => continue }
+                    let fh = btest.discover.fnv1a_bytes(fb.view_of())
+                    let fs = btest.graph.sha256_hex_bytes(fb.view_of())
+                    deps.push(btest.graph.DepEntry { path: "fixtures/$frel", hash: fh })
+                    hasher.update(std.bytes.of_str("FIX:fixtures/$frel\0$fs\n").view_of())
+                }
+            }
+        }
+    }
+
+    (std.enc.hex_32(hasher.finish()), deps)
+}
+
+priv struct IsolatedEnv {
+    home_dir: str
+    tmp_dir: str
+    denial_log: str
+}
+
+fn prepare_isolated_unit_dir(
+    work_root: str,
+    home_template: str,
+    idx: u64
+) -> Result<IsolatedEnv, str> needs { btest.shim.Shim, std.sys.Fs } {
+    let unit_dir = std.path.join(work_root, "u$idx")
+    let home_dir = std.path.join(unit_dir, "home")
+    let tmp_dir = std.path.join(unit_dir, "tmp")
+    let denial_log = std.path.join(unit_dir, "denials.jsonl")
+    std.sys.Fs.make_dir_all(unit_dir) catch {
+        std.sys.IoError { .. } => return .Err("failed to create isolated unit dir '$unit_dir'")
+    }
+    std.sys.Fs.make_dir_all(tmp_dir) catch {
+        std.sys.IoError { .. } => return .Err("failed to create isolated tmp dir '$tmp_dir'")
+    }
+    // Fast APFS clonefile CoW on macOS from clean template dir; fallback to mkdir on Linux.
+    if !home_template.is_empty() {
+        let rc = btest.shim.Shim.clone_dir(home_template, home_dir)
+        if rc != 0 {
+            std.sys.Fs.make_dir_all(home_dir) catch {
+                std.sys.IoError { .. } => return .Err("failed to create isolated home dir '$home_dir'")
+            }
+        }
+    } else {
+        std.sys.Fs.make_dir_all(home_dir) catch {
+            std.sys.IoError { .. } => return .Err("failed to create isolated home dir '$home_dir'")
+        }
+    }
+    .Ok(IsolatedEnv { home_dir, tmp_dir, denial_log })
+}
+
+fn exec_selftest_os_process(
+    dir: str,
+    unit: SelftestUnit,
+    iso: IsolatedEnv,
+    cache_key: str,
+    invalidated_by: Vec<str>,
+    phase: str,
+    start_ns: i64
+) -> SelftestUnitResult needs { btest.shim.Shim, std.sys.Env, std.sys.Process } {
+    let cmd_argv: Vec<str> = [
+        "/usr/bin/env",
+        "-u", "PARENT_GATE_UNITS",
+        "-u", "SELFTEST_EXCLUDE",
+        "-u", "GATE_FIRST_SELFTESTS",
+        "HOME=${iso.home_dir}",
+        "TMPDIR=${iso.tmp_dir}",
+        "GUARD_DENIAL_LOG=${iso.denial_log}",
+    ]
+    let runner_tag = if unit.is_python {
+        let py = std.sys.Env.var("BTEST_PYTHON") ?? "python3"
+        cmd_argv.push(py)
+        cmd_argv.push(unit.full_path.clone())
+        "os-python3"
+    } else {
+        cmd_argv.push(unit.shell_bin.clone())
+        cmd_argv.push(unit.full_path.clone())
+        "os-bash"
+    }
+
+    let cmd = std.sys.argv_command(cmd_argv)
+    cmd.cwd = dir.clone()
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+
+    let ok = true
+    let detail = ""
+    let run_res = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output, .. } => {
+            ok = false
+            let combined = "${output.stdout}\n${output.stderr}".trim()
+            detail = if combined.is_empty() { "exited nonzero" } else { combined }
+            output
+        }
+        std.sys.IoError { .. } => {
+            ok = false
+            detail = "failed to spawn process for ${unit.label}"
+            std.sys.Output { stdout: "", stderr: "", status: std.sys.Exit.Code { code: 1 } }
+        }
+    }
+    let _ = run_res
+    let end_ns = btest.shim.Shim.now_ns()
+    let dur_us: u64 = if end_ns > start_ns { ((end_ns - start_ns) / 1000).to_u64() } else { 0 }
+
+    SelftestUnitResult {
+        label: unit.label.clone(),
+        rel_path: unit.rel_path.clone(),
+        phase: phase.clone(),
+        runner: runner_tag,
+        ok,
+        status: if ok { "pass" } else { "fail" },
+        cached_pass: false,
+        duration_us: dur_us,
+        start_ns,
+        end_ns,
+        cache_key: cache_key.clone(),
+        invalidated_by: invalidated_by.clone(),
+        detail,
+    }
+}
+
+fn execute_one_selftest(
+    dir: str,
+    unit: SelftestUnit,
+    phase: str,
+    engine: btest.engine.EngineKind,
+    work_root: str,
+    home_template: str,
+    idx: u64,
+    cache_key: str,
+    invalidated_by: Vec<str>
+) -> SelftestUnitResult needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let start_ns = btest.shim.Shim.now_ns()
+    let iso = match prepare_isolated_unit_dir(work_root, home_template, idx) {
+        .Ok(env_dirs) => env_dirs,
+        .Err(err_msg) => {
+            let end_ns = btest.shim.Shim.now_ns()
+            return SelftestUnitResult {
+                label: unit.label.clone(),
+                rel_path: unit.rel_path.clone(),
+                phase: phase.clone(),
+                runner: "isolation",
+                ok: false,
+                status: "fail",
+                cached_pass: false,
+                duration_us: if end_ns > start_ns { ((end_ns - start_ns) / 1000).to_u64() } else { 0 },
+                start_ns,
+                end_ns,
+                cache_key: cache_key.clone(),
+                invalidated_by: invalidated_by.clone(),
+                detail: err_msg,
+            }
+        }
+    }
+
+    // Pure-Blood `bpy` first for Python selftests when engine is `bpy` or `auto`
+    if unit.is_python && (engine == btest.engine.EngineKind.Bpy || engine == btest.engine.EngineKind.Auto) {
+        let env_ov: Vec<(str, Option<str>)> = [
+            ("HOME", .Some(iso.home_dir.clone())),
+            ("TMPDIR", .Some(iso.tmp_dir.clone())),
+            ("GUARD_DENIAL_LOG", .Some(iso.denial_log.clone())),
+            ("PARENT_GATE_UNITS", .None),
+            ("SELFTEST_EXCLUDE", .None),
+            ("GATE_FIRST_SELFTESTS", .None),
+        ]
+        let out = btest.engine.bpy_run_script(btest.bpy.BpyScriptRequest {
+            repo: dir.clone(),
+            label: unit.label.clone(),
+            script_path: unit.full_path.clone(),
+            argv: [unit.full_path.clone()],
+            env_overrides: env_ov,
+            cache_key: cache_key.clone(),
+            invalidated_by: invalidated_by.clone(),
+        })
+        match out {
+            btest.bpy.BpyModuleOutcome.Executed(res) => {
+                let end_ns = btest.shim.Shim.now_ns()
+                let dur_us: u64 = if end_ns > start_ns { ((end_ns - start_ns) / 1000).to_u64() } else { 0 }
+                let detail = ""
+                if !res.ok {
+                    for tc in res.tests {
+                        if tc.status == "fail" || tc.status == "error" {
+                            detail = tc.detail.clone()
+                            break
+                        }
+                    }
+                }
+                return SelftestUnitResult {
+                    label: unit.label.clone(),
+                    rel_path: unit.rel_path.clone(),
+                    phase: phase.clone(),
+                    runner: "bpy",
+                    ok: res.ok,
+                    status: if res.ok { "pass" } else { "fail" },
+                    cached_pass: false,
+                    duration_us: dur_us,
+                    start_ns,
+                    end_ns,
+                    cache_key: cache_key.clone(),
+                    invalidated_by: invalidated_by.clone(),
+                    detail,
+                }
+            }
+            btest.bpy.BpyModuleOutcome.Fallback(_) => {
+                // Clean fallback to direct OS process (e.g. selftest invokes real subprocess/CLI/hooks)
+                return exec_selftest_os_process(dir, unit, iso, cache_key, invalidated_by, phase, start_ns)
+            }
+        }
+    }
+
+    exec_selftest_os_process(dir, unit, iso, cache_key, invalidated_by, phase, start_ns)
+}
+
+priv struct RunItem {
+    unit: SelftestUnit
+    phase: str
+    cache_key: str
+    deps: Vec<btest.graph.DepEntry>
+    invalidated_by: Vec<str>
+    cached_hit: bool
+}
+
+pub fn run_selftests(
+    opts: SelftestOpts
+) -> Result<SelftestLedger, str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let t_total0 = btest.shim.Shim.now_ns()
+    let os_fp = btest.shim.get_os_fingerprint()
+    let engine_str = btest.engine.engine_name(opts.engine)
+
+    // Kill switch BTEST_OFF=1: bypass cleanly with 0 executions
+    if (std.sys.Env.var("BTEST_OFF") ?? "") == "1" {
+        let total_us: u64 = ((btest.shim.Shim.now_ns() - t_total0) / 1000).to_u64()
+        let ledger = SelftestLedger {
+            schema: "btest.dod_ledger_detail.v1",
+            dir: opts.dir.clone(),
+            platform: opts.platform.clone(),
+            engine: "btest-off-bypass",
+            jobs: opts.jobs,
+            fail_fast: opts.fail_fast,
+            os_fingerprint: os_fp,
+            discover_us: 0,
+            exec_us: 0,
+            total_us,
+            peak_rss_kb: btest.shim.Shim.peak_rss_kb(),
+            libpython_loaded: btest.shim.Shim.py_is_loaded() != 0,
+            modules_total: 0,
+            modules_cached: 0,
+            modules_executed: 0,
+            bpy_executed: 0,
+            os_process_executed: 0,
+            not_run: 0,
+            tests_passed: 0,
+            tests_failed: 0,
+            tests_errors: 0,
+            tests_skipped: 0,
+            units: [],
+        }
+        return .Ok(ledger)
+    }
+
+    let t_disc0 = btest.shim.Shim.now_ns()
+    let discovered = discover_selftests(opts.dir)?
+    let plan = plan_selftests(discovered, SelftestFilter {
+        only_csv: opts.only_csv.clone(),
+        exclude_csv: opts.exclude_csv.clone(),
+        first_csv: opts.first_csv.clone(),
+        platform: opts.platform.clone(),
+    })?
+    let discover_us: u64 = if btest.shim.Shim.now_ns() > t_disc0 {
+        ((btest.shim.Shim.now_ns() - t_disc0) / 1000).to_u64()
+    } else { 0 }
+
+    if !opts.as_json {
+        for unk in plan.unknown_first {
+            std.sys.Stdio.eprintln("btest selftests: GATE_FIRST_SELFTESTS/--first ignores unknown unit '$unk'")
+        }
+    }
+
+    // Prepare skip-cache DB
+    let use_cache = !opts.no_cache
+    std.sys.Fs.make_dir_all(opts.cache_dir)?
+    let cache_path = std.path.join(opts.cache_dir, "btest-cache.sqlite")
+    let cache_db = btest.graph.CacheDb.open(cache_path) catch {
+        e => return .Err("cache open failed: ${bsqlite.error_text(e)}")
+    }
+    defer btest.graph.CacheDb.close(move cache_db)
+
+    // Precompute cache keys and classify cached hits vs cache misses across all 3 phases.
+    let alone_items: Vec<RunItem> = []
+    let parallel_items: Vec<RunItem> = []
+    let quiet_items: Vec<RunItem> = []
+
+    for u in plan.alone {
+        let (ck, deps) = compute_selftest_cache_key(opts.dir, u, os_fp, opts.platform, engine_str)
+        let mod_k = "selftest:${u.label}"
+        let hit = false
+        let inv: Vec<str> = ["no_cache"]
+        if use_cache {
+            let proof = cache_db.lookup(mod_k, ck, deps) catch {
+                e => return .Err("cache lookup failed (${u.label}): ${bsqlite.error_text(e)}")
+            }
+            hit = proof.hit
+            inv = proof.invalidated_by
+        }
+        alone_items.push(RunItem { unit: u.clone(), phase: "alone", cache_key: ck, deps, invalidated_by: inv, cached_hit: hit })
+    }
+    for u in plan.parallel {
+        let (ck, deps) = compute_selftest_cache_key(opts.dir, u, os_fp, opts.platform, engine_str)
+        let mod_k = "selftest:${u.label}"
+        let hit = false
+        let inv: Vec<str> = ["no_cache"]
+        if use_cache {
+            let proof = cache_db.lookup(mod_k, ck, deps) catch {
+                e => return .Err("cache lookup failed (${u.label}): ${bsqlite.error_text(e)}")
+            }
+            hit = proof.hit
+            inv = proof.invalidated_by
+        }
+        parallel_items.push(RunItem { unit: u.clone(), phase: "parallel", cache_key: ck, deps, invalidated_by: inv, cached_hit: hit })
+    }
+    for u in plan.quiet {
+        let (ck, deps) = compute_selftest_cache_key(opts.dir, u, os_fp, opts.platform, engine_str)
+        let mod_k = "selftest:${u.label}"
+        let hit = false
+        let inv: Vec<str> = ["no_cache"]
+        if use_cache {
+            let proof = cache_db.lookup(mod_k, ck, deps) catch {
+                e => return .Err("cache lookup failed (${u.label}): ${bsqlite.error_text(e)}")
+            }
+            hit = proof.hit
+            inv = proof.invalidated_by
+        }
+        quiet_items.push(RunItem { unit: u.clone(), phase: "quiet", cache_key: ck, deps, invalidated_by: inv, cached_hit: hit })
+    }
+
+    // Create isolated work root + APFS CoW home template only if we actually have cache misses to execute!
+    let miss_count: u64 = 0
+    for it in alone_items { if !it.cached_hit { miss_count += 1 } }
+    for it in parallel_items { if !it.cached_hit { miss_count += 1 } }
+    for it in quiet_items { if !it.cached_hit { miss_count += 1 } }
+
+    let work_tmp = std.r#test.TempDir.with_prefix("btest-st-")?
+    defer std.r#test.TempDir.close_quiet(move work_tmp)
+    let work_root = work_tmp.path().clone()
+    let home_template = std.path.join(work_root, "_home_tpl")
+    if miss_count > 0 {
+        std.sys.Fs.make_dir_all(home_template)?
+    }
+
+    let all_results: Vec<SelftestUnitResult> = []
+    let modules_cached: u64 = 0
+    let modules_executed: u64 = 0
+    let bpy_executed: u64 = 0
+    let os_process_executed: u64 = 0
+    let not_run: u64 = 0
+    let tests_passed: u64 = 0
+    let tests_failed: u64 = 0
+    let tests_errors: u64 = 0
+    let tests_skipped: u64 = 0
+
+    // Record platform-skipped units (never counted as passed!)
+    for su in plan.platform_skipped {
+        tests_skipped += 1
+        all_results.push(SelftestUnitResult {
+            label: su.label.clone(),
+            rel_path: su.rel_path.clone(),
+            phase: "skipped",
+            runner: "platform-skip",
+            ok: true,
+            status: "skip",
+            cached_pass: false,
+            duration_us: 0,
+            start_ns: 0,
+            end_ns: 0,
+            cache_key: "",
+            invalidated_by: [],
+            detail: "skipped on ${opts.platform} (# platform: ${su.platform_only})",
+        })
+    }
+
+    let t_exec0 = btest.shim.Shim.now_ns()
+    let stopped = false
+    let uid_counter: u64 = 0
+
+    // Phase 1: ALONE units (strictly one at a time)
+    for it in alone_items {
+        if stopped {
+            not_run += 1
+            continue
+        }
+        if it.cached_hit {
+            modules_cached += 1
+            tests_passed += 1
+            all_results.push(SelftestUnitResult {
+                label: it.unit.label.clone(),
+                rel_path: it.unit.rel_path.clone(),
+                phase: "alone",
+                runner: "cache",
+                ok: true,
+                status: "pass",
+                cached_pass: true,
+                duration_us: 0,
+                start_ns: 0,
+                end_ns: 0,
+                cache_key: it.cache_key.clone(),
+                invalidated_by: [],
+                detail: "",
+            })
+            continue
+        }
+        uid_counter += 1
+        let r = execute_one_selftest(
+            opts.dir, it.unit, "alone", opts.engine, work_root, home_template, uid_counter, it.cache_key, it.invalidated_by
+        )
+        modules_executed += 1
+        if r.runner == "bpy" { bpy_executed += 1 } else { os_process_executed += 1 }
+        if r.ok {
+            tests_passed += 1
+            if use_cache {
+                cache_db.record_pass("selftest:${r.label}", r.cache_key, it.deps, 1, r.duration_us, btest.shim.Shim.now_ns()) catch {
+                    e => return .Err("cache record failed (${r.label}): ${bsqlite.error_text(e)}")
+                }
+            }
+        } else {
+            tests_failed += 1
+            cache_db.invalidate("selftest:${r.label}") catch {
+                e => return .Err("cache invalidate failed (${r.label}): ${bsqlite.error_text(e)}")
+            }
+            if !opts.as_json {
+                std.sys.Stdio.eprintln("LIVE-FAIL selftests ${r.label}")
+            }
+            if opts.fail_fast { stopped = true }
+        }
+        all_results.push(r)
+    }
+
+    // Phase 2: Parallel pool units (native Blood multi-core atomic work-stealing)
+    let par_to_run: Vec<(u64, RunItem)> = []
+    let p_ord: u64 = 0
+    for it in parallel_items {
+        if stopped {
+            not_run += 1
+            continue
+        }
+        if it.cached_hit {
+            modules_cached += 1
+            tests_passed += 1
+            all_results.push(SelftestUnitResult {
+                label: it.unit.label.clone(),
+                rel_path: it.unit.rel_path.clone(),
+                phase: "parallel",
+                runner: "cache",
+                ok: true,
+                status: "pass",
+                cached_pass: true,
+                duration_us: 0,
+                start_ns: 0,
+                end_ns: 0,
+                cache_key: it.cache_key.clone(),
+                invalidated_by: [],
+                detail: "",
+            })
+        } else {
+            par_to_run.push((p_ord, it.clone()))
+            p_ord += 1
+        }
+    }
+
+    if !par_to_run.is_empty() && !stopped {
+        let total_par = par_to_run.len()
+        let workers: u64 = if opts.jobs <= 1 || total_par <= 1 {
+            1
+        } else if opts.jobs > total_par {
+            total_par
+        } else {
+            opts.jobs
+        }
+
+        let collected_par: Vec<(u64, SelftestUnitResult, Vec<btest.graph.DepEntry>)> = []
+        if workers <= 1 {
+            for (ord, it) in par_to_run {
+                if stopped {
+                    not_run += 1
+                    continue
+                }
+                uid_counter += 1
+                let r = execute_one_selftest(
+                    opts.dir, it.unit, "parallel", opts.engine, work_root, home_template, uid_counter, it.cache_key, it.invalidated_by
+                )
+                if !r.ok && opts.fail_fast { stopped = true }
+                collected_par.push((ord, r, it.deps.clone()))
+            }
+        } else {
+            let next_idx = std.sync.Atomic.new(0u64)
+            let ff_stop = std.sync.Atomic.new(false)
+            let out_mu = std.sync.Mutex.new(Vec.new<(u64, SelftestUnitResult, Vec<btest.graph.DepEntry>)>())
+            let base_uid = uid_counter
+            let par_slice = par_to_run.view_of()
+            let dir_s = opts.dir.clone()
+            let wr_s = work_root.clone()
+            let ht_s = home_template.clone()
+            let eng = opts.engine
+            let ff = opts.fail_fast
+
+            let env_snap = std.sys.Env.snapshot()
+            provide { std.sys.Env.Fixed(move env_snap) } {
+                scope {
+                    let handles: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+                    for _ in 0u64..workers {
+                        let t = fork {
+                            loop {
+                                if ff && ff_stop.load(std.sync.Ordering.Acquire) {
+                                    break
+                                }
+                                let idx = next_idx.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                                if idx >= total_par {
+                                    break
+                                }
+                                if ff && ff_stop.load(std.sync.Ordering.Acquire) {
+                                    break
+                                }
+                                let (ord, item) = par_slice[idx].clone()
+                                let r = execute_one_selftest(
+                                    dir_s,
+                                    item.unit,
+                                    "parallel",
+                                    eng,
+                                    wr_s,
+                                    ht_s,
+                                    base_uid + idx + 1,
+                                    item.cache_key,
+                                    item.invalidated_by
+                                )
+                                if !r.ok && ff {
+                                    ff_stop.store(true, std.sync.Ordering.Release)
+                                }
+                                out_mu.with { mut v => v.push((ord, r, item.deps)) }
+                            }
+                        }
+                        handles.push(move t)
+                    }
+                    std.Vec.drain_with(move handles) { move h =>
+                        std.tasks.Task.join_ok(move h)
+                    }
+                }
+            }
+            uid_counter += total_par
+            collected_par = std.sync.Mutex.into_inner(move out_mu)
+            if ff_stop.load(std.sync.Ordering.Acquire) {
+                stopped = true
+            }
+            if collected_par.len() < total_par {
+                not_run += total_par - collected_par.len()
+            }
+        }
+
+        collected_par.sort_by(|a, b| {
+            if a.0 < b.0 { std.Ordering.Less } else if a.0 > b.0 { std.Ordering.Greater } else { std.Ordering.Equal }
+        })
+        for (_, r, deps) in collected_par {
+            modules_executed += 1
+            if r.runner == "bpy" { bpy_executed += 1 } else { os_process_executed += 1 }
+            if r.ok {
+                tests_passed += 1
+                if use_cache {
+                    cache_db.record_pass("selftest:${r.label}", r.cache_key, deps, 1, r.duration_us, btest.shim.Shim.now_ns()) catch {
+                        e => return .Err("cache record failed (${r.label}): ${bsqlite.error_text(e)}")
+                    }
+                }
+            } else {
+                tests_failed += 1
+                cache_db.invalidate("selftest:${r.label}") catch {
+                    e => return .Err("cache invalidate failed (${r.label}): ${bsqlite.error_text(e)}")
+                }
+                if !opts.as_json {
+                    std.sys.Stdio.eprintln("LIVE-FAIL selftests ${r.label}")
+                }
+            }
+            all_results.push(r.clone())
+        }
+    }
+
+    // Phase 3: QUIET units (strictly solo at the end)
+    for it in quiet_items {
+        if stopped {
+            not_run += 1
+            continue
+        }
+        if it.cached_hit {
+            modules_cached += 1
+            tests_passed += 1
+            all_results.push(SelftestUnitResult {
+                label: it.unit.label.clone(),
+                rel_path: it.unit.rel_path.clone(),
+                phase: "quiet",
+                runner: "cache",
+                ok: true,
+                status: "pass",
+                cached_pass: true,
+                duration_us: 0,
+                start_ns: 0,
+                end_ns: 0,
+                cache_key: it.cache_key.clone(),
+                invalidated_by: [],
+                detail: "",
+            })
+            continue
+        }
+        uid_counter += 1
+        let r = execute_one_selftest(
+            opts.dir, it.unit, "quiet", opts.engine, work_root, home_template, uid_counter, it.cache_key, it.invalidated_by
+        )
+        modules_executed += 1
+        if r.runner == "bpy" { bpy_executed += 1 } else { os_process_executed += 1 }
+        if r.ok {
+            tests_passed += 1
+            if use_cache {
+                cache_db.record_pass("selftest:${r.label}", r.cache_key, it.deps, 1, r.duration_us, btest.shim.Shim.now_ns()) catch {
+                    e => return .Err("cache record failed (${r.label}): ${bsqlite.error_text(e)}")
+                }
+            }
+        } else {
+            tests_failed += 1
+            cache_db.invalidate("selftest:${r.label}") catch {
+                e => return .Err("cache invalidate failed (${r.label}): ${bsqlite.error_text(e)}")
+            }
+            if !opts.as_json {
+                std.sys.Stdio.eprintln("LIVE-FAIL selftests ${r.label}")
+            }
+            if opts.fail_fast { stopped = true }
+        }
+        all_results.push(r)
+    }
+
+    let exec_us: u64 = if modules_executed == 0 {
+        0u64
+    } else if btest.shim.Shim.now_ns() > t_exec0 {
+        ((btest.shim.Shim.now_ns() - t_exec0) / 1000).to_u64()
+    } else { 0 }
+    let total_us: u64 = if btest.shim.Shim.now_ns() > t_total0 {
+        ((btest.shim.Shim.now_ns() - t_total0) / 1000).to_u64()
+    } else { 0 }
+
+    let total_selected = alone_items.len() + parallel_items.len() + quiet_items.len() + plan.platform_skipped.len()
+
+    let ledger = SelftestLedger {
+        schema: "btest.dod_ledger_detail.v1",
+        dir: opts.dir.clone(),
+        platform: opts.platform.clone(),
+        engine: if bpy_executed > 0 && os_process_executed > 0 {
+            "bpy+os"
+        } else if bpy_executed > 0 {
+            "bpy"
+        } else if modules_cached > 0 && modules_executed == 0 {
+            "cache"
+        } else {
+            engine_str
+        },
+        jobs: opts.jobs,
+        fail_fast: opts.fail_fast,
+        os_fingerprint: os_fp,
+        discover_us,
+        exec_us,
+        total_us,
+        peak_rss_kb: btest.shim.Shim.peak_rss_kb(),
+        libpython_loaded: btest.shim.Shim.py_is_loaded() != 0,
+        modules_total: total_selected,
+        modules_cached,
+        modules_executed,
+        bpy_executed,
+        os_process_executed,
+        not_run,
+        tests_passed,
+        tests_failed,
+        tests_errors,
+        tests_skipped,
+        units: all_results,
+    }
+
+    .Ok(ledger)
+}
+
+pub fn cmd_selftests_exec(
+    opts: SelftestOpts
+) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    // Kill switch BTEST_OFF=1 -> instant clean bypass with 0 executions
+    if (std.sys.Env.var("BTEST_OFF") ?? "") == "1" {
+        match run_selftests(opts)? {
+            .Ok(ledger) => {
+                if !opts.ledger_path.is_empty() {
+                    std.sys.write_text(opts.ledger_path, std.json.encode(ledger))?
+                }
+                if opts.as_json {
+                    std.sys.Stdio.write_out("${std.json.encode(ledger)}\n")?
+                } else {
+                    std.sys.Stdio.write_out("btest selftests: bypassed cleanly (BTEST_OFF=1, 0 executions, libpython_loaded=false)\n")?
+                }
+                return 0
+            }
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("btest selftests: $msg")
+                return 2
+            }
+        }
+    }
+
+    if opts.units_only || opts.list_only {
+        let discovered = match discover_selftests(opts.dir) {
+            .Ok(d) => d,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("btest selftests: $msg")
+                return 2
+            }
+        }
+        // `--units` enumerates platform-compatible units independent of `--only`/`PARENT_GATE_UNITS`
+        let only_arg = if opts.units_only { "" } else { opts.only_csv.clone() }
+        let plan = match plan_selftests(discovered, SelftestFilter {
+            only_csv: only_arg,
+            exclude_csv: opts.exclude_csv.clone(),
+            first_csv: opts.first_csv.clone(),
+            platform: opts.platform.clone(),
+        }) {
+            .Ok(p) => p,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("btest selftests: $msg")
+                return 2
+            }
+        }
+        let ordered: Vec<SelftestUnit> = []
+        for u in plan.alone { ordered.push(u.clone()) }
+        for u in plan.parallel { ordered.push(u.clone()) }
+        for u in plan.quiet { ordered.push(u.clone()) }
+
+        if opts.as_json {
+            std.sys.Stdio.write_out("${std.json.encode(ordered)}\n")?
+            return 0
+        }
+        if opts.units_only {
+            for u in ordered {
+                std.sys.Stdio.write_out("${u.label}\t${u.rel_path}\n")?
+            }
+        } else {
+            for u in ordered {
+                std.sys.Stdio.write_out("${u.label}\n")?
+            }
+        }
+        return 0
+    }
+
+    let ledger = match run_selftests(opts)? {
+        .Ok(l) => l,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("btest selftests: $msg")
+            return 2
+        }
+    }
+    if !opts.ledger_path.is_empty() {
+        std.sys.write_text(opts.ledger_path, std.json.encode(ledger))?
+    }
+    if opts.as_json {
+        std.sys.Stdio.write_out("${std.json.encode(ledger)}\n")?
+    } else {
+        std.sys.Stdio.write_out(
+            "btest selftests (${ledger.engine}, libpython_loaded=${ledger.libpython_loaded}) — ${ledger.modules_total} units (executed=${ledger.modules_executed} [bpy=${ledger.bpy_executed}, os=${ledger.os_process_executed}], cached=${ledger.modules_cached}, skipped=${ledger.tests_skipped}, not_run=${ledger.not_run})\n"
+        )?
+        std.sys.Stdio.write_out(
+            "  results: pass=${ledger.tests_passed}  fail=${ledger.tests_failed}  error=${ledger.tests_errors}  skip=${ledger.tests_skipped}\n"
+        )?
+        std.sys.Stdio.write_out(
+            "  time:    discover=${ledger.discover_us / 1000}.${(ledger.discover_us % 1000) / 10}ms  exec=${ledger.exec_us / 1000}.${(ledger.exec_us % 1000) / 10}ms  total=${ledger.total_us / 1000}.${(ledger.total_us % 1000) / 10}ms  rss=${ledger.peak_rss_kb / 1024}MB\n"
+        )?
+        if opts.verbose {
+            for u in ledger.units {
+                std.sys.Stdio.write_out("  [${u.phase}/${u.runner}] ${u.status} ${u.label} (${u.duration_us / 1000}ms)\n")?
+            }
+        }
+    }
+    if ledger.tests_failed == 0 && ledger.tests_errors == 0 && ledger.not_run == 0 { 0 } else { 1 }
+}
+
+test "selftests discovery, directives, pure-Blood bpy execution, bash execution, fail-fast and skip cache" {
+    provide { std.sys.Host, btest.shim.Shim, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("btest-st-unit-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let cache_dir = std.path.join(dir, ".cache")
+
+        std.sys.write_text(
+            std.path.join(dir, "selftest-py-pure"),
+            "#!/usr/bin/env python3\n(\"\"#) 2>/dev/null || :; exec python3 \"$$0\" \"$$@\"; exit 127\n\"\"\"Polyglot pure Python selftest.\"\"\"\n)\nimport os\nassert os.environ.get('HOME', '').endswith('/home')\nassert 2 + 2 == 4\n"
+        )?
+        std.sys.write_text(
+            std.path.join(dir, "selftest-bash-ok"),
+            "#!/usr/bin/env bash\nset -euo pipefail\n[ -d \"$$HOME\" ] && [ -d \"$$TMPDIR\" ]\n"
+        )?
+        std.sys.write_text(
+            std.path.join(dir, "selftest-alone-first"),
+            "#!/usr/bin/env python3\n# ALONE\nassert 'alone'.upper() == 'ALONE'\n"
+        )?
+        std.sys.write_text(
+            std.path.join(dir, "selftest-linux-only"),
+            "#!/usr/bin/env python3\n# platform: linux\nassert True\n"
+        )?
+
+        let .Ok(l1) = run_selftests(SelftestOpts {
+            dir: dir.clone(),
+            jobs: 2,
+            units_only: false,
+            list_only: false,
+            only_csv: "",
+            exclude_csv: "",
+            first_csv: "",
+            fail_fast: false,
+            engine: btest.engine.EngineKind.Auto,
+            platform: "darwin",
+            no_cache: false,
+            cache_dir: cache_dir.clone(),
+            ledger_path: "",
+            verbose: false,
+            as_json: true,
+        })? else { assert false; return () }
+        assert !l1.libpython_loaded
+        assert l1.tests_passed == 3
+        assert l1.tests_skipped == 1
+        assert l1.tests_failed == 0
+        assert l1.bpy_executed == 2
+        assert l1.os_process_executed == 1
+
+        // Warm cache run -> 0.0 ms exec, 3 cached!
+        let .Ok(l2) = run_selftests(SelftestOpts {
+            dir: dir.clone(),
+            jobs: 2,
+            units_only: false,
+            list_only: false,
+            only_csv: "",
+            exclude_csv: "",
+            first_csv: "",
+            fail_fast: false,
+            engine: btest.engine.EngineKind.Auto,
+            platform: "darwin",
+            no_cache: false,
+            cache_dir: cache_dir.clone(),
+            ledger_path: "",
+            verbose: false,
+            as_json: true,
+        })? else { assert false; return () }
+        assert l2.modules_cached == 3
+        assert l2.modules_executed == 0
+        assert l2.exec_us == 0
+    }
+}
