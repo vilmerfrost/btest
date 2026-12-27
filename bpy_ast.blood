@@ -1,0 +1,1540 @@
+namespace btest.bpy
+
+// Pure-Blood Python AST & Recursive-Descent Parser (Stage 2)
+// Parses full real Python 3 syntax (expressions, slicing, f-strings, decorators,
+// classes, functions with defaults/*args/**kwargs/kw-only, lambdas, comprehensions,
+// generator expressions, with/as, try/except/else/finally/raise, for/else, while,
+// imports, chained comparisons, walrus :=, unpacking targets).
+
+@derive(Copy, Eq)
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    FloorDiv,
+    Mod,
+    Pow,
+    BitAnd,
+    BitOr,
+    BitXor,
+    LShift,
+    RShift,
+    MatMul,
+}
+
+@derive(Copy, Eq)
+pub enum UnOp {
+    Neg,
+    Pos,
+    BitNot,
+    Not,
+}
+
+@derive(Copy, Eq)
+pub enum CmpOp {
+    Eq,
+    NotEq,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
+    In,
+    NotIn,
+    Is,
+    IsNot,
+}
+
+@derive(Copy, Eq)
+pub enum ParamKind {
+    Pos,
+    StarArgs,
+    KwOnly,
+    KwArgs,
+}
+
+pub struct Param {
+    pub name: str
+    pub default: Option<Expr>
+    pub kind: ParamKind
+}
+
+pub struct CallArg {
+    pub name: Option<str>
+    pub value: Expr
+    pub is_star: bool
+    pub is_kwstar: bool
+}
+
+pub enum FStrPart {
+    Lit(str),
+    Expr { expr: Expr, conv: u8, spec: str },
+}
+
+pub struct CompClause {
+    pub target: Expr
+    pub iter: Expr
+    pub ifs: Vec<Expr>
+}
+
+pub struct ExceptHandler {
+    pub exc_type: Option<Expr>
+    pub name: Option<str>
+    pub body: Vec<Stmt>
+    pub line: u64
+}
+
+pub struct WithItem {
+    pub context: Expr
+    pub as_var: Option<Expr>
+}
+
+pub struct ImportItem {
+    pub name: str
+    pub alias: Option<str>
+}
+
+pub enum Expr {
+    NoneLit,
+    BoolLit(bool),
+    IntLit(i64),
+    FloatLit(f64),
+    StrLit(str),
+    BytesLit(Vec<u8>),
+    EllipsisLit,
+    Name(str),
+    FStr(Vec<FStrPart>),
+    List(Vec<Expr>),
+    Tuple(Vec<Expr>),
+    Set(Vec<Expr>),
+    Dict(Vec<(Option<Expr>, Expr)>),
+    Starred(Box<Expr>),
+    Unary { op: UnOp, operand: Box<Expr> },
+    Binary { op: BinOp, left: Box<Expr>, right: Box<Expr> },
+    BoolOp { is_and: bool, values: Vec<Expr> },
+    Compare { left: Box<Expr>, ops: Vec<CmpOp>, comparators: Vec<Expr> },
+    IfExp { cond: Box<Expr>, body: Box<Expr>, orelse: Box<Expr> },
+    NamedExpr { target: str, value: Box<Expr> },
+    Lambda { params: Vec<Param>, body: Box<Expr> },
+    Call { func: Box<Expr>, args: Vec<CallArg> },
+    Attr { value: Box<Expr>, attr: str },
+    Subscript { value: Box<Expr>, index: Box<Expr> },
+    Slice { start: Option<Box<Expr>>, stop: Option<Box<Expr>>, step: Option<Box<Expr>> },
+    ListComp { elt: Box<Expr>, clauses: Vec<CompClause> },
+    SetComp { elt: Box<Expr>, clauses: Vec<CompClause> },
+    DictComp { key: Box<Expr>, val: Box<Expr>, clauses: Vec<CompClause> },
+    GenExp { elt: Box<Expr>, clauses: Vec<CompClause> },
+    Yield(Option<Box<Expr>>),
+    YieldFrom(Box<Expr>),
+}
+
+pub enum Stmt {
+    ExprStmt { expr: Expr, line: u64 },
+    Assign { targets: Vec<Expr>, value: Expr, line: u64 },
+    AnnAssign { target: Expr, value: Option<Expr>, line: u64 },
+    AugAssign { target: Expr, op: BinOp, value: Expr, line: u64 },
+    Del { targets: Vec<Expr>, line: u64 },
+    Pass { line: u64 },
+    Break { line: u64 },
+    Continue { line: u64 },
+    Return { value: Option<Expr>, line: u64 },
+    Raise { exc: Option<Expr>, cause: Option<Expr>, line: u64 },
+    Assert { cond: Expr, msg: Option<Expr>, line: u64 },
+    Global { names: Vec<str>, line: u64 },
+    Nonlocal { names: Vec<str>, line: u64 },
+    Import { items: Vec<ImportItem>, line: u64 },
+    ImportFrom { module: str, level: u64, items: Vec<ImportItem>, line: u64 },
+    If { cond: Expr, body: Vec<Stmt>, orelse: Vec<Stmt>, line: u64 },
+    While { cond: Expr, body: Vec<Stmt>, orelse: Vec<Stmt>, line: u64 },
+    For { target: Expr, iter: Expr, body: Vec<Stmt>, orelse: Vec<Stmt>, line: u64 },
+    Try { body: Vec<Stmt>, handlers: Vec<ExceptHandler>, orelse: Vec<Stmt>, finalbody: Vec<Stmt>, line: u64 },
+    With { items: Vec<WithItem>, body: Vec<Stmt>, line: u64 },
+    FuncDef { name: str, params: Vec<Param>, body: Vec<Stmt>, decorators: Vec<Expr>, line: u64 },
+    ClassDef { name: str, bases: Vec<Expr>, keywords: Vec<(str, Expr)>, body: Vec<Stmt>, decorators: Vec<Expr>, line: u64 },
+}
+
+struct Parser {
+    tokens: Vec<Token>
+    pos: u64
+}
+
+fn p_peek(p: Parser) -> TokKind {
+    if p.pos < p.tokens.len() { p.tokens[p.pos].kind } else { TokKind.Eof }
+}
+
+fn p_peek_at(p: Parser, off: u64) -> TokKind {
+    let idx = p.pos + off
+    if idx < p.tokens.len() { p.tokens[idx].kind } else { TokKind.Eof }
+}
+
+fn p_line(p: Parser) -> u64 {
+    if p.pos < p.tokens.len() { p.tokens[p.pos].line } else { 0 }
+}
+
+fn p_advance(mut p: Parser) -> Token {
+    if p.pos < p.tokens.len() {
+        let t = p.tokens[p.pos]
+        p.pos += 1
+        Token {
+            kind: t.kind,
+            text: t.text.clone(),
+            int_val: t.int_val,
+            float_val: t.float_val,
+            bytes_val: t.bytes_val.clone(),
+            line: t.line,
+        }
+    } else {
+        tok_simple(TokKind.Eof, 0)
+    }
+}
+
+fn p_eat(mut p: Parser, kind: TokKind) -> bool {
+    if p_peek(p) == kind {
+        p.pos += 1
+        true
+    } else {
+        false
+    }
+}
+
+fn p_expect(mut p: Parser, kind: TokKind, label: str) -> Result<Token, str> {
+    if p_peek(p) == kind {
+        .Ok(p_advance(mut p))
+    } else {
+        .Err("SyntaxError at line ${p_line(p)}: expected $label")
+    }
+}
+
+fn p_skip_newlines(mut p: Parser) {
+    while p_peek(p) == TokKind.Newline {
+        p.pos += 1
+    }
+}
+
+fn aug_op_of(k: TokKind) -> Option<BinOp> {
+    match k {
+        TokKind.PlusEq => .Some(BinOp.Add),
+        TokKind.MinusEq => .Some(BinOp.Sub),
+        TokKind.StarEq => .Some(BinOp.Mul),
+        TokKind.SlashEq => .Some(BinOp.Div),
+        TokKind.SlashSlashEq => .Some(BinOp.FloorDiv),
+        TokKind.PercentEq => .Some(BinOp.Mod),
+        TokKind.StarStarEq => .Some(BinOp.Pow),
+        TokKind.AmpEq => .Some(BinOp.BitAnd),
+        TokKind.PipeEq => .Some(BinOp.BitOr),
+        TokKind.CaretEq => .Some(BinOp.BitXor),
+        TokKind.LShiftEq => .Some(BinOp.LShift),
+        TokKind.RShiftEq => .Some(BinOp.RShift),
+        TokKind.AtEq => .Some(BinOp.MatMul),
+        _ => .None,
+    }
+}
+
+fn parse_fstring_parts(tagged: str, line: u64) -> Result<Vec<FStrPart>, str> {
+    if tagged.is_empty() {
+        return .Ok([])
+    }
+    let is_raw = tagged.byte(0) == 'R'
+    let body = tagged[1..tagged.len()].clone()
+    let data = std.bytes.of_str(body)
+    let n = data.len()
+    let i: u64 = 0
+    let parts: Vec<FStrPart> = []
+    let lit = std.bytes.Bytes.new()
+
+    while i < n {
+        let b = data[i]
+        if b == '{' {
+            if i + 1 < n && data[i + 1] == '{' {
+                lit.push_byte('{')
+                i += 2
+                continue
+            }
+            if !lit.is_empty() {
+                let raw_lit = std.bytes.Bytes.into_vec(move lit)
+                lit = std.bytes.Bytes.new()
+                let un = if is_raw { raw_lit } else { unescape_py_str(raw_lit.view_of(), false)? }
+                parts.push(FStrPart.Lit(btest.discover.decode_utf8_ascii_fallback(un.view_of())))
+            }
+            i += 1
+            // Scan until matching '}' at depth 0, respecting strings and nested brackets
+            let start = i
+            let depth: u64 = 0
+            let in_quote: u8 = 0
+            let expr_end: u64 = 0
+            let conv: u8 = 0
+            let spec = ""
+            let debug_eq = false
+            let found_close = false
+            while i < n {
+                let c = data[i]
+                if in_quote != 0 {
+                    if c == '\\' && i + 1 < n { i += 2; continue }
+                    if c == in_quote { in_quote = 0 }
+                    i += 1
+                    continue
+                }
+                if c == '\'' || c == '"' {
+                    in_quote = c
+                    i += 1
+                    continue
+                }
+                if c == '(' || c == '[' || c == '{' {
+                    depth += 1
+                    i += 1
+                    continue
+                }
+                if c == ')' || c == ']' {
+                    if depth > 0 { depth -= 1 }
+                    i += 1
+                    continue
+                }
+                if c == '}' {
+                    if depth > 0 {
+                        depth -= 1
+                        i += 1
+                        continue
+                    }
+                    expr_end = i
+                    i += 1
+                    found_close = true
+                    break
+                }
+                i += 1
+            }
+            if !found_close {
+                return .Err("SyntaxError at line $line: unterminated '{' in f-string")
+            }
+            // Split interior into expr_src, optional `=` debug, optional `!conv`, optional `:spec`
+            let inner = btest.discover.decode_utf8_ascii_fallback(data.view_of()[start..expr_end])
+            let idata = std.bytes.of_str(inner)
+            let in_len = idata.len()
+            let j: u64 = 0
+            let d2: u64 = 0
+            let q2: u8 = 0
+            let split_at: u64 = in_len
+            let colon_at: Option<u64> = .None
+            let bang_at: Option<u64> = .None
+            while j < in_len {
+                let c = idata[j]
+                if q2 != 0 {
+                    if c == '\\' && j + 1 < in_len { j += 2; continue }
+                    if c == q2 { q2 = 0 }
+                    j += 1
+                    continue
+                }
+                if c == '\'' || c == '"' { q2 = c; j += 1; continue }
+                if c == '(' || c == '[' || c == '{' { d2 += 1; j += 1; continue }
+                if c == ')' || c == ']' || c == '}' { if d2 > 0 { d2 -= 1 }; j += 1; continue }
+                if d2 == 0 {
+                    if c == '!' && j + 1 < in_len && idata[j + 1] != '=' && bang_at is .None && colon_at is .None {
+                        bang_at = .Some(j)
+                        if split_at == in_len { split_at = j }
+                    } else if c == ':' && !(j + 1 < in_len && idata[j + 1] == '=') && colon_at is .None {
+                        colon_at = .Some(j)
+                        if split_at == in_len { split_at = j }
+                    }
+                }
+                j += 1
+            }
+            let expr_raw = btest.discover.decode_utf8_ascii_fallback(idata.view_of()[0..split_at])
+            if bang_at is .Some(bi) && bi + 1 < in_len {
+                conv = idata[bi + 1]
+            }
+            if colon_at is .Some(ci) && ci + 1 <= in_len {
+                spec = btest.discover.decode_utf8_ascii_fallback(idata.view_of()[(ci + 1)..in_len])
+            }
+            let trimmed_expr = expr_raw.trim()
+            if trimmed_expr.ends_with("=") && !trimmed_expr.ends_with("==") && !trimmed_expr.ends_with("!=") && !trimmed_expr.ends_with("<=") && !trimmed_expr.ends_with(">=") {
+                debug_eq = true
+                parts.push(FStrPart.Lit(expr_raw.clone()))
+                trimmed_expr = trimmed_expr[0..(trimmed_expr.len() - 1)].trim()
+                if conv == 0 && spec.is_empty() {
+                    conv = 'r'
+                }
+            }
+            let _ = debug_eq
+            let sub_expr = parse_python_expr(trimmed_expr)?
+            parts.push(FStrPart.Expr { expr: sub_expr, conv, spec })
+        } else if b == '}' {
+            if i + 1 < n && data[i + 1] == '}' {
+                lit.push_byte('}')
+                i += 2
+            } else {
+                return .Err("SyntaxError at line $line: single '}' in f-string")
+            }
+        } else {
+            lit.push_byte(b)
+            i += 1
+        }
+    }
+
+    if !lit.is_empty() {
+        let raw_lit = std.bytes.Bytes.into_vec(move lit)
+        let un = if is_raw { raw_lit } else { unescape_py_str(raw_lit.view_of(), false)? }
+        parts.push(FStrPart.Lit(btest.discover.decode_utf8_ascii_fallback(un.view_of())))
+    }
+    .Ok(parts)
+}
+
+pub fn parse_python_expr(src: str) -> Result<Expr, str> {
+    let toks = lex_python(src)?
+    let p = Parser { tokens: toks, pos: 0 }
+    p_skip_newlines(mut p)
+    let e = parse_expr(mut p)?
+    .Ok(e)
+}
+
+pub fn parse_python_module(src: str) -> Result<Vec<Stmt>, str> {
+    let toks = lex_python(src)?
+    let p = Parser { tokens: toks, pos: 0 }
+    let stmts: Vec<Stmt> = []
+    loop {
+        p_skip_newlines(mut p)
+        if p_peek(p) == TokKind.Eof {
+            break
+        }
+        parse_stmt_into(mut p, mut stmts)?
+    }
+    .Ok(stmts)
+}
+
+fn parse_suite(mut p: Parser) -> Result<Vec<Stmt>, str> {
+    let stmts: Vec<Stmt> = []
+    if p_eat(mut p, TokKind.Newline) {
+        p_skip_newlines(mut p)
+        let _ = p_expect(mut p, TokKind.Indent, "indented block")?
+        loop {
+            p_skip_newlines(mut p)
+            let k = p_peek(p)
+            if k == TokKind.Dedent {
+                p.pos += 1
+                break
+            }
+            if k == TokKind.Eof {
+                break
+            }
+            parse_stmt_into(mut p, mut stmts)?
+        }
+    } else {
+        parse_simple_stmt_line(mut p, mut stmts)?
+    }
+    .Ok(stmts)
+}
+
+fn parse_stmt_into(mut p: Parser, mut out: Vec<Stmt>) -> Result<(), str> {
+    let k = p_peek(p)
+    if k == TokKind.KwIf {
+        out.push(parse_if_stmt(mut p)?)
+        return .Ok(())
+    }
+    if k == TokKind.KwWhile {
+        out.push(parse_while_stmt(mut p)?)
+        return .Ok(())
+    }
+    if k == TokKind.KwFor {
+        out.push(parse_for_stmt(mut p)?)
+        return .Ok(())
+    }
+    if k == TokKind.KwTry {
+        out.push(parse_try_stmt(mut p)?)
+        return .Ok(())
+    }
+    if k == TokKind.KwWith {
+        out.push(parse_with_stmt(mut p)?)
+        return .Ok(())
+    }
+    if k == TokKind.KwDef {
+        out.push(parse_func_def(mut p, [])?)
+        return .Ok(())
+    }
+    if k == TokKind.KwClass {
+        out.push(parse_class_def(mut p, [])?)
+        return .Ok(())
+    }
+    if k == TokKind.At {
+        out.push(parse_decorated(mut p)?)
+        return .Ok(())
+    }
+    if k == TokKind.KwAsync {
+        return .Err("UnsupportedFeature: async/await syntax at line ${p_line(p)}")
+    }
+    // Python 3.10+ soft keyword `match ...:` -> unsupported fallback if followed by subject + `:` + INDENT
+    if k == TokKind.Ident && p.tokens[p.pos].text == "match" {
+        let scan = p.pos + 1
+        let depth: u64 = 0
+        let is_match_stmt = false
+        while scan < p.tokens.len() {
+            let sk = p.tokens[scan].kind
+            if sk == TokKind.LParen || sk == TokKind.LBracket || sk == TokKind.LBrace { depth += 1 }
+            else if sk == TokKind.RParen || sk == TokKind.RBracket || sk == TokKind.RBrace { if depth > 0 { depth -= 1 } }
+            else if depth == 0 && sk == TokKind.Colon {
+                if scan + 1 < p.tokens.len() && p.tokens[scan + 1].kind == TokKind.Newline {
+                    is_match_stmt = true
+                }
+                break
+            } else if depth == 0 && (sk == TokKind.Newline || sk == TokKind.Eof || sk == TokKind.Eq || sk == TokKind.Semi) {
+                break
+            }
+            scan += 1
+        }
+        if is_match_stmt {
+            return .Err("UnsupportedFeature: match/case statement at line ${p_line(p)}")
+        }
+    }
+    parse_simple_stmt_line(mut p, mut out)
+}
+
+fn parse_decorated(mut p: Parser) -> Result<Stmt, str> {
+    let decorators: Vec<Expr> = []
+    while p_eat(mut p, TokKind.At) {
+        let dec = parse_expr(mut p)?
+        decorators.push(dec)
+        let _ = p_expect(mut p, TokKind.Newline, "newline after decorator")?
+        p_skip_newlines(mut p)
+    }
+    let k = p_peek(p)
+    if k == TokKind.KwDef {
+        parse_func_def(mut p, decorators)
+    } else if k == TokKind.KwClass {
+        parse_class_def(mut p, decorators)
+    } else if k == TokKind.KwAsync {
+        .Err("UnsupportedFeature: async def at line ${p_line(p)}")
+    } else {
+        .Err("SyntaxError at line ${p_line(p)}: expected def or class after decorator")
+    }
+}
+
+fn parse_func_def(mut p: Parser, decorators: Vec<Expr>) -> Result<Stmt, str> {
+    let line = p_line(p)
+    let _ = p_expect(mut p, TokKind.KwDef, "'def'")?
+    let name_tok = p_expect(mut p, TokKind.Ident, "function name")?
+    let _ = p_expect(mut p, TokKind.LParen, "'('")?
+    let params = parse_params(mut p, TokKind.RParen)?
+    let _ = p_expect(mut p, TokKind.RParen, "')'")?
+    if p_eat(mut p, TokKind.Arrow) {
+        // Optional return type annotation — parsed and ignored at runtime
+        let _ = parse_expr(mut p)?
+    }
+    let _ = p_expect(mut p, TokKind.Colon, "':'")?
+    let body = parse_suite(mut p)?
+    .Ok(Stmt.FuncDef { name: name_tok.text, params, body, decorators: decorators.clone(), line })
+}
+
+fn parse_params(mut p: Parser, end_tok: TokKind) -> Result<Vec<Param>, str> {
+    let params: Vec<Param> = []
+    let seen_star = false
+    while p_peek(p) != end_tok && p_peek(p) != TokKind.Eof {
+        if p_eat(mut p, TokKind.Slash) {
+            // Positional-only `/` separator — allowed and skipped
+            if !p_eat(mut p, TokKind.Comma) { break }
+            continue
+        }
+        if p_eat(mut p, TokKind.StarStar) {
+            let nm = p_expect(mut p, TokKind.Ident, "kwargs parameter name")?
+            if end_tok == TokKind.RParen && p_eat(mut p, TokKind.Colon) { let _ = parse_expr(mut p)? }
+            params.push(Param { name: nm.text, default: .None, kind: ParamKind.KwArgs })
+            let _ = p_eat(mut p, TokKind.Comma)
+            break
+        }
+        if p_eat(mut p, TokKind.Star) {
+            seen_star = true
+            if p_peek(p) == TokKind.Ident {
+                let nm = p_advance(mut p)
+                if end_tok == TokKind.RParen && p_eat(mut p, TokKind.Colon) { let _ = parse_expr(mut p)? }
+                params.push(Param { name: nm.text, default: .None, kind: ParamKind.StarArgs })
+            }
+            if !p_eat(mut p, TokKind.Comma) { break }
+            continue
+        }
+        let nm = p_expect(mut p, TokKind.Ident, "parameter name")?
+        if end_tok == TokKind.RParen && p_eat(mut p, TokKind.Colon) {
+            let _ = parse_expr(mut p)?
+        }
+        let def_val: Option<Expr> = if p_eat(mut p, TokKind.Eq) {
+            .Some(parse_expr(mut p)?)
+        } else {
+            .None
+        }
+        params.push(Param {
+            name: nm.text,
+            default: def_val,
+            kind: if seen_star { ParamKind.KwOnly } else { ParamKind.Pos },
+        })
+        if !p_eat(mut p, TokKind.Comma) {
+            break
+        }
+    }
+    .Ok(params)
+}
+
+fn parse_class_def(mut p: Parser, decorators: Vec<Expr>) -> Result<Stmt, str> {
+    let line = p_line(p)
+    let _ = p_expect(mut p, TokKind.KwClass, "'class'")?
+    let name_tok = p_expect(mut p, TokKind.Ident, "class name")?
+    let bases: Vec<Expr> = []
+    let keywords: Vec<(str, Expr)> = []
+    if p_eat(mut p, TokKind.LParen) {
+        while p_peek(p) != TokKind.RParen && p_peek(p) != TokKind.Eof {
+            if p_peek(p) == TokKind.Ident && p_peek_at(p, 1) == TokKind.Eq {
+                let ktok = p_advance(mut p)
+                p.pos += 1
+                let val = parse_expr(mut p)?
+                keywords.push((ktok.text, val))
+            } else {
+                bases.push(parse_expr(mut p)?)
+            }
+            if !p_eat(mut p, TokKind.Comma) {
+                break
+            }
+        }
+        let _ = p_expect(mut p, TokKind.RParen, "')'")?
+    }
+    let _ = p_expect(mut p, TokKind.Colon, "':'")?
+    let body = parse_suite(mut p)?
+    .Ok(Stmt.ClassDef { name: name_tok.text, bases, keywords, body, decorators: decorators.clone(), line })
+}
+
+fn parse_if_stmt(mut p: Parser) -> Result<Stmt, str> {
+    let line = p_line(p)
+    let _ = p_expect(mut p, TokKind.KwIf, "'if'")?
+    let cond = parse_expr(mut p)?
+    let _ = p_expect(mut p, TokKind.Colon, "':'")?
+    let body = parse_suite(mut p)?
+    p_skip_newlines(mut p)
+    let orelse: Vec<Stmt> = []
+    if p_peek(p) == TokKind.KwElif {
+        let elif_stmt = parse_elif_chain(mut p)?
+        orelse.push(elif_stmt)
+    } else if p_eat(mut p, TokKind.KwElse) {
+        let _ = p_expect(mut p, TokKind.Colon, "':'")?
+        orelse = parse_suite(mut p)?
+    }
+    .Ok(Stmt.If { cond, body, orelse, line })
+}
+
+fn parse_elif_chain(mut p: Parser) -> Result<Stmt, str> {
+    let line = p_line(p)
+    let _ = p_expect(mut p, TokKind.KwElif, "'elif'")?
+    let cond = parse_expr(mut p)?
+    let _ = p_expect(mut p, TokKind.Colon, "':'")?
+    let body = parse_suite(mut p)?
+    p_skip_newlines(mut p)
+    let orelse: Vec<Stmt> = []
+    if p_peek(p) == TokKind.KwElif {
+        orelse.push(parse_elif_chain(mut p)?)
+    } else if p_eat(mut p, TokKind.KwElse) {
+        let _ = p_expect(mut p, TokKind.Colon, "':'")?
+        orelse = parse_suite(mut p)?
+    }
+    .Ok(Stmt.If { cond, body, orelse, line })
+}
+
+fn parse_while_stmt(mut p: Parser) -> Result<Stmt, str> {
+    let line = p_line(p)
+    let _ = p_expect(mut p, TokKind.KwWhile, "'while'")?
+    let cond = parse_expr(mut p)?
+    let _ = p_expect(mut p, TokKind.Colon, "':'")?
+    let body = parse_suite(mut p)?
+    p_skip_newlines(mut p)
+    let orelse: Vec<Stmt> = if p_eat(mut p, TokKind.KwElse) {
+        let _ = p_expect(mut p, TokKind.Colon, "':'")?
+        parse_suite(mut p)?
+    } else {
+        []
+    }
+    .Ok(Stmt.While { cond, body, orelse, line })
+}
+
+fn parse_for_stmt(mut p: Parser) -> Result<Stmt, str> {
+    let line = p_line(p)
+    let _ = p_expect(mut p, TokKind.KwFor, "'for'")?
+    let target = parse_target_list(mut p)?
+    let _ = p_expect(mut p, TokKind.KwIn, "'in'")?
+    let iter = parse_star_expr_list(mut p)?
+    let _ = p_expect(mut p, TokKind.Colon, "':'")?
+    let body = parse_suite(mut p)?
+    p_skip_newlines(mut p)
+    let orelse: Vec<Stmt> = if p_eat(mut p, TokKind.KwElse) {
+        let _ = p_expect(mut p, TokKind.Colon, "':'")?
+        parse_suite(mut p)?
+    } else {
+        []
+    }
+    .Ok(Stmt.For { target, iter, body, orelse, line })
+}
+
+fn parse_try_stmt(mut p: Parser) -> Result<Stmt, str> {
+    let line = p_line(p)
+    let _ = p_expect(mut p, TokKind.KwTry, "'try'")?
+    let _ = p_expect(mut p, TokKind.Colon, "':'")?
+    let body = parse_suite(mut p)?
+    let handlers: Vec<ExceptHandler> = []
+    loop {
+        p_skip_newlines(mut p)
+        if !p_eat(mut p, TokKind.KwExcept) {
+            break
+        }
+        let hline = p_line(p)
+        if p_peek(p) == TokKind.Star {
+            return .Err("UnsupportedFeature: except* exception groups at line $hline")
+        }
+        let exc_type: Option<Expr> = if p_peek(p) != TokKind.Colon {
+            .Some(parse_expr(mut p)?)
+        } else {
+            .None
+        }
+        let name: Option<str> = if p_eat(mut p, TokKind.KwAs) {
+            let nt = p_expect(mut p, TokKind.Ident, "exception variable name")?
+            .Some(nt.text)
+        } else {
+            .None
+        }
+        let _ = p_expect(mut p, TokKind.Colon, "':'")?
+        let hbody = parse_suite(mut p)?
+        handlers.push(ExceptHandler { exc_type, name, body: hbody, line: hline })
+    }
+    p_skip_newlines(mut p)
+    let orelse: Vec<Stmt> = if p_eat(mut p, TokKind.KwElse) {
+        let _ = p_expect(mut p, TokKind.Colon, "':'")?
+        parse_suite(mut p)?
+    } else {
+        []
+    }
+    p_skip_newlines(mut p)
+    let finalbody: Vec<Stmt> = if p_eat(mut p, TokKind.KwFinally) {
+        let _ = p_expect(mut p, TokKind.Colon, "':'")?
+        parse_suite(mut p)?
+    } else {
+        []
+    }
+    .Ok(Stmt.Try { body, handlers, orelse, finalbody, line })
+}
+
+fn parse_with_stmt(mut p: Parser) -> Result<Stmt, str> {
+    let line = p_line(p)
+    let _ = p_expect(mut p, TokKind.KwWith, "'with'")?
+    let items: Vec<WithItem> = []
+    // Handle parenthesized multi-item `with (a() as x, b() as y):` (Python 3.10+)
+    let paren_with = false
+    if p_peek(p) == TokKind.LParen {
+        // Look ahead to check if there is `as` or `,` inside before `)` followed by `:`
+        let scan = p.pos + 1
+        let d: u64 = 1
+        let saw_as_or_comma = false
+        while scan < p.tokens.len() && d > 0 {
+            let sk = p.tokens[scan].kind
+            if sk == TokKind.LParen || sk == TokKind.LBracket || sk == TokKind.LBrace { d += 1 }
+            else if sk == TokKind.RParen || sk == TokKind.RBracket || sk == TokKind.RBrace { d -= 1 }
+            else if d == 1 && (sk == TokKind.KwAs || sk == TokKind.Comma) { saw_as_or_comma = true }
+            scan += 1
+        }
+        if saw_as_or_comma && scan < p.tokens.len() && p.tokens[scan].kind == TokKind.Colon {
+            paren_with = true
+            p.pos += 1
+        }
+    }
+    loop {
+        if paren_with && p_peek(p) == TokKind.RParen {
+            break
+        }
+        let ctx = parse_expr(mut p)?
+        let as_var: Option<Expr> = if p_eat(mut p, TokKind.KwAs) {
+            .Some(parse_target_atom(mut p)?)
+        } else {
+            .None
+        }
+        items.push(WithItem { context: ctx, as_var })
+        if !p_eat(mut p, TokKind.Comma) {
+            break
+        }
+    }
+    if paren_with {
+        let _ = p_expect(mut p, TokKind.RParen, "')'")?
+    }
+    let _ = p_expect(mut p, TokKind.Colon, "':'")?
+    let body = parse_suite(mut p)?
+    .Ok(Stmt.With { items, body, line })
+}
+
+fn parse_simple_stmt_line(mut p: Parser, mut out: Vec<Stmt>) -> Result<(), str> {
+    loop {
+        let s = parse_small_stmt(mut p)?
+        out.push(s)
+        if !p_eat(mut p, TokKind.Semi) {
+            break
+        }
+        let nk = p_peek(p)
+        if nk == TokKind.Newline || nk == TokKind.Eof || nk == TokKind.Dedent {
+            break
+        }
+    }
+    let _ = p_eat(mut p, TokKind.Newline)
+    .Ok(())
+}
+
+fn parse_dotted_name(mut p: Parser) -> Result<str, str> {
+    let first = p_expect(mut p, TokKind.Ident, "module name")?
+    let s = first.text
+    while p_eat(mut p, TokKind.Dot) {
+        let part = p_expect(mut p, TokKind.Ident, "identifier after '.'")?
+        s.push(".")
+        s.push(part.text)
+    }
+    .Ok(s)
+}
+
+fn parse_small_stmt(mut p: Parser) -> Result<Stmt, str> {
+    let line = p_line(p)
+    let k = p_peek(p)
+    if k == TokKind.KwPass {
+        p.pos += 1
+        return .Ok(Stmt.Pass { line })
+    }
+    if k == TokKind.KwBreak {
+        p.pos += 1
+        return .Ok(Stmt.Break { line })
+    }
+    if k == TokKind.KwContinue {
+        p.pos += 1
+        return .Ok(Stmt.Continue { line })
+    }
+    if k == TokKind.KwReturn {
+        p.pos += 1
+        let nk = p_peek(p)
+        if nk == TokKind.Newline || nk == TokKind.Semi || nk == TokKind.Eof || nk == TokKind.Dedent {
+            return .Ok(Stmt.Return { value: .None, line })
+        }
+        let v = parse_star_expr_list(mut p)?
+        return .Ok(Stmt.Return { value: .Some(v), line })
+    }
+    if k == TokKind.KwRaise {
+        p.pos += 1
+        let nk = p_peek(p)
+        if nk == TokKind.Newline || nk == TokKind.Semi || nk == TokKind.Eof || nk == TokKind.Dedent {
+            return .Ok(Stmt.Raise { exc: .None, cause: .None, line })
+        }
+        let exc = parse_expr(mut p)?
+        let cause: Option<Expr> = if p_eat(mut p, TokKind.KwFrom) {
+            .Some(parse_expr(mut p)?)
+        } else {
+            .None
+        }
+        return .Ok(Stmt.Raise { exc: .Some(exc), cause, line })
+    }
+    if k == TokKind.KwAssert {
+        p.pos += 1
+        let cond = parse_expr(mut p)?
+        let msg: Option<Expr> = if p_eat(mut p, TokKind.Comma) {
+            .Some(parse_expr(mut p)?)
+        } else {
+            .None
+        }
+        return .Ok(Stmt.Assert { cond, msg, line })
+    }
+    if k == TokKind.KwDel {
+        p.pos += 1
+        let targets: Vec<Expr> = []
+        loop {
+            targets.push(parse_expr(mut p)?)
+            if !p_eat(mut p, TokKind.Comma) { break }
+            let nk = p_peek(p)
+            if nk == TokKind.Newline || nk == TokKind.Semi || nk == TokKind.Eof { break }
+        }
+        return .Ok(Stmt.Del { targets, line })
+    }
+    if k == TokKind.KwGlobal || k == TokKind.KwNonlocal {
+        let is_global = k == TokKind.KwGlobal
+        p.pos += 1
+        let names: Vec<str> = []
+        loop {
+            let nt = p_expect(mut p, TokKind.Ident, "identifier")?
+            names.push(nt.text)
+            if !p_eat(mut p, TokKind.Comma) { break }
+        }
+        return .Ok(if is_global { Stmt.Global { names, line } } else { Stmt.Nonlocal { names, line } })
+    }
+    if k == TokKind.KwImport {
+        p.pos += 1
+        let items: Vec<ImportItem> = []
+        loop {
+            let name = parse_dotted_name(mut p)?
+            let alias: Option<str> = if p_eat(mut p, TokKind.KwAs) {
+                .Some(p_expect(mut p, TokKind.Ident, "alias")?.text)
+            } else {
+                .None
+            }
+            items.push(ImportItem { name, alias })
+            if !p_eat(mut p, TokKind.Comma) { break }
+        }
+        return .Ok(Stmt.Import { items, line })
+    }
+    if k == TokKind.KwFrom {
+        p.pos += 1
+        let level: u64 = 0
+        while p_peek(p) == TokKind.Dot || p_peek(p) == TokKind.Ellipsis {
+            if p_eat(mut p, TokKind.Dot) { level += 1 }
+            else if p_eat(mut p, TokKind.Ellipsis) { level += 3 }
+        }
+        let module = if p_peek(p) == TokKind.Ident {
+            parse_dotted_name(mut p)?
+        } else {
+            ""
+        }
+        let _ = p_expect(mut p, TokKind.KwImport, "'import'")?
+        let items: Vec<ImportItem> = []
+        if p_eat(mut p, TokKind.Star) {
+            items.push(ImportItem { name: "*", alias: .None })
+        } else {
+            let paren = p_eat(mut p, TokKind.LParen)
+            while p_peek(p) != TokKind.Eof {
+                if paren && p_peek(p) == TokKind.RParen { break }
+                let nm = p_expect(mut p, TokKind.Ident, "imported name")?
+                let alias: Option<str> = if p_eat(mut p, TokKind.KwAs) {
+                    .Some(p_expect(mut p, TokKind.Ident, "alias")?.text)
+                } else {
+                    .None
+                }
+                items.push(ImportItem { name: nm.text, alias })
+                if !p_eat(mut p, TokKind.Comma) { break }
+                let nk = p_peek(p)
+                if !paren && (nk == TokKind.Newline || nk == TokKind.Semi || nk == TokKind.Eof) { break }
+            }
+            if paren {
+                let _ = p_expect(mut p, TokKind.RParen, "')'")?
+            }
+        }
+        return .Ok(Stmt.ImportFrom { module, level, items, line })
+    }
+
+    // Expression / Assignment / Annotated Assignment / Augmented Assignment
+    let lhs = parse_star_expr_list(mut p)?
+
+    // Annotated assignment: `x: Type [= value]`
+    if p_eat(mut p, TokKind.Colon) {
+        let _ann = parse_expr(mut p)?
+        let val: Option<Expr> = if p_eat(mut p, TokKind.Eq) {
+            .Some(parse_star_expr_list(mut p)?)
+        } else {
+            .None
+        }
+        return .Ok(Stmt.AnnAssign { target: lhs, value: val, line })
+    }
+
+    // Augmented assignment: `x += val`
+    if aug_op_of(p_peek(p)) is .Some(aop) {
+        p.pos += 1
+        let val = parse_star_expr_list(mut p)?
+        return .Ok(Stmt.AugAssign { target: lhs, op: aop, value: val, line })
+    }
+
+    // Chained assignment: `a = b = val`
+    if p_peek(p) == TokKind.Eq {
+        let targets: Vec<Expr> = [lhs]
+        while p_eat(mut p, TokKind.Eq) {
+            let next_e = parse_star_expr_list(mut p)?
+            targets.push(next_e)
+        }
+        let val = targets.pop() catch {
+            std.NotFound { .. } => Expr.NoneLit
+        }
+        return .Ok(Stmt.Assign { targets, value: val, line })
+    }
+
+    .Ok(Stmt.ExprStmt { expr: lhs, line })
+}
+
+fn parse_target_list(mut p: Parser) -> Result<Expr, str> {
+    let first = parse_target_atom(mut p)?
+    if p_peek(p) != TokKind.Comma {
+        return .Ok(first)
+    }
+    let items: Vec<Expr> = [first]
+    while p_eat(mut p, TokKind.Comma) {
+        let nk = p_peek(p)
+        if nk == TokKind.KwIn || nk == TokKind.Colon || nk == TokKind.Eq {
+            break
+        }
+        items.push(parse_target_atom(mut p)?)
+    }
+    .Ok(Expr.Tuple(items))
+}
+
+fn parse_target_atom(mut p: Parser) -> Result<Expr, str> {
+    if p_eat(mut p, TokKind.Star) {
+        let inner = parse_postfix(mut p)?
+        return .Ok(Expr.Starred(Box.new(inner)))
+    }
+    parse_postfix(mut p)
+}
+
+fn parse_star_expr_list(mut p: Parser) -> Result<Expr, str> {
+    if p_peek(p) == TokKind.KwYield {
+        return parse_yield_expr(mut p)
+    }
+    let first = parse_star_expr(mut p)?
+    if p_peek(p) != TokKind.Comma {
+        return .Ok(first)
+    }
+    let items: Vec<Expr> = [first]
+    while p_eat(mut p, TokKind.Comma) {
+        let nk = p_peek(p)
+        if nk == TokKind.Newline || nk == TokKind.Semi || nk == TokKind.Eof || nk == TokKind.Dedent
+            || nk == TokKind.Eq || nk == TokKind.Colon || nk == TokKind.RParen || nk == TokKind.RBracket
+        {
+            break
+        }
+        items.push(parse_star_expr(mut p)?)
+    }
+    .Ok(Expr.Tuple(items))
+}
+
+fn parse_star_expr(mut p: Parser) -> Result<Expr, str> {
+    if p_eat(mut p, TokKind.Star) {
+        let inner = parse_bitor(mut p)?
+        return .Ok(Expr.Starred(Box.new(inner)))
+    }
+    parse_expr(mut p)
+}
+
+fn parse_yield_expr(mut p: Parser) -> Result<Expr, str> {
+    let _ = p_expect(mut p, TokKind.KwYield, "'yield'")?
+    if p_eat(mut p, TokKind.KwFrom) {
+        let sub = parse_expr(mut p)?
+        return .Ok(Expr.YieldFrom(Box.new(sub)))
+    }
+    let nk = p_peek(p)
+    if nk == TokKind.Newline || nk == TokKind.Semi || nk == TokKind.Eof || nk == TokKind.Dedent || nk == TokKind.RParen {
+        return .Ok(Expr.Yield(.None))
+    }
+    let v = parse_star_expr_list(mut p)?
+    .Ok(Expr.Yield(.Some(Box.new(v))))
+}
+
+fn parse_expr(mut p: Parser) -> Result<Expr, str> {
+    if p_peek(p) == TokKind.KwYield {
+        return parse_yield_expr(mut p)
+    }
+    if p_peek(p) == TokKind.KwLambda {
+        return parse_lambda(mut p)
+    }
+    // Walrus `name := expr`
+    if p_peek(p) == TokKind.Ident && p_peek_at(p, 1) == TokKind.ColonEq {
+        let nm = p_advance(mut p)
+        p.pos += 1
+        let val = parse_expr(mut p)?
+        return .Ok(Expr.NamedExpr { target: nm.text, value: Box.new(val) })
+    }
+    let body = parse_or(mut p)?
+    if p_eat(mut p, TokKind.KwIf) {
+        let cond = parse_or(mut p)?
+        let _ = p_expect(mut p, TokKind.KwElse, "'else'")?
+        let orelse = parse_expr(mut p)?
+        return .Ok(Expr.IfExp { cond: Box.new(cond), body: Box.new(body), orelse: Box.new(orelse) })
+    }
+    .Ok(body)
+}
+
+fn parse_lambda(mut p: Parser) -> Result<Expr, str> {
+    let _ = p_expect(mut p, TokKind.KwLambda, "'lambda'")?
+    let params = if p_peek(p) != TokKind.Colon {
+        parse_params(mut p, TokKind.Colon)?
+    } else {
+        []
+    }
+    let _ = p_expect(mut p, TokKind.Colon, "':'")?
+    let body = parse_expr(mut p)?
+    .Ok(Expr.Lambda { params, body: Box.new(body) })
+}
+
+fn parse_or(mut p: Parser) -> Result<Expr, str> {
+    let first = parse_and(mut p)?
+    if p_peek(p) != TokKind.KwOr {
+        return .Ok(first)
+    }
+    let vals: Vec<Expr> = [first]
+    while p_eat(mut p, TokKind.KwOr) {
+        vals.push(parse_and(mut p)?)
+    }
+    .Ok(Expr.BoolOp { is_and: false, values: vals })
+}
+
+fn parse_and(mut p: Parser) -> Result<Expr, str> {
+    let first = parse_not(mut p)?
+    if p_peek(p) != TokKind.KwAnd {
+        return .Ok(first)
+    }
+    let vals: Vec<Expr> = [first]
+    while p_eat(mut p, TokKind.KwAnd) {
+        vals.push(parse_not(mut p)?)
+    }
+    .Ok(Expr.BoolOp { is_and: true, values: vals })
+}
+
+fn parse_not(mut p: Parser) -> Result<Expr, str> {
+    if p_eat(mut p, TokKind.KwNot) {
+        let operand = parse_not(mut p)?
+        return .Ok(Expr.Unary { op: UnOp.Not, operand: Box.new(operand) })
+    }
+    parse_comparison(mut p)
+}
+
+fn parse_comparison(mut p: Parser) -> Result<Expr, str> {
+    let left = parse_bitor(mut p)?
+    let ops: Vec<CmpOp> = []
+    let comparators: Vec<Expr> = []
+    loop {
+        let k = p_peek(p)
+        if k == TokKind.EqEq { p.pos += 1; ops.push(CmpOp.Eq) }
+        else if k == TokKind.NotEq { p.pos += 1; ops.push(CmpOp.NotEq) }
+        else if k == TokKind.Lt { p.pos += 1; ops.push(CmpOp.Lt) }
+        else if k == TokKind.LtEq { p.pos += 1; ops.push(CmpOp.LtEq) }
+        else if k == TokKind.Gt { p.pos += 1; ops.push(CmpOp.Gt) }
+        else if k == TokKind.GtEq { p.pos += 1; ops.push(CmpOp.GtEq) }
+        else if k == TokKind.KwIn { p.pos += 1; ops.push(CmpOp.In) }
+        else if k == TokKind.KwNot && p_peek_at(p, 1) == TokKind.KwIn { p.pos += 2; ops.push(CmpOp.NotIn) }
+        else if k == TokKind.KwIs {
+            p.pos += 1
+            if p_eat(mut p, TokKind.KwNot) { ops.push(CmpOp.IsNot) } else { ops.push(CmpOp.Is) }
+        } else {
+            break
+        }
+        comparators.push(parse_bitor(mut p)?)
+    }
+    if ops.is_empty() {
+        return .Ok(left)
+    }
+    .Ok(Expr.Compare { left: Box.new(left), ops, comparators })
+}
+
+fn parse_bitor(mut p: Parser) -> Result<Expr, str> {
+    let left = parse_bitxor(mut p)?
+    while p_eat(mut p, TokKind.Pipe) {
+        let right = parse_bitxor(mut p)?
+        left = Expr.Binary { op: BinOp.BitOr, left: Box.new(left), right: Box.new(right) }
+    }
+    .Ok(left)
+}
+
+fn parse_bitxor(mut p: Parser) -> Result<Expr, str> {
+    let left = parse_bitand(mut p)?
+    while p_eat(mut p, TokKind.Caret) {
+        let right = parse_bitand(mut p)?
+        left = Expr.Binary { op: BinOp.BitXor, left: Box.new(left), right: Box.new(right) }
+    }
+    .Ok(left)
+}
+
+fn parse_bitand(mut p: Parser) -> Result<Expr, str> {
+    let left = parse_shift(mut p)?
+    while p_eat(mut p, TokKind.Amp) {
+        let right = parse_shift(mut p)?
+        left = Expr.Binary { op: BinOp.BitAnd, left: Box.new(left), right: Box.new(right) }
+    }
+    .Ok(left)
+}
+
+fn parse_shift(mut p: Parser) -> Result<Expr, str> {
+    let left = parse_add(mut p)?
+    loop {
+        let k = p_peek(p)
+        if k == TokKind.LShift {
+            p.pos += 1
+            let right = parse_add(mut p)?
+            left = Expr.Binary { op: BinOp.LShift, left: Box.new(left), right: Box.new(right) }
+        } else if k == TokKind.RShift {
+            p.pos += 1
+            let right = parse_add(mut p)?
+            left = Expr.Binary { op: BinOp.RShift, left: Box.new(left), right: Box.new(right) }
+        } else {
+            break
+        }
+    }
+    .Ok(left)
+}
+
+fn parse_add(mut p: Parser) -> Result<Expr, str> {
+    let left = parse_mul(mut p)?
+    loop {
+        let k = p_peek(p)
+        if k == TokKind.Plus {
+            p.pos += 1
+            let right = parse_mul(mut p)?
+            left = Expr.Binary { op: BinOp.Add, left: Box.new(left), right: Box.new(right) }
+        } else if k == TokKind.Minus {
+            p.pos += 1
+            let right = parse_mul(mut p)?
+            left = Expr.Binary { op: BinOp.Sub, left: Box.new(left), right: Box.new(right) }
+        } else {
+            break
+        }
+    }
+    .Ok(left)
+}
+
+fn parse_mul(mut p: Parser) -> Result<Expr, str> {
+    let left = parse_unary(mut p)?
+    loop {
+        let k = p_peek(p)
+        if k == TokKind.Star {
+            p.pos += 1
+            let right = parse_unary(mut p)?
+            left = Expr.Binary { op: BinOp.Mul, left: Box.new(left), right: Box.new(right) }
+        } else if k == TokKind.Slash {
+            p.pos += 1
+            let right = parse_unary(mut p)?
+            left = Expr.Binary { op: BinOp.Div, left: Box.new(left), right: Box.new(right) }
+        } else if k == TokKind.SlashSlash {
+            p.pos += 1
+            let right = parse_unary(mut p)?
+            left = Expr.Binary { op: BinOp.FloorDiv, left: Box.new(left), right: Box.new(right) }
+        } else if k == TokKind.Percent {
+            p.pos += 1
+            let right = parse_unary(mut p)?
+            left = Expr.Binary { op: BinOp.Mod, left: Box.new(left), right: Box.new(right) }
+        } else if k == TokKind.At {
+            p.pos += 1
+            let right = parse_unary(mut p)?
+            left = Expr.Binary { op: BinOp.MatMul, left: Box.new(left), right: Box.new(right) }
+        } else {
+            break
+        }
+    }
+    .Ok(left)
+}
+
+fn parse_unary(mut p: Parser) -> Result<Expr, str> {
+    let k = p_peek(p)
+    if k == TokKind.Minus {
+        p.pos += 1
+        let op = parse_unary(mut p)?
+        return .Ok(Expr.Unary { op: UnOp.Neg, operand: Box.new(op) })
+    }
+    if k == TokKind.Plus {
+        p.pos += 1
+        let op = parse_unary(mut p)?
+        return .Ok(Expr.Unary { op: UnOp.Pos, operand: Box.new(op) })
+    }
+    if k == TokKind.Tilde {
+        p.pos += 1
+        let op = parse_unary(mut p)?
+        return .Ok(Expr.Unary { op: UnOp.BitNot, operand: Box.new(op) })
+    }
+    parse_power(mut p)
+}
+
+fn parse_power(mut p: Parser) -> Result<Expr, str> {
+    let left = parse_postfix(mut p)?
+    if p_eat(mut p, TokKind.StarStar) {
+        let right = parse_unary(mut p)?
+        return .Ok(Expr.Binary { op: BinOp.Pow, left: Box.new(left), right: Box.new(right) })
+    }
+    .Ok(left)
+}
+
+fn parse_postfix(mut p: Parser) -> Result<Expr, str> {
+    let expr = parse_atom(mut p)?
+    loop {
+        let k = p_peek(p)
+        if k == TokKind.Dot {
+            p.pos += 1
+            let attr = p_expect(mut p, TokKind.Ident, "attribute name")?
+            expr = Expr.Attr { value: Box.new(expr), attr: attr.text }
+        } else if k == TokKind.LParen {
+            p.pos += 1
+            let args = parse_call_args(mut p)?
+            let _ = p_expect(mut p, TokKind.RParen, "')'")?
+            expr = Expr.Call { func: Box.new(expr), args }
+        } else if k == TokKind.LBracket {
+            p.pos += 1
+            let idx = parse_subscript_list(mut p)?
+            let _ = p_expect(mut p, TokKind.RBracket, "']'")?
+            expr = Expr.Subscript { value: Box.new(expr), index: Box.new(idx) }
+        } else {
+            break
+        }
+    }
+    .Ok(expr)
+}
+
+fn parse_call_args(mut p: Parser) -> Result<Vec<CallArg>, str> {
+    let args: Vec<CallArg> = []
+    while p_peek(p) != TokKind.RParen && p_peek(p) != TokKind.Eof {
+        if p_eat(mut p, TokKind.StarStar) {
+            let v = parse_expr(mut p)?
+            args.push(CallArg { name: .None, value: v, is_star: false, is_kwstar: true })
+        } else if p_eat(mut p, TokKind.Star) {
+            let v = parse_expr(mut p)?
+            args.push(CallArg { name: .None, value: v, is_star: true, is_kwstar: false })
+        } else if p_peek(p) == TokKind.Ident && p_peek_at(p, 1) == TokKind.Eq {
+            let ktok = p_advance(mut p)
+            p.pos += 1
+            let v = parse_expr(mut p)?
+            args.push(CallArg { name: .Some(ktok.text), value: v, is_star: false, is_kwstar: false })
+        } else {
+            let v = parse_expr(mut p)?
+            if p_peek(p) == TokKind.KwFor {
+                let clauses = parse_comp_clauses(mut p)?
+                args.push(CallArg {
+                    name: .None,
+                    value: Expr.GenExp { elt: Box.new(v), clauses },
+                    is_star: false,
+                    is_kwstar: false,
+                })
+            } else {
+                args.push(CallArg { name: .None, value: v, is_star: false, is_kwstar: false })
+            }
+        }
+        if !p_eat(mut p, TokKind.Comma) {
+            break
+        }
+    }
+    .Ok(args)
+}
+
+fn parse_subscript_item(mut p: Parser) -> Result<Expr, str> {
+    let start: Option<Box<Expr>> = if p_peek(p) == TokKind.Colon {
+        .None
+    } else {
+        let e = parse_expr(mut p)?
+        if p_peek(p) != TokKind.Colon {
+            return .Ok(e)
+        }
+        .Some(Box.new(e))
+    }
+    let _ = p_expect(mut p, TokKind.Colon, "':'")?
+    let stop: Option<Box<Expr>> = if p_peek(p) == TokKind.Colon || p_peek(p) == TokKind.RBracket || p_peek(p) == TokKind.Comma {
+        .None
+    } else {
+        .Some(Box.new(parse_expr(mut p)?))
+    }
+    let step: Option<Box<Expr>> = if p_eat(mut p, TokKind.Colon) {
+        if p_peek(p) == TokKind.RBracket || p_peek(p) == TokKind.Comma {
+            .None
+        } else {
+            .Some(Box.new(parse_expr(mut p)?))
+        }
+    } else {
+        .None
+    }
+    .Ok(Expr.Slice { start, stop, step })
+}
+
+fn parse_subscript_list(mut p: Parser) -> Result<Expr, str> {
+    let first = parse_subscript_item(mut p)?
+    if p_peek(p) != TokKind.Comma {
+        return .Ok(first)
+    }
+    let items: Vec<Expr> = [first]
+    while p_eat(mut p, TokKind.Comma) {
+        if p_peek(p) == TokKind.RBracket { break }
+        items.push(parse_subscript_item(mut p)?)
+    }
+    .Ok(Expr.Tuple(items))
+}
+
+fn parse_comp_clauses(mut p: Parser) -> Result<Vec<CompClause>, str> {
+    let clauses: Vec<CompClause> = []
+    while p_eat(mut p, TokKind.KwFor) {
+        let target = parse_target_list(mut p)?
+        let _ = p_expect(mut p, TokKind.KwIn, "'in'")?
+        let iter = parse_or(mut p)?
+        let ifs: Vec<Expr> = []
+        while p_eat(mut p, TokKind.KwIf) {
+            ifs.push(parse_or(mut p)?)
+        }
+        clauses.push(CompClause { target, iter, ifs })
+    }
+    .Ok(clauses)
+}
+
+fn parse_atom(mut p: Parser) -> Result<Expr, str> {
+    let line = p_line(p)
+    let k = p_peek(p)
+
+    if k == TokKind.KwNone { p.pos += 1; return .Ok(Expr.NoneLit) }
+    if k == TokKind.KwTrue { p.pos += 1; return .Ok(Expr.BoolLit(true)) }
+    if k == TokKind.KwFalse { p.pos += 1; return .Ok(Expr.BoolLit(false)) }
+    if k == TokKind.Ellipsis { p.pos += 1; return .Ok(Expr.EllipsisLit) }
+    if k == TokKind.Int { let t = p_advance(mut p); return .Ok(Expr.IntLit(t.int_val)) }
+    if k == TokKind.Float { let t = p_advance(mut p); return .Ok(Expr.FloatLit(t.float_val)) }
+    if k == TokKind.Ident { let t = p_advance(mut p); return .Ok(Expr.Name(t.text)) }
+
+    // Adjacent string / f-string / bytes literal concatenation (Python implicit string concat!)
+    if k == TokKind.Bytes {
+        let out: Vec<u8> = []
+        while p_peek(p) == TokKind.Bytes {
+            let t = p_advance(mut p)
+            for b in t.bytes_val { out.push(b) }
+        }
+        return .Ok(Expr.BytesLit(out))
+    }
+    if k == TokKind.Str || k == TokKind.FStr {
+        let has_fstr = false
+        let parts: Vec<FStrPart> = []
+        let plain = ""
+        while p_peek(p) == TokKind.Str || p_peek(p) == TokKind.FStr {
+            let t = p_advance(mut p)
+            if t.kind == TokKind.Str {
+                if has_fstr {
+                    parts.push(FStrPart.Lit(t.text))
+                } else {
+                    plain.push(t.text)
+                }
+            } else {
+                if !has_fstr {
+                    has_fstr = true
+                    if !plain.is_empty() {
+                        parts.push(FStrPart.Lit(plain.clone()))
+                        plain = ""
+                    }
+                }
+                let fp = parse_fstring_parts(t.text, t.line)?
+                for item in move fp {
+                    parts.push(move item)
+                }
+            }
+        }
+        if has_fstr {
+            return .Ok(Expr.FStr(parts))
+        }
+        return .Ok(Expr.StrLit(plain))
+    }
+
+    // Parenthesized expression / tuple / generator expression
+    if p_eat(mut p, TokKind.LParen) {
+        if p_eat(mut p, TokKind.RParen) {
+            return .Ok(Expr.Tuple([]))
+        }
+        if p_peek(p) == TokKind.KwYield {
+            let y = parse_yield_expr(mut p)?
+            let _ = p_expect(mut p, TokKind.RParen, "')'")?
+            return .Ok(y)
+        }
+        let first = parse_star_expr(mut p)?
+        if p_peek(p) == TokKind.KwFor {
+            let clauses = parse_comp_clauses(mut p)?
+            let _ = p_expect(mut p, TokKind.RParen, "')'")?
+            return .Ok(Expr.GenExp { elt: Box.new(first), clauses })
+        }
+        if p_eat(mut p, TokKind.Comma) {
+            let items: Vec<Expr> = [first]
+            while p_peek(p) != TokKind.RParen && p_peek(p) != TokKind.Eof {
+                items.push(parse_star_expr(mut p)?)
+                if !p_eat(mut p, TokKind.Comma) { break }
+            }
+            let _ = p_expect(mut p, TokKind.RParen, "')'")?
+            return .Ok(Expr.Tuple(items))
+        }
+        let _ = p_expect(mut p, TokKind.RParen, "')'")?
+        return .Ok(first)
+    }
+
+    // List literal / list comprehension
+    if p_eat(mut p, TokKind.LBracket) {
+        if p_eat(mut p, TokKind.RBracket) {
+            return .Ok(Expr.List([]))
+        }
+        let first = parse_star_expr(mut p)?
+        if p_peek(p) == TokKind.KwFor {
+            let clauses = parse_comp_clauses(mut p)?
+            let _ = p_expect(mut p, TokKind.RBracket, "']'")?
+            return .Ok(Expr.ListComp { elt: Box.new(first), clauses })
+        }
+        let items: Vec<Expr> = [first]
+        while p_eat(mut p, TokKind.Comma) {
+            if p_peek(p) == TokKind.RBracket { break }
+            items.push(parse_star_expr(mut p)?)
+        }
+        let _ = p_expect(mut p, TokKind.RBracket, "']'")?
+        return .Ok(Expr.List(items))
+    }
+
+    // Dict / Set / DictComp / SetComp
+    if p_eat(mut p, TokKind.LBrace) {
+        if p_eat(mut p, TokKind.RBrace) {
+            return .Ok(Expr.Dict([]))
+        }
+        if p_eat(mut p, TokKind.StarStar) {
+            let first_val = parse_expr(mut p)?
+            let pairs: Vec<(Option<Expr>, Expr)> = [(.None, first_val)]
+            while p_eat(mut p, TokKind.Comma) {
+                if p_peek(p) == TokKind.RBrace { break }
+                if p_eat(mut p, TokKind.StarStar) {
+                    pairs.push((.None, parse_expr(mut p)?))
+                } else {
+                    let kk = parse_expr(mut p)?
+                    let _ = p_expect(mut p, TokKind.Colon, "':'")?
+                    let vv = parse_expr(mut p)?
+                    pairs.push((.Some(kk), vv))
+                }
+            }
+            let _ = p_expect(mut p, TokKind.RBrace, "'}'")?
+            return .Ok(Expr.Dict(pairs))
+        }
+        let first = parse_star_expr(mut p)?
+        if p_eat(mut p, TokKind.Colon) {
+            let first_val = parse_expr(mut p)?
+            if p_peek(p) == TokKind.KwFor {
+                let clauses = parse_comp_clauses(mut p)?
+                let _ = p_expect(mut p, TokKind.RBrace, "'}'")?
+                return .Ok(Expr.DictComp { key: Box.new(first), val: Box.new(first_val), clauses })
+            }
+            let pairs: Vec<(Option<Expr>, Expr)> = [(.Some(first), first_val)]
+            while p_eat(mut p, TokKind.Comma) {
+                if p_peek(p) == TokKind.RBrace { break }
+                if p_eat(mut p, TokKind.StarStar) {
+                    pairs.push((.None, parse_expr(mut p)?))
+                } else {
+                    let kk = parse_expr(mut p)?
+                    let _ = p_expect(mut p, TokKind.Colon, "':'")?
+                    let vv = parse_expr(mut p)?
+                    pairs.push((.Some(kk), vv))
+                }
+            }
+            let _ = p_expect(mut p, TokKind.RBrace, "'}'")?
+            return .Ok(Expr.Dict(pairs))
+        }
+        if p_peek(p) == TokKind.KwFor {
+            let clauses = parse_comp_clauses(mut p)?
+            let _ = p_expect(mut p, TokKind.RBrace, "'}'")?
+            return .Ok(Expr.SetComp { elt: Box.new(first), clauses })
+        }
+        let items: Vec<Expr> = [first]
+        while p_eat(mut p, TokKind.Comma) {
+            if p_peek(p) == TokKind.RBrace { break }
+            items.push(parse_star_expr(mut p)?)
+        }
+        let _ = p_expect(mut p, TokKind.RBrace, "'}'")?
+        return .Ok(Expr.Set(items))
+    }
+
+    if k == TokKind.KwAwait {
+        return .Err("UnsupportedFeature: await expression at line $line")
+    }
+    .Err("SyntaxError at line $line: unexpected token in expression")
+}
+
+test "bpy_ast parses classes, decorators, comprehensions, f-strings, try/except, and with" {
+    let src = r#"
+import json
+from pathlib import Path
+
+@dec
+class Demo(Base):
+    def f(self, a, *args, k=1, **kw):
+        xs = [x * 2 for x in range(10) if x % 2 == 0]
+        s = f"sum={sum(xs):04d}"
+        with open("x") as fh:
+            try:
+                return xs[1:4:1]
+            except (ValueError, KeyError) as e:
+                raise RuntimeError(s) from e
+            finally:
+                pass
+"#
+    let r = parse_python_module(src)
+    assert r.is_ok()
+    let .Ok(stmts) = r else { return () }
+    assert stmts.len() == 3
+}

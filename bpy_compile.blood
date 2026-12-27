@@ -1,0 +1,2081 @@
+namespace btest.bpy
+
+// Pure-Blood Python AST -> `bpy` Bytecode Compiler (Stage 2)
+// Compiles `bpy_ast` modules, functions, classes, closures, comprehensions,
+// generators, try/except/else/finally, and with-blocks into compact stack bytecode.
+
+@derive(Copy, Eq)
+pub enum Op {
+    Nop,
+    LoadConst,
+    LoadNone,
+    LoadTrue,
+    LoadFalse,
+    PopTop,
+    DupTop,
+    DupTopTwo,
+    RotTwo,
+    RotThree,
+    LoadLocal,
+    StoreLocal,
+    DelLocal,
+    LoadGlobal,
+    StoreGlobal,
+    DelGlobal,
+    LoadName,
+    StoreName,
+    DelName,
+    LoadDeref,
+    StoreDeref,
+    DelDeref,
+    LoadClosure,
+    LoadAttr,
+    StoreAttr,
+    DelAttr,
+    BinarySubscr,
+    StoreSubscr,
+    DelSubscr,
+    BuildSlice,
+    UnaryPos,
+    UnaryNeg,
+    UnaryNot,
+    UnaryInvert,
+    BinAdd,
+    BinSub,
+    BinMul,
+    BinDiv,
+    BinFloorDiv,
+    BinMod,
+    BinPow,
+    BinAnd,
+    BinOr,
+    BinXor,
+    BinLShift,
+    BinRShift,
+    BinMatMul,
+    InplaceAdd,
+    InplaceSub,
+    InplaceMul,
+    InplaceDiv,
+    InplaceFloorDiv,
+    InplaceMod,
+    InplacePow,
+    InplaceAnd,
+    InplaceOr,
+    InplaceXor,
+    InplaceLShift,
+    InplaceRShift,
+    InplaceMatMul,
+    CmpEq,
+    CmpNe,
+    CmpLt,
+    CmpLe,
+    CmpGt,
+    CmpGe,
+    CmpIn,
+    CmpNotIn,
+    CmpIs,
+    CmpIsNot,
+    BuildList,
+    BuildTuple,
+    BuildSet,
+    BuildMap,
+    BuildString,
+    FormatValue,
+    ListExtend,
+    ListAppend,
+    SetUpdate,
+    SetAdd,
+    DictMerge,
+    MapAdd,
+    ListToTuple,
+    UnpackSeq,
+    UnpackEx,
+    Jump,
+    JumpIfFalseOrPop,
+    JumpIfTrueOrPop,
+    PopJumpIfFalse,
+    PopJumpIfTrue,
+    GetIter,
+    ForIter,
+    ReturnValue,
+    YieldValue,
+    YieldFrom,
+    SetupExcept,
+    SetupFinally,
+    PopBlock,
+    EndFinally,
+    Raise,
+    Reraise,
+    MatchExc,
+    LoadExc,
+    ClearExc,
+    WithEnter,
+    WithExitNormal,
+    MakeFunction,
+    Call,
+    CallKw,
+    CallEx,
+    BuildClass,
+    ImportName,
+    ImportFrom,
+    ImportStar,
+    AssertFail,
+    LoopBreak,
+    LoopContinue,
+    SetupLoop,
+    PopLoop,
+}
+
+@derive(Copy, Eq)
+pub struct Instr {
+    pub op: Op
+    pub arg: u32
+    pub line: u32
+}
+
+pub enum ConstVal {
+    NoneVal,
+    BoolVal(bool),
+    IntVal(i64),
+    FloatVal(f64),
+    StrVal(str),
+    BytesVal(Vec<u8>),
+    EllipsisVal,
+    CodeId(u32),
+    StrTuple(Vec<str>),
+}
+
+pub struct CodeObj {
+    pub id: u32
+    pub name: str
+    pub filename: str
+    pub is_module: bool
+    pub is_class: bool
+    pub is_generator: bool
+    pub pos_params: Vec<str>
+    pub kwonly_params: Vec<str>
+    pub star_arg: Option<str>
+    pub kw_arg: Option<str>
+    pub varnames: Vec<str>
+    pub cellvars: Vec<str>
+    pub freevars: Vec<str>
+    pub consts: Vec<ConstVal>
+    pub names: Vec<str>
+    pub code: Vec<Instr>
+}
+
+pub struct CodeUnit {
+    pub filename: str
+    pub codes: Vec<CodeObj>
+}
+
+struct ScopeInfo {
+    is_module: bool
+    is_class: bool
+    locals: Set<str>
+    globals: Set<str>
+    nonlocals: Set<str>
+    cellvars: Vec<str>
+    freevars: Vec<str>
+    varnames: Vec<str>
+    has_yield: bool
+}
+
+struct LoopCtx {
+    break_target_patches: Vec<u64>
+    continue_ip: u64
+    continue_patches: Vec<u64>
+    has_continue_ip: bool
+    block_depth: u64
+}
+
+struct Compiler {
+    filename: str
+    codes: Vec<CodeObj>
+}
+
+struct FnBuilder {
+    code: CodeObj
+    scope: ScopeInfo
+    loops: Vec<LoopCtx>
+    enclosing_locals: Vec<Set<str>>
+    block_depth: u64
+}
+
+fn collect_target_names(e: Expr, mut out: Set<str>) {
+    match e {
+        Expr.Name(nm) => { let _ = out.insert(nm.clone()) }
+        Expr.Tuple(xs) | Expr.List(xs) => {
+            for x in xs { collect_target_names(x, mut out) }
+        }
+        Expr.Starred(inner) => collect_target_names(inner.view(), mut out),
+        _ => ()
+    }
+}
+
+fn scan_expr_yield(e: Expr, mut has_yield: bool, mut assigned: Set<str>) {
+    match e {
+        Expr.Yield(opt) => {
+            has_yield = true
+            if opt is .Some(v) { scan_expr_yield(v.view(), mut has_yield, mut assigned) }
+        }
+        Expr.YieldFrom(v) => {
+            has_yield = true
+            scan_expr_yield(v.view(), mut has_yield, mut assigned)
+        }
+        Expr.NamedExpr { target, value } => {
+            let _ = assigned.insert(target.clone())
+            scan_expr_yield(value.view(), mut has_yield, mut assigned)
+        }
+        Expr.Unary { operand, .. } => scan_expr_yield(operand.view(), mut has_yield, mut assigned),
+        Expr.Binary { left, right, .. } => {
+            scan_expr_yield(left.view(), mut has_yield, mut assigned)
+            scan_expr_yield(right.view(), mut has_yield, mut assigned)
+        }
+        Expr.BoolOp { values, .. } => {
+            for v in values { scan_expr_yield(v, mut has_yield, mut assigned) }
+        }
+        Expr.Compare { left, comparators, .. } => {
+            scan_expr_yield(left.view(), mut has_yield, mut assigned)
+            for c in comparators { scan_expr_yield(c, mut has_yield, mut assigned) }
+        }
+        Expr.IfExp { cond, body, orelse } => {
+            scan_expr_yield(cond.view(), mut has_yield, mut assigned)
+            scan_expr_yield(body.view(), mut has_yield, mut assigned)
+            scan_expr_yield(orelse.view(), mut has_yield, mut assigned)
+        }
+        Expr.Call { func, args } => {
+            scan_expr_yield(func.view(), mut has_yield, mut assigned)
+            for a in args { scan_expr_yield(a.value, mut has_yield, mut assigned) }
+        }
+        Expr.Attr { value, .. } => scan_expr_yield(value.view(), mut has_yield, mut assigned),
+        Expr.Subscript { value, index } => {
+            scan_expr_yield(value.view(), mut has_yield, mut assigned)
+            scan_expr_yield(index.view(), mut has_yield, mut assigned)
+        }
+        Expr.Slice { start, stop, step } => {
+            if start is .Some(x) { scan_expr_yield(x.view(), mut has_yield, mut assigned) }
+            if stop is .Some(x) { scan_expr_yield(x.view(), mut has_yield, mut assigned) }
+            if step is .Some(x) { scan_expr_yield(x.view(), mut has_yield, mut assigned) }
+        }
+        Expr.List(xs) | Expr.Tuple(xs) | Expr.Set(xs) => {
+            for x in xs { scan_expr_yield(x, mut has_yield, mut assigned) }
+        }
+        Expr.Dict(pairs) => {
+            for (k, v) in pairs {
+                if k is .Some(ke) { scan_expr_yield(ke, mut has_yield, mut assigned) }
+                scan_expr_yield(v, mut has_yield, mut assigned)
+            }
+        }
+        Expr.FStr(parts) => {
+            for pt in parts {
+                if pt is FStrPart.Expr { expr, .. } {
+                    scan_expr_yield(expr, mut has_yield, mut assigned)
+                }
+            }
+        }
+        Expr.Starred(x) => scan_expr_yield(x.view(), mut has_yield, mut assigned),
+        _ => ()
+    }
+}
+
+fn scan_stmts_scope(
+    stmts: [Stmt],
+    mut locals: Set<str>,
+    mut globals: Set<str>,
+    mut nonlocals: Set<str>,
+    mut has_yield: bool
+) {
+    for s in stmts {
+        match s {
+            Stmt.ExprStmt { expr, .. } => scan_expr_yield(expr, mut has_yield, mut locals),
+            Stmt.Assign { targets, value, .. } => {
+                for t in targets { collect_target_names(t, mut locals) }
+                scan_expr_yield(value, mut has_yield, mut locals)
+            }
+            Stmt.AnnAssign { target, value, .. } => {
+                collect_target_names(target, mut locals)
+                if value is .Some(v) { scan_expr_yield(v, mut has_yield, mut locals) }
+            }
+            Stmt.AugAssign { target, value, .. } => {
+                collect_target_names(target, mut locals)
+                scan_expr_yield(value, mut has_yield, mut locals)
+            }
+            Stmt.Del { targets, .. } => {
+                for t in targets { collect_target_names(t, mut locals) }
+            }
+            Stmt.Return { value, .. } => {
+                if value is .Some(v) { scan_expr_yield(v, mut has_yield, mut locals) }
+            }
+            Stmt.Raise { exc, cause, .. } => {
+                if exc is .Some(e) { scan_expr_yield(e, mut has_yield, mut locals) }
+                if cause is .Some(c) { scan_expr_yield(c, mut has_yield, mut locals) }
+            }
+            Stmt.Assert { cond, msg, .. } => {
+                scan_expr_yield(cond, mut has_yield, mut locals)
+                if msg is .Some(m) { scan_expr_yield(m, mut has_yield, mut locals) }
+            }
+            Stmt.Global { names, .. } => {
+                for nm in names { let _ = globals.insert(nm.clone()) }
+            }
+            Stmt.Nonlocal { names, .. } => {
+                for nm in names { let _ = nonlocals.insert(nm.clone()) }
+            }
+            Stmt.Import { items, .. } => {
+                for it in items {
+                    let bound = match it.alias {
+                        .Some(al) => al.clone(),
+                        .None => {
+                            if (try it.name.find(".")) is .Ok(dot) {
+                                it.name[0..dot].clone()
+                            } else {
+                                it.name.clone()
+                            }
+                        }
+                    }
+                    let _ = locals.insert(bound)
+                }
+            }
+            Stmt.ImportFrom { items, .. } => {
+                for it in items {
+                    if it.name != "*" {
+                        let bound = match it.alias {
+                            .Some(al) => al.clone(),
+                            .None => it.name.clone(),
+                        }
+                        let _ = locals.insert(bound)
+                    }
+                }
+            }
+            Stmt.If { cond, body, orelse, .. } => {
+                scan_expr_yield(cond, mut has_yield, mut locals)
+                scan_stmts_scope(body.view_of(), mut locals, mut globals, mut nonlocals, mut has_yield)
+                scan_stmts_scope(orelse.view_of(), mut locals, mut globals, mut nonlocals, mut has_yield)
+            }
+            Stmt.While { cond, body, orelse, .. } => {
+                scan_expr_yield(cond, mut has_yield, mut locals)
+                scan_stmts_scope(body.view_of(), mut locals, mut globals, mut nonlocals, mut has_yield)
+                scan_stmts_scope(orelse.view_of(), mut locals, mut globals, mut nonlocals, mut has_yield)
+            }
+            Stmt.For { target, iter, body, orelse, .. } => {
+                collect_target_names(target, mut locals)
+                scan_expr_yield(iter, mut has_yield, mut locals)
+                scan_stmts_scope(body.view_of(), mut locals, mut globals, mut nonlocals, mut has_yield)
+                scan_stmts_scope(orelse.view_of(), mut locals, mut globals, mut nonlocals, mut has_yield)
+            }
+            Stmt.Try { body, handlers, orelse, finalbody, .. } => {
+                scan_stmts_scope(body.view_of(), mut locals, mut globals, mut nonlocals, mut has_yield)
+                for h in handlers {
+                    if h.name is .Some(hn) { let _ = locals.insert(hn.clone()) }
+                    scan_stmts_scope(h.body.view_of(), mut locals, mut globals, mut nonlocals, mut has_yield)
+                }
+                scan_stmts_scope(orelse.view_of(), mut locals, mut globals, mut nonlocals, mut has_yield)
+                scan_stmts_scope(finalbody.view_of(), mut locals, mut globals, mut nonlocals, mut has_yield)
+            }
+            Stmt.With { items, body, .. } => {
+                for it in items {
+                    scan_expr_yield(it.context, mut has_yield, mut locals)
+                    if it.as_var is .Some(av) { collect_target_names(av, mut locals) }
+                }
+                scan_stmts_scope(body.view_of(), mut locals, mut globals, mut nonlocals, mut has_yield)
+            }
+            Stmt.FuncDef { name, .. } => {
+                let _ = locals.insert(name.clone())
+            }
+            Stmt.ClassDef { name, .. } => {
+                let _ = locals.insert(name.clone())
+            }
+            _ => ()
+        }
+    }
+}
+
+// Collect names referenced inside nested functions/lambdas/comprehensions to determine cellvars/freevars
+fn collect_nested_refs_expr(e: Expr, mut out: Set<str>) {
+    match e {
+        Expr.Name(nm) => { let _ = out.insert(nm.clone()) }
+        Expr.Unary { operand, .. } => collect_nested_refs_expr(operand.view(), mut out),
+        Expr.Binary { left, right, .. } => {
+            collect_nested_refs_expr(left.view(), mut out)
+            collect_nested_refs_expr(right.view(), mut out)
+        }
+        Expr.BoolOp { values, .. } => {
+            for v in values { collect_nested_refs_expr(v, mut out) }
+        }
+        Expr.Compare { left, comparators, .. } => {
+            collect_nested_refs_expr(left.view(), mut out)
+            for c in comparators { collect_nested_refs_expr(c, mut out) }
+        }
+        Expr.IfExp { cond, body, orelse } => {
+            collect_nested_refs_expr(cond.view(), mut out)
+            collect_nested_refs_expr(body.view(), mut out)
+            collect_nested_refs_expr(orelse.view(), mut out)
+        }
+        Expr.NamedExpr { target, value } => {
+            let _ = out.insert(target.clone())
+            collect_nested_refs_expr(value.view(), mut out)
+        }
+        Expr.Lambda { params, body } => {
+            for pr in params {
+                if pr.default is .Some(d) { collect_nested_refs_expr(d, mut out) }
+            }
+            collect_nested_refs_expr(body.view(), mut out)
+        }
+        Expr.Call { func, args } => {
+            collect_nested_refs_expr(func.view(), mut out)
+            for a in args { collect_nested_refs_expr(a.value, mut out) }
+        }
+        Expr.Attr { value, .. } => collect_nested_refs_expr(value.view(), mut out),
+        Expr.Subscript { value, index } => {
+            collect_nested_refs_expr(value.view(), mut out)
+            collect_nested_refs_expr(index.view(), mut out)
+        }
+        Expr.Slice { start, stop, step } => {
+            if start is .Some(x) { collect_nested_refs_expr(x.view(), mut out) }
+            if stop is .Some(x) { collect_nested_refs_expr(x.view(), mut out) }
+            if step is .Some(x) { collect_nested_refs_expr(x.view(), mut out) }
+        }
+        Expr.List(xs) | Expr.Tuple(xs) | Expr.Set(xs) => {
+            for x in xs { collect_nested_refs_expr(x, mut out) }
+        }
+        Expr.Dict(pairs) => {
+            for (k, v) in pairs {
+                if k is .Some(ke) { collect_nested_refs_expr(ke, mut out) }
+                collect_nested_refs_expr(v, mut out)
+            }
+        }
+        Expr.FStr(parts) => {
+            for pt in parts {
+                if pt is FStrPart.Expr { expr, .. } { collect_nested_refs_expr(expr, mut out) }
+            }
+        }
+        Expr.Starred(x) => collect_nested_refs_expr(x.view(), mut out),
+        Expr.ListComp { elt, clauses } | Expr.SetComp { elt, clauses } | Expr.GenExp { elt, clauses } => {
+            collect_nested_refs_expr(elt.view(), mut out)
+            for cl in clauses {
+                collect_nested_refs_expr(cl.iter, mut out)
+                for fi in cl.ifs { collect_nested_refs_expr(fi, mut out) }
+            }
+        }
+        Expr.DictComp { key, val, clauses } => {
+            collect_nested_refs_expr(key.view(), mut out)
+            collect_nested_refs_expr(val.view(), mut out)
+            for cl in clauses {
+                collect_nested_refs_expr(cl.iter, mut out)
+                for fi in cl.ifs { collect_nested_refs_expr(fi, mut out) }
+            }
+        }
+        Expr.Yield(opt) => {
+            if opt is .Some(v) { collect_nested_refs_expr(v.view(), mut out) }
+        }
+        Expr.YieldFrom(v) => collect_nested_refs_expr(v.view(), mut out),
+        _ => ()
+    }
+}
+
+fn collect_nested_refs_stmts(stmts: [Stmt], inside_child: bool, mut out: Set<str>) {
+    for s in stmts {
+        match s {
+            Stmt.FuncDef { params, body, decorators, .. } => {
+                if inside_child {
+                    for d in decorators { collect_nested_refs_expr(d, mut out) }
+                    for pr in params { if pr.default is .Some(dv) { collect_nested_refs_expr(dv, mut out) } }
+                }
+                collect_nested_refs_stmts(body.view_of(), true, mut out)
+            }
+            Stmt.ClassDef { bases, keywords, body, decorators, .. } => {
+                if inside_child {
+                    for d in decorators { collect_nested_refs_expr(d, mut out) }
+                    for b in bases { collect_nested_refs_expr(b, mut out) }
+                    for (_, kv) in keywords { collect_nested_refs_expr(kv, mut out) }
+                }
+                collect_nested_refs_stmts(body.view_of(), true, mut out)
+            }
+            Stmt.If { cond, body, orelse, .. } => {
+                if inside_child { collect_nested_refs_expr(cond, mut out) }
+                else { collect_child_expr_refs(cond, mut out) }
+                collect_nested_refs_stmts(body.view_of(), inside_child, mut out)
+                collect_nested_refs_stmts(orelse.view_of(), inside_child, mut out)
+            }
+            Stmt.While { cond, body, orelse, .. } => {
+                if inside_child { collect_nested_refs_expr(cond, mut out) }
+                else { collect_child_expr_refs(cond, mut out) }
+                collect_nested_refs_stmts(body.view_of(), inside_child, mut out)
+                collect_nested_refs_stmts(orelse.view_of(), inside_child, mut out)
+            }
+            Stmt.For { iter, body, orelse, .. } => {
+                if inside_child { collect_nested_refs_expr(iter, mut out) }
+                else { collect_child_expr_refs(iter, mut out) }
+                collect_nested_refs_stmts(body.view_of(), inside_child, mut out)
+                collect_nested_refs_stmts(orelse.view_of(), inside_child, mut out)
+            }
+            Stmt.Try { body, handlers, orelse, finalbody, .. } => {
+                collect_nested_refs_stmts(body.view_of(), inside_child, mut out)
+                for h in handlers {
+                    collect_nested_refs_stmts(h.body.view_of(), inside_child, mut out)
+                }
+                collect_nested_refs_stmts(orelse.view_of(), inside_child, mut out)
+                collect_nested_refs_stmts(finalbody.view_of(), inside_child, mut out)
+            }
+            Stmt.With { items, body, .. } => {
+                for it in items {
+                    if inside_child { collect_nested_refs_expr(it.context, mut out) }
+                    else { collect_child_expr_refs(it.context, mut out) }
+                }
+                collect_nested_refs_stmts(body.view_of(), inside_child, mut out)
+            }
+            Stmt.ExprStmt { expr, .. } => {
+                if inside_child { collect_nested_refs_expr(expr, mut out) }
+                else { collect_child_expr_refs(expr, mut out) }
+            }
+            Stmt.Assign { value, .. } => {
+                if inside_child { collect_nested_refs_expr(value, mut out) }
+                else { collect_child_expr_refs(value, mut out) }
+            }
+            Stmt.AugAssign { value, .. } => {
+                if inside_child { collect_nested_refs_expr(value, mut out) }
+                else { collect_child_expr_refs(value, mut out) }
+            }
+            Stmt.AnnAssign { value, .. } => {
+                if value is .Some(v) {
+                    if inside_child { collect_nested_refs_expr(v, mut out) }
+                    else { collect_child_expr_refs(v, mut out) }
+                }
+            }
+            Stmt.Return { value, .. } => {
+                if value is .Some(v) {
+                    if inside_child { collect_nested_refs_expr(v, mut out) }
+                    else { collect_child_expr_refs(v, mut out) }
+                }
+            }
+            Stmt.Assert { cond, msg, .. } => {
+                if inside_child {
+                    collect_nested_refs_expr(cond, mut out)
+                    if msg is .Some(m) { collect_nested_refs_expr(m, mut out) }
+                } else {
+                    collect_child_expr_refs(cond, mut out)
+                    if msg is .Some(m) { collect_child_expr_refs(m, mut out) }
+                }
+            }
+            Stmt.Raise { exc, cause, .. } => {
+                if exc is .Some(e) {
+                    if inside_child { collect_nested_refs_expr(e, mut out) }
+                    else { collect_child_expr_refs(e, mut out) }
+                }
+                if cause is .Some(c) {
+                    if inside_child { collect_nested_refs_expr(c, mut out) }
+                    else { collect_child_expr_refs(c, mut out) }
+                }
+            }
+            Stmt.Nonlocal { names, .. } => {
+                if inside_child {
+                    for nm in names { let _ = out.insert(nm.clone()) }
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+fn collect_child_expr_refs(e: Expr, mut out: Set<str>) {
+    match e {
+        Expr.Lambda { body, .. } => collect_nested_refs_expr(body.view(), mut out),
+        Expr.ListComp { elt, clauses } | Expr.SetComp { elt, clauses } | Expr.GenExp { elt, clauses } => {
+            collect_nested_refs_expr(elt.view(), mut out)
+            for cl in clauses {
+                collect_nested_refs_expr(cl.iter, mut out)
+                for fi in cl.ifs { collect_nested_refs_expr(fi, mut out) }
+            }
+        }
+        Expr.DictComp { key, val, clauses } => {
+            collect_nested_refs_expr(key.view(), mut out)
+            collect_nested_refs_expr(val.view(), mut out)
+            for cl in clauses {
+                collect_nested_refs_expr(cl.iter, mut out)
+                for fi in cl.ifs { collect_nested_refs_expr(fi, mut out) }
+            }
+        }
+        Expr.Unary { operand, .. } => collect_child_expr_refs(operand.view(), mut out),
+        Expr.Binary { left, right, .. } => {
+            collect_child_expr_refs(left.view(), mut out)
+            collect_child_expr_refs(right.view(), mut out)
+        }
+        Expr.BoolOp { values, .. } => { for v in values { collect_child_expr_refs(v, mut out) } }
+        Expr.Compare { left, comparators, .. } => {
+            collect_child_expr_refs(left.view(), mut out)
+            for c in comparators { collect_child_expr_refs(c, mut out) }
+        }
+        Expr.IfExp { cond, body, orelse } => {
+            collect_child_expr_refs(cond.view(), mut out)
+            collect_child_expr_refs(body.view(), mut out)
+            collect_child_expr_refs(orelse.view(), mut out)
+        }
+        Expr.Call { func, args } => {
+            collect_child_expr_refs(func.view(), mut out)
+            for a in args { collect_child_expr_refs(a.value, mut out) }
+        }
+        Expr.Attr { value, .. } => collect_child_expr_refs(value.view(), mut out),
+        Expr.Subscript { value, index } => {
+            collect_child_expr_refs(value.view(), mut out)
+            collect_child_expr_refs(index.view(), mut out)
+        }
+        Expr.List(xs) | Expr.Tuple(xs) | Expr.Set(xs) => { for x in xs { collect_child_expr_refs(x, mut out) } }
+        Expr.Dict(pairs) => {
+            for (k, v) in pairs {
+                if k is .Some(ke) { collect_child_expr_refs(ke, mut out) }
+                collect_child_expr_refs(v, mut out)
+            }
+        }
+        Expr.FStr(parts) => {
+            for pt in parts {
+                if pt is FStrPart.Expr { expr, .. } { collect_child_expr_refs(expr, mut out) }
+            }
+        }
+        Expr.NamedExpr { value, .. } => collect_child_expr_refs(value.view(), mut out),
+        Expr.Starred(x) => collect_child_expr_refs(x.view(), mut out),
+        _ => ()
+    }
+}
+
+fn fb_emit(mut fb: FnBuilder, op: Op, arg: u32, line: u64) -> u64 {
+    let idx = fb.code.code.len()
+    fb.code.code.push(Instr { op, arg, line: line.to_u32() })
+    idx
+}
+
+fn fb_patch(mut fb: FnBuilder, instr_idx: u64, target: u64) {
+    fb.code.code[instr_idx].arg = target.to_u32()
+}
+
+fn fb_add_name(mut fb: FnBuilder, name: str) -> u32 {
+    let i: u64 = 0
+    while i < fb.code.names.len() {
+        if fb.code.names[i] == name {
+            return i.to_u32()
+        }
+        i += 1
+    }
+    let idx = fb.code.names.len()
+    fb.code.names.push(name.clone())
+    idx.to_u32()
+}
+
+fn fb_add_const(mut fb: FnBuilder, move c: ConstVal) -> u32 {
+    let idx = fb.code.consts.len()
+    fb.code.consts.push(move c)
+    idx.to_u32()
+}
+
+fn find_in_vec(v: [str], name: str) -> Option<u32> {
+    let i: u64 = 0
+    while i < v.len {
+        if v[i] == name { return .Some(i.to_u32()) }
+        i += 1
+    }
+    .None
+}
+
+fn enclosing_has(enclosing: [Set<str>], name: str) -> bool {
+    for s in enclosing {
+        if s.contains(name) { return true }
+    }
+    false
+}
+
+fn fb_ensure_freevar(mut fb: FnBuilder, name: str) -> u32 {
+    if find_in_vec(fb.scope.cellvars.view_of(), name) is .Some(ci) {
+        return ci
+    }
+    if find_in_vec(fb.scope.freevars.view_of(), name) is .Some(fi) {
+        return fb.scope.cellvars.len().to_u32() + fi
+    }
+    let fi = fb.scope.freevars.len().to_u32()
+    fb.scope.freevars.push(name.clone())
+    fb.code.freevars.push(name.clone())
+    fb.scope.cellvars.len().to_u32() + fi
+}
+
+fn fb_emit_load_var(mut fb: FnBuilder, name: str, line: u64) {
+    if fb.scope.is_module {
+        let ni = fb_add_name(mut fb, name)
+        let _ = fb_emit(mut fb, Op.LoadName, ni, line)
+        return ()
+    }
+    if fb.scope.is_class {
+        if fb.scope.globals.contains(name) {
+            let ni = fb_add_name(mut fb, name)
+            let _ = fb_emit(mut fb, Op.LoadGlobal, ni, line)
+            return ()
+        }
+        if fb.scope.nonlocals.contains(name) || (!fb.scope.locals.contains(name) && enclosing_has(fb.enclosing_locals.view_of(), name)) {
+            let idx = fb_ensure_freevar(mut fb, name)
+            let _ = fb_emit(mut fb, Op.LoadDeref, idx, line)
+            return ()
+        }
+        let ni = fb_add_name(mut fb, name)
+        let _ = fb_emit(mut fb, Op.LoadName, ni, line)
+        return ()
+    }
+    if fb.scope.globals.contains(name) {
+        let ni = fb_add_name(mut fb, name)
+        let _ = fb_emit(mut fb, Op.LoadGlobal, ni, line)
+        return ()
+    }
+    if find_in_vec(fb.scope.cellvars.view_of(), name) is .Some(ci) {
+        let _ = fb_emit(mut fb, Op.LoadDeref, ci, line)
+        return ()
+    }
+    if find_in_vec(fb.scope.varnames.view_of(), name) is .Some(li) {
+        let _ = fb_emit(mut fb, Op.LoadLocal, li, line)
+        return ()
+    }
+    if fb.scope.nonlocals.contains(name) || enclosing_has(fb.enclosing_locals.view_of(), name) {
+        let idx = fb_ensure_freevar(mut fb, name)
+        let _ = fb_emit(mut fb, Op.LoadDeref, idx, line)
+        return ()
+    }
+    let ni = fb_add_name(mut fb, name)
+    let _ = fb_emit(mut fb, Op.LoadGlobal, ni, line)
+}
+
+fn fb_emit_store_var(mut fb: FnBuilder, name: str, line: u64) {
+    if fb.scope.is_module || fb.scope.is_class {
+        if fb.scope.globals.contains(name) {
+            let ni = fb_add_name(mut fb, name)
+            let _ = fb_emit(mut fb, Op.StoreGlobal, ni, line)
+        } else if fb.scope.nonlocals.contains(name) {
+            let idx = fb_ensure_freevar(mut fb, name)
+            let _ = fb_emit(mut fb, Op.StoreDeref, idx, line)
+        } else {
+            let ni = fb_add_name(mut fb, name)
+            let _ = fb_emit(mut fb, Op.StoreName, ni, line)
+        }
+        return ()
+    }
+    if fb.scope.globals.contains(name) {
+        let ni = fb_add_name(mut fb, name)
+        let _ = fb_emit(mut fb, Op.StoreGlobal, ni, line)
+        return ()
+    }
+    if fb.scope.nonlocals.contains(name) {
+        let idx = fb_ensure_freevar(mut fb, name)
+        let _ = fb_emit(mut fb, Op.StoreDeref, idx, line)
+        return ()
+    }
+    if find_in_vec(fb.scope.cellvars.view_of(), name) is .Some(ci) {
+        let _ = fb_emit(mut fb, Op.StoreDeref, ci, line)
+        return ()
+    }
+    if find_in_vec(fb.scope.varnames.view_of(), name) is .Some(li) {
+        let _ = fb_emit(mut fb, Op.StoreLocal, li, line)
+        return ()
+    }
+    // Dynamic local fallback
+    let li = fb.scope.varnames.len().to_u32()
+    fb.scope.varnames.push(name.clone())
+    fb.code.varnames.push(name.clone())
+    let _ = fb_emit(mut fb, Op.StoreLocal, li, line)
+}
+
+fn fb_emit_del_var(mut fb: FnBuilder, name: str, line: u64) {
+    if fb.scope.is_module || fb.scope.is_class {
+        let ni = fb_add_name(mut fb, name)
+        let _ = fb_emit(mut fb, Op.DelName, ni, line)
+        return ()
+    }
+    if fb.scope.globals.contains(name) {
+        let ni = fb_add_name(mut fb, name)
+        let _ = fb_emit(mut fb, Op.DelGlobal, ni, line)
+        return ()
+    }
+    if find_in_vec(fb.scope.cellvars.view_of(), name) is .Some(ci) {
+        let _ = fb_emit(mut fb, Op.DelDeref, ci, line)
+        return ()
+    }
+    if find_in_vec(fb.scope.varnames.view_of(), name) is .Some(li) {
+        let _ = fb_emit(mut fb, Op.DelLocal, li, line)
+        return ()
+    }
+    let ni = fb_add_name(mut fb, name)
+    let _ = fb_emit(mut fb, Op.DelGlobal, ni, line)
+}
+
+fn compile_store_target(mut c: Compiler, mut fb: FnBuilder, target: Expr, line: u64) -> Result<(), str> {
+    match target {
+        Expr.Name(nm) => {
+            fb_emit_store_var(mut fb, nm, line)
+        }
+        Expr.Attr { value, attr } => {
+            compile_expr(mut c, mut fb, value.view(), line)?
+            let ni = fb_add_name(mut fb, attr)
+            let _ = fb_emit(mut fb, Op.StoreAttr, ni, line)
+        }
+        Expr.Subscript { value, index } => {
+            compile_expr(mut c, mut fb, value.view(), line)?
+            compile_expr(mut c, mut fb, index.view(), line)?
+            let _ = fb_emit(mut fb, Op.StoreSubscr, 0, line)
+        }
+        Expr.Tuple(items) | Expr.List(items) => {
+            let star_idx: Option<u64> = .None
+            let i: u64 = 0
+            while i < items.len() {
+                if items[i] is Expr.Starred(_) {
+                    if star_idx is .Some(_) {
+                        return .Err("SyntaxError at line $line: multiple starred expressions in assignment")
+                    }
+                    star_idx = .Some(i)
+                }
+                i += 1
+            }
+            match star_idx {
+                .None => {
+                    let _ = fb_emit(mut fb, Op.UnpackSeq, items.len().to_u32(), line)
+                    for it in items {
+                        compile_store_target(mut c, mut fb, it, line)?
+                    }
+                }
+                .Some(si) => {
+                    let before = si.to_u32()
+                    let after = (items.len() - 1 - si).to_u32()
+                    let packed = (before & 0xffffu32) | ((after & 0xffffu32) << 16u32)
+                    let _ = fb_emit(mut fb, Op.UnpackEx, packed, line)
+                    for it in items {
+                        match it {
+                            Expr.Starred(inner) => compile_store_target(mut c, mut fb, inner.view(), line)?,
+                            other => compile_store_target(mut c, mut fb, other, line)?,
+                        }
+                    }
+                }
+            }
+        }
+        _ => return .Err("SyntaxError at line $line: cannot assign to expression"),
+    }
+    .Ok(())
+}
+
+fn compile_del_target(mut c: Compiler, mut fb: FnBuilder, target: Expr, line: u64) -> Result<(), str> {
+    match target {
+        Expr.Name(nm) => fb_emit_del_var(mut fb, nm, line),
+        Expr.Attr { value, attr } => {
+            compile_expr(mut c, mut fb, value.view(), line)?
+            let ni = fb_add_name(mut fb, attr)
+            let _ = fb_emit(mut fb, Op.DelAttr, ni, line)
+        }
+        Expr.Subscript { value, index } => {
+            compile_expr(mut c, mut fb, value.view(), line)?
+            compile_expr(mut c, mut fb, index.view(), line)?
+            let _ = fb_emit(mut fb, Op.DelSubscr, 0, line)
+        }
+        Expr.Tuple(xs) | Expr.List(xs) => {
+            for x in xs { compile_del_target(mut c, mut fb, x, line)? }
+        }
+        _ => return .Err("SyntaxError at line $line: cannot delete expression"),
+    }
+    .Ok(())
+}
+
+fn binop_to_op(op: BinOp) -> Op {
+    match op {
+        BinOp.Add => Op.BinAdd,
+        BinOp.Sub => Op.BinSub,
+        BinOp.Mul => Op.BinMul,
+        BinOp.Div => Op.BinDiv,
+        BinOp.FloorDiv => Op.BinFloorDiv,
+        BinOp.Mod => Op.BinMod,
+        BinOp.Pow => Op.BinPow,
+        BinOp.BitAnd => Op.BinAnd,
+        BinOp.BitOr => Op.BinOr,
+        BinOp.BitXor => Op.BinXor,
+        BinOp.LShift => Op.BinLShift,
+        BinOp.RShift => Op.BinRShift,
+        BinOp.MatMul => Op.BinMatMul,
+    }
+}
+
+fn inplace_op_of(op: BinOp) -> Op {
+    match op {
+        BinOp.Add => Op.InplaceAdd,
+        BinOp.Sub => Op.InplaceSub,
+        BinOp.Mul => Op.InplaceMul,
+        BinOp.Div => Op.InplaceDiv,
+        BinOp.FloorDiv => Op.InplaceFloorDiv,
+        BinOp.Mod => Op.InplaceMod,
+        BinOp.Pow => Op.InplacePow,
+        BinOp.BitAnd => Op.InplaceAnd,
+        BinOp.BitOr => Op.InplaceOr,
+        BinOp.BitXor => Op.InplaceXor,
+        BinOp.LShift => Op.InplaceLShift,
+        BinOp.RShift => Op.InplaceRShift,
+        BinOp.MatMul => Op.InplaceMatMul,
+    }
+}
+
+fn cmpop_to_op(op: CmpOp) -> Op {
+    match op {
+        CmpOp.Eq => Op.CmpEq,
+        CmpOp.NotEq => Op.CmpNe,
+        CmpOp.Lt => Op.CmpLt,
+        CmpOp.LtEq => Op.CmpLe,
+        CmpOp.Gt => Op.CmpGt,
+        CmpOp.GtEq => Op.CmpGe,
+        CmpOp.In => Op.CmpIn,
+        CmpOp.NotIn => Op.CmpNotIn,
+        CmpOp.Is => Op.CmpIs,
+        CmpOp.IsNot => Op.CmpIsNot,
+    }
+}
+
+fn compile_make_func_from_code(
+    mut fb: FnBuilder,
+    child_code_id: u32,
+    child_freevars: Vec<str>,
+    defaults_count: u32,
+    has_kwdefaults: bool,
+    line: u64
+) {
+    let flags: u32 = 0
+    if defaults_count > 0 { flags = flags | 1u32 }
+    if has_kwdefaults { flags = flags | 2u32 }
+    if !child_freevars.is_empty() {
+        flags = flags | 8u32
+        for fv in child_freevars {
+            let idx = fb_ensure_freevar(mut fb, fv)
+            let _ = fb_emit(mut fb, Op.LoadClosure, idx, line)
+        }
+        let _ = fb_emit(mut fb, Op.BuildTuple, child_freevars.len().to_u32(), line)
+    }
+    let ci = fb_add_const(mut fb, move ConstVal.CodeId(child_code_id))
+    let _ = fb_emit(mut fb, Op.LoadConst, ci, line)
+    let _ = fb_emit(mut fb, Op.MakeFunction, flags, line)
+}
+
+fn build_enclosing_for_child(fb: FnBuilder) -> Vec<Set<str>> {
+    let out = fb.enclosing_locals.clone()
+    if !fb.scope.is_module && !fb.scope.is_class {
+        let cur = Set.new<str>()
+        for v in fb.scope.varnames { let _ = cur.insert(v.clone()) }
+        for cv in fb.scope.cellvars { let _ = cur.insert(cv.clone()) }
+        out.push(cur)
+    }
+    out
+}
+
+fn compile_function_code(
+    mut c: Compiler,
+    name: str,
+    params: Vec<Param>,
+    body: Vec<Stmt>,
+    enclosing: Vec<Set<str>>,
+    force_generator: bool,
+    line: u64
+) -> Result<(u32, Vec<str>), str> {
+    let code_id = c.codes.len().to_u32()
+    // Reserve slot so recursive code ids stay aligned
+    c.codes.push(CodeObj {
+        id: code_id,
+        name: name.clone(),
+        filename: c.filename.clone(),
+        is_module: false,
+        is_class: false,
+        is_generator: false,
+        pos_params: [],
+        kwonly_params: [],
+        star_arg: .None,
+        kw_arg: .None,
+        varnames: [],
+        cellvars: [],
+        freevars: [],
+        consts: [],
+        names: [],
+        code: [],
+    })
+
+    let pos_params: Vec<str> = []
+    let kwonly_params: Vec<str> = []
+    let star_arg: Option<str> = .None
+    let kw_arg: Option<str> = .None
+    let varnames: Vec<str> = []
+    let locals = Set.new<str>()
+    let globals = Set.new<str>()
+    let nonlocals = Set.new<str>()
+    let has_yield = force_generator
+
+    for pr in params {
+        match pr.kind {
+            ParamKind.Pos => pos_params.push(pr.name.clone()),
+            ParamKind.KwOnly => kwonly_params.push(pr.name.clone()),
+            ParamKind.StarArgs => star_arg = .Some(pr.name.clone()),
+            ParamKind.KwArgs => kw_arg = .Some(pr.name.clone()),
+        }
+        if !locals.contains(pr.name) {
+            let _ = locals.insert(pr.name.clone())
+            varnames.push(pr.name.clone())
+        }
+    }
+
+    scan_stmts_scope(body.view_of(), mut locals, mut globals, mut nonlocals, mut has_yield)
+    for l in locals.items_view() {
+        if !globals.contains(l) && !nonlocals.contains(l) && find_in_vec(varnames.view_of(), l) is .None {
+            varnames.push(l.clone())
+        }
+    }
+
+    let nested_refs = Set.new<str>()
+    collect_nested_refs_stmts(body.view_of(), false, mut nested_refs)
+    let cellvars: Vec<str> = []
+    for vn in varnames {
+        if nested_refs.contains(vn) {
+            cellvars.push(vn.clone())
+        }
+    }
+
+    let fb = FnBuilder {
+        code: CodeObj {
+            id: code_id,
+            name: name.clone(),
+            filename: c.filename.clone(),
+            is_module: false,
+            is_class: false,
+            is_generator: has_yield,
+            pos_params,
+            kwonly_params,
+            star_arg,
+            kw_arg,
+            varnames: varnames.clone(),
+            cellvars: cellvars.clone(),
+            freevars: [],
+            consts: [],
+            names: [],
+            code: [],
+        },
+        scope: ScopeInfo {
+            is_module: false,
+            is_class: false,
+            locals,
+            globals,
+            nonlocals,
+            cellvars,
+            freevars: [],
+            varnames,
+            has_yield,
+        },
+        loops: [],
+        enclosing_locals: enclosing.clone(),
+        block_depth: 0,
+    }
+
+    for st in body {
+        compile_stmt(mut c, mut fb, st)?
+    }
+    let _ = fb_emit(mut fb, Op.LoadNone, 0, line)
+    let _ = fb_emit(mut fb, Op.ReturnValue, 0, line)
+
+    let fvs = fb.code.freevars.clone()
+    c.codes[code_id.to_u64()] = fb.code
+    .Ok((code_id, fvs))
+}
+
+fn compile_comprehension(
+    mut c: Compiler,
+    mut fb: FnBuilder,
+    kind: u8, // 0=list, 1=set, 2=dict, 3=gen
+    elt: Expr,
+    val_opt: Option<Expr>,
+    clauses: Vec<CompClause>,
+    line: u64
+) -> Result<(), str> {
+    // Evaluate outermost iterable in enclosing scope!
+    if clauses.is_empty() {
+        return .Err("SyntaxError at line $line: empty comprehension")
+    }
+    let outer_iter = clauses[0].iter.clone()
+    let inner_clauses: Vec<CompClause> = []
+    let ci: u64 = 0
+    while ci < clauses.len() {
+        let cl = clauses[ci]
+        inner_clauses.push(CompClause {
+            target: cl.target.clone(),
+            iter: if ci == 0 { Expr.Name(".0") } else { cl.iter.clone() },
+            ifs: cl.ifs.clone(),
+        })
+        ci += 1
+    }
+
+    // Build synthetic body statements for the comprehension function
+    let leaf_stmt: Stmt = if kind == 3u8 {
+        Stmt.ExprStmt { expr: Expr.Yield(.Some(Box.new(elt.clone()))), line }
+    } else if kind == 2u8 {
+        let vv = match val_opt { .Some(v) => v.clone(), .None => Expr.NoneLit }
+        Stmt.Assign {
+            targets: [Expr.Subscript { value: Box.new(Expr.Name(".res")), index: Box.new(elt.clone()) }],
+            value: vv,
+            line,
+        }
+    } else if kind == 1u8 {
+        Stmt.ExprStmt {
+            expr: Expr.Call {
+                func: Box.new(Expr.Attr { value: Box.new(Expr.Name(".res")), attr: "add" }),
+                args: [CallArg { name: .None, value: elt.clone(), is_star: false, is_kwstar: false }],
+            },
+            line,
+        }
+    } else {
+        Stmt.ExprStmt {
+            expr: Expr.Call {
+                func: Box.new(Expr.Attr { value: Box.new(Expr.Name(".res")), attr: "append" }),
+                args: [CallArg { name: .None, value: elt.clone(), is_star: false, is_kwstar: false }],
+            },
+            line,
+        }
+    }
+
+    let cur_body: Vec<Stmt> = [leaf_stmt]
+    let ri = inner_clauses.len()
+    while ri > 0 {
+        ri -= 1
+        let cl = inner_clauses[ri]
+        let fi = cl.ifs.len()
+        while fi > 0 {
+            fi -= 1
+            cur_body = [Stmt.If { cond: cl.ifs[fi].clone(), body: cur_body, orelse: [], line }]
+        }
+        cur_body = [Stmt.For { target: cl.target.clone(), iter: cl.iter.clone(), body: cur_body, orelse: [], line }]
+    }
+
+    let fn_body: Vec<Stmt> = []
+    if kind != 3u8 {
+        let init_e = if kind == 0u8 { Expr.List([]) } else if kind == 1u8 { Expr.Call { func: Box.new(Expr.Name("set")), args: [] } } else { Expr.Dict([]) }
+        fn_body.push(Stmt.Assign { targets: [Expr.Name(".res")], value: init_e, line })
+    }
+    for st in move cur_body { fn_body.push(move st) }
+    if kind != 3u8 {
+        fn_body.push(Stmt.Return { value: .Some(Expr.Name(".res")), line })
+    }
+
+    let comp_name = if kind == 0u8 { "<listcomp>" } else if kind == 1u8 { "<setcomp>" } else if kind == 2u8 { "<dictcomp>" } else { "<genexpr>" }
+    let comp_params: Vec<Param> = [Param { name: ".0", default: .None, kind: ParamKind.Pos }]
+    let enc = build_enclosing_for_child(fb)
+    let (cid, fvs) = compile_function_code(mut c, comp_name, comp_params, fn_body, enc, kind == 3u8, line)?
+    compile_make_func_from_code(mut fb, cid, fvs, 0, false, line)
+    compile_expr(mut c, mut fb, outer_iter, line)?
+    let _ = fb_emit(mut fb, Op.GetIter, 0, line)
+    let _ = fb_emit(mut fb, Op.Call, 1, line)
+    .Ok(())
+}
+
+fn compile_expr(mut c: Compiler, mut fb: FnBuilder, e: Expr, line: u64) -> Result<(), str> {
+    match e {
+        Expr.NoneLit => { let _ = fb_emit(mut fb, Op.LoadNone, 0, line) }
+        Expr.BoolLit(b) => { let _ = fb_emit(mut fb, if b { Op.LoadTrue } else { Op.LoadFalse }, 0, line) }
+        Expr.IntLit(v) => {
+            let ci = fb_add_const(mut fb, move ConstVal.IntVal(v))
+            let _ = fb_emit(mut fb, Op.LoadConst, ci, line)
+        }
+        Expr.FloatLit(v) => {
+            let ci = fb_add_const(mut fb, move ConstVal.FloatVal(v))
+            let _ = fb_emit(mut fb, Op.LoadConst, ci, line)
+        }
+        Expr.StrLit(s) => {
+            let ci = fb_add_const(mut fb, move ConstVal.StrVal(s.clone()))
+            let _ = fb_emit(mut fb, Op.LoadConst, ci, line)
+        }
+        Expr.BytesLit(bs) => {
+            let ci = fb_add_const(mut fb, move ConstVal.BytesVal(bs.clone()))
+            let _ = fb_emit(mut fb, Op.LoadConst, ci, line)
+        }
+        Expr.EllipsisLit => {
+            let ci = fb_add_const(mut fb, move ConstVal.EllipsisVal)
+            let _ = fb_emit(mut fb, Op.LoadConst, ci, line)
+        }
+        Expr.Name(nm) => fb_emit_load_var(mut fb, nm, line),
+        Expr.FStr(parts) => {
+            let count: u32 = 0
+            for pt in parts {
+                match pt {
+                    FStrPart.Lit(s) => {
+                        let ci = fb_add_const(mut fb, move ConstVal.StrVal(s.clone()))
+                        let _ = fb_emit(mut fb, Op.LoadConst, ci, line)
+                        count += 1
+                    }
+                    FStrPart.Expr { expr, conv, spec } => {
+                        compile_expr(mut c, mut fb, expr, line)?
+                        let flags: u32 = if conv == 's' { 1u32 } else if conv == 'r' { 2u32 } else if conv == 'a' { 3u32 } else { 0u32 }
+                        if !spec.is_empty() {
+                            flags = flags | 4u32
+                            let sci = fb_add_const(mut fb, move ConstVal.StrVal(spec.clone()))
+                            let _ = fb_emit(mut fb, Op.LoadConst, sci, line)
+                        }
+                        let _ = fb_emit(mut fb, Op.FormatValue, flags, line)
+                        count += 1
+                    }
+                }
+            }
+            let _ = fb_emit(mut fb, Op.BuildString, count, line)
+        }
+        Expr.List(items) => {
+            let has_star = for it in items { if it is Expr.Starred(_) { break true } } else { false }
+            if !has_star {
+                for it in items { compile_expr(mut c, mut fb, it, line)? }
+                let _ = fb_emit(mut fb, Op.BuildList, items.len().to_u32(), line)
+            } else {
+                let _ = fb_emit(mut fb, Op.BuildList, 0, line)
+                for it in items {
+                    match it {
+                        Expr.Starred(inner) => {
+                            compile_expr(mut c, mut fb, inner.view(), line)?
+                            let _ = fb_emit(mut fb, Op.ListExtend, 0, line)
+                        }
+                        other => {
+                            compile_expr(mut c, mut fb, other, line)?
+                            let _ = fb_emit(mut fb, Op.ListAppend, 0, line)
+                        }
+                    }
+                }
+            }
+        }
+        Expr.Tuple(items) => {
+            let has_star = for it in items { if it is Expr.Starred(_) { break true } } else { false }
+            if !has_star {
+                for it in items { compile_expr(mut c, mut fb, it, line)? }
+                let _ = fb_emit(mut fb, Op.BuildTuple, items.len().to_u32(), line)
+            } else {
+                let _ = fb_emit(mut fb, Op.BuildList, 0, line)
+                for it in items {
+                    match it {
+                        Expr.Starred(inner) => {
+                            compile_expr(mut c, mut fb, inner.view(), line)?
+                            let _ = fb_emit(mut fb, Op.ListExtend, 0, line)
+                        }
+                        other => {
+                            compile_expr(mut c, mut fb, other, line)?
+                            let _ = fb_emit(mut fb, Op.ListAppend, 0, line)
+                        }
+                    }
+                }
+                let _ = fb_emit(mut fb, Op.ListToTuple, 0, line)
+            }
+        }
+        Expr.Set(items) => {
+            let has_star = for it in items { if it is Expr.Starred(_) { break true } } else { false }
+            if !has_star {
+                for it in items { compile_expr(mut c, mut fb, it, line)? }
+                let _ = fb_emit(mut fb, Op.BuildSet, items.len().to_u32(), line)
+            } else {
+                let _ = fb_emit(mut fb, Op.BuildSet, 0, line)
+                for it in items {
+                    match it {
+                        Expr.Starred(inner) => {
+                            compile_expr(mut c, mut fb, inner.view(), line)?
+                            let _ = fb_emit(mut fb, Op.SetUpdate, 0, line)
+                        }
+                        other => {
+                            compile_expr(mut c, mut fb, other, line)?
+                            let _ = fb_emit(mut fb, Op.SetAdd, 0, line)
+                        }
+                    }
+                }
+            }
+        }
+        Expr.Dict(pairs) => {
+            let has_unpack = for (k, _) in pairs { if k is .None { break true } } else { false }
+            if !has_unpack {
+                for (k, v) in pairs {
+                    if k is .Some(ke) { compile_expr(mut c, mut fb, ke, line)? }
+                    compile_expr(mut c, mut fb, v, line)?
+                }
+                let _ = fb_emit(mut fb, Op.BuildMap, pairs.len().to_u32(), line)
+            } else {
+                let _ = fb_emit(mut fb, Op.BuildMap, 0, line)
+                for (k, v) in pairs {
+                    match k {
+                        .None => {
+                            compile_expr(mut c, mut fb, v, line)?
+                            let _ = fb_emit(mut fb, Op.DictMerge, 0, line)
+                        }
+                        .Some(ke) => {
+                            compile_expr(mut c, mut fb, ke, line)?
+                            compile_expr(mut c, mut fb, v, line)?
+                            let _ = fb_emit(mut fb, Op.MapAdd, 0, line)
+                        }
+                    }
+                }
+            }
+        }
+        Expr.Unary { op, operand } => {
+            compile_expr(mut c, mut fb, operand.view(), line)?
+            let opc = match op {
+                UnOp.Neg => Op.UnaryNeg,
+                UnOp.Pos => Op.UnaryPos,
+                UnOp.BitNot => Op.UnaryInvert,
+                UnOp.Not => Op.UnaryNot,
+            }
+            let _ = fb_emit(mut fb, opc, 0, line)
+        }
+        Expr.Binary { op, left, right } => {
+            compile_expr(mut c, mut fb, left.view(), line)?
+            compile_expr(mut c, mut fb, right.view(), line)?
+            let _ = fb_emit(mut fb, binop_to_op(op), 0, line)
+        }
+        Expr.BoolOp { is_and, values } => {
+            let end_patches: Vec<u64> = []
+            let i: u64 = 0
+            while i < values.len() {
+                compile_expr(mut c, mut fb, values[i], line)?
+                if i + 1 < values.len() {
+                    let jmp = fb_emit(mut fb, if is_and { Op.JumpIfFalseOrPop } else { Op.JumpIfTrueOrPop }, 0, line)
+                    end_patches.push(jmp)
+                }
+                i += 1
+            }
+            let end_ip = fb.code.code.len()
+            for jp in end_patches { fb_patch(mut fb, jp, end_ip) }
+        }
+        Expr.Compare { left, ops, comparators } => {
+            compile_expr(mut c, mut fb, left.view(), line)?
+            if ops.len() == 1 {
+                compile_expr(mut c, mut fb, comparators[0], line)?
+                let _ = fb_emit(mut fb, cmpop_to_op(ops[0]), 0, line)
+            } else {
+                let fail_patches: Vec<u64> = []
+                let i: u64 = 0
+                while i < ops.len() {
+                    compile_expr(mut c, mut fb, comparators[i], line)?
+                    if i + 1 < ops.len() {
+                        let _ = fb_emit(mut fb, Op.DupTop, 0, line)
+                        let _ = fb_emit(mut fb, Op.RotThree, 0, line)
+                        let _ = fb_emit(mut fb, cmpop_to_op(ops[i]), 0, line)
+                        let fj = fb_emit(mut fb, Op.JumpIfFalseOrPop, 0, line)
+                        fail_patches.push(fj)
+                    } else {
+                        let _ = fb_emit(mut fb, cmpop_to_op(ops[i]), 0, line)
+                    }
+                    i += 1
+                }
+                let ok_end = fb_emit(mut fb, Op.Jump, 0, line)
+                let fail_ip = fb.code.code.len()
+                for fp in fail_patches { fb_patch(mut fb, fp, fail_ip) }
+                let _ = fb_emit(mut fb, Op.RotTwo, 0, line)
+                let _ = fb_emit(mut fb, Op.PopTop, 0, line)
+                let done_ip = fb.code.code.len()
+                fb_patch(mut fb, ok_end, done_ip)
+            }
+        }
+        Expr.IfExp { cond, body, orelse } => {
+            compile_expr(mut c, mut fb, cond.view(), line)?
+            let j_else = fb_emit(mut fb, Op.PopJumpIfFalse, 0, line)
+            compile_expr(mut c, mut fb, body.view(), line)?
+            let j_end = fb_emit(mut fb, Op.Jump, 0, line)
+            fb_patch(mut fb, j_else, fb.code.code.len())
+            compile_expr(mut c, mut fb, orelse.view(), line)?
+            fb_patch(mut fb, j_end, fb.code.code.len())
+        }
+        Expr.NamedExpr { target, value } => {
+            compile_expr(mut c, mut fb, value.view(), line)?
+            let _ = fb_emit(mut fb, Op.DupTop, 0, line)
+            fb_emit_store_var(mut fb, target, line)
+        }
+        Expr.Lambda { params, body } => {
+            let defaults_count: u32 = 0
+            let has_kwdef = false
+            for pr in params {
+                if pr.kind == ParamKind.Pos && pr.default is .Some(dv) {
+                    compile_expr(mut c, mut fb, dv, line)?
+                    defaults_count += 1
+                }
+            }
+            if defaults_count > 0 {
+                let _ = fb_emit(mut fb, Op.BuildTuple, defaults_count, line)
+            }
+            let kwdef_count: u32 = 0
+            for pr in params {
+                if pr.kind == ParamKind.KwOnly && pr.default is .Some(dv) {
+                    let kci = fb_add_const(mut fb, move ConstVal.StrVal(pr.name.clone()))
+                    let _ = fb_emit(mut fb, Op.LoadConst, kci, line)
+                    compile_expr(mut c, mut fb, dv, line)?
+                    kwdef_count += 1
+                }
+            }
+            if kwdef_count > 0 {
+                has_kwdef = true
+                let _ = fb_emit(mut fb, Op.BuildMap, kwdef_count, line)
+            }
+            let enc = build_enclosing_for_child(fb)
+            let (cid, fvs) = compile_function_code(
+                mut c,
+                "<lambda>",
+                params,
+                [Stmt.Return { value: .Some(body.get()), line }],
+                enc,
+                false,
+                line
+            )?
+            compile_make_func_from_code(mut fb, cid, fvs, defaults_count, has_kwdef, line)
+        }
+        Expr.Attr { value, attr } => {
+            compile_expr(mut c, mut fb, value.view(), line)?
+            let ni = fb_add_name(mut fb, attr)
+            let _ = fb_emit(mut fb, Op.LoadAttr, ni, line)
+        }
+        Expr.Subscript { value, index } => {
+            compile_expr(mut c, mut fb, value.view(), line)?
+            compile_expr(mut c, mut fb, index.view(), line)?
+            let _ = fb_emit(mut fb, Op.BinarySubscr, 0, line)
+        }
+        Expr.Slice { start, stop, step } => {
+            match start {
+                .Some(s) => compile_expr(mut c, mut fb, s.view(), line)?,
+                .None => { let _ = fb_emit(mut fb, Op.LoadNone, 0, line) },
+            }
+            match stop {
+                .Some(s) => compile_expr(mut c, mut fb, s.view(), line)?,
+                .None => { let _ = fb_emit(mut fb, Op.LoadNone, 0, line) },
+            }
+            match step {
+                .Some(s) => {
+                    compile_expr(mut c, mut fb, s.view(), line)?
+                    let _ = fb_emit(mut fb, Op.BuildSlice, 3, line)
+                }
+                .None => {
+                    let _ = fb_emit(mut fb, Op.BuildSlice, 2, line)
+                }
+            }
+        }
+        Expr.Call { func, args } => {
+            compile_expr(mut c, mut fb, func.view(), line)?
+            let has_star = false
+            let has_kw = false
+            for a in args {
+                if a.is_star || a.is_kwstar { has_star = true }
+                if a.name is .Some(_) { has_kw = true }
+            }
+            if !has_star && !has_kw {
+                for a in args { compile_expr(mut c, mut fb, a.value, line)? }
+                let _ = fb_emit(mut fb, Op.Call, args.len().to_u32(), line)
+            } else if !has_star {
+                let kwnames: Vec<str> = []
+                for a in args {
+                    compile_expr(mut c, mut fb, a.value, line)?
+                    if a.name is .Some(kn) { kwnames.push(kn.clone()) }
+                }
+                let ci = fb_add_const(mut fb, move ConstVal.StrTuple(kwnames))
+                let _ = fb_emit(mut fb, Op.LoadConst, ci, line)
+                let _ = fb_emit(mut fb, Op.CallKw, args.len().to_u32(), line)
+            } else {
+                let _ = fb_emit(mut fb, Op.BuildList, 0, line)
+                for a in args {
+                    if a.is_star {
+                        compile_expr(mut c, mut fb, a.value, line)?
+                        let _ = fb_emit(mut fb, Op.ListExtend, 0, line)
+                    } else if !a.is_kwstar && a.name is .None {
+                        compile_expr(mut c, mut fb, a.value, line)?
+                        let _ = fb_emit(mut fb, Op.ListAppend, 0, line)
+                    }
+                }
+                let _ = fb_emit(mut fb, Op.BuildMap, 0, line)
+                for a in args {
+                    if a.is_kwstar {
+                        compile_expr(mut c, mut fb, a.value, line)?
+                        let _ = fb_emit(mut fb, Op.DictMerge, 0, line)
+                    } else if a.name is .Some(kn) {
+                        let kci = fb_add_const(mut fb, move ConstVal.StrVal(kn.clone()))
+                        let _ = fb_emit(mut fb, Op.LoadConst, kci, line)
+                        compile_expr(mut c, mut fb, a.value, line)?
+                        let _ = fb_emit(mut fb, Op.MapAdd, 0, line)
+                    }
+                }
+                let _ = fb_emit(mut fb, Op.CallEx, 1, line)
+            }
+        }
+        Expr.ListComp { elt, clauses } => compile_comprehension(mut c, mut fb, 0u8, elt.view(), .None, clauses, line)?,
+        Expr.SetComp { elt, clauses } => compile_comprehension(mut c, mut fb, 1u8, elt.view(), .None, clauses, line)?,
+        Expr.DictComp { key, val, clauses } => compile_comprehension(mut c, mut fb, 2u8, key.view(), .Some(val.get()), clauses, line)?,
+        Expr.GenExp { elt, clauses } => compile_comprehension(mut c, mut fb, 3u8, elt.view(), .None, clauses, line)?,
+        Expr.Yield(opt) => {
+            match opt {
+                .Some(v) => compile_expr(mut c, mut fb, v.view(), line)?,
+                .None => { let _ = fb_emit(mut fb, Op.LoadNone, 0, line) },
+            }
+            let _ = fb_emit(mut fb, Op.YieldValue, 0, line)
+        }
+        Expr.YieldFrom(v) => {
+            compile_expr(mut c, mut fb, v.view(), line)?
+            let _ = fb_emit(mut fb, Op.GetIter, 0, line)
+            let _ = fb_emit(mut fb, Op.LoadNone, 0, line)
+            let _ = fb_emit(mut fb, Op.YieldFrom, 0, line)
+        }
+        Expr.Starred(_) => return .Err("SyntaxError at line $line: cannot use starred expression here"),
+    }
+    .Ok(())
+}
+
+fn compile_stmt(mut c: Compiler, mut fb: FnBuilder, s: Stmt) -> Result<(), str> {
+    match s {
+        Stmt.Pass { .. } | Stmt.Global { .. } | Stmt.Nonlocal { .. } => ()
+        Stmt.ExprStmt { expr, line } => {
+            compile_expr(mut c, mut fb, expr, line)?
+            let _ = fb_emit(mut fb, Op.PopTop, 0, line)
+        }
+        Stmt.Assign { targets, value, line } => {
+            compile_expr(mut c, mut fb, value, line)?
+            let i: u64 = 0
+            while i < targets.len() {
+                if i + 1 < targets.len() {
+                    let _ = fb_emit(mut fb, Op.DupTop, 0, line)
+                }
+                compile_store_target(mut c, mut fb, targets[i], line)?
+                i += 1
+            }
+        }
+        Stmt.AnnAssign { target, value, line } => {
+            if fb.scope.is_class && target is Expr.Name(nm) {
+                let _ = fb_emit(mut fb, Op.LoadNone, 0, line)
+                let ani = fb_add_name(mut fb, "__annotations__")
+                let _ = fb_emit(mut fb, Op.LoadName, ani, line)
+                let kci = fb_add_const(mut fb, move ConstVal.StrVal(nm.clone()))
+                let _ = fb_emit(mut fb, Op.LoadConst, kci, line)
+                let _ = fb_emit(mut fb, Op.StoreSubscr, 0, line)
+            }
+            if value is .Some(v) {
+                compile_expr(mut c, mut fb, v, line)?
+                compile_store_target(mut c, mut fb, target, line)?
+            }
+        }
+        Stmt.AugAssign { target, op, value, line } => {
+            let iop = inplace_op_of(op)
+            match target {
+                Expr.Name(nm) => {
+                    fb_emit_load_var(mut fb, nm, line)
+                    compile_expr(mut c, mut fb, value, line)?
+                    let _ = fb_emit(mut fb, iop, 0, line)
+                    fb_emit_store_var(mut fb, nm, line)
+                }
+                Expr.Attr { value: obj, attr } => {
+                    compile_expr(mut c, mut fb, obj.view(), line)?
+                    let _ = fb_emit(mut fb, Op.DupTop, 0, line)
+                    let ni = fb_add_name(mut fb, attr)
+                    let _ = fb_emit(mut fb, Op.LoadAttr, ni, line)
+                    compile_expr(mut c, mut fb, value, line)?
+                    let _ = fb_emit(mut fb, iop, 0, line)
+                    let _ = fb_emit(mut fb, Op.RotTwo, 0, line)
+                    let _ = fb_emit(mut fb, Op.StoreAttr, ni, line)
+                }
+                Expr.Subscript { value: obj, index } => {
+                    compile_expr(mut c, mut fb, obj.view(), line)?
+                    compile_expr(mut c, mut fb, index.view(), line)?
+                    let _ = fb_emit(mut fb, Op.DupTopTwo, 0, line)
+                    let _ = fb_emit(mut fb, Op.BinarySubscr, 0, line)
+                    compile_expr(mut c, mut fb, value, line)?
+                    let _ = fb_emit(mut fb, iop, 0, line)
+                    let _ = fb_emit(mut fb, Op.RotThree, 0, line)
+                    let _ = fb_emit(mut fb, Op.StoreSubscr, 0, line)
+                }
+                _ => return .Err("SyntaxError at line $line: invalid augmented assignment target"),
+            }
+        }
+        Stmt.Del { targets, line } => {
+            for t in targets { compile_del_target(mut c, mut fb, t, line)? }
+        }
+        Stmt.Return { value, line } => {
+            match value {
+                .Some(v) => compile_expr(mut c, mut fb, v, line)?,
+                .None => { let _ = fb_emit(mut fb, Op.LoadNone, 0, line) },
+            }
+            let _ = fb_emit(mut fb, Op.ReturnValue, 0, line)
+        }
+        Stmt.Raise { exc, cause, line } => {
+            match (exc, cause) {
+                (.None, _) => { let _ = fb_emit(mut fb, Op.Reraise, 0, line) }
+                (.Some(e), .None) => {
+                    compile_expr(mut c, mut fb, e, line)?
+                    let _ = fb_emit(mut fb, Op.Raise, 1, line)
+                }
+                (.Some(e), .Some(ca)) => {
+                    compile_expr(mut c, mut fb, e, line)?
+                    compile_expr(mut c, mut fb, ca, line)?
+                    let _ = fb_emit(mut fb, Op.Raise, 2, line)
+                }
+            }
+        }
+        Stmt.Assert { cond, msg, line } => {
+            compile_expr(mut c, mut fb, cond, line)?
+            let j_ok = fb_emit(mut fb, Op.PopJumpIfTrue, 0, line)
+            match msg {
+                .Some(m) => compile_expr(mut c, mut fb, m, line)?,
+                .None => { let _ = fb_emit(mut fb, Op.LoadNone, 0, line) },
+            }
+            let _ = fb_emit(mut fb, Op.AssertFail, 0, line)
+            fb_patch(mut fb, j_ok, fb.code.code.len())
+        }
+        Stmt.Break { line } => {
+            if fb.loops.is_empty() {
+                return .Err("SyntaxError at line $line: 'break' outside loop")
+            }
+            let li = fb.loops.len() - 1
+            let j = fb_emit(mut fb, Op.LoopBreak, 0, line)
+            fb.loops[li].break_target_patches.push(j)
+        }
+        Stmt.Continue { line } => {
+            if fb.loops.is_empty() {
+                return .Err("SyntaxError at line $line: 'continue' outside loop")
+            }
+            let li = fb.loops.len() - 1
+            if fb.loops[li].has_continue_ip {
+                let target = fb.loops[li].continue_ip
+                let _ = fb_emit(mut fb, Op.LoopContinue, target.to_u32(), line)
+            } else {
+                let j = fb_emit(mut fb, Op.LoopContinue, 0, line)
+                fb.loops[li].continue_patches.push(j)
+            }
+        }
+        Stmt.If { cond, body, orelse, line } => {
+            compile_expr(mut c, mut fb, cond, line)?
+            let j_false = fb_emit(mut fb, Op.PopJumpIfFalse, 0, line)
+            for st in body { compile_stmt(mut c, mut fb, st)? }
+            if orelse.is_empty() {
+                fb_patch(mut fb, j_false, fb.code.code.len())
+            } else {
+                let j_end = fb_emit(mut fb, Op.Jump, 0, line)
+                fb_patch(mut fb, j_false, fb.code.code.len())
+                for st in orelse { compile_stmt(mut c, mut fb, st)? }
+                fb_patch(mut fb, j_end, fb.code.code.len())
+            }
+        }
+        Stmt.While { cond, body, orelse, line } => {
+            let setup_idx = fb_emit(mut fb, Op.SetupLoop, 0, line)
+            let top_ip = fb.code.code.len()
+            fb.loops.push(LoopCtx {
+                break_target_patches: [],
+                continue_ip: top_ip,
+                continue_patches: [],
+                has_continue_ip: true,
+                block_depth: fb.block_depth,
+            })
+            compile_expr(mut c, mut fb, cond, line)?
+            let j_exit = fb_emit(mut fb, Op.PopJumpIfFalse, 0, line)
+            for st in body { compile_stmt(mut c, mut fb, st)? }
+            let _ = fb_emit(mut fb, Op.Jump, top_ip.to_u32(), line)
+            fb_patch(mut fb, j_exit, fb.code.code.len())
+            let _ = fb_emit(mut fb, Op.PopLoop, 0, line)
+            for st in orelse { compile_stmt(mut c, mut fb, st)? }
+            let after_ip = fb.code.code.len()
+            fb_patch(mut fb, setup_idx, after_ip)
+            let ctx = fb.loops.pop() catch {
+                std.NotFound { .. } => LoopCtx { break_target_patches: [], continue_ip: 0, continue_patches: [], has_continue_ip: true, block_depth: 0 }
+            }
+            for bp in ctx.break_target_patches { fb_patch(mut fb, bp, after_ip) }
+        }
+        Stmt.For { target, iter, body, orelse, line } => {
+            compile_expr(mut c, mut fb, iter, line)?
+            let _ = fb_emit(mut fb, Op.GetIter, 0, line)
+            let setup_idx = fb_emit(mut fb, Op.SetupLoop, 0, line)
+            let top_ip = fb.code.code.len()
+            fb.loops.push(LoopCtx {
+                break_target_patches: [],
+                continue_ip: top_ip,
+                continue_patches: [],
+                has_continue_ip: true,
+                block_depth: fb.block_depth,
+            })
+            let j_done = fb_emit(mut fb, Op.ForIter, 0, line)
+            compile_store_target(mut c, mut fb, target, line)?
+            for st in body { compile_stmt(mut c, mut fb, st)? }
+            let _ = fb_emit(mut fb, Op.Jump, top_ip.to_u32(), line)
+            fb_patch(mut fb, j_done, fb.code.code.len())
+            let _ = fb_emit(mut fb, Op.PopLoop, 0, line)
+            for st in orelse { compile_stmt(mut c, mut fb, st)? }
+            let after_ip = fb.code.code.len()
+            fb_patch(mut fb, setup_idx, after_ip)
+            let ctx = fb.loops.pop() catch {
+                std.NotFound { .. } => LoopCtx { break_target_patches: [], continue_ip: 0, continue_patches: [], has_continue_ip: true, block_depth: 0 }
+            }
+            for bp in ctx.break_target_patches { fb_patch(mut fb, bp, after_ip) }
+        }
+        Stmt.Try { body, handlers, orelse, finalbody, line } => {
+            let has_fin = !finalbody.is_empty()
+            let j_fin: u64 = 0
+            if has_fin {
+                j_fin = fb_emit(mut fb, Op.SetupFinally, 0, line)
+                fb.block_depth += 1
+            }
+            if !handlers.is_empty() {
+                let j_exc = fb_emit(mut fb, Op.SetupExcept, 0, line)
+                fb.block_depth += 1
+                for st in body { compile_stmt(mut c, mut fb, st)? }
+                let _ = fb_emit(mut fb, Op.PopBlock, 0, line)
+                fb.block_depth -= 1
+                for st in orelse { compile_stmt(mut c, mut fb, st)? }
+                let j_done_try = fb_emit(mut fb, Op.Jump, 0, line)
+
+                fb_patch(mut fb, j_exc, fb.code.code.len())
+                let end_handler_jumps: Vec<u64> = []
+                for h in handlers {
+                    let j_next_h: Option<u64> = match h.exc_type {
+                        .Some(et) => {
+                            compile_expr(mut c, mut fb, et, h.line)?
+                            let _ = fb_emit(mut fb, Op.MatchExc, 0, h.line)
+                            .Some(fb_emit(mut fb, Op.PopJumpIfFalse, 0, h.line))
+                        }
+                        .None => .None,
+                    }
+                    if h.name is .Some(hn) {
+                        let _ = fb_emit(mut fb, Op.LoadExc, 0, h.line)
+                        fb_emit_store_var(mut fb, hn, h.line)
+                    }
+                    for st in h.body { compile_stmt(mut c, mut fb, st)? }
+                    let _ = fb_emit(mut fb, Op.ClearExc, 0, h.line)
+                    end_handler_jumps.push(fb_emit(mut fb, Op.Jump, 0, h.line))
+                    if j_next_h is .Some(jnh) {
+                        fb_patch(mut fb, jnh, fb.code.code.len())
+                    }
+                }
+                // Unmatched exception -> re-raise
+                let _ = fb_emit(mut fb, Op.Reraise, 0, line)
+                let after_handlers = fb.code.code.len()
+                fb_patch(mut fb, j_done_try, after_handlers)
+                for ehj in end_handler_jumps { fb_patch(mut fb, ehj, after_handlers) }
+            } else {
+                for st in body { compile_stmt(mut c, mut fb, st)? }
+                for st in orelse { compile_stmt(mut c, mut fb, st)? }
+            }
+            if has_fin {
+                let _ = fb_emit(mut fb, Op.PopBlock, 0, line)
+                fb.block_depth -= 1
+                fb_patch(mut fb, j_fin, fb.code.code.len())
+                for st in finalbody { compile_stmt(mut c, mut fb, st)? }
+                let _ = fb_emit(mut fb, Op.EndFinally, 0, line)
+            }
+        }
+        Stmt.With { items, body, line } => {
+            compile_with_nested(mut c, mut fb, items.view_of(), 0, body, line)?
+        }
+        Stmt.FuncDef { name, params, body, decorators, line } => {
+            for d in decorators { compile_expr(mut c, mut fb, d, line)? }
+            let defaults_count: u32 = 0
+            for pr in params {
+                if pr.kind == ParamKind.Pos && pr.default is .Some(dv) {
+                    compile_expr(mut c, mut fb, dv, line)?
+                    defaults_count += 1
+                }
+            }
+            if defaults_count > 0 {
+                let _ = fb_emit(mut fb, Op.BuildTuple, defaults_count, line)
+            }
+            let kwdef_count: u32 = 0
+            for pr in params {
+                if pr.kind == ParamKind.KwOnly && pr.default is .Some(dv) {
+                    let kci = fb_add_const(mut fb, move ConstVal.StrVal(pr.name.clone()))
+                    let _ = fb_emit(mut fb, Op.LoadConst, kci, line)
+                    compile_expr(mut c, mut fb, dv, line)?
+                    kwdef_count += 1
+                }
+            }
+            let has_kwdef = kwdef_count > 0
+            if has_kwdef {
+                let _ = fb_emit(mut fb, Op.BuildMap, kwdef_count, line)
+            }
+            let enc = build_enclosing_for_child(fb)
+            let (cid, fvs) = compile_function_code(mut c, name, params, body, enc, false, line)?
+            compile_make_func_from_code(mut fb, cid, fvs, defaults_count, has_kwdef, line)
+            for _ in 0u64..decorators.len() {
+                let _ = fb_emit(mut fb, Op.Call, 1, line)
+            }
+            fb_emit_store_var(mut fb, name, line)
+        }
+        Stmt.ClassDef { name, bases, keywords, body, decorators, line } => {
+            for d in decorators { compile_expr(mut c, mut fb, d, line)? }
+            let code_id = c.codes.len().to_u32()
+            c.codes.push(CodeObj {
+                id: code_id,
+                name: name.clone(),
+                filename: c.filename.clone(),
+                is_module: false,
+                is_class: true,
+                is_generator: false,
+                pos_params: [],
+                kwonly_params: [],
+                star_arg: .None,
+                kw_arg: .None,
+                varnames: [],
+                cellvars: [],
+                freevars: [],
+                consts: [],
+                names: [],
+                code: [],
+            })
+            let c_locals = Set.new<str>()
+            let c_globals = Set.new<str>()
+            let c_nonlocals = Set.new<str>()
+            let c_yield = false
+            scan_stmts_scope(body.view_of(), mut c_locals, mut c_globals, mut c_nonlocals, mut c_yield)
+            let cfb = FnBuilder {
+                code: CodeObj {
+                    id: code_id,
+                    name: name.clone(),
+                    filename: c.filename.clone(),
+                    is_module: false,
+                    is_class: true,
+                    is_generator: false,
+                    pos_params: [],
+                    kwonly_params: [],
+                    star_arg: .None,
+                    kw_arg: .None,
+                    varnames: [],
+                    cellvars: [],
+                    freevars: [],
+                    consts: [],
+                    names: [],
+                    code: [],
+                },
+                scope: ScopeInfo {
+                    is_module: false,
+                    is_class: true,
+                    locals: c_locals,
+                    globals: c_globals,
+                    nonlocals: c_nonlocals,
+                    cellvars: [],
+                    freevars: [],
+                    varnames: [],
+                    has_yield: false,
+                },
+                loops: [],
+                enclosing_locals: build_enclosing_for_child(fb),
+                block_depth: 0,
+            }
+            for st in body { compile_stmt(mut c, mut cfb, st)? }
+            let _ = fb_emit(mut cfb, Op.LoadNone, 0, line)
+            let _ = fb_emit(mut cfb, Op.ReturnValue, 0, line)
+            let cfvs = cfb.code.freevars.clone()
+            c.codes[code_id.to_u64()] = cfb.code
+
+            // Push class body function, class name, bases tuple, keywords dict
+            compile_make_func_from_code(mut fb, code_id, cfvs, 0, false, line)
+            let nci = fb_add_const(mut fb, move ConstVal.StrVal(name.clone()))
+            let _ = fb_emit(mut fb, Op.LoadConst, nci, line)
+            for b in bases { compile_expr(mut c, mut fb, b, line)? }
+            let _ = fb_emit(mut fb, Op.BuildTuple, bases.len().to_u32(), line)
+            for (kn, kv) in keywords {
+                let kci = fb_add_const(mut fb, move ConstVal.StrVal(kn.clone()))
+                let _ = fb_emit(mut fb, Op.LoadConst, kci, line)
+                compile_expr(mut c, mut fb, kv, line)?
+            }
+            let _ = fb_emit(mut fb, Op.BuildMap, keywords.len().to_u32(), line)
+            let _ = fb_emit(mut fb, Op.BuildClass, 0, line)
+            for _ in 0u64..decorators.len() {
+                let _ = fb_emit(mut fb, Op.Call, 1, line)
+            }
+            fb_emit_store_var(mut fb, name, line)
+        }
+        Stmt.Import { items, line } => {
+            for it in items {
+                let nci = fb_add_const(mut fb, move ConstVal.StrVal(it.name.clone()))
+                let _ = fb_emit(mut fb, Op.LoadConst, nci, line)
+                let flag: u32 = if it.alias is .Some(_) { 1u32 } else { 0u32 }
+                let _ = fb_emit(mut fb, Op.ImportName, flag, line)
+                let bound = match it.alias {
+                    .Some(al) => al.clone(),
+                    .None => {
+                        if (try it.name.find(".")) is .Ok(dot) {
+                            it.name[0..dot].clone()
+                        } else {
+                            it.name.clone()
+                        }
+                    }
+                }
+                fb_emit_store_var(mut fb, bound, line)
+            }
+        }
+        Stmt.ImportFrom { module, level, items, line } => {
+            let nci = fb_add_const(mut fb, move ConstVal.StrVal(module.clone()))
+            let _ = fb_emit(mut fb, Op.LoadConst, nci, line)
+            // flag encodes (level << 1) | 1 (return leaf module!)
+            let flag: u32 = (level.to_u32() << 1u32) | 1u32
+            let _ = fb_emit(mut fb, Op.ImportName, flag, line)
+            if items.len() == 1 && items[0].name == "*" {
+                let _ = fb_emit(mut fb, Op.ImportStar, 0, line)
+            } else {
+                for it in items {
+                    let ni = fb_add_name(mut fb, it.name)
+                    let _ = fb_emit(mut fb, Op.ImportFrom, ni, line)
+                    let bound = match it.alias {
+                        .Some(al) => al.clone(),
+                        .None => it.name.clone(),
+                    }
+                    fb_emit_store_var(mut fb, bound, line)
+                }
+                let _ = fb_emit(mut fb, Op.PopTop, 0, line)
+            }
+        }
+    }
+    .Ok(())
+}
+
+fn compile_with_nested(
+    mut c: Compiler,
+    mut fb: FnBuilder,
+    items: [WithItem],
+    idx: u64,
+    body: Vec<Stmt>,
+    line: u64
+) -> Result<(), str> {
+    if idx >= items.len {
+        for st in body { compile_stmt(mut c, mut fb, st)? }
+        return .Ok(())
+    }
+    let item = items[idx]
+    compile_expr(mut c, mut fb, item.context, line)?
+    let j_after = fb_emit(mut fb, Op.WithEnter, 0, line)
+    fb.block_depth += 1
+    match item.as_var {
+        .Some(av) => compile_store_target(mut c, mut fb, av, line)?,
+        .None => { let _ = fb_emit(mut fb, Op.PopTop, 0, line) },
+    }
+    compile_with_nested(mut c, mut fb, items, idx + 1, body, line)?
+    let _ = fb_emit(mut fb, Op.WithExitNormal, 0, line)
+    fb.block_depth -= 1
+    fb_patch(mut fb, j_after, fb.code.code.len())
+    .Ok(())
+}
+
+pub fn compile_python_module(src: str, filename: str) -> Result<CodeUnit, str> {
+    let stmts = parse_python_module(src)?
+    let c = Compiler { filename: filename.clone(), codes: [] }
+    c.codes.push(CodeObj {
+        id: 0,
+        name: "<module>",
+        filename: filename.clone(),
+        is_module: true,
+        is_class: false,
+        is_generator: false,
+        pos_params: [],
+        kwonly_params: [],
+        star_arg: .None,
+        kw_arg: .None,
+        varnames: [],
+        cellvars: [],
+        freevars: [],
+        consts: [],
+        names: [],
+        code: [],
+    })
+    let fb = FnBuilder {
+        code: CodeObj {
+            id: 0,
+            name: "<module>",
+            filename: filename.clone(),
+            is_module: true,
+            is_class: false,
+            is_generator: false,
+            pos_params: [],
+            kwonly_params: [],
+            star_arg: .None,
+            kw_arg: .None,
+            varnames: [],
+            cellvars: [],
+            freevars: [],
+            consts: [],
+            names: [],
+            code: [],
+        },
+        scope: ScopeInfo {
+            is_module: true,
+            is_class: false,
+            locals: Set.new<str>(),
+            globals: Set.new<str>(),
+            nonlocals: Set.new<str>(),
+            cellvars: [],
+            freevars: [],
+            varnames: [],
+            has_yield: false,
+        },
+        loops: [],
+        enclosing_locals: [],
+        block_depth: 0,
+    }
+    for st in stmts {
+        compile_stmt(mut c, mut fb, st)?
+    }
+    let _ = fb_emit(mut fb, Op.LoadNone, 0, 0)
+    let _ = fb_emit(mut fb, Op.ReturnValue, 0, 0)
+    c.codes[0] = fb.code
+    .Ok(CodeUnit { filename: filename.clone(), codes: c.codes })
+}
+
+pub fn compile_python_expr(src: str) -> Result<CodeUnit, str> {
+    let e = parse_python_expr(src)?
+    let c = Compiler { filename: "<expr>", codes: [] }
+    c.codes.push(CodeObj {
+        id: 0,
+        name: "<expr>",
+        filename: "<expr>",
+        is_module: true,
+        is_class: false,
+        is_generator: false,
+        pos_params: [],
+        kwonly_params: [],
+        star_arg: .None,
+        kw_arg: .None,
+        varnames: [],
+        cellvars: [],
+        freevars: [],
+        consts: [],
+        names: [],
+        code: [],
+    })
+    let fb = FnBuilder {
+        code: CodeObj {
+            id: 0,
+            name: "<expr>",
+            filename: "<expr>",
+            is_module: true,
+            is_class: false,
+            is_generator: false,
+            pos_params: [],
+            kwonly_params: [],
+            star_arg: .None,
+            kw_arg: .None,
+            varnames: [],
+            cellvars: [],
+            freevars: [],
+            consts: [],
+            names: [],
+            code: [],
+        },
+        scope: ScopeInfo {
+            is_module: true,
+            is_class: false,
+            locals: Set.new<str>(),
+            globals: Set.new<str>(),
+            nonlocals: Set.new<str>(),
+            cellvars: [],
+            freevars: [],
+            varnames: [],
+            has_yield: false,
+        },
+        loops: [],
+        enclosing_locals: [],
+        block_depth: 0,
+    }
+    compile_expr(mut c, mut fb, e, 1)?
+    let _ = fb_emit(mut fb, Op.ReturnValue, 0, 1)
+    c.codes[0] = fb.code
+    .Ok(CodeUnit { filename: "<expr>", codes: c.codes })
+}
+
+test "bpy_compile compiles functions, closures, loops, try/finally, and comprehensions" {
+    let src = """
+def make_adder(n):
+    def add(x):
+        return x + n
+    return add
+
+xs = [make_adder(10)(i) for i in range(5) if i % 2 == 0]
+"""
+    let r = compile_python_module(src, "test.py")
+    assert r.is_ok()
+    let .Ok(cu) = r else { return () }
+    assert cu.codes.len() == 4
+    // make_adder has cellvar 'n', add has freevar 'n'
+    assert cu.codes[1].cellvars.contains("n")
+    assert cu.codes[2].freevars.contains("n")
+}

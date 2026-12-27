@@ -1564,3 +1564,135 @@ BTEST_EXPORT int32_t btest_py_finalize(void) {
     }
     return 0;
 }
+
+BTEST_EXPORT int32_t btest_py_is_loaded(void) {
+    return (g_py.dl != NULL) ? 1 : 0;
+}
+
+static int btest_copy_cpath(const unsigned char *ptr, size_t len, char *out, size_t cap) {
+    if (!ptr || len == 0 || len >= cap) return -1;
+    memcpy(out, ptr, len);
+    out[len] = '\0';
+    return 0;
+}
+
+BTEST_EXPORT int32_t btest_fs_unlink(const unsigned char *p_ptr, size_t p_len) {
+    char p[PATH_MAX];
+    if (btest_copy_cpath(p_ptr, p_len, p, sizeof(p)) != 0) return EINVAL;
+    return (unlink(p) == 0) ? 0 : errno;
+}
+
+BTEST_EXPORT int32_t btest_fs_rmdir(const unsigned char *p_ptr, size_t p_len) {
+    char p[PATH_MAX];
+    if (btest_copy_cpath(p_ptr, p_len, p, sizeof(p)) != 0) return EINVAL;
+    return (rmdir(p) == 0) ? 0 : errno;
+}
+
+BTEST_EXPORT int32_t btest_fs_rename(
+    const unsigned char *s_ptr, size_t s_len,
+    const unsigned char *d_ptr, size_t d_len
+) {
+    char s[PATH_MAX], d[PATH_MAX];
+    if (btest_copy_cpath(s_ptr, s_len, s, sizeof(s)) != 0 ||
+        btest_copy_cpath(d_ptr, d_len, d, sizeof(d)) != 0) return EINVAL;
+    return (rename(s, d) == 0) ? 0 : errno;
+}
+
+BTEST_EXPORT int32_t btest_fs_symlink(
+    const unsigned char *t_ptr, size_t t_len,
+    const unsigned char *l_ptr, size_t l_len
+) {
+    char t[PATH_MAX], l[PATH_MAX];
+    if (btest_copy_cpath(t_ptr, t_len, t, sizeof(t)) != 0 ||
+        btest_copy_cpath(l_ptr, l_len, l, sizeof(l)) != 0) return EINVAL;
+    return (symlink(t, l) == 0) ? 0 : errno;
+}
+
+BTEST_EXPORT int32_t btest_fs_readlink(
+    const unsigned char *p_ptr, size_t p_len,
+    unsigned char *out_ptr, size_t out_cap,
+    uint64_t *out_len
+) {
+    char p[PATH_MAX];
+    if (btest_copy_cpath(p_ptr, p_len, p, sizeof(p)) != 0 || !out_ptr || out_cap == 0) return EINVAL;
+    ssize_t n = readlink(p, (char *)out_ptr, out_cap - 1);
+    if (n < 0) return errno;
+    if (out_len) *out_len = (uint64_t)n;
+    return 0;
+}
+
+BTEST_EXPORT int32_t btest_fs_chmod(const unsigned char *p_ptr, size_t p_len, uint32_t mode) {
+    char p[PATH_MAX];
+    if (btest_copy_cpath(p_ptr, p_len, p, sizeof(p)) != 0) return EINVAL;
+    return (chmod(p, (mode_t)mode) == 0) ? 0 : errno;
+}
+
+BTEST_EXPORT int32_t btest_fs_stat_info(
+    const unsigned char *p_ptr, size_t p_len,
+    int32_t follow,
+    uint64_t *out_mode,
+    uint64_t *out_size,
+    int64_t *out_mtime_ns
+) {
+    char p[PATH_MAX];
+    if (btest_copy_cpath(p_ptr, p_len, p, sizeof(p)) != 0) return EINVAL;
+    struct stat st;
+    int rc = follow ? stat(p, &st) : lstat(p, &st);
+    if (rc != 0) return errno;
+    if (out_mode) *out_mode = (uint64_t)st.st_mode;
+    if (out_size) *out_size = (uint64_t)st.st_size;
+    if (out_mtime_ns) {
+#ifdef __APPLE__
+        *out_mtime_ns = (int64_t)st.st_mtimespec.tv_sec * 1000000000LL + (int64_t)st.st_mtimespec.tv_nsec;
+#else
+        *out_mtime_ns = (int64_t)st.st_mtim.tv_sec * 1000000000LL + (int64_t)st.st_mtim.tv_nsec;
+#endif
+    }
+    return 0;
+}
+
+BTEST_EXPORT int32_t btest_fs_realpath(
+    const unsigned char *p_ptr, size_t p_len,
+    unsigned char *out_ptr, size_t out_cap,
+    uint64_t *out_len
+) {
+    char p[PATH_MAX], resolved[PATH_MAX];
+    if (btest_copy_cpath(p_ptr, p_len, p, sizeof(p)) != 0 || !out_ptr || out_cap == 0) return EINVAL;
+    if (!realpath(p, resolved)) return errno;
+    size_t n = strlen(resolved);
+    if (n > out_cap) return ERANGE;
+    memcpy(out_ptr, resolved, n);
+    if (out_len) *out_len = (uint64_t)n;
+    return 0;
+}
+
+static int btest_rmtree_impl(const char *path) {
+    struct stat st;
+    if (lstat(path, &st) != 0) return errno;
+    if (!S_ISDIR(st.st_mode)) {
+        return (unlink(path) == 0) ? 0 : errno;
+    }
+    DIR *d = opendir(path);
+    if (!d) return errno;
+    struct dirent *ent;
+    int rc = 0;
+    while ((ent = readdir(d)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+        char child[PATH_MAX];
+        if (snprintf(child, sizeof(child), "%s/%s", path, ent->d_name) >= (int)sizeof(child)) {
+            rc = ENAMETOOLONG;
+            break;
+        }
+        rc = btest_rmtree_impl(child);
+        if (rc != 0) break;
+    }
+    closedir(d);
+    if (rc != 0) return rc;
+    return (rmdir(path) == 0) ? 0 : errno;
+}
+
+BTEST_EXPORT int32_t btest_fs_rmtree(const unsigned char *p_ptr, size_t p_len) {
+    char p[PATH_MAX];
+    if (btest_copy_cpath(p_ptr, p_len, p, sizeof(p)) != 0) return EINVAL;
+    return btest_rmtree_impl(p);
+}

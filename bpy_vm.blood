@@ -1,0 +1,3894 @@
+namespace btest.bpy
+
+// Pure-Blood Python Bytecode Execution Engine (Stage 2)
+// Executes compiled `bpy` bytecode frames, generators, closures, classes, MRO,
+// exception unwinding, context managers, and local module imports with ZERO CPython.
+
+struct ExecFrame {
+    code_unit_id: u64
+    code_id: u32
+    globals_mod: u64
+    locals_dict: Option<u64>
+    ip: u64
+    stack: Vec<PyVal>
+    locals: Vec<Option<PyVal>>
+    cells: Vec<u64>
+    try_stack: Vec<TryBlock>
+    active_exc: Option<PyVal>
+    pending_unwind: Option<UnwindReason>
+}
+
+enum StepResult {
+    Returned(PyVal),
+    Yielded(PyVal),
+}
+
+fn vm_get_code(vm: Vm, unit_id: u64, code_id: u32) -> CodeObj {
+    vm.units[unit_id].codes[code_id.to_u64()].clone()
+}
+
+fn const_to_pyval(mut vm: Vm, cv: ConstVal) -> PyVal {
+    match cv {
+        ConstVal.NoneVal => PyVal.NoneVal,
+        ConstVal.BoolVal(b) => PyVal.Bool(b),
+        ConstVal.IntVal(i) => PyVal.Int(i),
+        ConstVal.FloatVal(f) => PyVal.Float(f),
+        ConstVal.StrVal(s) => PyVal.Str(s.clone()),
+        ConstVal.BytesVal(bs) => PyVal.Bytes(bs.clone()),
+        ConstVal.EllipsisVal => PyVal.Ellipsis,
+        ConstVal.CodeId(cid) => PyVal.Int(cid.to_i64()),
+        ConstVal.StrTuple(ss) => {
+            let items: Vec<PyVal> = []
+            for s in ss { items.push(PyVal.Str(s.clone())) }
+            vm_make_tuple(mut vm, items)
+        }
+    }
+}
+
+pub fn vm_mod_get(vm: Vm, mod_id: u64, name: str) -> Option<PyVal> {
+    if mod_id >= vm.heap.len() { return .None }
+    match vm.heap[mod_id] {
+        HeapObj.Module(m) => attrs_get(m.attrs.view_of(), name),
+        HeapObj.Dict(ps) => py_dict_lookup(vm, ps.view_of(), PyVal.Str(name.clone())),
+        _ => .None,
+    }
+}
+
+pub fn vm_mod_set(mut vm: Vm, mod_id: u64, name: str, val: PyVal) {
+    if mod_id >= vm.heap.len() { return () }
+    if vm.heap[mod_id] is HeapObj.Dict(_) {
+        py_dict_set_id(mut vm, mod_id, PyVal.Str(name.clone()), val)
+        return ()
+    }
+    let obj = vm_heap_take(mut vm, mod_id)
+    match move obj {
+        HeapObj.Module(m) => {
+            attrs_set(mut m.attrs, name, val)
+            vm_heap_put(mut vm, mod_id, move HeapObj.Module(move m))
+        }
+        other => vm_heap_put(mut vm, mod_id, move other),
+    }
+}
+
+pub fn vm_mod_del(mut vm: Vm, mod_id: u64, name: str) -> bool {
+    if mod_id >= vm.heap.len() { return false }
+    if vm.heap[mod_id] is HeapObj.Dict(_) {
+        return py_dict_del_id(mut vm, mod_id, PyVal.Str(name.clone())).is_some()
+    }
+    let obj = vm_heap_take(mut vm, mod_id)
+    match move obj {
+        HeapObj.Module(m) => {
+            let ok = attrs_del(mut m.attrs, name)
+            vm_heap_put(mut vm, mod_id, move HeapObj.Module(move m))
+            ok
+        }
+        other => {
+            vm_heap_put(mut vm, mod_id, move other)
+            false
+        }
+    }
+}
+
+pub fn vm_lookup_global(vm: Vm, mod_id: u64, name: str) -> Option<PyVal> {
+    if vm_mod_get(vm, mod_id, name) is .Some(v) {
+        return .Some(v)
+    }
+    if vm.builtins.lookup(name) is .Some(bv) {
+        return .Some(bv)
+    }
+    .None
+}
+
+pub fn vm_to_vec(mut vm: Vm, iter_val: PyVal) -> Result<Vec<PyVal>, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+    match iter_val {
+        PyVal.Str(s) => {
+            let out: Vec<PyVal> = []
+            for ch in s.chars() {
+                let b = std.bytes.Bytes.new()
+                push_utf8_scalar(mut b, ch)
+                let cs = btest.discover.decode_utf8_ascii_fallback(b.view_of())
+                out.push(PyVal.Str(cs))
+            }
+            .Ok(out)
+        }
+        PyVal.Bytes(bs) => {
+            let out: Vec<PyVal> = Vec.with_capacity<PyVal>(bs.len())
+            for b in bs { out.push(PyVal.Int(b.to_i64())) }
+            .Ok(out)
+        }
+        PyVal.Obj(id) if id < vm.heap.len() => {
+            match vm.heap[id] {
+                HeapObj.List(xs) | HeapObj.Tuple(xs) => .Ok(xs.clone()),
+                HeapObj.Set { items, .. } => .Ok(items.clone()),
+                HeapObj.Dict(ps) => {
+                    let out: Vec<PyVal> = Vec.with_capacity<PyVal>(ps.len())
+                    for (k, _) in ps { out.push(k.clone()) }
+                    .Ok(out)
+                }
+                HeapObj.Range { start, stop, step } => {
+                    let n = range_len(start, stop, step)
+                    let out: Vec<PyVal> = Vec.with_capacity<PyVal>(n)
+                    let cur = start
+                    for _ in 0u64..n {
+                        out.push(PyVal.Int(cur))
+                        cur += step
+                    }
+                    .Ok(out)
+                }
+                HeapObj.Iter(it) => {
+                    if it.is_gen {
+                        let gid = it.gen_id
+                        let out: Vec<PyVal> = []
+                        loop {
+                            match vm_gen_next(mut vm, gid)? {
+                                .Some(v) => out.push(v),
+                                .None => break,
+                            }
+                        }
+                        return .Ok(out)
+                    }
+                    let out: Vec<PyVal> = []
+                    let i = it.idx
+                    while i < it.items.len() {
+                        out.push(it.items[i].clone())
+                        i += 1
+                    }
+                    let end_idx = it.items.len()
+                    vm_iter_set_idx(mut vm, id, end_idx)
+                    .Ok(out)
+                }
+                HeapObj.Generator(_) => {
+                    let out: Vec<PyVal> = []
+                    loop {
+                        match vm_gen_next(mut vm, id)? {
+                            .Some(v) => out.push(v),
+                            .None => break,
+                        }
+                    }
+                    .Ok(out)
+                }
+                HeapObj.Instance(inst) => {
+                    if inst.native_kind == "Deque" {
+                        if attrs_get(inst.attrs.view_of(), "_items") is .Some(PyVal.Obj(lid)) && lid < vm.heap.len() {
+                            if vm.heap[lid] is HeapObj.List(xs) { return .Ok(xs.clone()) }
+                        }
+                    }
+                    if inst.native_kind == "Environ" {
+                        let d = vm_env_as_dict(mut vm)
+                        return vm_to_vec(mut vm, d)
+                    }
+                    if inst.native_kind == "ModDict" {
+                        let mid = inst.native_idx
+                        let ks: Vec<PyVal> = []
+                        if mid < vm.heap.len() && vm.heap[mid] is HeapObj.Module(m) {
+                            for (k, _) in m.attrs { ks.push(PyVal.Str(k.clone())) }
+                        }
+                        return .Ok(ks)
+                    }
+                    if inst.native_kind == "SysModules" {
+                        let ks: Vec<PyVal> = []
+                        for k in vm.modules.keys_view() { ks.push(PyVal.Str(k.clone())) }
+                        return .Ok(ks)
+                    }
+                    if inst.native_kind == "DefaultDict" || inst.native_kind == "Counter" || inst.native_kind == "OrderedDict" {
+                        if attrs_get(inst.attrs.view_of(), "_dict") is .Some(dv) {
+                            return vm_to_vec(mut vm, dv)
+                        }
+                    }
+                    if inst.native_kind == "FileObj" || inst.native_kind == "StringIO" {
+                        let lines_val = vm_call_builtin_id(mut vm, "io.readlines", .Some(iter_val.clone()), [], [])?
+                        return vm_to_vec(mut vm, lines_val)
+                    }
+                    if inst.native_kind == "SqliteCursor" {
+                        let rows_val = vm_call_builtin_id(mut vm, "sqlite3.Cursor.fetchall", .Some(iter_val.clone()), [], [])?
+                        return vm_to_vec(mut vm, rows_val)
+                    }
+                    if inst.native_kind == "SqliteRow" {
+                        if attrs_get(inst.attrs.view_of(), "_vals") is .Some(v) {
+                            return vm_to_vec(mut vm, v)
+                        }
+                    }
+                    if inst.native_kind == "PathParents" {
+                        if attrs_get(inst.attrs.view_of(), "_items") is .Some(v) {
+                            return vm_to_vec(mut vm, v)
+                        }
+                    }
+                    // Check custom __iter__
+                    if py_class_lookup_attr(vm, inst.class_id, "__iter__") is .Some(it_fn) {
+                        let it_obj = vm_call(mut vm, it_fn, [iter_val.clone()], [])?
+                        if py_is_same(it_obj, iter_val) {
+                            // Self-iterator with __next__
+                            let out: Vec<PyVal> = []
+                            loop {
+                                match vm_iter_next_obj(mut vm, it_obj) {
+                                    .Ok(.Some(v)) => out.push(v),
+                                    .Ok(.None) => break,
+                                    .Err(e) => return .Err(e),
+                                }
+                            }
+                            return .Ok(out)
+                        }
+                        return vm_to_vec(mut vm, it_obj)
+                    }
+                    .Err(vm_exc_err(mut vm, "TypeError", "'${py_type_name(vm, iter_val)}' object is not iterable"))
+                }
+                _ => .Err(vm_exc_err(mut vm, "TypeError", "'${py_type_name(vm, iter_val)}' object is not iterable")),
+            }
+        }
+        _ => .Err(vm_exc_err(mut vm, "TypeError", "'${py_type_name(vm, iter_val)}' object is not iterable")),
+    }
+}
+
+pub fn vm_get_iter(mut vm: Vm, val: PyVal) -> Result<PyVal, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+    if val is PyVal.Obj(id) && id < vm.heap.len() {
+        match vm.heap[id] {
+            HeapObj.Iter(_) => return .Ok(val.clone()),
+            HeapObj.Generator(_) => {
+                return .Ok(vm_alloc_val(mut vm, move HeapObj.Iter(PyIter { items: [], idx: 0, is_gen: true, gen_id: id })))
+            }
+            HeapObj.Instance(inst) => {
+                if inst.native_kind.is_empty() {
+                    if py_class_lookup_attr(vm, inst.class_id, "__iter__") is .Some(it_fn) {
+                        let res = vm_call(mut vm, it_fn, [val.clone()], [])?
+                        return .Ok(res)
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    let items = vm_to_vec(mut vm, val)?
+    .Ok(vm_alloc_val(mut vm, move HeapObj.Iter(PyIter { items, idx: 0, is_gen: false, gen_id: 0 })))
+}
+
+pub fn vm_iter_next_obj(mut vm: Vm, it_val: PyVal) -> Result<Option<PyVal>, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+    let PyVal.Obj(id) = it_val else {
+        return .Err(vm_exc_err(mut vm, "TypeError", "'${py_type_name(vm, it_val)}' object is not an iterator"))
+    }
+    if id >= vm.heap.len() {
+        return .Err(vm_exc_err(mut vm, "TypeError", "invalid iterator"))
+    }
+    match vm.heap[id] {
+        HeapObj.Generator(_) => vm_gen_next(mut vm, id),
+        HeapObj.Iter(it) => {
+            if it.is_gen {
+                return vm_gen_next(mut vm, it.gen_id)
+            }
+            if it.idx < it.items.len() {
+                let v = it.items[it.idx].clone()
+                let next_i = it.idx + 1
+                vm_iter_set_idx(mut vm, id, next_i)
+                return .Ok(.Some(v))
+            }
+            .Ok(.None)
+        }
+        HeapObj.Instance(inst) => {
+            if py_class_lookup_attr(vm, inst.class_id, "__next__") is .Some(nfn) {
+                match vm_call(mut vm, nfn, [it_val.clone()], []) {
+                    .Ok(v) => return .Ok(.Some(v)),
+                    .Err(VmErr.PyExc(ex)) => {
+                        if ex is PyVal.Obj(eid) && eid < vm.heap.len() {
+                            if vm.heap[eid] is HeapObj.ExceptionObj(eobj) && eobj.exc_type == "StopIteration" {
+                                return .Ok(.None)
+                            }
+                        }
+                        return .Err(VmErr.PyExc(ex))
+                    }
+                    .Err(e) => return .Err(e),
+                }
+            }
+            .Err(vm_exc_err(mut vm, "TypeError", "'${py_type_name(vm, it_val)}' object is not an iterator"))
+        }
+        _ => .Err(vm_exc_err(mut vm, "TypeError", "'${py_type_name(vm, it_val)}' object is not an iterator")),
+    }
+}
+
+pub fn vm_gen_next(mut vm: Vm, gen_id: u64) -> Result<Option<PyVal>, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+    if gen_id >= vm.heap.len() { return .Ok(.None) }
+    let g_opt: Option<PyGen> = match vm.heap[gen_id] {
+        HeapObj.Generator(g) => {
+            if g.done { return .Ok(.None) }
+            .Some(g.clone())
+        }
+        _ => .None,
+    }
+    let .Some(g) = g_opt else { return .Ok(.None) }
+    let frame = ExecFrame {
+        code_unit_id: g.code_unit_id,
+        code_id: g.code_id,
+        globals_mod: g.globals_mod,
+        locals_dict: .None,
+        ip: g.ip,
+        stack: g.stack,
+        locals: g.locals,
+        cells: g.cells,
+        try_stack: g.try_stack,
+        active_exc: g.active_exc,
+        pending_unwind: g.pending_unwind,
+    }
+    if g.started {
+        frame.stack.push(PyVal.NoneVal)
+    }
+    match vm_exec_frame(mut vm, mut frame) {
+        .Ok(StepResult.Yielded(v)) => {
+            vm.heap[gen_id] = HeapObj.Generator(PyGen {
+                code_unit_id: frame.code_unit_id,
+                code_id: frame.code_id,
+                globals_mod: frame.globals_mod,
+                closure: g.closure,
+                ip: frame.ip,
+                stack: frame.stack,
+                locals: frame.locals,
+                cells: frame.cells,
+                try_stack: frame.try_stack,
+                active_exc: frame.active_exc,
+                pending_unwind: frame.pending_unwind,
+                done: false,
+                started: true,
+            })
+            .Ok(.Some(v))
+        }
+        .Ok(StepResult.Returned(_)) => {
+            vm_gen_set_done(mut vm, gen_id)
+            .Ok(.None)
+        }
+        .Err(e) => {
+            vm_gen_set_done(mut vm, gen_id)
+            .Err(e)
+        }
+    }
+}
+
+pub fn vm_getattr(mut vm: Vm, obj: PyVal, attr: str) -> Result<PyVal, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+    if attr == "__class__" {
+        let tn = py_type_name(vm, obj)
+        if obj is PyVal.Obj(oid) && oid < vm.heap.len() {
+            if vm.heap[oid] is HeapObj.Instance(inst) {
+                return .Ok(PyVal.Obj(inst.class_id))
+            }
+        }
+        if vm.builtin_classes.lookup(tn) is .Some(cid) {
+            return .Ok(PyVal.Obj(cid))
+        }
+    }
+    match obj {
+        PyVal.Str(_) => {
+            let bid = "str.$attr"
+            if builtin_method_exists(bid) {
+                return .Ok(vm_make_bound_builtin(mut vm, bid, obj))
+            }
+            .Err(vm_exc_err(mut vm, "AttributeError", "'str' object has no attribute '$attr'"))
+        }
+        PyVal.Bytes(_) => {
+            let bid = "bytes.$attr"
+            if builtin_method_exists(bid) {
+                return .Ok(vm_make_bound_builtin(mut vm, bid, obj))
+            }
+            .Err(vm_exc_err(mut vm, "AttributeError", "'bytes' object has no attribute '$attr'"))
+        }
+        PyVal.Int(_) | PyVal.Bool(_) => {
+            if attr == "bit_length" || attr == "to_bytes" || attr == "from_bytes" {
+                return .Ok(vm_make_bound_builtin(mut vm, "int.$attr", obj))
+            }
+            .Err(vm_exc_err(mut vm, "AttributeError", "'int' object has no attribute '$attr'"))
+        }
+        PyVal.Float(_) => {
+            if attr == "is_integer" {
+                return .Ok(vm_make_bound_builtin(mut vm, "float.is_integer", obj))
+            }
+            .Err(vm_exc_err(mut vm, "AttributeError", "'float' object has no attribute '$attr'"))
+        }
+        PyVal.Obj(id) if id < vm.heap.len() => {
+            match vm.heap[id] {
+                HeapObj.List(_) => {
+                    let bid = "list.$attr"
+                    if builtin_method_exists(bid) { return .Ok(vm_make_bound_builtin(mut vm, bid, obj)) }
+                    .Err(vm_exc_err(mut vm, "AttributeError", "'list' object has no attribute '$attr'"))
+                }
+                HeapObj.Tuple(_) => {
+                    let bid = "tuple.$attr"
+                    if builtin_method_exists(bid) { return .Ok(vm_make_bound_builtin(mut vm, bid, obj)) }
+                    .Err(vm_exc_err(mut vm, "AttributeError", "'tuple' object has no attribute '$attr'"))
+                }
+                HeapObj.Dict(_) => {
+                    let bid = "dict.$attr"
+                    if builtin_method_exists(bid) { return .Ok(vm_make_bound_builtin(mut vm, bid, obj)) }
+                    .Err(vm_exc_err(mut vm, "AttributeError", "'dict' object has no attribute '$attr'"))
+                }
+                HeapObj.Set { .. } => {
+                    let bid = "set.$attr"
+                    if builtin_method_exists(bid) { return .Ok(vm_make_bound_builtin(mut vm, bid, obj)) }
+                    .Err(vm_exc_err(mut vm, "AttributeError", "'set' object has no attribute '$attr'"))
+                }
+                HeapObj.Module(m) => {
+                    let mname = m.name.clone()
+                    if attr == "__name__" { return .Ok(PyVal.Str(mname)) }
+                    if attr == "__file__" { return .Ok(PyVal.Str(m.file.clone())) }
+                    if attr == "__dict__" {
+                        let cls_id = vm.builtin_classes.lookup("dict") ?? 0
+                        return .Ok(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+                            class_id: cls_id,
+                            attrs: [],
+                            native_kind: "ModDict",
+                            native_idx: id,
+                        })))
+                    }
+                    if attrs_get(m.attrs.view_of(), attr) is .Some(v) {
+                        return .Ok(v)
+                    }
+                    // PEP 562: module-level __getattr__(name)
+                    if attr != "__getattr__" {
+                        if attrs_get(m.attrs.view_of(), "__getattr__") is .Some(gfn) {
+                            return vm_call(mut vm, gfn, [PyVal.Str(attr.clone())], [])
+                        }
+                    }
+                    .Err(vm_exc_err(mut vm, "AttributeError", "module '$mname' has no attribute '$attr'"))
+                }
+                HeapObj.Function(f) => {
+                    if attr == "__name__" { return .Ok(PyVal.Str(f.name.clone())) }
+                    if attr == "__qualname__" { return .Ok(PyVal.Str(f.qualname.clone())) }
+                    if attr == "__code__" {
+                        let fcu = f.code_unit_id
+                        let fci = f.code_id
+                        let fco = vm_get_code(vm, fcu, fci)
+                        let vns: Vec<PyVal> = []
+                        for v in fco.varnames { vns.push(PyVal.Str(v.clone())) }
+                        let ns_cls = vm.builtin_classes.lookup("SimpleNamespace") ?? 0
+                        let fl: i64 = (if fco.star_arg.is_some() { 4 } else { 0 }) + (if fco.kw_arg.is_some() { 8 } else { 0 })
+                        let vnt = vm_make_tuple(mut vm, vns)
+                        return .Ok(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+                            class_id: ns_cls,
+                            attrs: [
+                                ("co_varnames", vnt),
+                                ("co_argcount", PyVal.Int(fco.pos_params.len().to_i64())),
+                                ("co_kwonlyargcount", PyVal.Int(fco.kwonly_params.len().to_i64())),
+                                ("co_name", PyVal.Str(fco.name.clone())),
+                                ("co_filename", PyVal.Str(fco.filename.clone())),
+                                ("co_firstlineno", PyVal.Int(1)),
+                                ("co_flags", PyVal.Int(fl)),
+                                ("_code_unit_id", PyVal.Int(fcu.to_i64())),
+                                ("_code_id", PyVal.Int(fci.to_i64())),
+                            ],
+                            native_kind: "SimpleNamespace",
+                            native_idx: 0,
+                        })))
+                    }
+                    if attr == "__closure__" {
+                        if f.closure.is_empty() { return .Ok(PyVal.NoneVal) }
+                        let cs: Vec<PyVal> = []
+                        for cid in f.closure { cs.push(PyVal.Obj(cid)) }
+                        return .Ok(vm_make_tuple(mut vm, cs))
+                    }
+                    if attr == "__defaults__" {
+                        if f.defaults.is_empty() { return .Ok(PyVal.NoneVal) }
+                        return .Ok(vm_make_tuple(mut vm, f.defaults.clone()))
+                    }
+                    if attr == "__kwdefaults__" {
+                        if f.kwdefaults.is_empty() { return .Ok(PyVal.NoneVal) }
+                        let ps: Vec<(PyVal, PyVal)> = []
+                        for (k, v) in f.kwdefaults { ps.push((PyVal.Str(k.clone()), v.clone())) }
+                        return .Ok(vm_make_dict(mut vm, ps))
+                    }
+                    if attr == "__annotations__" {
+                        return .Ok(vm_make_dict(mut vm, []))
+                    }
+                    if attr == "__doc__" {
+                        return .Ok(PyVal.NoneVal)
+                    }
+                    if attr == "__module__" {
+                        let mn = if f.globals_mod < vm.heap.len() && vm.heap[f.globals_mod] is HeapObj.Module(m) {
+                            m.name.clone()
+                        } else { "__main__" }
+                        return .Ok(PyVal.Str(mn))
+                    }
+                    if attr == "__globals__" {
+                        let dict_cls = vm.builtin_classes.lookup("dict") ?? 0
+                        return .Ok(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+                            class_id: dict_cls, attrs: [], native_kind: "ModDict", native_idx: f.globals_mod
+                        })))
+                    }
+                    if attr == "__wrapped__" {
+                        if attrs_get(f.attrs.view_of(), "__wrapped__") is .Some(w) { return .Ok(w) }
+                    }
+                    if attrs_get(f.attrs.view_of(), attr) is .Some(v) { return .Ok(v) }
+                    .Err(vm_exc_err(mut vm, "AttributeError", "'function' object has no attribute '$attr'"))
+                }
+                HeapObj.BoundMethod { func, self_val } => {
+                    if attr == "__self__" { return .Ok(self_val.clone()) }
+                    if attr == "__func__" { return .Ok(func.clone()) }
+                    vm_getattr(mut vm, func.clone(), attr)
+                }
+                HeapObj.ExceptionObj(ex) => {
+                    if attr == "args" { return .Ok(vm_make_tuple(mut vm, ex.args.clone())) }
+                    if attrs_get(ex.attrs.view_of(), attr) is .Some(v) { return .Ok(v) }
+                    .Err(vm_exc_err(mut vm, "AttributeError", "'${ex.exc_type}' object has no attribute '$attr'"))
+                }
+                HeapObj.Property { fget, fset, fdel } => {
+                    if attr == "fget" { return .Ok(fget.clone()) }
+                    if attr == "fset" { return .Ok(fset.clone()) }
+                    if attr == "fdel" { return .Ok(fdel.clone()) }
+                    if attr == "setter" || attr == "deleter" || attr == "getter" {
+                        return .Ok(vm_make_bound_builtin(mut vm, "property.$attr", obj))
+                    }
+                    .Err(vm_exc_err(mut vm, "AttributeError", "'property' object has no attribute '$attr'"))
+                }
+                HeapObj.Cell(val_opt) => {
+                    if attr == "cell_contents" {
+                        match val_opt {
+                            .Some(v) => return .Ok(v.clone()),
+                            .None => return .Err(vm_exc_err(mut vm, "ValueError", "Cell is empty")),
+                        }
+                    }
+                    .Err(vm_exc_err(mut vm, "AttributeError", "'cell' object has no attribute '$attr'"))
+                }
+                HeapObj.Range { start, stop, step } => {
+                    if attr == "start" { return .Ok(PyVal.Int(start)) }
+                    if attr == "stop" { return .Ok(PyVal.Int(stop)) }
+                    if attr == "step" { return .Ok(PyVal.Int(step)) }
+                    .Err(vm_exc_err(mut vm, "AttributeError", "'range' object has no attribute '$attr'"))
+                }
+                HeapObj.Slice { start, stop, step } => {
+                    if attr == "start" { return .Ok(match start { .Some(n) => PyVal.Int(n), .None => PyVal.NoneVal }) }
+                    if attr == "stop" { return .Ok(match stop { .Some(n) => PyVal.Int(n), .None => PyVal.NoneVal }) }
+                    if attr == "step" { return .Ok(match step { .Some(n) => PyVal.Int(n), .None => PyVal.NoneVal }) }
+                    .Err(vm_exc_err(mut vm, "AttributeError", "'slice' object has no attribute '$attr'"))
+                }
+                HeapObj.Class(cls) => {
+                    if attr == "__name__" || attr == "__qualname__" { return .Ok(PyVal.Str(cls.name.clone())) }
+                    if attr == "__module__" { return .Ok(PyVal.Str(cls.module.clone())) }
+                    if attr == "__bases__" {
+                        let bs: Vec<PyVal> = []
+                        for b in cls.bases { bs.push(PyVal.Obj(b)) }
+                        return .Ok(vm_make_tuple(mut vm, bs))
+                    }
+                    if attr == "__mro__" {
+                        let ms: Vec<PyVal> = []
+                        for m in cls.mro { ms.push(PyVal.Obj(m)) }
+                        return .Ok(vm_make_tuple(mut vm, ms))
+                    }
+                    if attr == "__dict__" {
+                        let ps: Vec<(PyVal, PyVal)> = []
+                        for (k, v) in cls.attrs { ps.push((PyVal.Str(k.clone()), v.clone())) }
+                        return .Ok(vm_make_dict(mut vm, ps))
+                    }
+                    if py_class_lookup_attr(vm, id, attr) is .Some(v) {
+                        if v is PyVal.Obj(vid) && vid < vm.heap.len() {
+                            match vm.heap[vid] {
+                                HeapObj.StaticMethod(inner) => return .Ok(inner.clone()),
+                                HeapObj.ClassMethod(inner) => {
+                                    return .Ok(vm_alloc_val(mut vm, move HeapObj.BoundMethod { func: inner.clone(), self_val: obj.clone() }))
+                                }
+                                _ => ()
+                            }
+                        }
+                        return .Ok(v)
+                    }
+                    // Built-in class methods (e.g. Path.cwd, Path.home, dict.fromkeys, datetime.fromtimestamp, etc.)
+                    let cls_bid = "${cls.name}.$attr"
+                    if builtin_method_exists(cls_bid) {
+                        return .Ok(vm_make_builtin(mut vm, cls_bid))
+                    }
+                    .Err(vm_exc_err(mut vm, "AttributeError", "type object '${cls.name}' has no attribute '$attr'"))
+                }
+                HeapObj.Super { cls_id, obj: target } => {
+                    let obj_cls: u64 = match target {
+                        PyVal.Obj(tid) if tid < vm.heap.len() => {
+                            match vm.heap[tid] {
+                                HeapObj.Instance(inst) => inst.class_id,
+                                HeapObj.Class(_) => tid,
+                                _ => cls_id,
+                            }
+                        }
+                        _ => cls_id,
+                    }
+                    if py_class_lookup_attr_after(vm, cls_id, obj_cls, attr) is .Some(v) {
+                        return vm_bind_descriptor(mut vm, v, target.clone())
+                    }
+                    .Err(vm_exc_err(mut vm, "AttributeError", "'super' object has no attribute '$attr'"))
+                }
+                HeapObj.Instance(inst) => {
+                    let nk = inst.native_kind.clone()
+                    let cid = inst.class_id
+                    if attr == "__dict__" {
+                        let ps: Vec<(PyVal, PyVal)> = []
+                        for (k, v) in inst.attrs { ps.push((PyVal.Str(k.clone()), v.clone())) }
+                        return .Ok(vm_make_dict(mut vm, ps))
+                    }
+                    // Native object property/method fast paths
+                    let nidx = inst.native_idx
+                    let inst_attr = attrs_get(inst.attrs.view_of(), attr)
+                    if !nk.is_empty() {
+                        if vm_native_instance_getattr(mut vm, obj, nk, nidx, attr)? is .Some(nv) {
+                            return .Ok(nv)
+                        }
+                    }
+                    // Check data descriptor (Property) on class first
+                    if py_class_lookup_attr(vm, cid, attr) is .Some(cv) {
+                        if cv is PyVal.Obj(cvid) && cvid < vm.heap.len() {
+                            if vm.heap[cvid] is HeapObj.Property { fget, .. } {
+                                return vm_call(mut vm, fget.clone(), [obj.clone()], [])
+                            }
+                        }
+                    }
+                    // Instance attributes
+                    if inst_attr is .Some(v) {
+                        return .Ok(v)
+                    }
+                    // Class attributes (with descriptor binding!)
+                    if py_class_lookup_attr(vm, cid, attr) is .Some(cv) {
+                        return vm_bind_descriptor(mut vm, cv, obj)
+                    }
+                    // __getattr__ fallback
+                    if py_class_lookup_attr(vm, cid, "__getattr__") is .Some(gfn) {
+                        return vm_call(mut vm, gfn, [obj.clone(), PyVal.Str(attr.clone())], [])
+                    }
+                    .Err(vm_exc_err(mut vm, "AttributeError", "'${py_type_name(vm, obj)}' object has no attribute '$attr'"))
+                }
+                _ => .Err(vm_exc_err(mut vm, "AttributeError", "'${py_type_name(vm, obj)}' object has no attribute '$attr'")),
+            }
+        }
+        _ => .Err(vm_exc_err(mut vm, "AttributeError", "'${py_type_name(vm, obj)}' object has no attribute '$attr'")),
+    }
+}
+
+fn vm_bind_descriptor(mut vm: Vm, attr_val: PyVal, self_val: PyVal) -> Result<PyVal, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+    if attr_val is PyVal.Obj(aid) && aid < vm.heap.len() {
+        match vm.heap[aid] {
+            HeapObj.Property { fget, .. } => return vm_call(mut vm, fget.clone(), [self_val.clone()], []),
+            HeapObj.StaticMethod(inner) => return .Ok(inner.clone()),
+            HeapObj.ClassMethod(inner) => {
+                let cls_target = match self_val {
+                    PyVal.Obj(sid) if sid < vm.heap.len() => {
+                        if vm.heap[sid] is HeapObj.Instance(inst) { PyVal.Obj(inst.class_id) } else { self_val.clone() }
+                    }
+                    _ => self_val.clone(),
+                }
+                return .Ok(vm_alloc_val(mut vm, move HeapObj.BoundMethod { func: inner.clone(), self_val: cls_target }))
+            }
+            HeapObj.Function(_) => {
+                return .Ok(vm_alloc_val(mut vm, move HeapObj.BoundMethod { func: attr_val.clone(), self_val: self_val.clone() }))
+            }
+            HeapObj.Builtin(b) => {
+                if b.bound_self is .None {
+                    return .Ok(vm_make_bound_builtin(mut vm, b.id.clone(), self_val))
+                }
+            }
+            _ => ()
+        }
+    }
+    .Ok(attr_val.clone())
+}
+
+pub fn vm_setattr(mut vm: Vm, obj: PyVal, attr: str, val: PyVal) -> Result<(), VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+    let PyVal.Obj(id) = obj else {
+        return .Err(vm_exc_err(mut vm, "AttributeError", "'${py_type_name(vm, obj)}' object has no attribute '$attr'"))
+    }
+    if id >= vm.heap.len() {
+        return .Err(vm_exc_err(mut vm, "AttributeError", "invalid object"))
+    }
+    // Special handling for sys.stdout / sys.stderr / sqlite3 conn.row_factory / Mock.return_value / Mock.side_effect
+    if vm.heap[id] is HeapObj.Module(m) {
+        if m.name == "sys" {
+            if attr == "stdout" {
+                vm.stdout_override = if val is PyVal.NoneVal { .None } else { .Some(val.clone()) }
+            } else if attr == "stderr" {
+                vm.stderr_override = if val is PyVal.NoneVal { .None } else { .Some(val.clone()) }
+            } else if attr == "path" {
+                if vm_to_vec(mut vm, val) is .Ok(xs) {
+                    vm.sys_path = []
+                    for x in xs { vm.sys_path.push(py_str(vm, x)) }
+                }
+            }
+        }
+        vm_mod_set(mut vm, id, attr, val)
+        return .Ok(())
+    }
+    if vm.heap[id] is HeapObj.Instance(inst) {
+        let cid = inst.class_id
+        let nk = inst.native_kind.clone()
+        let nidx = inst.native_idx
+        if nk == "SqliteConn" && attr == "row_factory" {
+            let is_row = !(val is PyVal.NoneVal)
+            if nidx < vm.sqlite_row_factory.len() {
+                vm.sqlite_row_factory[nidx] = is_row
+            }
+        } else if nk == "Mock" && nidx < vm.mock_states.len() {
+            if attr == "return_value" {
+                vm.mock_states[nidx].return_value = val.clone()
+            } else if attr == "side_effect" {
+                vm.mock_states[nidx].side_effect = val.clone()
+            }
+        }
+        // Check property fset
+        if py_class_lookup_attr(vm, cid, attr) is .Some(cv) {
+            if cv is PyVal.Obj(cvid) && cvid < vm.heap.len() {
+                if vm.heap[cvid] is HeapObj.Property { fset, .. } {
+                    if !(fset is PyVal.NoneVal) {
+                        let _ = vm_call(mut vm, fset.clone(), [obj.clone(), val.clone()], [])?
+                        return .Ok(())
+                    }
+                    return .Err(vm_exc_err(mut vm, "AttributeError", "property '$attr' has no setter"))
+                }
+            }
+        }
+        vm_inst_set_attr(mut vm, id, attr, val)
+        return .Ok(())
+    }
+    let obj_h = vm_heap_take(mut vm, id)
+    match move obj_h {
+        HeapObj.Class(cls) => {
+            attrs_set(mut cls.attrs, attr, val)
+            vm_heap_put(mut vm, id, move HeapObj.Class(move cls))
+            return .Ok(())
+        }
+        HeapObj.Function(fn_obj) => {
+            if attr == "__kwdefaults__" {
+                fn_obj.kwdefaults = []
+                if val is PyVal.Obj(kdid) && kdid < vm.heap.len() {
+                    if vm.heap[kdid] is HeapObj.Dict(ps) {
+                        for (k, v) in ps { fn_obj.kwdefaults.push((py_str(vm, k), v.clone())) }
+                    }
+                }
+            } else if attr == "__defaults__" {
+                fn_obj.defaults = []
+                if val is PyVal.Obj(dtid) && dtid < vm.heap.len() {
+                    if vm.heap[dtid] is HeapObj.Tuple(xs) {
+                        for x in xs { fn_obj.defaults.push(x.clone()) }
+                    }
+                }
+            } else {
+                attrs_set(mut fn_obj.attrs, attr, val)
+            }
+            vm_heap_put(mut vm, id, move HeapObj.Function(move fn_obj))
+            return .Ok(())
+        }
+        HeapObj.ExceptionObj(ex) => {
+            attrs_set(mut ex.attrs, attr, val)
+            vm_heap_put(mut vm, id, move HeapObj.ExceptionObj(move ex))
+            return .Ok(())
+        }
+        other => vm_heap_put(mut vm, id, move other),
+    }
+    .Err(vm_exc_err(mut vm, "AttributeError", "'${py_type_name(vm, obj)}' object has no attribute '$attr'"))
+}
+
+pub fn vm_delattr(mut vm: Vm, obj: PyVal, attr: str) -> Result<(), VmErr> {
+    let PyVal.Obj(id) = obj else {
+        return .Err(vm_exc_err(mut vm, "AttributeError", "cannot delete attribute '$attr'"))
+    }
+    if id >= vm.heap.len() { return .Err(vm_exc_err(mut vm, "AttributeError", "invalid object")) }
+    let obj_h = vm_heap_take(mut vm, id)
+    let ok = match move obj_h {
+        HeapObj.Instance(inst) => {
+            let r = attrs_del(mut inst.attrs, attr)
+            vm_heap_put(mut vm, id, move HeapObj.Instance(move inst))
+            r
+        }
+        HeapObj.Class(cls) => {
+            let r = attrs_del(mut cls.attrs, attr)
+            vm_heap_put(mut vm, id, move HeapObj.Class(move cls))
+            r
+        }
+        HeapObj.Module(m) => {
+            let r = attrs_del(mut m.attrs, attr)
+            vm_heap_put(mut vm, id, move HeapObj.Module(move m))
+            r
+        }
+        HeapObj.Function(f) => {
+            let r = attrs_del(mut f.attrs, attr)
+            vm_heap_put(mut vm, id, move HeapObj.Function(move f))
+            r
+        }
+        other => {
+            vm_heap_put(mut vm, id, move other)
+            false
+        }
+    }
+    if !ok {
+        return .Err(vm_exc_err(mut vm, "AttributeError", "'${py_type_name(vm, obj)}' object has no attribute '$attr'"))
+    }
+    .Ok(())
+}
+
+fn vm_get_subscr(mut vm: Vm, obj: PyVal, idx: PyVal) -> Result<PyVal, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+    // Handle typing generic subscripting (e.g. `list[str]`, `dict[str, int]`, `Optional[int]`, `tuple[int, ...]`)
+    if obj is PyVal.Obj(oid) && oid < vm.heap.len() {
+        if vm.heap[oid] is HeapObj.Class(_) {
+            return .Ok(obj.clone())
+        }
+    }
+    match obj {
+        PyVal.Str(s) => {
+            // Decode into Unicode codepoints for exact Python indexing & slicing!
+            let chars: Vec<str> = []
+            for ch in s.chars() {
+                let b = std.bytes.Bytes.new()
+                push_utf8_scalar(mut b, ch)
+                chars.push(btest.discover.decode_utf8_ascii_fallback(b.view_of()))
+            }
+            let clen = chars.len().to_i64()
+            if idx is PyVal.Obj(sid) && sid < vm.heap.len() {
+                if vm.heap[sid] is HeapObj.Slice { start, stop, step } {
+                    let (a, b, st) = match py_slice_indices(clen, start, stop, step) {
+                        .Ok(t) => t,
+                        .Err(_) => return .Err(vm_exc_err(mut vm, "ValueError", "slice step cannot be zero")),
+                    }
+                    let out = ""
+                    let cur = a
+                    while (st > 0 && cur < b) || (st < 0 && cur > b) {
+                        out.push(chars[cur.to_u64()])
+                        cur += st
+                    }
+                    return .Ok(PyVal.Str(out))
+                }
+            }
+            let .Some(i) = py_as_i64(idx) else {
+                return .Err(vm_exc_err(mut vm, "TypeError", "string indices must be integers"))
+            }
+            let ri = if i < 0 { i + clen } else { i }
+            if ri < 0 || ri >= clen {
+                return .Err(vm_exc_err(mut vm, "IndexError", "string index out of range"))
+            }
+            .Ok(PyVal.Str(chars[ri.to_u64()].clone()))
+        }
+        PyVal.Bytes(bs) => {
+            let blen = bs.len().to_i64()
+            if idx is PyVal.Obj(sid) && sid < vm.heap.len() {
+                if vm.heap[sid] is HeapObj.Slice { start, stop, step } {
+                    let (a, b, st) = match py_slice_indices(blen, start, stop, step) {
+                        .Ok(t) => t,
+                        .Err(_) => return .Err(vm_exc_err(mut vm, "ValueError", "slice step cannot be zero")),
+                    }
+                    let out: Vec<u8> = []
+                    let cur = a
+                    while (st > 0 && cur < b) || (st < 0 && cur > b) {
+                        out.push(bs[cur.to_u64()])
+                        cur += st
+                    }
+                    return .Ok(PyVal.Bytes(out))
+                }
+            }
+            let .Some(i) = py_as_i64(idx) else {
+                return .Err(vm_exc_err(mut vm, "TypeError", "byte indices must be integers"))
+            }
+            let ri = if i < 0 { i + blen } else { i }
+            if ri < 0 || ri >= blen {
+                return .Err(vm_exc_err(mut vm, "IndexError", "index out of range"))
+            }
+            .Ok(PyVal.Int(bs[ri.to_u64()].to_i64()))
+        }
+        PyVal.Obj(oid) if oid < vm.heap.len() => {
+            match vm.heap[oid] {
+                HeapObj.List(xs) => {
+                    let n = xs.len().to_i64()
+                    if idx is PyVal.Obj(sid) && sid < vm.heap.len() {
+                        if vm.heap[sid] is HeapObj.Slice { start, stop, step } {
+                            let (a, b, st) = match py_slice_indices(n, start, stop, step) {
+                                .Ok(t) => t,
+                                .Err(_) => return .Err(vm_exc_err(mut vm, "ValueError", "slice step cannot be zero")),
+                            }
+                            let out: Vec<PyVal> = []
+                            let cur = a
+                            while (st > 0 && cur < b) || (st < 0 && cur > b) {
+                                out.push(xs[cur.to_u64()].clone())
+                                cur += st
+                            }
+                            return .Ok(vm_make_list(mut vm, out))
+                        }
+                    }
+                    let .Some(i) = py_as_i64(idx) else {
+                        return .Err(vm_exc_err(mut vm, "TypeError", "list indices must be integers or slices"))
+                    }
+                    let ri = if i < 0 { i + n } else { i }
+                    if ri < 0 || ri >= n {
+                        return .Err(vm_exc_err(mut vm, "IndexError", "list index out of range"))
+                    }
+                    .Ok(xs[ri.to_u64()].clone())
+                }
+                HeapObj.Tuple(xs) => {
+                    let n = xs.len().to_i64()
+                    if idx is PyVal.Obj(sid) && sid < vm.heap.len() {
+                        if vm.heap[sid] is HeapObj.Slice { start, stop, step } {
+                            let (a, b, st) = match py_slice_indices(n, start, stop, step) {
+                                .Ok(t) => t,
+                                .Err(_) => return .Err(vm_exc_err(mut vm, "ValueError", "slice step cannot be zero")),
+                            }
+                            let out: Vec<PyVal> = []
+                            let cur = a
+                            while (st > 0 && cur < b) || (st < 0 && cur > b) {
+                                out.push(xs[cur.to_u64()].clone())
+                                cur += st
+                            }
+                            return .Ok(vm_make_tuple(mut vm, out))
+                        }
+                    }
+                    let .Some(i) = py_as_i64(idx) else {
+                        return .Err(vm_exc_err(mut vm, "TypeError", "tuple indices must be integers or slices"))
+                    }
+                    let ri = if i < 0 { i + n } else { i }
+                    if ri < 0 || ri >= n {
+                        return .Err(vm_exc_err(mut vm, "IndexError", "tuple index out of range"))
+                    }
+                    .Ok(xs[ri.to_u64()].clone())
+                }
+                HeapObj.Dict(ps) => {
+                    if py_dict_lookup(vm, ps.view_of(), idx) is .Some(v) {
+                        return .Ok(v)
+                    }
+                    .Err(vm_exc_err(mut vm, "KeyError", py_repr(vm, idx)))
+                }
+                HeapObj.Range { start, stop, step } => {
+                    let n = range_len(start, stop, step).to_i64()
+                    let .Some(i) = py_as_i64(idx) else {
+                        return .Err(vm_exc_err(mut vm, "TypeError", "range indices must be integers"))
+                    }
+                    let ri = if i < 0 { i + n } else { i }
+                    if ri < 0 || ri >= n {
+                        return .Err(vm_exc_err(mut vm, "IndexError", "range object index out of range"))
+                    }
+                    .Ok(PyVal.Int(start + ri * step))
+                }
+                HeapObj.Instance(inst) => {
+                    let nk = inst.native_kind.clone()
+                    if nk == "TypingGeneric" { return .Ok(obj.clone()) }
+                    if nk == "PathParents" {
+                        if attrs_get(inst.attrs.view_of(), "_items") is .Some(v) {
+                            return vm_get_subscr(mut vm, v, idx)
+                        }
+                    }
+                    if nk == "Environ" {
+                        let k = py_str(vm, idx)
+                        match vm_env_get(vm, k) {
+                            .Some(v) => return .Ok(PyVal.Str(v)),
+                            .None => return .Err(vm_exc_err(mut vm, "KeyError", py_repr(vm, idx))),
+                        }
+                    }
+                    if nk == "ModDict" {
+                        let k = py_str(vm, idx)
+                        match vm_mod_get(vm, inst.native_idx, k) {
+                            .Some(v) => return .Ok(v),
+                            .None => return .Err(vm_exc_err(mut vm, "KeyError", py_repr(vm, idx))),
+                        }
+                    }
+                    if nk == "SysModules" {
+                        let k = py_str(vm, idx)
+                        match vm.modules.lookup(k) {
+                            .Some(mid) => return .Ok(PyVal.Obj(mid)),
+                            .None => return .Err(vm_exc_err(mut vm, "KeyError", py_repr(vm, idx))),
+                        }
+                    }
+                    if nk == "Deque" {
+                        if attrs_get(inst.attrs.view_of(), "_items") is .Some(v) {
+                            return vm_get_subscr(mut vm, v, idx)
+                        }
+                    }
+                    if nk == "DefaultDict" {
+                        if attrs_get(inst.attrs.view_of(), "_dict") is .Some(PyVal.Obj(did)) {
+                            if did < vm.heap.len() && vm.heap[did] is HeapObj.Dict(ps) {
+                                if py_dict_lookup(vm, ps.view_of(), idx) is .Some(v) {
+                                    return .Ok(v)
+                                }
+                            }
+                            if attrs_get(inst.attrs.view_of(), "default_factory") is .Some(df) {
+                                if !(df is PyVal.NoneVal) {
+                                    let nv = vm_call(mut vm, df, [], [])?
+                                    py_dict_set_id(mut vm, did, idx, nv)
+                                    return .Ok(nv)
+                                }
+                            }
+                            return .Err(vm_exc_err(mut vm, "KeyError", py_repr(vm, idx)))
+                        }
+                    }
+                    if nk == "Counter" {
+                        if attrs_get(inst.attrs.view_of(), "_dict") is .Some(PyVal.Obj(did)) {
+                            if did < vm.heap.len() && vm.heap[did] is HeapObj.Dict(ps) {
+                                if py_dict_lookup(vm, ps.view_of(), idx) is .Some(v) {
+                                    return .Ok(v)
+                                }
+                            }
+                            return .Ok(PyVal.Int(0))
+                        }
+                    }
+                    if nk == "OrderedDict" {
+                        if attrs_get(inst.attrs.view_of(), "_dict") is .Some(dv) {
+                            return vm_get_subscr(mut vm, dv, idx)
+                        }
+                    }
+                    if nk == "SqliteRow" {
+                        if py_as_i64(idx) is .Some(_) {
+                            if attrs_get(inst.attrs.view_of(), "_vals") is .Some(v) {
+                                return vm_get_subscr(mut vm, v, idx)
+                            }
+                        } else if idx is PyVal.Str(col) {
+                            if attrs_get(inst.attrs.view_of(), "_cols") is .Some(PyVal.Obj(cid))
+                                && attrs_get(inst.attrs.view_of(), "_vals") is .Some(PyVal.Obj(vid))
+                            {
+                                if cid < vm.heap.len() && vid < vm.heap.len() {
+                                    if vm.heap[cid] is HeapObj.Tuple(cs) && vm.heap[vid] is HeapObj.Tuple(vs) {
+                                        let ci: u64 = 0
+                                        while ci < cs.len() {
+                                            if cs[ci] is PyVal.Str(cn) {
+                                                if cn == col && ci < vs.len() {
+                                                    return .Ok(vs[ci].clone())
+                                                }
+                                            }
+                                            ci += 1
+                                        }
+                                    }
+                                }
+                            }
+                            return .Err(vm_exc_err(mut vm, "IndexError", "No item with that key"))
+                        }
+                    }
+                    if nk == "RegexMatch" {
+                        return vm_call_builtin_id(mut vm, "re.Match.group", .Some(obj.clone()), [idx.clone()], [])
+                    }
+                    if py_class_lookup_attr(vm, inst.class_id, "__getitem__") is .Some(gfn) {
+                        return vm_call(mut vm, gfn, [obj.clone(), idx.clone()], [])
+                    }
+                    .Err(vm_exc_err(mut vm, "TypeError", "'${py_type_name(vm, obj)}' object is not subscriptable"))
+                }
+                _ => .Err(vm_exc_err(mut vm, "TypeError", "'${py_type_name(vm, obj)}' object is not subscriptable")),
+            }
+        }
+        _ => .Err(vm_exc_err(mut vm, "TypeError", "'${py_type_name(vm, obj)}' object is not subscriptable")),
+    }
+}
+
+fn vm_set_subscr(mut vm: Vm, obj: PyVal, idx: PyVal, val: PyVal) -> Result<(), VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+    let PyVal.Obj(oid) = obj else {
+        return .Err(vm_exc_err(mut vm, "TypeError", "'${py_type_name(vm, obj)}' object does not support item assignment"))
+    }
+    if oid >= vm.heap.len() { return .Err(vm_exc_err(mut vm, "TypeError", "invalid object")) }
+    match vm.heap[oid] {
+        HeapObj.Dict(_) => {
+            py_dict_set_id(mut vm, oid, idx, val)
+            return .Ok(())
+        }
+        HeapObj.List(xs) => {
+            let xs_copy = xs.clone()
+            let n = xs_copy.len().to_i64()
+            if idx is PyVal.Obj(sid) && sid < vm.heap.len() {
+                let slice_opt: Option<(Option<i64>, Option<i64>, Option<i64>)> = if vm.heap[sid] is HeapObj.Slice { start, stop, step } {
+                    .Some((start, stop, step))
+                } else { .None }
+                if slice_opt is .Some((start, stop, step)) {
+                    let repl = vm_to_vec(mut vm, val)?
+                    let (a, b, st) = match py_slice_indices(n, start, stop, step) {
+                        .Ok(t) => t,
+                        .Err(_) => return .Err(vm_exc_err(mut vm, "ValueError", "slice step cannot be zero")),
+                    }
+                    if st == 1 {
+                        let new_xs: Vec<PyVal> = []
+                        let i: i64 = 0
+                        while i < a { new_xs.push(xs_copy[i.to_u64()].clone()); i += 1 }
+                        for r in repl { new_xs.push(r.clone()) }
+                        let j = if b < a { a } else { b }
+                        while j < n { new_xs.push(xs_copy[j.to_u64()].clone()); j += 1 }
+                        vm.heap[oid] = HeapObj.List(new_xs)
+                        return .Ok(())
+                    }
+                    return .Err(vm_unsupported(mut vm, "extended slice assignment"))
+                }
+            }
+            let .Some(i) = py_as_i64(idx) else {
+                return .Err(vm_exc_err(mut vm, "TypeError", "list indices must be integers"))
+            }
+            let ri = if i < 0 { i + n } else { i }
+            if ri < 0 || ri >= n {
+                return .Err(vm_exc_err(mut vm, "IndexError", "list assignment index out of range"))
+            }
+            vm_list_set_idx(mut vm, oid, ri.to_u64(), val)
+            return .Ok(())
+        }
+        HeapObj.Instance(inst) => {
+            let nk = inst.native_kind.clone()
+            if nk == "Environ" {
+                let k = py_str(vm, idx)
+                let v = py_str(vm, val)
+                vm.env_overlay.insert(k, .Some(v))
+                return .Ok(())
+            }
+            if nk == "ModDict" {
+                let k = py_str(vm, idx)
+                vm_mod_set(mut vm, inst.native_idx, k, val)
+                return .Ok(())
+            }
+            if nk == "SysModules" {
+                let k = py_str(vm, idx)
+                if val is PyVal.Obj(mid) {
+                    vm.modules.insert(k, mid)
+                }
+                return .Ok(())
+            }
+            if nk == "DefaultDict" || nk == "Counter" || nk == "OrderedDict" {
+                if attrs_get(inst.attrs.view_of(), "_dict") is .Some(PyVal.Obj(did)) {
+                    py_dict_set_id(mut vm, did, idx, val)
+                    return .Ok(())
+                }
+            }
+            if nk == "Deque" {
+                if attrs_get(inst.attrs.view_of(), "_items") is .Some(lv) {
+                    return vm_set_subscr(mut vm, lv, idx, val)
+                }
+            }
+            if py_class_lookup_attr(vm, inst.class_id, "__setitem__") is .Some(sfn) {
+                let _ = vm_call(mut vm, sfn, [obj.clone(), idx.clone(), val.clone()], [])?
+                return .Ok(())
+            }
+            .Err(vm_exc_err(mut vm, "TypeError", "'${py_type_name(vm, obj)}' object does not support item assignment"))
+        }
+        _ => .Err(vm_exc_err(mut vm, "TypeError", "'${py_type_name(vm, obj)}' object does not support item assignment")),
+    }
+}
+
+fn vm_del_subscr(mut vm: Vm, obj: PyVal, idx: PyVal) -> Result<(), VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+    let PyVal.Obj(oid) = obj else {
+        return .Err(vm_exc_err(mut vm, "TypeError", "'${py_type_name(vm, obj)}' object does not support item deletion"))
+    }
+    if oid >= vm.heap.len() { return .Err(vm_exc_err(mut vm, "TypeError", "invalid object")) }
+    match vm.heap[oid] {
+        HeapObj.Dict(_) => {
+            if py_dict_del_id(mut vm, oid, idx) is .None {
+                return .Err(vm_exc_err(mut vm, "KeyError", py_repr(vm, idx)))
+            }
+            return .Ok(())
+        }
+        HeapObj.List(xs) => {
+            let n = xs.len().to_i64()
+            let .Some(i) = py_as_i64(idx) else {
+                return .Err(vm_exc_err(mut vm, "TypeError", "list indices must be integers"))
+            }
+            let ri = if i < 0 { i + n } else { i }
+            if ri < 0 || ri >= n {
+                return .Err(vm_exc_err(mut vm, "IndexError", "list assignment index out of range"))
+            }
+            let _ = vm_list_pop_at(mut vm, oid, ri.to_u64())
+            return .Ok(())
+        }
+        HeapObj.Instance(inst) => {
+            if inst.native_kind == "Environ" {
+                let k = py_str(vm, idx)
+                if vm_env_get(vm, k) is .None {
+                    return .Err(vm_exc_err(mut vm, "KeyError", py_repr(vm, idx)))
+                }
+                vm.env_overlay.insert(k, .None)
+                return .Ok(())
+            }
+            if inst.native_kind == "ModDict" {
+                let k = py_str(vm, idx)
+                if !vm_mod_del(mut vm, inst.native_idx, k) {
+                    return .Err(vm_exc_err(mut vm, "KeyError", py_repr(vm, idx)))
+                }
+                return .Ok(())
+            }
+            if inst.native_kind == "SysModules" {
+                let k = py_str(vm, idx)
+                if vm.modules.remove(k) is .None {
+                    return .Err(vm_exc_err(mut vm, "KeyError", py_repr(vm, idx)))
+                }
+                return .Ok(())
+            }
+            if inst.native_kind == "DefaultDict" || inst.native_kind == "Counter" || inst.native_kind == "OrderedDict" {
+                if attrs_get(inst.attrs.view_of(), "_dict") is .Some(PyVal.Obj(did)) {
+                    if py_dict_del_id(mut vm, did, idx) is .None {
+                        return .Err(vm_exc_err(mut vm, "KeyError", py_repr(vm, idx)))
+                    }
+                    return .Ok(())
+                }
+            }
+            if py_class_lookup_attr(vm, inst.class_id, "__delitem__") is .Some(dfn) {
+                let _ = vm_call(mut vm, dfn, [obj.clone(), idx.clone()], [])?
+                return .Ok(())
+            }
+            .Err(vm_exc_err(mut vm, "TypeError", "object does not support item deletion"))
+        }
+        _ => .Err(vm_exc_err(mut vm, "TypeError", "object does not support item deletion")),
+    }
+}
+
+fn py_mod_format_str(mut vm: Vm, fmt: str, arg: PyVal) -> Result<str, VmErr> {
+    let bytes = std.bytes.of_str(fmt)
+    let n = bytes.len()
+    let i: u64 = 0
+    let out = ""
+    let arg_idx: u64 = 0
+    let arg_tuple: Vec<PyVal> = match arg {
+        PyVal.Obj(aid) if aid < vm.heap.len() => {
+            match vm.heap[aid] {
+                HeapObj.Tuple(xs) => xs.clone(),
+                _ => [arg.clone()],
+            }
+        }
+        _ => [arg.clone()],
+    }
+
+    while i < n {
+        if bytes[i] != '%' {
+            let start = i
+            while i < n && bytes[i] != '%' { i += 1 }
+            out.push(fmt[start..i])
+            continue
+        }
+        if i + 1 >= n {
+            out.push_byte('%')
+            break
+        }
+        i += 1
+        if bytes[i] == '%' {
+            out.push_byte('%')
+            i += 1
+            continue
+        }
+        // Optional mapping key %(name)
+        let key_opt: Option<str> = .None
+        if bytes[i] == '(' {
+            i += 1
+            let ks = i
+            while i < n && bytes[i] != ')' { i += 1 }
+            key_opt = .Some(btest.discover.decode_utf8_ascii_fallback(bytes.view_of()[ks..i]))
+            if i < n { i += 1 }
+        }
+        // Flags, width, precision
+        let spec_start = i
+        while i < n && (bytes[i] == '-' || bytes[i] == '+' || bytes[i] == ' ' || bytes[i] == '#' || bytes[i] == '0') { i += 1 }
+        while i < n && bytes[i] >= '0' && bytes[i] <= '9' { i += 1 }
+        if i < n && bytes[i] == '.' {
+            i += 1
+            while i < n && bytes[i] >= '0' && bytes[i] <= '9' { i += 1 }
+        }
+        if i >= n { break }
+        let conv = bytes[i]
+        let spec_prefix = btest.discover.decode_utf8_ascii_fallback(bytes.view_of()[spec_start..i])
+        i += 1
+
+        let val: PyVal = match key_opt {
+            .Some(k) => {
+                if arg is PyVal.Obj(aid) && aid < vm.heap.len() {
+                    if vm.heap[aid] is HeapObj.Dict(ps) {
+                        match py_dict_lookup(vm, ps.view_of(), PyVal.Str(k.clone())) {
+                            .Some(v) => v,
+                            .None => return .Err(vm_exc_err(mut vm, "KeyError", k)),
+                        }
+                    } else {
+                        return .Err(vm_exc_err(mut vm, "TypeError", "format requires a mapping"))
+                    }
+                } else {
+                    return .Err(vm_exc_err(mut vm, "TypeError", "format requires a mapping"))
+                }
+            }
+            .None => {
+                if arg_idx >= arg_tuple.len() {
+                    return .Err(vm_exc_err(mut vm, "TypeError", "not enough arguments for format string"))
+                }
+                let v = arg_tuple[arg_idx].clone()
+                arg_idx += 1
+                v
+            }
+        }
+
+        if conv == 's' {
+            out.push(py_format_with_spec(vm, PyVal.Str(py_str(vm, val)), spec_prefix))
+        } else if conv == 'r' || conv == 'a' {
+            out.push(py_format_with_spec(vm, PyVal.Str(py_repr(vm, val)), spec_prefix))
+        } else if conv == 'd' || conv == 'i' || conv == 'u' {
+            out.push(py_format_with_spec(vm, val, "${spec_prefix}d"))
+        } else if conv == 'x' {
+            out.push(py_format_with_spec(vm, val, "${spec_prefix}x"))
+        } else if conv == 'X' {
+            out.push(py_format_with_spec(vm, val, "${spec_prefix}X"))
+        } else if conv == 'o' {
+            out.push(py_format_with_spec(vm, val, "${spec_prefix}o"))
+        } else if conv == 'f' || conv == 'F' || conv == 'g' || conv == 'G' || conv == 'e' || conv == 'E' {
+            out.push(py_format_with_spec(vm, val, "${spec_prefix}f"))
+        } else {
+            out.push(py_str(vm, val))
+        }
+    }
+    .Ok(out)
+}
+
+@overflow(wrap)
+fn py_int_pow(base: i64, exp: i64) -> i64 {
+    let res: i64 = 1
+    let b = base
+    let e = exp
+    while e > 0 {
+        if (e & 1) != 0 { res = res * b }
+        b = b * b
+        e = e >> 1
+    }
+    res
+}
+
+fn py_float_pow(base: f64, exp: f64) -> f64 {
+    let ei = exp.to_i64()
+    if ei.to_f64() == exp && ei >= -1000 && ei <= 1000 {
+        let neg = ei < 0
+        let e = if neg { -ei } else { ei }
+        let res: f64 = 1.0
+        let b = base
+        while e > 0 {
+            if (e & 1) != 0 { res = res * b }
+            b = b * b
+            e = e >> 1
+        }
+        return if neg { 1.0 / res } else { res }
+    }
+    // Simple exp/ln fallback for fractional exponents like sqrt (0.5)
+    if exp == 0.5 && base >= 0.0 {
+        if base == 0.0 { return 0.0 }
+        let g = if base > 1.0 { base / 2.0 } else { 1.0 }
+        for _ in 0u64..40u64 { g = 0.5 * (g + base / g) }
+        return g
+    }
+    1.0
+}
+
+fn vm_binop(mut vm: Vm, op: Op, a: PyVal, b: PyVal) -> Result<PyVal, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+    // Pathlib `Path / other`!
+    if (op == Op.BinDiv || op == Op.InplaceDiv) {
+        if a is PyVal.Obj(aid) && aid < vm.heap.len() {
+            if vm.heap[aid] is HeapObj.Instance(inst) && inst.native_kind == "Path" {
+                return vm_call_builtin_id(mut vm, "pathlib.Path.__truediv__", .Some(a.clone()), [b.clone()], [])
+            }
+        }
+        if b is PyVal.Obj(bid) && bid < vm.heap.len() {
+            if vm.heap[bid] is HeapObj.Instance(inst) && inst.native_kind == "Path" {
+                let lhs_p = vm_make_path_obj(mut vm, py_str(vm, a))
+                return vm_call_builtin_id(mut vm, "pathlib.Path.__truediv__", .Some(lhs_p), [b.clone()], [])
+            }
+        }
+    }
+
+    // String & Bytes operations
+    if op == Op.BinAdd || op == Op.InplaceAdd {
+        match (a, b) {
+            (PyVal.Str(sa), PyVal.Str(sb)) => return .Ok(PyVal.Str("$sa$sb")),
+            (PyVal.Bytes(ba), PyVal.Bytes(bb)) => {
+                let out = ba.clone()
+                for x in bb { out.push(x) }
+                return .Ok(PyVal.Bytes(out))
+            }
+            (PyVal.Obj(id1), PyVal.Obj(id2)) if id1 < vm.heap.len() && id2 < vm.heap.len() => {
+                match (vm.heap[id1], vm.heap[id2]) {
+                    (HeapObj.List(xs), HeapObj.List(ys)) => {
+                        if op == Op.InplaceAdd {
+                            let ycopy = ys.clone()
+                            vm_list_extend_vec(mut vm, id1, ycopy)
+                            return .Ok(a.clone())
+                        }
+                        let out = xs.clone()
+                        for y in ys { out.push(y.clone()) }
+                        return .Ok(vm_make_list(mut vm, out))
+                    }
+                    (HeapObj.Tuple(xs), HeapObj.Tuple(ys)) => {
+                        let out = xs.clone()
+                        for y in ys { out.push(y.clone()) }
+                        return .Ok(vm_make_tuple(mut vm, out))
+                    }
+                    (HeapObj.Instance(i1), HeapObj.Instance(i2)) => {
+                        if i1.native_kind == "DateTime" && i2.native_kind == "TimeDelta" {
+                            return vm_call_builtin_id(mut vm, "datetime.add", .Some(a.clone()), [b.clone()], [])
+                        }
+                        if i1.native_kind == "TimeDelta" && i2.native_kind == "TimeDelta" {
+                            return vm_call_builtin_id(mut vm, "timedelta.add", .Some(a.clone()), [b.clone()], [])
+                        }
+                    }
+                    _ => ()
+                }
+            }
+            _ => ()
+        }
+    }
+
+    if op == Op.BinSub || op == Op.InplaceSub {
+        if a is PyVal.Obj(id1) && b is PyVal.Obj(id2) && id1 < vm.heap.len() && id2 < vm.heap.len() {
+            match (vm.heap[id1], vm.heap[id2]) {
+                (HeapObj.Set { items: s1, frozen }, HeapObj.Set { items: s2, .. }) => {
+                    let out: Vec<PyVal> = []
+                    for x in s1 {
+                        let found = for y in s2 { if py_eq_simple(vm, x, y) { break true } } else { false }
+                        if !found { out.push(x.clone()) }
+                    }
+                    return .Ok(vm_alloc_val(mut vm, move HeapObj.Set { items: out, frozen }))
+                }
+                (HeapObj.Instance(i1), HeapObj.Instance(i2)) => {
+                    if i1.native_kind == "DateTime" && (i2.native_kind == "DateTime" || i2.native_kind == "TimeDelta") {
+                        return vm_call_builtin_id(mut vm, "datetime.sub", .Some(a.clone()), [b.clone()], [])
+                    }
+                    if i1.native_kind == "TimeDelta" && i2.native_kind == "TimeDelta" {
+                        return vm_call_builtin_id(mut vm, "timedelta.sub", .Some(a.clone()), [b.clone()], [])
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+
+    if op == Op.BinOr || op == Op.InplaceOr || op == Op.BinAnd || op == Op.InplaceAnd || op == Op.BinXor || op == Op.InplaceXor {
+        if a is PyVal.Obj(id1) && b is PyVal.Obj(id2) && id1 < vm.heap.len() && id2 < vm.heap.len() {
+            match (vm.heap[id1], vm.heap[id2]) {
+                (HeapObj.Set { items: s1, frozen }, HeapObj.Set { items: s2, .. }) => {
+                    let out: Vec<PyVal> = []
+                    if op == Op.BinOr || op == Op.InplaceOr {
+                        for x in s1 { out.push(x.clone()) }
+                        for y in s2 {
+                            let found = for x in out { if py_eq_simple(vm, x, y) { break true } } else { false }
+                            if !found { out.push(y.clone()) }
+                        }
+                    } else if op == Op.BinAnd || op == Op.InplaceAnd {
+                        for x in s1 {
+                            for y in s2 { if py_eq_simple(vm, x, y) { out.push(x.clone()); break } }
+                        }
+                    } else {
+                        for x in s1 {
+                            let found = for y in s2 { if py_eq_simple(vm, x, y) { break true } } else { false }
+                            if !found { out.push(x.clone()) }
+                        }
+                        for y in s2 {
+                            let found = for x in s1 { if py_eq_simple(vm, x, y) { break true } } else { false }
+                            if !found { out.push(y.clone()) }
+                        }
+                    }
+                    return .Ok(vm_alloc_val(mut vm, move HeapObj.Set { items: out, frozen }))
+                }
+                (HeapObj.Dict(ps1), HeapObj.Dict(ps2)) if op == Op.BinOr || op == Op.InplaceOr => {
+                    let p1 = ps1.clone()
+                    let p2 = ps2.clone()
+                    if op == Op.InplaceOr {
+                        for (k, v) in p2 { py_dict_set_id(mut vm, id1, k, v) }
+                        return .Ok(a.clone())
+                    }
+                    let nid = vm_alloc(mut vm, move HeapObj.Dict(p1))
+                    for (k, v) in p2 { py_dict_set_id(mut vm, nid, k, v) }
+                    return .Ok(PyVal.Obj(nid))
+                }
+                // Python 3.10+ type union `int | str` / `None | str`
+                (HeapObj.Class(_), HeapObj.Class(_)) if op == Op.BinOr => {
+                    return .Ok(vm_make_tuple(mut vm, [a.clone(), b.clone()]))
+                }
+                _ => ()
+            }
+        }
+        // `T | None` or `None | T` type annotations
+        if op == Op.BinOr {
+            if (a is PyVal.NoneVal && b is PyVal.Obj(_)) || (b is PyVal.NoneVal && a is PyVal.Obj(_)) {
+                return .Ok(vm_make_tuple(mut vm, [a.clone(), b.clone()]))
+            }
+        }
+    }
+
+    if op == Op.BinMul || op == Op.InplaceMul {
+        if a is PyVal.Obj(id1) && id1 < vm.heap.len() {
+            if vm.heap[id1] is HeapObj.Instance(inst) && inst.native_kind == "CtypesType" {
+                return .Ok(a.clone())
+            }
+        }
+        if b is PyVal.Obj(id2) && id2 < vm.heap.len() {
+            if vm.heap[id2] is HeapObj.Instance(inst) && inst.native_kind == "CtypesType" {
+                return .Ok(b.clone())
+            }
+        }
+        if a is PyVal.Obj(id1) && py_as_f64(b) is .Some(n) && id1 < vm.heap.len() {
+            if vm.heap[id1] is HeapObj.Instance(inst) && inst.native_kind == "TimeDelta" {
+                let us = py_as_i64(attrs_get(inst.attrs.view_of(), "_us") ?? PyVal.Int(0)) ?? 0
+                return vm_call_builtin_id(mut vm, "datetime.timedelta", .None, [], [("microseconds", PyVal.Int((us.to_f64() * n).to_i64()))])
+            }
+        }
+        if b is PyVal.Obj(id2) && py_as_f64(a) is .Some(n) && id2 < vm.heap.len() {
+            if vm.heap[id2] is HeapObj.Instance(inst) && inst.native_kind == "TimeDelta" {
+                let us = py_as_i64(attrs_get(inst.attrs.view_of(), "_us") ?? PyVal.Int(0)) ?? 0
+                return vm_call_builtin_id(mut vm, "datetime.timedelta", .None, [], [("microseconds", PyVal.Int((us.to_f64() * n).to_i64()))])
+            }
+        }
+        if a is PyVal.Str(s) && py_as_i64(b) is .Some(n) {
+            let out = ""
+            if n > 0 { for _ in 0u64..n.to_u64() { out.push(s) } }
+            return .Ok(PyVal.Str(out))
+        }
+        if b is PyVal.Str(s) && py_as_i64(a) is .Some(n) {
+            let out = ""
+            if n > 0 { for _ in 0u64..n.to_u64() { out.push(s) } }
+            return .Ok(PyVal.Str(out))
+        }
+        if a is PyVal.Bytes(bs) && py_as_i64(b) is .Some(n) {
+            let out: Vec<u8> = []
+            if n > 0 { for _ in 0u64..n.to_u64() { for x in bs { out.push(x) } } }
+            return .Ok(PyVal.Bytes(out))
+        }
+        if a is PyVal.Obj(id1) && py_as_i64(b) is .Some(n) && id1 < vm.heap.len() {
+            match vm.heap[id1] {
+                HeapObj.List(xs) => {
+                    let out: Vec<PyVal> = []
+                    if n > 0 { for _ in 0u64..n.to_u64() { for x in xs { out.push(x.clone()) } } }
+                    return .Ok(vm_make_list(mut vm, out))
+                }
+                HeapObj.Tuple(xs) => {
+                    let out: Vec<PyVal> = []
+                    if n > 0 { for _ in 0u64..n.to_u64() { for x in xs { out.push(x.clone()) } } }
+                    return .Ok(vm_make_tuple(mut vm, out))
+                }
+                _ => ()
+            }
+        }
+        if b is PyVal.Obj(id2) && py_as_i64(a) is .Some(n) && id2 < vm.heap.len() {
+            match vm.heap[id2] {
+                HeapObj.List(xs) => {
+                    let out: Vec<PyVal> = []
+                    if n > 0 { for _ in 0u64..n.to_u64() { for x in xs { out.push(x.clone()) } } }
+                    return .Ok(vm_make_list(mut vm, out))
+                }
+                HeapObj.Tuple(xs) => {
+                    let out: Vec<PyVal> = []
+                    if n > 0 { for _ in 0u64..n.to_u64() { for x in xs { out.push(x.clone()) } } }
+                    return .Ok(vm_make_tuple(mut vm, out))
+                }
+                _ => ()
+            }
+        }
+    }
+
+    if op == Op.BinMod || op == Op.InplaceMod {
+        if a is PyVal.Str(fmt) {
+            let formatted = py_mod_format_str(mut vm, fmt, b)?
+            return .Ok(PyVal.Str(formatted))
+        }
+    }
+
+    // Numeric operations (int / bool / float) — overflow-safe (falls back on bigint > i64)
+    if py_as_i64(a) is .Some(ia) && py_as_i64(b) is .Some(ib) {
+        let fa = ia.to_f64()
+        let fb = ib.to_f64()
+        match op {
+            Op.BinAdd | Op.InplaceAdd => {
+                let est = fa + fb
+                if est > 9.0e18 || est < -9.0e18 { return .Err(vm_unsupported(mut vm, "bigint add overflow (> i64)")) }
+                return .Ok(PyVal.Int(ia + ib))
+            }
+            Op.BinSub | Op.InplaceSub => {
+                let est = fa - fb
+                if est > 9.0e18 || est < -9.0e18 { return .Err(vm_unsupported(mut vm, "bigint sub overflow (> i64)")) }
+                return .Ok(PyVal.Int(ia - ib))
+            }
+            Op.BinMul | Op.InplaceMul => {
+                let est = fa * fb
+                if est > 9.0e18 || est < -9.0e18 { return .Err(vm_unsupported(mut vm, "bigint mul overflow (> i64)")) }
+                return .Ok(PyVal.Int(ia * ib))
+            }
+            Op.BinDiv | Op.InplaceDiv => {
+                if ib == 0 { return .Err(vm_exc_err(mut vm, "ZeroDivisionError", "division by zero")) }
+                return .Ok(PyVal.Float(fa / fb))
+            }
+            Op.BinFloorDiv | Op.InplaceFloorDiv => {
+                if ib == 0 { return .Err(vm_exc_err(mut vm, "ZeroDivisionError", "integer division or modulo by zero")) }
+                if ia == -9223372036854775807 - 1 && ib == -1 { return .Err(vm_unsupported(mut vm, "bigint floordiv overflow")) }
+                let q = ia / ib
+                let r = ia % ib
+                let adj = if r != 0 && ((r < 0) != (ib < 0)) { q - 1 } else { q }
+                return .Ok(PyVal.Int(adj))
+            }
+            Op.BinMod | Op.InplaceMod => {
+                if ib == 0 { return .Err(vm_exc_err(mut vm, "ZeroDivisionError", "integer modulo by zero")) }
+                if ia == -9223372036854775807 - 1 && ib == -1 { return .Ok(PyVal.Int(0)) }
+                let r = ia % ib
+                let adj = if r != 0 && ((r < 0) != (ib < 0)) { r + ib } else { r }
+                return .Ok(PyVal.Int(adj))
+            }
+            Op.BinPow | Op.InplacePow => {
+                if ib < 0 {
+                    return .Ok(PyVal.Float(py_float_pow(fa, fb)))
+                }
+                let est = py_float_pow(if fa < 0.0 { -fa } else { fa }, fb)
+                if est > 9.0e18 { return .Err(vm_unsupported(mut vm, "bigint pow overflow (> i64)")) }
+                return .Ok(PyVal.Int(py_int_pow(ia, ib)))
+            }
+            Op.BinAnd | Op.InplaceAnd => return .Ok(PyVal.Int(ia & ib)),
+            Op.BinOr | Op.InplaceOr => return .Ok(PyVal.Int(ia | ib)),
+            Op.BinXor | Op.InplaceXor => return .Ok(PyVal.Int(ia ^ ib)),
+            Op.BinLShift | Op.InplaceLShift => {
+                if ib < 0 { return .Err(vm_exc_err(mut vm, "ValueError", "negative shift count")) }
+                if ib >= 62 && ia != 0 { return .Err(vm_unsupported(mut vm, "bigint lshift overflow (> i64)")) }
+                if ib >= 63 { return .Ok(PyVal.Int(0)) }
+                let est = fa * py_float_pow(2.0, fb)
+                if est > 9.0e18 || est < -9.0e18 { return .Err(vm_unsupported(mut vm, "bigint lshift overflow (> i64)")) }
+                return .Ok(PyVal.Int(ia << ib))
+            }
+            Op.BinRShift | Op.InplaceRShift => {
+                if ib < 0 { return .Err(vm_exc_err(mut vm, "ValueError", "negative shift count")) }
+                if ib >= 64 { return .Ok(PyVal.Int(if ia < 0 { -1 } else { 0 })) }
+                return .Ok(PyVal.Int(ia >> ib))
+            }
+            _ => ()
+        }
+    }
+
+    if py_as_f64(a) is .Some(fa) && py_as_f64(b) is .Some(fb) {
+        match op {
+            Op.BinAdd | Op.InplaceAdd => return .Ok(PyVal.Float(fa + fb)),
+            Op.BinSub | Op.InplaceSub => return .Ok(PyVal.Float(fa - fb)),
+            Op.BinMul | Op.InplaceMul => return .Ok(PyVal.Float(fa * fb)),
+            Op.BinDiv | Op.InplaceDiv => {
+                if fb == 0.0 { return .Err(vm_exc_err(mut vm, "ZeroDivisionError", "float division by zero")) }
+                return .Ok(PyVal.Float(fa / fb))
+            }
+            Op.BinFloorDiv | Op.InplaceFloorDiv => {
+                if fb == 0.0 { return .Err(vm_exc_err(mut vm, "ZeroDivisionError", "float floor division by zero")) }
+                let q = fa / fb
+                let qi = q.to_i64()
+                let fl = if qi.to_f64() > q { (qi - 1).to_f64() } else { qi.to_f64() }
+                return .Ok(PyVal.Float(fl))
+            }
+            Op.BinMod | Op.InplaceMod => {
+                if fb == 0.0 { return .Err(vm_exc_err(mut vm, "ZeroDivisionError", "float modulo")) }
+                let q = fa / fb
+                let qi = q.to_i64()
+                let fl = if qi.to_f64() > q { (qi - 1).to_f64() } else { qi.to_f64() }
+                return .Ok(PyVal.Float(fa - fl * fb))
+            }
+            Op.BinPow | Op.InplacePow => return .Ok(PyVal.Float(py_float_pow(fa, fb))),
+            _ => ()
+        }
+    }
+
+    // Custom class dunder method dispatch
+    if a is PyVal.Obj(aid) && aid < vm.heap.len() {
+        if vm.heap[aid] is HeapObj.Instance(inst) {
+            let dunder = match op {
+                Op.BinAdd | Op.InplaceAdd => "__add__",
+                Op.BinSub | Op.InplaceSub => "__sub__",
+                Op.BinMul | Op.InplaceMul => "__mul__",
+                Op.BinDiv | Op.InplaceDiv => "__truediv__",
+                Op.BinFloorDiv | Op.InplaceFloorDiv => "__floordiv__",
+                Op.BinMod | Op.InplaceMod => "__mod__",
+                Op.BinPow | Op.InplacePow => "__pow__",
+                Op.BinAnd | Op.InplaceAnd => "__and__",
+                Op.BinOr | Op.InplaceOr => "__or__",
+                Op.BinXor | Op.InplaceXor => "__xor__",
+                _ => "",
+            }
+            if !dunder.is_empty() {
+                if py_class_lookup_attr(vm, inst.class_id, dunder) is .Some(dfn) {
+                    let r = vm_call(mut vm, dfn, [a.clone(), b.clone()], [])?
+                    if !(r is PyVal.NotImpl) { return .Ok(r) }
+                }
+            }
+        }
+    }
+
+    .Err(vm_exc_err(mut vm, "TypeError", "unsupported operand type(s) for binary op: '${py_type_name(vm, a)}' and '${py_type_name(vm, b)}'"))
+}
+
+fn vm_contains(mut vm: Vm, needle: PyVal, hay: PyVal) -> Result<bool, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+    match hay {
+        PyVal.Str(hs) => {
+            let PyVal.Str(ns) = needle else {
+                return .Err(vm_exc_err(mut vm, "TypeError", "'in <string>' requires string as left operand"))
+            }
+            .Ok(hs.contains(ns))
+        }
+        PyVal.Bytes(hb) => {
+            match needle {
+                PyVal.Bytes(nb) => {
+                    if nb.is_empty() { return .Ok(true) }
+                    if nb.len() > hb.len() { return .Ok(false) }
+                    let i: u64 = 0
+                    while i + nb.len() <= hb.len() {
+                        let ok = for j in 0u64..nb.len() {
+                            if hb[i + j] != nb[j] { break false }
+                        } else { true }
+                        if ok { return .Ok(true) }
+                        i += 1
+                    }
+                    .Ok(false)
+                }
+                PyVal.Int(v) => {
+                    for x in hb { if x.to_i64() == v { return .Ok(true) } }
+                    .Ok(false)
+                }
+                _ => .Err(vm_exc_err(mut vm, "TypeError", "a bytes-like object is required")),
+            }
+        }
+        PyVal.Obj(hid) if hid < vm.heap.len() => {
+            match vm.heap[hid] {
+                HeapObj.List(xs) | HeapObj.Tuple(xs) => {
+                    for x in xs { if py_eq_simple(vm, x, needle) { return .Ok(true) } }
+                    .Ok(false)
+                }
+                HeapObj.Set { items, .. } => {
+                    for x in items { if py_eq_simple(vm, x, needle) { return .Ok(true) } }
+                    .Ok(false)
+                }
+                HeapObj.Dict(ps) => {
+                    .Ok(py_dict_lookup(vm, ps.view_of(), needle).is_some())
+                }
+                HeapObj.Range { start, stop, step } => {
+                    let .Some(iv) = py_as_i64(needle) else { return .Ok(false) }
+                    if step > 0 {
+                        .Ok(iv >= start && iv < stop && ((iv - start) % step) == 0)
+                    } else if step < 0 {
+                        .Ok(iv <= start && iv > stop && ((start - iv) % (-step)) == 0)
+                    } else {
+                        .Ok(false)
+                    }
+                }
+                HeapObj.Instance(inst) => {
+                    if inst.native_kind == "Environ" {
+                        return .Ok(vm_env_get(vm, py_str(vm, needle)).is_some())
+                    }
+                    if inst.native_kind == "ModDict" {
+                        return .Ok(vm_mod_get(vm, inst.native_idx, py_str(vm, needle)).is_some())
+                    }
+                    if inst.native_kind == "SysModules" {
+                        return .Ok(vm.modules.lookup(py_str(vm, needle)).is_some())
+                    }
+                    if inst.native_kind == "DefaultDict" || inst.native_kind == "Counter" || inst.native_kind == "OrderedDict" {
+                        if attrs_get(inst.attrs.view_of(), "_dict") is .Some(dv) {
+                            return vm_contains(mut vm, needle, dv)
+                        }
+                    }
+                    if inst.native_kind == "Deque" {
+                        if attrs_get(inst.attrs.view_of(), "_items") is .Some(lv) {
+                            return vm_contains(mut vm, needle, lv)
+                        }
+                    }
+                    if py_class_lookup_attr(vm, inst.class_id, "__contains__") is .Some(cfn) {
+                        let r = vm_call(mut vm, cfn, [hay.clone(), needle.clone()], [])?
+                        return .Ok(py_truthy(vm, r))
+                    }
+                    let items = vm_to_vec(mut vm, hay)?
+                    for x in items { if py_eq_simple(vm, x, needle) { return .Ok(true) } }
+                    .Ok(false)
+                }
+                _ => {
+                    let items = vm_to_vec(mut vm, hay)?
+                    for x in items { if py_eq_simple(vm, x, needle) { return .Ok(true) } }
+                    .Ok(false)
+                }
+            }
+        }
+        _ => .Err(vm_exc_err(mut vm, "TypeError", "argument of type '${py_type_name(vm, hay)}' is not iterable")),
+    }
+}
+
+fn vm_compare(mut vm: Vm, op: Op, a: PyVal, b: PyVal) -> Result<bool, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+    if op == Op.CmpIs { return .Ok(py_is_same(a, b)) }
+    if op == Op.CmpIsNot { return .Ok(!py_is_same(a, b)) }
+    if op == Op.CmpIn { return vm_contains(mut vm, a, b) }
+    if op == Op.CmpNotIn { return .Ok(!vm_contains(mut vm, a, b)?) }
+    if op == Op.CmpEq || op == Op.CmpNe {
+        if a is PyVal.Obj(aid) && aid < vm.heap.len() {
+            if vm.heap[aid] is HeapObj.Instance(inst) && inst.native_kind.is_empty() {
+                if py_class_lookup_attr(vm, inst.class_id, "__eq__") is .Some(efn) {
+                    let r = vm_call(mut vm, efn, [a.clone(), b.clone()], [])?
+                    if !(r is PyVal.NotImpl) {
+                        let eq = py_truthy(vm, r)
+                        return .Ok(if op == Op.CmpEq { eq } else { !eq })
+                    }
+                }
+            }
+        }
+        let eq = py_eq_simple(vm, a, b)
+        return .Ok(if op == Op.CmpEq { eq } else { !eq })
+    }
+    // Set subset/superset comparisons
+    if a is PyVal.Obj(id1) && b is PyVal.Obj(id2) && id1 < vm.heap.len() && id2 < vm.heap.len() {
+        if vm.heap[id1] is HeapObj.Set { items: s1, .. } && vm.heap[id2] is HeapObj.Set { items: s2, .. } {
+            let sub12 = for x in s1 {
+                let f = for y in s2 { if py_eq_simple(vm, x, y) { break true } } else { false }
+                if !f { break false }
+            } else { true }
+            let sub21 = for y in s2 {
+                let f = for x in s1 { if py_eq_simple(vm, x, y) { break true } } else { false }
+                if !f { break false }
+            } else { true }
+            return match op {
+                Op.CmpLe => .Ok(sub12),
+                Op.CmpLt => .Ok(sub12 && s1.len() < s2.len()),
+                Op.CmpGe => .Ok(sub21),
+                Op.CmpGt => .Ok(sub21 && s1.len() > s2.len()),
+                _ => .Ok(false),
+            }
+        }
+    }
+    if py_cmp_simple(vm, a, b) is .Some(ord) {
+        return match op {
+            Op.CmpLt => .Ok(ord < 0),
+            Op.CmpLe => .Ok(ord <= 0),
+            Op.CmpGt => .Ok(ord > 0),
+            Op.CmpGe => .Ok(ord >= 0),
+            _ => .Ok(false),
+        }
+    }
+    // Custom __lt__/__le__/__gt__/__ge__
+    if a is PyVal.Obj(aid) && aid < vm.heap.len() {
+        if vm.heap[aid] is HeapObj.Instance(inst) {
+            let dn = match op {
+                Op.CmpLt => "__lt__",
+                Op.CmpLe => "__le__",
+                Op.CmpGt => "__gt__",
+                Op.CmpGe => "__ge__",
+                _ => "",
+            }
+            if !dn.is_empty() {
+                if py_class_lookup_attr(vm, inst.class_id, dn) is .Some(cfn) {
+                    let r = vm_call(mut vm, cfn, [a.clone(), b.clone()], [])?
+                    if !(r is PyVal.NotImpl) { return .Ok(py_truthy(vm, r)) }
+                }
+            }
+        }
+    }
+    .Err(vm_exc_err(mut vm, "TypeError", "'<' not supported between instances of '${py_type_name(vm, a)}' and '${py_type_name(vm, b)}'"))
+}
+
+pub fn vm_call(
+    mut vm: Vm,
+    callee: PyVal,
+    pos_args: Vec<PyVal>,
+    kw_args: Vec<(str, PyVal)>
+) -> Result<PyVal, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+    let PyVal.Obj(cid) = callee else {
+        return .Err(vm_exc_err(mut vm, "TypeError", "'${py_type_name(vm, callee)}' object is not callable"))
+    }
+    if cid >= vm.heap.len() {
+        return .Err(vm_exc_err(mut vm, "TypeError", "invalid callable"))
+    }
+    match vm.heap[cid] {
+        HeapObj.BoundMethod { func, self_val } => {
+            let full_pos: Vec<PyVal> = [self_val.clone()]
+            for a in pos_args { full_pos.push(a.clone()) }
+            vm_call(mut vm, func.clone(), full_pos, kw_args)
+        }
+        HeapObj.Builtin(b) => {
+            vm_call_builtin_id(mut vm, b.id.clone(), b.bound_self.clone(), pos_args, kw_args)
+        }
+        HeapObj.Function(f) => {
+            vm_call_pyfunc(mut vm, f.clone(), pos_args, kw_args)
+        }
+        HeapObj.Class(cls) => {
+            let cname = cls.name.clone()
+            // Built-in types & exception classes
+            if vm_try_call_builtin_class(mut vm, cid, cname, pos_args, kw_args)? is .Some(res) {
+                return .Ok(res)
+            }
+            // User-defined class instantiation
+            let inst_val = vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+                class_id: cid,
+                attrs: [],
+                native_kind: "",
+                native_idx: 0,
+            }))
+            if py_class_lookup_attr(vm, cid, "__init__") is .Some(init_fn) {
+                let init_pos: Vec<PyVal> = [inst_val.clone()]
+                for a in pos_args { init_pos.push(a.clone()) }
+                let _ = vm_call(mut vm, init_fn, init_pos, kw_args)?
+            }
+            .Ok(inst_val)
+        }
+        HeapObj.Instance(inst) => {
+            if inst.native_kind == "CtypesType" {
+                return .Err(vm_unsupported(mut vm, "OS/C-extension call 'ctypes' requires Stage 1 embed"))
+            }
+            if inst.native_kind == "Mock" {
+                return vm_call_mock(mut vm, inst.native_idx, pos_args, kw_args)
+            }
+            if inst.native_kind == "Partial" {
+                let pfunc = attrs_get(inst.attrs.view_of(), "func") ?? PyVal.NoneVal
+                let full_pos: Vec<PyVal> = []
+                if attrs_get(inst.attrs.view_of(), "args") is .Some(PyVal.Obj(aid)) && aid < vm.heap.len() {
+                    if vm.heap[aid] is HeapObj.Tuple(pxs) {
+                        for x in pxs { full_pos.push(x.clone()) }
+                    }
+                }
+                for a in pos_args { full_pos.push(a.clone()) }
+                let full_kw: Vec<(str, PyVal)> = []
+                if attrs_get(inst.attrs.view_of(), "keywords") is .Some(PyVal.Obj(kid)) && kid < vm.heap.len() {
+                    if vm.heap[kid] is HeapObj.Dict(ps) {
+                        for (k, v) in ps { full_kw.push((py_str(vm, k), v.clone())) }
+                    }
+                }
+                for (k, v) in kw_args {
+                    attrs_set(mut full_kw, k, v)
+                }
+                return vm_call(mut vm, pfunc, full_pos, full_kw)
+            }
+            if inst.native_kind == "LruCache" {
+                let inner = attrs_get(inst.attrs.view_of(), "__wrapped__") ?? PyVal.NoneVal
+                return vm_call(mut vm, inner, pos_args, kw_args)
+            }
+            if inst.native_kind == "Patcher" {
+                // Used as decorator: `@patch(...) def test_foo(self, mock): ...`
+                if pos_args.len() == 1 {
+                    return vm_patch_decorate(mut vm, inst.native_idx, pos_args[0].clone())
+                }
+            }
+            if inst.native_kind == "PatchedFunc" {
+                return vm_call_patched_func(mut vm, callee, pos_args, kw_args)
+            }
+            if inst.native_kind == "SkipDecorator" {
+                return vm_call_builtin_id(mut vm, "unittest.SkipDecorator.__call__", .Some(callee.clone()), pos_args, kw_args)
+            }
+            if inst.native_kind == "ContextManagerFactory" {
+                let gen_fn = attrs_get(inst.attrs.view_of(), "_fn") ?? PyVal.NoneVal
+                let gen_obj = vm_call(mut vm, gen_fn, pos_args, kw_args)?
+                let cm_cls = vm.builtin_classes.lookup("object") ?? 0
+                let kps: Vec<(PyVal, PyVal)> = []
+                for (k, v) in kw_args { kps.push((PyVal.Str(k.clone()), v.clone())) }
+                return .Ok(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+                    class_id: cm_cls,
+                    attrs: [
+                        ("_gen", gen_obj),
+                        ("_factory", gen_fn),
+                        ("_cargs", vm_make_tuple(mut vm, pos_args)),
+                        ("_ckw", vm_make_dict(mut vm, kps)),
+                    ],
+                    native_kind: "GenContextManager",
+                    native_idx: 0,
+                })))
+            }
+            if inst.native_kind == "GenContextManager" && pos_args.len() == 1 {
+                // Used as ContextDecorator: `@my_cm(...) def foo(...): ...`
+                let cm_cls = vm.builtin_classes.lookup("object") ?? 0
+                let fac = attrs_get(inst.attrs.view_of(), "_factory") ?? PyVal.NoneVal
+                let ca_opt = attrs_get(inst.attrs.view_of(), "_cargs")
+                let ckw_opt = attrs_get(inst.attrs.view_of(), "_ckw")
+                let ca = ca_opt ?? vm_make_tuple(mut vm, [])
+                let ckw = ckw_opt ?? vm_make_dict(mut vm, [])
+                return .Ok(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+                    class_id: cm_cls,
+                    attrs: [("_wrapped", pos_args[0].clone()), ("_factory", fac), ("_cargs", ca), ("_ckw", ckw)],
+                    native_kind: "DecoratedCM",
+                    native_idx: 0,
+                })))
+            }
+            if inst.native_kind == "DecoratedCM" {
+                let wrapped = attrs_get(inst.attrs.view_of(), "_wrapped") ?? PyVal.NoneVal
+                let fac = attrs_get(inst.attrs.view_of(), "_factory") ?? PyVal.NoneVal
+                let ca_opt = attrs_get(inst.attrs.view_of(), "_cargs")
+                let ckw_opt = attrs_get(inst.attrs.view_of(), "_ckw")
+                let cargs = match ca_opt {
+                    .Some(ca) => vm_to_vec(mut vm, ca)?,
+                    .None => [],
+                }
+                let ckw: Vec<(str, PyVal)> = []
+                if ckw_opt is .Some(PyVal.Obj(kd)) && kd < vm.heap.len() {
+                    if vm.heap[kd] is HeapObj.Dict(ps) {
+                        for (k, v) in ps { ckw.push((py_str(vm, k), v.clone())) }
+                    }
+                }
+                let fresh_gen = vm_call(mut vm, fac, cargs, ckw)?
+                let _ = vm_iter_next_obj(mut vm, fresh_gen)?
+                let call_res = vm_call(mut vm, wrapped, pos_args, kw_args)
+                let _ = vm_iter_next_obj(mut vm, fresh_gen)
+                return call_res
+            }
+            if py_class_lookup_attr(vm, inst.class_id, "__call__") is .Some(cfn) {
+                let full_pos: Vec<PyVal> = [callee.clone()]
+                for a in pos_args { full_pos.push(a.clone()) }
+                return vm_call(mut vm, cfn, full_pos, kw_args)
+            }
+            .Err(vm_exc_err(mut vm, "TypeError", "'${py_type_name(vm, callee)}' object is not callable"))
+        }
+        _ => .Err(vm_exc_err(mut vm, "TypeError", "'${py_type_name(vm, callee)}' object is not callable")),
+    }
+}
+
+fn vm_call_pyfunc(
+    mut vm: Vm,
+    f: PyFunc,
+    pos_args: Vec<PyVal>,
+    kw_args: Vec<(str, PyVal)>
+) -> Result<PyVal, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+    let co = vm_get_code(vm, f.code_unit_id, f.code_id)
+    let nlocals = co.varnames.len()
+    let locals: Vec<Option<PyVal>> = Vec.filled<Option<PyVal>>(nlocals, .None)
+
+    // Bind positional parameters
+    let npos_params = co.pos_params.len()
+    let extra_pos: Vec<PyVal> = []
+    let i: u64 = 0
+    while i < pos_args.len() {
+        if i < npos_params {
+            if find_in_vec(co.varnames.view_of(), co.pos_params[i]) is .Some(slot) {
+                locals[slot.to_u64()] = .Some(pos_args[i].clone())
+            }
+        } else {
+            extra_pos.push(pos_args[i].clone())
+        }
+        i += 1
+    }
+    if !extra_pos.is_empty() && co.star_arg is .None {
+        return .Err(vm_exc_err(mut vm, "TypeError", "${f.name}() takes $npos_params positional arguments but ${pos_args.len()} were given"))
+    }
+    if co.star_arg is .Some(sa) {
+        if find_in_vec(co.varnames.view_of(), sa) is .Some(slot) {
+            locals[slot.to_u64()] = .Some(vm_make_tuple(mut vm, extra_pos))
+        }
+    }
+
+    // Bind keyword arguments
+    let extra_kw: Vec<(PyVal, PyVal)> = []
+    for (kn, kv) in kw_args {
+        let matched = false
+        if find_in_vec(co.pos_params.view_of(), kn) is .Some(_) || find_in_vec(co.kwonly_params.view_of(), kn) is .Some(_) {
+            if find_in_vec(co.varnames.view_of(), kn) is .Some(slot) {
+                if locals[slot.to_u64()].is_some() {
+                    return .Err(vm_exc_err(mut vm, "TypeError", "${f.name}() got multiple values for argument '$kn'"))
+                }
+                locals[slot.to_u64()] = .Some(kv.clone())
+                matched = true
+            }
+        }
+        if !matched {
+            if co.kw_arg is .Some(_) {
+                extra_kw.push((PyVal.Str(kn.clone()), kv.clone()))
+            } else {
+                return .Err(vm_exc_err(mut vm, "TypeError", "${f.name}() got an unexpected keyword argument '$kn'"))
+            }
+        }
+    }
+    if co.kw_arg is .Some(ka) {
+        if find_in_vec(co.varnames.view_of(), ka) is .Some(slot) {
+            locals[slot.to_u64()] = .Some(vm_make_dict(mut vm, extra_kw))
+        }
+    }
+
+    // Fill positional defaults
+    let def_start: u64 = if f.defaults.len() <= npos_params { npos_params - f.defaults.len() } else { 0 }
+    let pi: u64 = 0
+    while pi < npos_params {
+        let pname = co.pos_params[pi]
+        if find_in_vec(co.varnames.view_of(), pname) is .Some(slot) {
+            if locals[slot.to_u64()].is_none() {
+                if pi >= def_start && (pi - def_start) < f.defaults.len() {
+                    locals[slot.to_u64()] = .Some(f.defaults[pi - def_start].clone())
+                } else {
+                    return .Err(vm_exc_err(mut vm, "TypeError", "${f.name}() missing 1 required positional argument: '$pname'"))
+                }
+            }
+        }
+        pi += 1
+    }
+
+    // Fill keyword-only defaults
+    for kwn in co.kwonly_params {
+        if find_in_vec(co.varnames.view_of(), kwn) is .Some(slot) {
+            if locals[slot.to_u64()].is_none() {
+                if attrs_get(f.kwdefaults.view_of(), kwn) is .Some(dv) {
+                    locals[slot.to_u64()] = .Some(dv)
+                } else {
+                    return .Err(vm_exc_err(mut vm, "TypeError", "${f.name}() missing 1 required keyword-only argument: '$kwn'"))
+                }
+            }
+        }
+    }
+
+    // Build cellvars + freevars array
+    let cells: Vec<u64> = []
+    for cv in co.cellvars {
+        let init_val: Option<PyVal> = if find_in_vec(co.varnames.view_of(), cv) is .Some(slot) {
+            locals[slot.to_u64()].clone()
+        } else {
+            .None
+        }
+        let cid = vm_alloc(mut vm, move HeapObj.Cell(init_val))
+        cells.push(cid)
+    }
+    for fv_cid in f.closure {
+        cells.push(fv_cid)
+    }
+
+    if co.is_generator {
+        return .Ok(vm_alloc_val(mut vm, move HeapObj.Generator(PyGen {
+            code_unit_id: f.code_unit_id,
+            code_id: f.code_id,
+            globals_mod: f.globals_mod,
+            closure: f.closure.clone(),
+            ip: 0,
+            stack: [],
+            locals,
+            cells,
+            try_stack: [],
+            active_exc: .None,
+            pending_unwind: .None,
+            done: false,
+            started: false,
+        })))
+    }
+
+    let frame = ExecFrame {
+        code_unit_id: f.code_unit_id,
+        code_id: f.code_id,
+        globals_mod: f.globals_mod,
+        locals_dict: .None,
+        ip: 0,
+        stack: [],
+        locals,
+        cells,
+        try_stack: [],
+        active_exc: .None,
+        pending_unwind: .None,
+    }
+    let self_arg: Option<PyVal> = if !pos_args.is_empty() { .Some(pos_args[0].clone()) } else { .None }
+    vm.super_stack.push((f.owner_class_id, self_arg))
+    let res = vm_exec_frame(mut vm, mut frame)
+    let _ = vm.super_stack.pop() catch { std.NotFound { .. } => (Option.None<u64>, Option.None<PyVal>) }
+    match res? {
+        StepResult.Returned(v) => .Ok(v),
+        StepResult.Yielded(v) => .Ok(v),
+    }
+}
+
+fn frame_pop(mut frame: ExecFrame) -> PyVal {
+    frame.stack.pop() catch {
+        std.NotFound { .. } => PyVal.NoneVal
+    }
+}
+
+fn unwind_exception(mut vm: Vm, mut frame: ExecFrame, exc: PyVal) -> Result<bool, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+    while !frame.try_stack.is_empty() {
+        let blk = frame.try_stack.pop() catch {
+            std.NotFound { .. } => break
+        }
+        while frame.stack.len() > blk.stack_depth {
+            let _ = frame_pop(mut frame)
+        }
+        match blk.kind {
+            TryKind.Loop => {
+                // Keep unwinding out of loop
+            }
+            TryKind.Except => {
+                frame.active_exc = .Some(exc.clone())
+                frame.ip = blk.target_ip
+                return .Ok(true)
+            }
+            TryKind.Finally => {
+                frame.pending_unwind = .Some(UnwindReason.Exc(exc.clone()))
+                frame.ip = blk.target_ip
+                return .Ok(true)
+            }
+            TryKind.With => {
+                let exc_cls_val = match exc {
+                    PyVal.Obj(eid) if eid < vm.heap.len() => {
+                        match vm.heap[eid] {
+                            HeapObj.ExceptionObj(ex) => {
+                                if vm.builtin_classes.lookup(ex.exc_type) is .Some(cid) {
+                                    PyVal.Obj(cid)
+                                } else {
+                                    PyVal.Str(ex.exc_type.clone())
+                                }
+                            }
+                            HeapObj.Instance(inst) => PyVal.Obj(inst.class_id),
+                            _ => PyVal.NoneVal,
+                        }
+                    }
+                    _ => PyVal.NoneVal,
+                }
+                let sup = vm_call(mut vm, blk.exit_fn, [exc_cls_val, exc.clone(), PyVal.NoneVal], [])?
+                if py_truthy(vm, sup) {
+                    frame.ip = blk.target_ip
+                    return .Ok(true)
+                }
+            }
+        }
+    }
+    .Ok(false)
+}
+
+fn unwind_for_return(mut vm: Vm, mut frame: ExecFrame, ret_val: PyVal) -> Result<bool, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+    while !frame.try_stack.is_empty() {
+        let blk = frame.try_stack.pop() catch {
+            std.NotFound { .. } => break
+        }
+        while frame.stack.len() > blk.stack_depth {
+            let _ = frame_pop(mut frame)
+        }
+        match blk.kind {
+            TryKind.Finally => {
+                frame.pending_unwind = .Some(UnwindReason.Return(ret_val.clone()))
+                frame.ip = blk.target_ip
+                return .Ok(true)
+            }
+            TryKind.With => {
+                let _ = vm_call(mut vm, blk.exit_fn, [PyVal.NoneVal, PyVal.NoneVal, PyVal.NoneVal], [])?
+            }
+            TryKind.Except | TryKind.Loop => ()
+        }
+    }
+    .Ok(false)
+}
+
+fn unwind_for_loop_jump(mut vm: Vm, mut frame: ExecFrame, is_break: bool, target_ip: u64) -> Result<bool, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+    while !frame.try_stack.is_empty() {
+        let top = frame.try_stack[frame.try_stack.len() - 1]
+        if top.kind == TryKind.Loop {
+            if is_break {
+                let blk = frame.try_stack.pop() catch { std.NotFound { .. } => break }
+                while frame.stack.len() > blk.stack_depth { let _ = frame_pop(mut frame) }
+            }
+            return .Ok(false)
+        }
+        let blk = frame.try_stack.pop() catch { std.NotFound { .. } => break }
+        while frame.stack.len() > blk.stack_depth { let _ = frame_pop(mut frame) }
+        match blk.kind {
+            TryKind.Finally => {
+                frame.pending_unwind = .Some(if is_break { UnwindReason.Break(target_ip) } else { UnwindReason.Continue(target_ip) })
+                frame.ip = blk.target_ip
+                return .Ok(true)
+            }
+            TryKind.With => {
+                let _ = vm_call(mut vm, blk.exit_fn, [PyVal.NoneVal, PyVal.NoneVal, PyVal.NoneVal], [])?
+            }
+            TryKind.Except | TryKind.Loop => ()
+        }
+    }
+    .Ok(false)
+}
+
+fn vm_exec_frame(mut vm: Vm, mut frame: ExecFrame) -> Result<StepResult, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+    let prev_gmod = vm.current_globals_mod
+    vm.current_globals_mod = frame.globals_mod
+    defer { vm.current_globals_mod = prev_gmod }
+    let co = vm_get_code(vm, frame.code_unit_id, frame.code_id)
+    let code_len = co.code.len()
+
+    loop {
+        if frame.ip >= code_len {
+            return .Ok(StepResult.Returned(PyVal.NoneVal))
+        }
+        vm.step_count += 1
+        if vm.step_count > vm.step_limit || vm.heap.len() > 350000 {
+            return .Err(vm_unsupported(mut vm, "vm step/heap budget exceeded (falls back to Stage 1 embed)"))
+        }
+        let ins = co.code[frame.ip]
+        frame.ip += 1
+
+        let step_err: Option<VmErr> = .None
+        match ins.op {
+            Op.Nop => ()
+            Op.LoadNone => frame.stack.push(PyVal.NoneVal),
+            Op.LoadTrue => frame.stack.push(PyVal.Bool(true)),
+            Op.LoadFalse => frame.stack.push(PyVal.Bool(false)),
+            Op.LoadConst => {
+                let v = const_to_pyval(mut vm, co.consts[ins.arg.to_u64()])
+                frame.stack.push(v)
+            }
+            Op.PopTop => { let _ = frame_pop(mut frame) }
+            Op.DupTop => {
+                let v = if !frame.stack.is_empty() { frame.stack[frame.stack.len() - 1].clone() } else { PyVal.NoneVal }
+                frame.stack.push(v)
+            }
+            Op.DupTopTwo => {
+                let n = frame.stack.len()
+                if n >= 2 {
+                    let a = frame.stack[n - 2].clone()
+                    let b = frame.stack[n - 1].clone()
+                    frame.stack.push(a)
+                    frame.stack.push(b)
+                }
+            }
+            Op.RotTwo => {
+                let b = frame_pop(mut frame)
+                let a = frame_pop(mut frame)
+                frame.stack.push(b)
+                frame.stack.push(a)
+            }
+            Op.RotThree => {
+                let c = frame_pop(mut frame)
+                let b = frame_pop(mut frame)
+                let a = frame_pop(mut frame)
+                frame.stack.push(c)
+                frame.stack.push(a)
+                frame.stack.push(b)
+            }
+            Op.LoadLocal => {
+                let slot = ins.arg.to_u64()
+                if slot < frame.locals.len() && frame.locals[slot] is .Some(v) {
+                    frame.stack.push(v.clone())
+                } else {
+                    let nm = if slot < co.varnames.len() { co.varnames[slot].clone() } else { "local" }
+                    step_err = .Some(vm_exc_err(mut vm, "UnboundLocalError", "cannot access local variable '$nm' where it is not associated with a value"))
+                }
+            }
+            Op.StoreLocal => {
+                let slot = ins.arg.to_u64()
+                let v = frame_pop(mut frame)
+                if frame.locals.len() <= slot {
+                    frame.locals.reserve(slot + 1 - frame.locals.len())
+                    while frame.locals.len() <= slot { frame.locals.push(.None) }
+                }
+                frame.locals[slot] = .Some(v)
+            }
+            Op.DelLocal => {
+                let slot = ins.arg.to_u64()
+                if slot < frame.locals.len() {
+                    if frame.locals[slot].is_none() {
+                        let nm = if slot < co.varnames.len() { co.varnames[slot].clone() } else { "local" }
+                        step_err = .Some(vm_exc_err(mut vm, "UnboundLocalError", "local variable '$nm' referenced before assignment"))
+                    } else {
+                        frame.locals[slot] = .None
+                    }
+                }
+            }
+            Op.LoadDeref => {
+                let ci = ins.arg.to_u64()
+                if ci < frame.cells.len() {
+                    let cid = frame.cells[ci]
+                    if cid < vm.heap.len() && vm.heap[cid] is HeapObj.Cell(Some(v)) {
+                        frame.stack.push(v.clone())
+                    } else {
+                        step_err = .Some(vm_exc_err(mut vm, "UnboundLocalError", "free variable referenced before assignment"))
+                    }
+                } else {
+                    step_err = .Some(vm_exc_err(mut vm, "UnboundLocalError", "invalid cell index"))
+                }
+            }
+            Op.StoreDeref => {
+                let ci = ins.arg.to_u64()
+                let v = frame_pop(mut frame)
+                if ci < frame.cells.len() {
+                    let cid = frame.cells[ci]
+                    if cid < vm.heap.len() {
+                        vm.heap[cid] = HeapObj.Cell(.Some(v))
+                    }
+                }
+            }
+            Op.DelDeref => {
+                let ci = ins.arg.to_u64()
+                if ci < frame.cells.len() {
+                    let cid = frame.cells[ci]
+                    if cid < vm.heap.len() { vm.heap[cid] = HeapObj.Cell(.None) }
+                }
+            }
+            Op.LoadClosure => {
+                let ci = ins.arg.to_u64()
+                if ci < frame.cells.len() {
+                    frame.stack.push(PyVal.Int(frame.cells[ci].to_i64()))
+                } else {
+                    frame.stack.push(PyVal.Int(0))
+                }
+            }
+            Op.LoadGlobal => {
+                let nm = co.names[ins.arg.to_u64()]
+                match vm_lookup_global(vm, frame.globals_mod, nm) {
+                    .Some(v) => frame.stack.push(v),
+                    .None => step_err = .Some(vm_exc_err(mut vm, "NameError", "name '$nm' is not defined")),
+                }
+            }
+            Op.StoreGlobal => {
+                let nm = co.names[ins.arg.to_u64()]
+                let v = frame_pop(mut frame)
+                vm_mod_set(mut vm, frame.globals_mod, nm, v)
+            }
+            Op.DelGlobal => {
+                let nm = co.names[ins.arg.to_u64()]
+                if !vm_mod_del(mut vm, frame.globals_mod, nm) {
+                    step_err = .Some(vm_exc_err(mut vm, "NameError", "name '$nm' is not defined"))
+                }
+            }
+            Op.LoadName => {
+                let nm = co.names[ins.arg.to_u64()]
+                let found: Option<PyVal> = .None
+                if frame.locals_dict is .Some(ldid) && ldid < vm.heap.len() {
+                    if vm.heap[ldid] is HeapObj.Dict(ps) {
+                        found = py_dict_lookup(vm, ps.view_of(), PyVal.Str(nm.clone()))
+                    }
+                }
+                if found is .None {
+                    found = vm_lookup_global(vm, frame.globals_mod, nm)
+                }
+                match found {
+                    .Some(v) => frame.stack.push(v),
+                    .None => step_err = .Some(vm_exc_err(mut vm, "NameError", "name '$nm' is not defined")),
+                }
+            }
+            Op.StoreName => {
+                let nm = co.names[ins.arg.to_u64()]
+                let v = frame_pop(mut frame)
+                match frame.locals_dict {
+                    .Some(ldid) => py_dict_set_id(mut vm, ldid, PyVal.Str(nm.clone()), v),
+                    .None => vm_mod_set(mut vm, frame.globals_mod, nm, v),
+                }
+            }
+            Op.DelName => {
+                let nm = co.names[ins.arg.to_u64()]
+                let ok = match frame.locals_dict {
+                    .Some(ldid) => py_dict_del_id(mut vm, ldid, PyVal.Str(nm.clone())).is_some(),
+                    .None => vm_mod_del(mut vm, frame.globals_mod, nm),
+                }
+                if !ok {
+                    step_err = .Some(vm_exc_err(mut vm, "NameError", "name '$nm' is not defined"))
+                }
+            }
+            Op.LoadAttr => {
+                let obj = frame_pop(mut frame)
+                let attr = co.names[ins.arg.to_u64()]
+                match vm_getattr(mut vm, obj, attr) {
+                    .Ok(v) => frame.stack.push(v),
+                    .Err(e) => step_err = .Some(e),
+                }
+            }
+            Op.StoreAttr => {
+                let obj = frame_pop(mut frame)
+                let val = frame_pop(mut frame)
+                let attr = co.names[ins.arg.to_u64()]
+                if vm_setattr(mut vm, obj, attr, val) is .Err(e) {
+                    step_err = .Some(e)
+                }
+            }
+            Op.DelAttr => {
+                let obj = frame_pop(mut frame)
+                let attr = co.names[ins.arg.to_u64()]
+                if vm_delattr(mut vm, obj, attr) is .Err(e) {
+                    step_err = .Some(e)
+                }
+            }
+            Op.BinarySubscr => {
+                let idx = frame_pop(mut frame)
+                let obj = frame_pop(mut frame)
+                match vm_get_subscr(mut vm, obj, idx) {
+                    .Ok(v) => frame.stack.push(v),
+                    .Err(e) => step_err = .Some(e),
+                }
+            }
+            Op.StoreSubscr => {
+                let idx = frame_pop(mut frame)
+                let obj = frame_pop(mut frame)
+                let val = frame_pop(mut frame)
+                if vm_set_subscr(mut vm, obj, idx, val) is .Err(e) {
+                    step_err = .Some(e)
+                }
+            }
+            Op.DelSubscr => {
+                let idx = frame_pop(mut frame)
+                let obj = frame_pop(mut frame)
+                if vm_del_subscr(mut vm, obj, idx) is .Err(e) {
+                    step_err = .Some(e)
+                }
+            }
+            Op.BuildSlice => {
+                let step_v: PyVal = if ins.arg == 3u32 { frame_pop(mut frame) } else { PyVal.NoneVal }
+                let stop_v = frame_pop(mut frame)
+                let start_v = frame_pop(mut frame)
+                let s_start: Option<i64> = if start_v is PyVal.NoneVal { .None } else { py_as_i64(start_v) }
+                let s_stop: Option<i64> = if stop_v is PyVal.NoneVal { .None } else { py_as_i64(stop_v) }
+                let s_step: Option<i64> = if step_v is PyVal.NoneVal { .None } else { py_as_i64(step_v) }
+                frame.stack.push(vm_alloc_val(mut vm, move HeapObj.Slice { start: s_start, stop: s_stop, step: s_step }))
+            }
+            Op.UnaryNot => {
+                let v = frame_pop(mut frame)
+                frame.stack.push(PyVal.Bool(!py_truthy(vm, v)))
+            }
+            Op.UnaryNeg => {
+                let v = frame_pop(mut frame)
+                match v {
+                    PyVal.Int(n) => frame.stack.push(PyVal.Int(-n)),
+                    PyVal.Bool(b) => frame.stack.push(PyVal.Int(if b { -1 } else { 0 })),
+                    PyVal.Float(f) => frame.stack.push(PyVal.Float(-f)),
+                    _ => step_err = .Some(vm_exc_err(mut vm, "TypeError", "bad operand type for unary -")),
+                }
+            }
+            Op.UnaryPos => {
+                let v = frame_pop(mut frame)
+                match v {
+                    PyVal.Int(n) => frame.stack.push(PyVal.Int(n)),
+                    PyVal.Bool(b) => frame.stack.push(PyVal.Int(if b { 1 } else { 0 })),
+                    PyVal.Float(f) => frame.stack.push(PyVal.Float(f)),
+                    _ => step_err = .Some(vm_exc_err(mut vm, "TypeError", "bad operand type for unary +")),
+                }
+            }
+            Op.UnaryInvert => {
+                let v = frame_pop(mut frame)
+                match py_as_i64(v) {
+                    .Some(n) => frame.stack.push(PyVal.Int(-n - 1)),
+                    .None => step_err = .Some(vm_exc_err(mut vm, "TypeError", "bad operand type for unary ~")),
+                }
+            }
+            Op.BinAdd | Op.BinSub | Op.BinMul | Op.BinDiv | Op.BinFloorDiv | Op.BinMod | Op.BinPow
+            | Op.BinAnd | Op.BinOr | Op.BinXor | Op.BinLShift | Op.BinRShift | Op.BinMatMul
+            | Op.InplaceAdd | Op.InplaceSub | Op.InplaceMul | Op.InplaceDiv | Op.InplaceFloorDiv
+            | Op.InplaceMod | Op.InplacePow | Op.InplaceAnd | Op.InplaceOr | Op.InplaceXor
+            | Op.InplaceLShift | Op.InplaceRShift | Op.InplaceMatMul => {
+                let b = frame_pop(mut frame)
+                let a = frame_pop(mut frame)
+                match vm_binop(mut vm, ins.op, a, b) {
+                    .Ok(r) => frame.stack.push(r),
+                    .Err(e) => step_err = .Some(e),
+                }
+            }
+            Op.CmpEq | Op.CmpNe | Op.CmpLt | Op.CmpLe | Op.CmpGt | Op.CmpGe
+            | Op.CmpIn | Op.CmpNotIn | Op.CmpIs | Op.CmpIsNot => {
+                let b = frame_pop(mut frame)
+                let a = frame_pop(mut frame)
+                match vm_compare(mut vm, ins.op, a, b) {
+                    .Ok(res) => frame.stack.push(PyVal.Bool(res)),
+                    .Err(e) => step_err = .Some(e),
+                }
+            }
+            Op.BuildList | Op.BuildTuple | Op.BuildSet => {
+                let n = ins.arg.to_u64()
+                let items: Vec<PyVal> = Vec.filled<PyVal>(n, PyVal.NoneVal)
+                let i = n
+                while i > 0 {
+                    i -= 1
+                    items[i] = frame_pop(mut frame)
+                }
+                let v = if ins.op == Op.BuildList {
+                    vm_make_list(mut vm, items)
+                } else if ins.op == Op.BuildTuple {
+                    vm_make_tuple(mut vm, items)
+                } else {
+                    vm_make_set(mut vm, items, false)
+                }
+                frame.stack.push(v)
+            }
+            Op.BuildMap => {
+                let n = ins.arg.to_u64()
+                let ks: Vec<PyVal> = Vec.filled<PyVal>(n, PyVal.NoneVal)
+                let vs: Vec<PyVal> = Vec.filled<PyVal>(n, PyVal.NoneVal)
+                let i = n
+                while i > 0 {
+                    i -= 1
+                    vs[i] = frame_pop(mut frame)
+                    ks[i] = frame_pop(mut frame)
+                }
+                let did = vm_alloc(mut vm, move HeapObj.Dict([]))
+                for j in 0u64..n {
+                    py_dict_set_id(mut vm, did, ks[j], vs[j])
+                }
+                frame.stack.push(PyVal.Obj(did))
+            }
+            Op.BuildString => {
+                let n = ins.arg.to_u64()
+                let parts: Vec<str> = Vec.filled<str>(n, "")
+                let i = n
+                while i > 0 {
+                    i -= 1
+                    parts[i] = py_str(vm, frame_pop(mut frame))
+                }
+                frame.stack.push(PyVal.Str(std.text.join(parts, "")))
+            }
+            Op.FormatValue => {
+                let flags = ins.arg
+                let spec = if (flags & 4u32) != 0 { py_str(vm, frame_pop(mut frame)) } else { "" }
+                let val = frame_pop(mut frame)
+                let conv = flags & 3u32
+                let converted: PyVal = if conv == 1u32 {
+                    PyVal.Str(py_str(vm, val))
+                } else if conv == 2u32 || conv == 3u32 {
+                    PyVal.Str(py_repr(vm, val))
+                } else {
+                    val
+                }
+                frame.stack.push(PyVal.Str(py_format_with_spec(vm, converted, spec)))
+            }
+            Op.ListAppend => {
+                let item = frame_pop(mut frame)
+                if !frame.stack.is_empty() && frame.stack[frame.stack.len() - 1] is PyVal.Obj(lid) {
+                    vm_list_push(mut vm, lid, item)
+                }
+            }
+            Op.ListExtend => {
+                let seq = frame_pop(mut frame)
+                match vm_to_vec(mut vm, seq) {
+                    .Ok(more) => {
+                        if !frame.stack.is_empty() && frame.stack[frame.stack.len() - 1] is PyVal.Obj(lid) {
+                            vm_list_extend_vec(mut vm, lid, more)
+                        }
+                    }
+                    .Err(e) => step_err = .Some(e),
+                }
+            }
+            Op.SetAdd => {
+                let item = frame_pop(mut frame)
+                if !frame.stack.is_empty() && frame.stack[frame.stack.len() - 1] is PyVal.Obj(sid) {
+                    py_set_add_id(mut vm, sid, item)
+                }
+            }
+            Op.SetUpdate => {
+                let seq = frame_pop(mut frame)
+                match vm_to_vec(mut vm, seq) {
+                    .Ok(more) => {
+                        if !frame.stack.is_empty() && frame.stack[frame.stack.len() - 1] is PyVal.Obj(sid) {
+                            for m in more { py_set_add_id(mut vm, sid, m) }
+                        }
+                    }
+                    .Err(e) => step_err = .Some(e),
+                }
+            }
+            Op.MapAdd => {
+                let v = frame_pop(mut frame)
+                let k = frame_pop(mut frame)
+                if !frame.stack.is_empty() && frame.stack[frame.stack.len() - 1] is PyVal.Obj(did) {
+                    py_dict_set_id(mut vm, did, k, v)
+                }
+            }
+            Op.DictMerge => {
+                let mapping = frame_pop(mut frame)
+                if !frame.stack.is_empty() && frame.stack[frame.stack.len() - 1] is PyVal.Obj(did) {
+                    if mapping is PyVal.Obj(mid) && mid < vm.heap.len() {
+                        match vm.heap[mid] {
+                            HeapObj.Dict(ps) => {
+                                let copy = ps.clone()
+                                for (k, v) in copy { py_dict_set_id(mut vm, did, k, v) }
+                            }
+                            HeapObj.Instance(inst) if inst.native_kind == "Environ" => {
+                                let env_dict = vm_env_as_dict(mut vm)
+                                if env_dict is PyVal.Obj(edid) && edid < vm.heap.len() {
+                                    if vm.heap[edid] is HeapObj.Dict(ps) {
+                                        let copy = ps.clone()
+                                        for (k, v) in copy { py_dict_set_id(mut vm, did, k, v) }
+                                    }
+                                }
+                            }
+                            _ => step_err = .Some(vm_exc_err(mut vm, "TypeError", "argument after ** must be a mapping")),
+                        }
+                    } else {
+                        step_err = .Some(vm_exc_err(mut vm, "TypeError", "argument after ** must be a mapping"))
+                    }
+                }
+            }
+            Op.ListToTuple => {
+                let v = frame_pop(mut frame)
+                match vm_to_vec(mut vm, v) {
+                    .Ok(xs) => frame.stack.push(vm_make_tuple(mut vm, xs)),
+                    .Err(e) => step_err = .Some(e),
+                }
+            }
+            Op.UnpackSeq => {
+                let n = ins.arg.to_u64()
+                let seq = frame_pop(mut frame)
+                match vm_to_vec(mut vm, seq) {
+                    .Ok(xs) => {
+                        if xs.len() != n {
+                            step_err = .Some(vm_exc_err(mut vm, "ValueError", "not enough/too many values to unpack (expected $n, got ${xs.len()})"))
+                        } else {
+                            let i = n
+                            while i > 0 {
+                                i -= 1
+                                frame.stack.push(xs[i].clone())
+                            }
+                        }
+                    }
+                    .Err(e) => step_err = .Some(e),
+                }
+            }
+            Op.UnpackEx => {
+                let before = (ins.arg & 0xffffu32).to_u64()
+                let after = ((ins.arg >> 16u32) & 0xffffu32).to_u64()
+                let seq = frame_pop(mut frame)
+                match vm_to_vec(mut vm, seq) {
+                    .Ok(xs) => {
+                        if xs.len() < before + after {
+                            step_err = .Some(vm_exc_err(mut vm, "ValueError", "not enough values to unpack"))
+                        } else {
+                            let mid_end = xs.len() - after
+                            // Push in reverse so first target pops first
+                            let i = xs.len()
+                            while i > mid_end {
+                                i -= 1
+                                frame.stack.push(xs[i].clone())
+                            }
+                            let star_items: Vec<PyVal> = []
+                            for j in before..mid_end { star_items.push(xs[j].clone()) }
+                            frame.stack.push(vm_make_list(mut vm, star_items))
+                            let k = before
+                            while k > 0 {
+                                k -= 1
+                                frame.stack.push(xs[k].clone())
+                            }
+                        }
+                    }
+                    .Err(e) => step_err = .Some(e),
+                }
+            }
+            Op.Jump => { frame.ip = ins.arg.to_u64() }
+            Op.PopJumpIfFalse => {
+                let v = frame_pop(mut frame)
+                if !py_truthy(vm, v) { frame.ip = ins.arg.to_u64() }
+            }
+            Op.PopJumpIfTrue => {
+                let v = frame_pop(mut frame)
+                if py_truthy(vm, v) { frame.ip = ins.arg.to_u64() }
+            }
+            Op.JumpIfFalseOrPop => {
+                let v = if !frame.stack.is_empty() { frame.stack[frame.stack.len() - 1].clone() } else { PyVal.NoneVal }
+                if !py_truthy(vm, v) {
+                    frame.ip = ins.arg.to_u64()
+                } else {
+                    let _ = frame_pop(mut frame)
+                }
+            }
+            Op.JumpIfTrueOrPop => {
+                let v = if !frame.stack.is_empty() { frame.stack[frame.stack.len() - 1].clone() } else { PyVal.NoneVal }
+                if py_truthy(vm, v) {
+                    frame.ip = ins.arg.to_u64()
+                } else {
+                    let _ = frame_pop(mut frame)
+                }
+            }
+            Op.GetIter => {
+                let v = frame_pop(mut frame)
+                match vm_get_iter(mut vm, v) {
+                    .Ok(it) => frame.stack.push(it),
+                    .Err(e) => step_err = .Some(e),
+                }
+            }
+            Op.ForIter => {
+                let it = if !frame.stack.is_empty() { frame.stack[frame.stack.len() - 1].clone() } else { PyVal.NoneVal }
+                match vm_iter_next_obj(mut vm, it) {
+                    .Ok(.Some(item)) => frame.stack.push(item),
+                    .Ok(.None) => {
+                        let _ = frame_pop(mut frame)
+                        frame.ip = ins.arg.to_u64()
+                    }
+                    .Err(e) => step_err = .Some(e),
+                }
+            }
+            Op.SetupLoop => {
+                frame.try_stack.push(TryBlock {
+                    kind: TryKind.Loop,
+                    target_ip: ins.arg.to_u64(),
+                    stack_depth: frame.stack.len(),
+                    exit_fn: PyVal.NoneVal,
+                })
+            }
+            Op.PopLoop => {
+                if !frame.try_stack.is_empty() && frame.try_stack[frame.try_stack.len() - 1].kind == TryKind.Loop {
+                    let _ = frame.try_stack.pop() catch { std.NotFound { .. } => TryBlock { kind: TryKind.Loop, target_ip: 0, stack_depth: 0, exit_fn: PyVal.NoneVal } }
+                }
+            }
+            Op.LoopBreak => {
+                let target = ins.arg.to_u64()
+                match unwind_for_loop_jump(mut vm, mut frame, true, target) {
+                    .Ok(true) => ()
+                    .Ok(false) => { frame.ip = target }
+                    .Err(e) => step_err = .Some(e.clone()),
+                }
+            }
+            Op.LoopContinue => {
+                let target = ins.arg.to_u64()
+                match unwind_for_loop_jump(mut vm, mut frame, false, target) {
+                    .Ok(true) => ()
+                    .Ok(false) => { frame.ip = target }
+                    .Err(e) => step_err = .Some(e.clone()),
+                }
+            }
+            Op.ReturnValue => {
+                let v = frame_pop(mut frame)
+                match unwind_for_return(mut vm, mut frame, v) {
+                    .Ok(true) => ()
+                    .Ok(false) => return .Ok(StepResult.Returned(v)),
+                    .Err(e) => step_err = .Some(e.clone()),
+                }
+            }
+            Op.YieldValue => {
+                let v = frame_pop(mut frame)
+                return .Ok(StepResult.Yielded(v))
+            }
+            Op.YieldFrom => {
+                // Pop the sent value (initial None or resume send_val), then drain sub-iterator on stack
+                let _sent = frame_pop(mut frame)
+                let it = if !frame.stack.is_empty() { frame.stack[frame.stack.len() - 1].clone() } else { PyVal.NoneVal }
+                match vm_iter_next_obj(mut vm, it) {
+                    .Ok(.Some(item)) => {
+                        frame.ip -= 1 // re-enter YieldFrom after caller resumes!
+                        return .Ok(StepResult.Yielded(item))
+                    }
+                    .Ok(.None) => {
+                        let _ = frame_pop(mut frame)
+                        frame.stack.push(PyVal.NoneVal)
+                    }
+                    .Err(e) => step_err = .Some(e),
+                }
+            }
+            Op.SetupExcept => {
+                frame.try_stack.push(TryBlock {
+                    kind: TryKind.Except,
+                    target_ip: ins.arg.to_u64(),
+                    stack_depth: frame.stack.len(),
+                    exit_fn: PyVal.NoneVal,
+                })
+            }
+            Op.SetupFinally => {
+                frame.try_stack.push(TryBlock {
+                    kind: TryKind.Finally,
+                    target_ip: ins.arg.to_u64(),
+                    stack_depth: frame.stack.len(),
+                    exit_fn: PyVal.NoneVal,
+                })
+            }
+            Op.PopBlock => {
+                let _ = frame.try_stack.pop() catch { std.NotFound { .. } => TryBlock { kind: TryKind.Loop, target_ip: 0, stack_depth: 0, exit_fn: PyVal.NoneVal } }
+            }
+            Op.EndFinally => {
+                let pend = frame.pending_unwind.clone()
+                frame.pending_unwind = .None
+                match pend {
+                    .None => ()
+                    .Some(UnwindReason.Exc(ex)) => {
+                        step_err = .Some(VmErr.PyExc(ex))
+                    }
+                    .Some(UnwindReason.Return(rv)) => {
+                        match unwind_for_return(mut vm, mut frame, rv) {
+                            .Ok(true) => ()
+                            .Ok(false) => return .Ok(StepResult.Returned(rv)),
+                            .Err(e) => step_err = .Some(e.clone()),
+                        }
+                    }
+                    .Some(UnwindReason.Break(tgt)) => {
+                        match unwind_for_loop_jump(mut vm, mut frame, true, tgt) {
+                            .Ok(true) => ()
+                            .Ok(false) => { frame.ip = tgt }
+                            .Err(e) => step_err = .Some(e.clone()),
+                        }
+                    }
+                    .Some(UnwindReason.Continue(tgt)) => {
+                        match unwind_for_loop_jump(mut vm, mut frame, false, tgt) {
+                            .Ok(true) => ()
+                            .Ok(false) => { frame.ip = tgt }
+                            .Err(e) => step_err = .Some(e.clone()),
+                        }
+                    }
+                }
+            }
+            Op.Raise => {
+                let _cause = if ins.arg == 2u32 { frame_pop(mut frame) } else { PyVal.NoneVal }
+                let ev = frame_pop(mut frame)
+                let exc_obj: PyVal = match ev {
+                    PyVal.Obj(eid) if eid < vm.heap.len() => {
+                        match vm.heap[eid] {
+                            HeapObj.ExceptionObj(_) => ev,
+                            HeapObj.Class(cls) => vm_make_exc(mut vm, cls.name.clone(), ""),
+                            HeapObj.Instance(_) => ev,
+                            _ => vm_make_exc(mut vm, "TypeError", "exceptions must derive from BaseException"),
+                        }
+                    }
+                    _ => vm_make_exc(mut vm, "TypeError", "exceptions must derive from BaseException"),
+                }
+                step_err = .Some(VmErr.PyExc(exc_obj))
+            }
+            Op.Reraise => {
+                match frame.active_exc.clone() {
+                    .Some(ex) => step_err = .Some(VmErr.PyExc(ex)),
+                    .None => step_err = .Some(vm_exc_err(mut vm, "RuntimeError", "No active exception to reraise")),
+                }
+            }
+            Op.MatchExc => {
+                let matcher = frame_pop(mut frame)
+                let matched = match frame.active_exc.clone() {
+                    .Some(ex) => py_exc_matches(vm, ex, matcher),
+                    .None => false,
+                }
+                frame.stack.push(PyVal.Bool(matched))
+            }
+            Op.LoadExc => {
+                frame.stack.push(frame.active_exc.clone() ?? PyVal.NoneVal)
+            }
+            Op.ClearExc => {
+                frame.active_exc = .None
+            }
+            Op.AssertFail => {
+                let msg_v = frame_pop(mut frame)
+                let msg = if msg_v is PyVal.NoneVal { "" } else { py_str(vm, msg_v) }
+                step_err = .Some(vm_exc_err(mut vm, "AssertionError", msg))
+            }
+            Op.WithEnter => {
+                let cm = frame_pop(mut frame)
+                match vm_getattr(mut vm, cm, "__exit__") {
+                    .Err(e) => step_err = .Some(e),
+                    .Ok(exit_fn) => {
+                        match vm_getattr(mut vm, cm, "__enter__") {
+                            .Err(e) => step_err = .Some(e),
+                            .Ok(enter_fn) => {
+                                match vm_call(mut vm, enter_fn, [], []) {
+                                    .Err(e) => step_err = .Some(e),
+                                    .Ok(enter_res) => {
+                                        frame.try_stack.push(TryBlock {
+                                            kind: TryKind.With,
+                                            target_ip: ins.arg.to_u64(),
+                                            stack_depth: frame.stack.len(),
+                                            exit_fn,
+                                        })
+                                        frame.stack.push(enter_res)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Op.WithExitNormal => {
+                if !frame.try_stack.is_empty() && frame.try_stack[frame.try_stack.len() - 1].kind == TryKind.With {
+                    let blk = frame.try_stack.pop() catch {
+                        std.NotFound { .. } => TryBlock { kind: TryKind.With, target_ip: 0, stack_depth: 0, exit_fn: PyVal.NoneVal }
+                    }
+                    if vm_call(mut vm, blk.exit_fn, [PyVal.NoneVal, PyVal.NoneVal, PyVal.NoneVal], []) is .Err(e) {
+                        step_err = .Some(e)
+                    }
+                }
+            }
+            Op.MakeFunction => {
+                let flags = ins.arg
+                let cid_val = frame_pop(mut frame)
+                let cid: u32 = (py_as_i64(cid_val) ?? 0).to_u32()
+                let closure: Vec<u64> = []
+                if (flags & 8u32) != 0 {
+                    let ctup = frame_pop(mut frame)
+                    if ctup is PyVal.Obj(tid) && tid < vm.heap.len() {
+                        if vm.heap[tid] is HeapObj.Tuple(xs) {
+                            for x in xs { closure.push((py_as_i64(x) ?? 0).to_u64()) }
+                        }
+                    }
+                }
+                let kwdefaults: Vec<(str, PyVal)> = []
+                if (flags & 2u32) != 0 {
+                    let kd = frame_pop(mut frame)
+                    if kd is PyVal.Obj(did) && did < vm.heap.len() {
+                        if vm.heap[did] is HeapObj.Dict(ps) {
+                            for (k, v) in ps { kwdefaults.push((py_str(vm, k), v.clone())) }
+                        }
+                    }
+                }
+                let defaults: Vec<PyVal> = []
+                if (flags & 1u32) != 0 {
+                    let dt = frame_pop(mut frame)
+                    if dt is PyVal.Obj(tid) && tid < vm.heap.len() {
+                        if vm.heap[tid] is HeapObj.Tuple(xs) {
+                            for x in xs { defaults.push(x.clone()) }
+                        }
+                    }
+                }
+                let fco = vm_get_code(vm, frame.code_unit_id, cid)
+                let fn_val = vm_alloc_val(mut vm, move HeapObj.Function(PyFunc {
+                    code_unit_id: frame.code_unit_id,
+                    code_id: cid,
+                    name: fco.name.clone(),
+                    qualname: fco.name.clone(),
+                    defaults,
+                    kwdefaults,
+                    closure,
+                    globals_mod: frame.globals_mod,
+                    owner_class_id: .None,
+                    attrs: [],
+                }))
+                frame.stack.push(fn_val)
+            }
+            Op.Call => {
+                let argc = ins.arg.to_u64()
+                let pos_args: Vec<PyVal> = Vec.filled<PyVal>(argc, PyVal.NoneVal)
+                let i = argc
+                while i > 0 {
+                    i -= 1
+                    pos_args[i] = frame_pop(mut frame)
+                }
+                let callee = frame_pop(mut frame)
+                match vm_call(mut vm, callee, pos_args, []) {
+                    .Ok(r) => frame.stack.push(r),
+                    .Err(e) => step_err = .Some(e),
+                }
+            }
+            Op.CallKw => {
+                let total_args = ins.arg.to_u64()
+                let kwnames_val = frame_pop(mut frame)
+                let kwnames: Vec<str> = []
+                if kwnames_val is PyVal.Obj(kid) && kid < vm.heap.len() {
+                    if vm.heap[kid] is HeapObj.Tuple(xs) {
+                        for x in xs { kwnames.push(py_str(vm, x)) }
+                    }
+                }
+                let nkw = kwnames.len()
+                let npos = if total_args >= nkw { total_args - nkw } else { 0 }
+                let kw_args: Vec<(str, PyVal)> = Vec.filled<(str, PyVal)>(nkw, ("", PyVal.NoneVal))
+                let ki = nkw
+                while ki > 0 {
+                    ki -= 1
+                    kw_args[ki] = (kwnames[ki].clone(), frame_pop(mut frame))
+                }
+                let pos_args: Vec<PyVal> = Vec.filled<PyVal>(npos, PyVal.NoneVal)
+                let pi = npos
+                while pi > 0 {
+                    pi -= 1
+                    pos_args[pi] = frame_pop(mut frame)
+                }
+                let callee = frame_pop(mut frame)
+                match vm_call(mut vm, callee, pos_args, kw_args) {
+                    .Ok(r) => frame.stack.push(r),
+                    .Err(e) => step_err = .Some(e),
+                }
+            }
+            Op.CallEx => {
+                let kw_dict_val = frame_pop(mut frame)
+                let pos_list_val = frame_pop(mut frame)
+                let callee = frame_pop(mut frame)
+                let pos_args: Vec<PyVal> = match vm_to_vec(mut vm, pos_list_val) {
+                    .Ok(xs) => xs,
+                    .Err(e) => { step_err = .Some(e); [] }
+                }
+                let kw_args: Vec<(str, PyVal)> = []
+                if step_err is .None && kw_dict_val is PyVal.Obj(did) && did < vm.heap.len() {
+                    if vm.heap[did] is HeapObj.Dict(ps) {
+                        for (k, v) in ps { kw_args.push((py_str(vm, k), v.clone())) }
+                    }
+                }
+                if step_err is .None {
+                    match vm_call(mut vm, callee, pos_args, kw_args) {
+                        .Ok(r) => frame.stack.push(r),
+                        .Err(e) => step_err = .Some(e),
+                    }
+                }
+            }
+            Op.BuildClass => {
+                let _kw_val = frame_pop(mut frame)
+                let bases_val = frame_pop(mut frame)
+                let name_val = frame_pop(mut frame)
+                let body_fn = frame_pop(mut frame)
+                let cls_name = py_str(vm, name_val)
+                let base_ids: Vec<u64> = []
+                if bases_val is PyVal.Obj(bid) && bid < vm.heap.len() {
+                    if vm.heap[bid] is HeapObj.Tuple(bxs) {
+                        for b in bxs {
+                            if b is PyVal.Obj(bcid) && bcid < vm.heap.len() {
+                                if vm.heap[bcid] is HeapObj.Class(_) {
+                                    base_ids.push(bcid)
+                                }
+                            }
+                        }
+                    }
+                }
+                let ns_id = vm_alloc(mut vm, move HeapObj.Dict([]))
+                let mod_name = if frame.globals_mod < vm.heap.len() {
+                    if vm.heap[frame.globals_mod] is HeapObj.Module(m) { m.name.clone() } else { "__main__" }
+                } else { "__main__" }
+                py_dict_set_id(mut vm, ns_id, PyVal.Str("__module__"), PyVal.Str(mod_name.clone()))
+                py_dict_set_id(mut vm, ns_id, PyVal.Str("__qualname__"), PyVal.Str(cls_name.clone()))
+                let ann_dict = vm_make_dict(mut vm, [])
+                py_dict_set_id(mut vm, ns_id, PyVal.Str("__annotations__"), ann_dict)
+
+                if body_fn is PyVal.Obj(fid) && fid < vm.heap.len() {
+                    if vm.heap[fid] is HeapObj.Function(bf) {
+                        let cframe = ExecFrame {
+                            code_unit_id: bf.code_unit_id,
+                            code_id: bf.code_id,
+                            globals_mod: bf.globals_mod,
+                            locals_dict: .Some(ns_id),
+                            ip: 0,
+                            stack: [],
+                            locals: [],
+                            cells: bf.closure.clone(),
+                            try_stack: [],
+                            active_exc: .None,
+                            pending_unwind: .None,
+                        }
+                        if vm_exec_frame(mut vm, mut cframe) is .Err(e) {
+                            step_err = .Some(e)
+                        }
+                    }
+                }
+                if step_err is .None {
+                    let cls_attrs: Vec<(str, PyVal)> = []
+                    if vm.heap[ns_id] is HeapObj.Dict(ps) {
+                        for (k, v) in ps { cls_attrs.push((py_str(vm, k), v.clone())) }
+                    }
+                    let cid = vm.heap.len()
+                    let mro = py_compute_mro(vm, cid, base_ids.view_of())
+                    // Tag methods with their owning class for Python 3 zero-arg `super()`!
+                    for (_, av) in cls_attrs {
+                        if av is PyVal.Obj(aid) && aid < vm.heap.len() {
+                            let tag_ids: Vec<u64> = match vm.heap[aid] {
+                                HeapObj.Function(_) => [aid],
+                                HeapObj.ClassMethod(PyVal.Obj(fid)) => [fid],
+                                HeapObj.Property { fget, fset, fdel } => {
+                                    let tids: Vec<u64> = []
+                                    if fget is PyVal.Obj(x) { tids.push(x) }
+                                    if fset is PyVal.Obj(x) { tids.push(x) }
+                                    if fdel is PyVal.Obj(x) { tids.push(x) }
+                                    tids
+                                }
+                                _ => [],
+                            }
+                            for tid in tag_ids {
+                                vm_func_set_owner_class(mut vm, tid, cid)
+                            }
+                        }
+                    }
+                    let _ = vm_alloc(mut vm, move HeapObj.Class(PyClass {
+                        id: cid,
+                        name: cls_name,
+                        bases: base_ids,
+                        mro,
+                        attrs: cls_attrs,
+                        module: mod_name,
+                    }))
+                    // Enum subclass post-processing: wrap members as Enum instances!
+                    vm_postprocess_enum_class(mut vm, cid)
+                    frame.stack.push(PyVal.Obj(cid))
+                }
+            }
+            Op.ImportName => {
+                let mod_name = py_str(vm, frame_pop(mut frame))
+                let level = (ins.arg >> 1u32).to_u64()
+                let return_leaf = (ins.arg & 1u32) != 0
+                match vm_import_module(mut vm, mod_name, level, frame.globals_mod, return_leaf) {
+                    .Ok(mv) => frame.stack.push(mv),
+                    .Err(e) => step_err = .Some(e),
+                }
+            }
+            Op.ImportFrom => {
+                let attr = co.names[ins.arg.to_u64()]
+                let mod_val = if !frame.stack.is_empty() { frame.stack[frame.stack.len() - 1].clone() } else { PyVal.NoneVal }
+                match vm_getattr(mut vm, mod_val, attr) {
+                    .Ok(v) => frame.stack.push(v),
+                    .Err(_) => {
+                        // Maybe `from pkg import submod` where submod is a submodule!
+                        let mname = match mod_val {
+                            PyVal.Obj(mid) if mid < vm.heap.len() => {
+                                if vm.heap[mid] is HeapObj.Module(m) { m.name.clone() } else { "" }
+                            }
+                            _ => "",
+                        }
+                        if !mname.is_empty() {
+                            match vm_import_module(mut vm, "$mname.$attr", 0, frame.globals_mod, true) {
+                                .Ok(subv) => frame.stack.push(subv),
+                                .Err(VmErr.Unsupported(u)) => step_err = .Some(VmErr.Unsupported(u)),
+                                .Err(_) => step_err = .Some(vm_exc_err(mut vm, "ImportError", "cannot import name '$attr' from '$mname'")),
+                            }
+                        } else {
+                            step_err = .Some(vm_exc_err(mut vm, "ImportError", "cannot import name '$attr'"))
+                        }
+                    }
+                }
+            }
+            Op.ImportStar => {
+                let mod_val = frame_pop(mut frame)
+                if mod_val is PyVal.Obj(mid) && mid < vm.heap.len() {
+                    if vm.heap[mid] is HeapObj.Module(m) {
+                        let pairs = m.attrs.clone()
+                        for (k, v) in pairs {
+                            if !k.starts_with("_") {
+                                vm_mod_set(mut vm, frame.globals_mod, k, v)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if step_err is .Some(err) {
+            match err {
+                VmErr.Unsupported(reason) => return .Err(VmErr.Unsupported(reason)),
+                VmErr.PyExc(ex) => {
+                    if ex is PyVal.Obj(eid) {
+                        vm_exc_push_tb(mut vm, eid, "  File \"${co.filename}\", line ${ins.line}, in ${co.name}")
+                    }
+                    let handled = unwind_exception(mut vm, mut frame, ex.clone())?
+                    if !handled {
+                        return .Err(VmErr.PyExc(ex))
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn vm_exec_source_in_module(
+    mut vm: Vm,
+    src: str,
+    filename: str,
+    mod_id: u64
+) -> Result<PyVal, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+    let cu = match compile_python_module(src, filename) {
+        .Ok(u) => u,
+        .Err(msg) => {
+            if msg.starts_with("UnsupportedFeature:") {
+                return .Err(vm_unsupported(mut vm, msg))
+            }
+            if msg.starts_with("IndentationError") {
+                return .Err(vm_exc_err(mut vm, "IndentationError", msg))
+            }
+            return .Err(vm_exc_err(mut vm, "SyntaxError", msg))
+        }
+    }
+    let uid = vm.units.len()
+    vm.units.push(cu)
+    let frame = ExecFrame {
+        code_unit_id: uid,
+        code_id: 0,
+        globals_mod: mod_id,
+        locals_dict: .None,
+        ip: 0,
+        stack: [],
+        locals: [],
+        cells: [],
+        try_stack: [],
+        active_exc: .None,
+        pending_unwind: .None,
+    }
+    match vm_exec_frame(mut vm, mut frame)? {
+        StepResult.Returned(v) => .Ok(v),
+        StepResult.Yielded(v) => .Ok(v),
+    }
+}
+
+pub fn vm_eval_expr_in_module(
+    mut vm: Vm,
+    src: str,
+    mod_id: u64
+) -> Result<PyVal, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+    let cu = match compile_python_expr(src) {
+        .Ok(u) => u,
+        .Err(msg) => {
+            if msg.starts_with("UnsupportedFeature:") {
+                return .Err(vm_unsupported(mut vm, msg))
+            }
+            return .Err(vm_exc_err(mut vm, "SyntaxError", msg))
+        }
+    }
+    let uid = vm.units.len()
+    vm.units.push(cu)
+    let frame = ExecFrame {
+        code_unit_id: uid,
+        code_id: 0,
+        globals_mod: mod_id,
+        locals_dict: .None,
+        ip: 0,
+        stack: [],
+        locals: [],
+        cells: [],
+        try_stack: [],
+        active_exc: .None,
+        pending_unwind: .None,
+    }
+    match vm_exec_frame(mut vm, mut frame)? {
+        StepResult.Returned(v) => .Ok(v),
+        StepResult.Yielded(v) => .Ok(v),
+    }
+}
+
+fn format_py_exception(vm: Vm, exc: PyVal) -> str {
+    if exc is PyVal.Obj(eid) && eid < vm.heap.len() {
+        if vm.heap[eid] is HeapObj.ExceptionObj(eo) {
+            let lines: Vec<str> = ["Traceback (most recent call last):"]
+            let i = eo.traceback.len()
+            while i > 0 {
+                i -= 1
+                lines.push(eo.traceback[i].clone())
+            }
+            if eo.msg.is_empty() {
+                lines.push(eo.exc_type.clone())
+            } else {
+                lines.push("${eo.exc_type}: ${eo.msg}")
+            }
+            return std.text.join(lines, "\n")
+        }
+    }
+    py_repr(vm, exc)
+}
+
+pub enum BpyModuleOutcome {
+    Executed(btest.py_embed.ModuleRunResult),
+    Fallback(str),
+}
+
+pub struct BpyRunRequest {
+    pub repo: str
+    pub module_name: str
+    pub rel_path: str
+    pub cache_key: str
+    pub invalidated_by: Vec<str>
+}
+
+pub fn run_python_module_bpy(
+    req: BpyRunRequest
+) -> BpyModuleOutcome needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+    let repo = req.repo
+    let module_name = req.module_name
+    let rel_path = req.rel_path
+    let cache_key = req.cache_key
+    let invalidated_by = req.invalidated_by
+    let t0 = btest.shim.Shim.now_ns()
+    let full_path = if std.path.is_abs_in(std.path.host_flavor(), rel_path) {
+        rel_path.clone()
+    } else {
+        std.path.join(repo, rel_path)
+    }
+    let raw_bytes = std.sys.Fs.read(full_path) catch {
+        std.sys.IoError { .. } => return BpyModuleOutcome.Fallback("cannot read source file: $full_path")
+    }
+    let src = btest.discover.decode_utf8_ascii_fallback(raw_bytes.view_of())
+
+    // Fast pre-check for hard C-extension / async / process-pool modules that always require Stage 1 embed.
+    // Note: `subprocess`, `fcntl`, `signal`, `threading`, `socket` are loaded lazily in `bpy` and trap
+    // immediately with `VmErr.Unsupported` -> `Fallback` if any OS-exec/lock/socket/thread op is actually
+    // invoked unmocked! That way pure-Python tests whose modules merely import `subprocess` or mock it run
+    // 100% natively in pure Blood with 0 CPython loaded and 0 false greens!
+    let cext_mods: Vec<str> = ["ctypes", "multiprocessing", "resource", "asyncio"]
+    for cm in cext_mods {
+        if src.contains("import $cm") || src.contains("from $cm") {
+            return BpyModuleOutcome.Fallback("module imports OS/C-extension stdlib '$cm' requiring Stage 1 embed")
+        }
+    }
+
+    let vm = vm_create(repo, module_name)
+    defer Vm.close(move vm)
+
+    let mod_id = vm_alloc(mut vm, move HeapObj.Module(PyModule {
+        name: module_name.clone(),
+        file: full_path.clone(),
+        attrs: [
+            ("__name__", PyVal.Str(module_name.clone())),
+            ("__file__", PyVal.Str(full_path.clone())),
+            ("__package__", PyVal.Str("")),
+            ("__doc__", PyVal.NoneVal),
+        ],
+    }))
+    vm.modules.insert(module_name.clone(), mod_id)
+
+    // Execute module top-level definitions
+    match vm_exec_source_in_module(mut vm, src, full_path, mod_id) {
+        .Ok(_) => ()
+        .Err(VmErr.Unsupported(reason)) => return BpyModuleOutcome.Fallback(reason),
+        .Err(VmErr.PyExc(ex)) => {
+            if vm.unsupported_reason is .Some(ur) {
+                return BpyModuleOutcome.Fallback(ur.clone())
+            }
+            let dur_us: u64 = if btest.shim.Shim.now_ns() > t0 {
+                ((btest.shim.Shim.now_ns() - t0) / 1000).to_u64()
+            } else { 0 }
+            let detail = format_py_exception(vm, ex)
+            return BpyModuleOutcome.Executed(btest.py_embed.ModuleRunResult {
+                module: module_name.clone(),
+                ok: false,
+                passed: 0,
+                failed: 0,
+                errors: 1,
+                skipped: 0,
+                duration_us: dur_us,
+                path_mutated: false,
+                sigaction_leaked: false,
+                vexec_inproc: 0,
+                vexec_real: 0,
+                vexec_python_real: 0,
+                vexec_sandbox_pool_hits: 0,
+                cached_pass: false,
+                cache_key: cache_key.clone(),
+                invalidated_by: invalidated_by.clone(),
+                tests: [btest.py_embed.TestCaseOutcome {
+                    id: module_name.clone(),
+                    status: "error",
+                    duration_us: dur_us,
+                    detail,
+                }],
+            })
+        }
+    }
+
+    // Discover & run unittest.TestCase subclasses in the module!
+    let outcomes: Vec<btest.py_embed.TestCaseOutcome> = []
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let errors: u64 = 0
+    let skipped: u64 = 0
+
+    let tc_cls_id = vm.builtin_classes.lookup("TestCase") ?? 0
+    let mod_attrs: Vec<(str, PyVal)> = if vm.heap[mod_id] is HeapObj.Module(m) { m.attrs.clone() } else { [] }
+
+    // Collect TestCase subclasses defined in this module
+    let test_classes: Vec<(str, u64)> = []
+    for (aname, aval) in mod_attrs {
+        if aval is PyVal.Obj(cid) && cid < vm.heap.len() {
+            if vm.heap[cid] is HeapObj.Class(cls) {
+                if cls.id != tc_cls_id && cls.mro.contains(tc_cls_id) {
+                    test_classes.push((aname.clone(), cid))
+                }
+            }
+        }
+    }
+
+    // Optional setUpModule
+    if vm_mod_get(vm, mod_id, "setUpModule") is .Some(sm_fn) {
+        match vm_call(mut vm, sm_fn, [], []) {
+            .Ok(_) => ()
+            .Err(VmErr.Unsupported(u)) => return BpyModuleOutcome.Fallback(u),
+            .Err(VmErr.PyExc(ex)) => {
+                if vm.unsupported_reason is .Some(ur) { return BpyModuleOutcome.Fallback(ur.clone()) }
+                errors += 1
+                outcomes.push(btest.py_embed.TestCaseOutcome {
+                    id: "$module_name.setUpModule",
+                    status: "error",
+                    duration_us: 0,
+                    detail: format_py_exception(vm, ex),
+                })
+                let dur_us: u64 = ((btest.shim.Shim.now_ns() - t0) / 1000).to_u64()
+                return BpyModuleOutcome.Executed(btest.py_embed.ModuleRunResult {
+                    module: module_name.clone(),
+                    ok: false,
+                    passed,
+                    failed,
+                    errors,
+                    skipped,
+                    duration_us: dur_us,
+                    path_mutated: false,
+                    sigaction_leaked: false,
+                    vexec_inproc: 0,
+                    vexec_real: 0,
+                    vexec_python_real: 0,
+                    vexec_sandbox_pool_hits: 0,
+                    cached_pass: false,
+                    cache_key: cache_key.clone(),
+                    invalidated_by: invalidated_by.clone(),
+                    tests: outcomes,
+                })
+            }
+        }
+    }
+
+    for (cls_name, cid) in test_classes {
+        // Check class-level @unittest.skip
+        if py_class_lookup_attr(vm, cid, "__unittest_skip__") is .Some(sk) && py_truthy(vm, sk) {
+            let why = match py_class_lookup_attr(vm, cid, "__unittest_skip_why__") {
+                .Some(w) => py_str(vm, w),
+                .None => "",
+            }
+            let methods = collect_test_methods(vm, cid)
+            for mname in methods {
+                skipped += 1
+                outcomes.push(btest.py_embed.TestCaseOutcome {
+                    id: "$module_name.$cls_name.$mname",
+                    status: "skip",
+                    duration_us: 0,
+                    detail: why.clone(),
+                })
+            }
+            continue
+        }
+
+        let methods = collect_test_methods(vm, cid)
+        if methods.is_empty() { continue }
+
+        // setUpClass
+        let setup_cls_ok = true
+        if py_class_lookup_attr(vm, cid, "setUpClass") is .Some(sc) {
+            let sc_bound = match vm_bind_descriptor(mut vm, sc, PyVal.Obj(cid)) {
+                .Ok(b) => b,
+                .Err(VmErr.Unsupported(u)) => return BpyModuleOutcome.Fallback(u),
+                .Err(_) => PyVal.NoneVal,
+            }
+            if !(sc_bound is PyVal.NoneVal) {
+                match vm_call(mut vm, sc_bound, [], []) {
+                    .Ok(_) => ()
+                    .Err(VmErr.Unsupported(u)) => return BpyModuleOutcome.Fallback(u),
+                    .Err(VmErr.PyExc(ex)) => {
+                        if vm.unsupported_reason is .Some(ur) { return BpyModuleOutcome.Fallback(ur.clone()) }
+                        setup_cls_ok = false
+                        errors += 1
+                        outcomes.push(btest.py_embed.TestCaseOutcome {
+                            id: "$module_name.$cls_name.setUpClass",
+                            status: "error",
+                            duration_us: 0,
+                            detail: format_py_exception(vm, ex),
+                        })
+                    }
+                }
+            }
+        }
+        if !setup_cls_ok { continue }
+
+        for mname in methods {
+            let tid = "$module_name.$cls_name.$mname"
+            let mt0 = btest.shim.Shim.now_ns()
+            vm.current_test_id = tid.clone()
+            vm.subtest_failures = []
+
+            // Check method-level @unittest.skip / @unittest.expectedFailure
+            let method_val = py_class_lookup_attr(vm, cid, mname) ?? PyVal.NoneVal
+            let is_skip = false
+            let skip_why = ""
+            let is_xfail = false
+            if method_val is PyVal.Obj(mfid) && mfid < vm.heap.len() {
+                if vm.heap[mfid] is HeapObj.Function(mf) {
+                    if attrs_get(mf.attrs.view_of(), "__unittest_skip__") is .Some(skv) && py_truthy(vm, skv) {
+                        is_skip = true
+                        skip_why = match attrs_get(mf.attrs.view_of(), "__unittest_skip_why__") {
+                            .Some(w) => py_str(vm, w),
+                            .None => "",
+                        }
+                    }
+                    if attrs_get(mf.attrs.view_of(), "__unittest_expecting_failure__") is .Some(xf) && py_truthy(vm, xf) {
+                        is_xfail = true
+                    }
+                }
+            }
+            if is_skip {
+                skipped += 1
+                outcomes.push(btest.py_embed.TestCaseOutcome {
+                    id: tid,
+                    status: "skip",
+                    duration_us: 0,
+                    detail: skip_why,
+                })
+                continue
+            }
+
+            // Instantiate TestCase
+            let cleanups_list = vm_make_list(mut vm, [])
+            let inst_val = vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+                class_id: cid,
+                attrs: [
+                    ("_testMethodName", PyVal.Str(mname.clone())),
+                    ("_testId", PyVal.Str(tid.clone())),
+                    ("_cleanups", cleanups_list),
+                ],
+                native_kind: "TestCase",
+                native_idx: 0,
+            }))
+
+            let status = "pass"
+            let detail = ""
+            let did_setup = false
+
+            // setUp
+            if py_class_lookup_attr(vm, cid, "setUp") is .Some(su) {
+                match vm_call(mut vm, su, [inst_val.clone()], []) {
+                    .Ok(_) => did_setup = true,
+                    .Err(VmErr.Unsupported(u)) => return BpyModuleOutcome.Fallback(u),
+                    .Err(VmErr.PyExc(ex)) => {
+                        if vm.unsupported_reason is .Some(ur) { return BpyModuleOutcome.Fallback(ur.clone()) }
+                        if py_exc_matches(vm, ex, PyVal.Str("SkipTest")) {
+                            status = "skip"
+                            detail = py_str(vm, ex)
+                        } else {
+                            status = "error"
+                            detail = format_py_exception(vm, ex)
+                        }
+                    }
+                }
+            } else {
+                did_setup = true
+            }
+
+            // Test method body
+            if did_setup {
+                match vm_call(mut vm, method_val, [inst_val.clone()], []) {
+                    .Ok(_) => ()
+                    .Err(VmErr.Unsupported(u)) => return BpyModuleOutcome.Fallback(u),
+                    .Err(VmErr.PyExc(ex)) => {
+                        if vm.unsupported_reason is .Some(ur) { return BpyModuleOutcome.Fallback(ur.clone()) }
+                        if py_exc_matches(vm, ex, PyVal.Str("SkipTest")) {
+                            status = "skip"
+                            detail = py_str(vm, ex)
+                        } else if py_exc_matches(vm, ex, PyVal.Str("AssertionError")) {
+                            status = "fail"
+                            detail = format_py_exception(vm, ex)
+                        } else {
+                            status = "error"
+                            detail = format_py_exception(vm, ex)
+                        }
+                    }
+                }
+
+                // tearDown
+                if py_class_lookup_attr(vm, cid, "tearDown") is .Some(td) {
+                    match vm_call(mut vm, td, [inst_val.clone()], []) {
+                        .Ok(_) => ()
+                        .Err(VmErr.Unsupported(u)) => return BpyModuleOutcome.Fallback(u),
+                        .Err(VmErr.PyExc(ex)) => {
+                            if vm.unsupported_reason is .Some(ur) { return BpyModuleOutcome.Fallback(ur.clone()) }
+                            if status == "pass" {
+                                status = "error"
+                                detail = format_py_exception(vm, ex)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Run addCleanup callbacks in LIFO order
+            if inst_val is PyVal.Obj(iid) && iid < vm.heap.len() {
+                let cbs: Vec<PyVal> = if vm.heap[iid] is HeapObj.Instance(inst) {
+                    if attrs_get(inst.attrs.view_of(), "_cleanups") is .Some(PyVal.Obj(clid)) && clid < vm.heap.len() {
+                        if vm.heap[clid] is HeapObj.List(l) { l.clone() } else { [] }
+                    } else { [] }
+                } else { [] }
+                let ci = cbs.len()
+                while ci > 0 {
+                    ci -= 1
+                    if cbs[ci] is PyVal.Obj(tid2) && tid2 < vm.heap.len() {
+                        let cparts: Option<Vec<PyVal>> = if vm.heap[tid2] is HeapObj.Tuple(parts) && parts.len() == 3 { .Some(parts.clone()) } else { .None }
+                        if cparts is .Some(parts) {
+                            let cfn = parts[0].clone()
+                            let cargs = match vm_to_vec(mut vm, parts[1]) {
+                                .Ok(v) => v,
+                                .Err(VmErr.Unsupported(u)) => return BpyModuleOutcome.Fallback(u),
+                                .Err(VmErr.PyExc(_)) => [],
+                            }
+                            let ckw: Vec<(str, PyVal)> = []
+                            if parts[2] is PyVal.Obj(kdid) && kdid < vm.heap.len() {
+                                if vm.heap[kdid] is HeapObj.Dict(ps) {
+                                    for (k, v) in ps { ckw.push((py_str(vm, k), v.clone())) }
+                                }
+                            }
+                            if vm_call(mut vm, cfn, cargs, ckw) is .Err(VmErr.Unsupported(u)) {
+                                return BpyModuleOutcome.Fallback(u)
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mdur_us: u64 = if btest.shim.Shim.now_ns() > mt0 {
+                ((btest.shim.Shim.now_ns() - mt0) / 1000).to_u64()
+            } else { 0 }
+
+            // Handle subTest failures
+            let had_subtest_fail = !vm.subtest_failures.is_empty()
+            for sf in vm.subtest_failures {
+                if sf.status == "fail" { failed += 1 } else { errors += 1 }
+                outcomes.push(btest.py_embed.TestCaseOutcome {
+                    id: sf.id.clone(),
+                    status: sf.status.clone(),
+                    duration_us: 0,
+                    detail: sf.detail.clone(),
+                })
+            }
+
+            // Handle @unittest.expectedFailure
+            if is_xfail {
+                if status == "fail" || status == "error" || had_subtest_fail {
+                    status = "xfail"
+                    detail = ""
+                } else if status == "pass" {
+                    status = "fail"
+                    detail = "unexpected success"
+                }
+            }
+
+            if status == "pass" || status == "xfail" {
+                if !had_subtest_fail {
+                    passed += 1
+                    outcomes.push(btest.py_embed.TestCaseOutcome {
+                        id: tid,
+                        status,
+                        duration_us: mdur_us,
+                        detail,
+                    })
+                }
+            } else if status == "skip" {
+                skipped += 1
+                outcomes.push(btest.py_embed.TestCaseOutcome {
+                    id: tid,
+                    status,
+                    duration_us: mdur_us,
+                    detail,
+                })
+            } else if status == "fail" {
+                failed += 1
+                outcomes.push(btest.py_embed.TestCaseOutcome {
+                    id: tid,
+                    status,
+                    duration_us: mdur_us,
+                    detail,
+                })
+            } else {
+                errors += 1
+                outcomes.push(btest.py_embed.TestCaseOutcome {
+                    id: tid,
+                    status,
+                    duration_us: mdur_us,
+                    detail,
+                })
+            }
+        }
+
+        // tearDownClass
+        if py_class_lookup_attr(vm, cid, "tearDownClass") is .Some(tdc) {
+            let tdc_bound = match vm_bind_descriptor(mut vm, tdc, PyVal.Obj(cid)) {
+                .Ok(b) => b,
+                .Err(VmErr.Unsupported(u)) => return BpyModuleOutcome.Fallback(u),
+                .Err(_) => PyVal.NoneVal,
+            }
+            if !(tdc_bound is PyVal.NoneVal) {
+                match vm_call(mut vm, tdc_bound, [], []) {
+                    .Ok(_) => ()
+                    .Err(VmErr.Unsupported(u)) => return BpyModuleOutcome.Fallback(u),
+                    .Err(VmErr.PyExc(ex)) => {
+                        if vm.unsupported_reason is .Some(ur) { return BpyModuleOutcome.Fallback(ur.clone()) }
+                        errors += 1
+                        outcomes.push(btest.py_embed.TestCaseOutcome {
+                            id: "$module_name.$cls_name.tearDownClass",
+                            status: "error",
+                            duration_us: 0,
+                            detail: format_py_exception(vm, ex),
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    // Optional tearDownModule
+    if vm_mod_get(vm, mod_id, "tearDownModule") is .Some(tdm_fn) {
+        match vm_call(mut vm, tdm_fn, [], []) {
+            .Ok(_) => ()
+            .Err(VmErr.Unsupported(u)) => return BpyModuleOutcome.Fallback(u),
+            .Err(VmErr.PyExc(ex)) => {
+                if vm.unsupported_reason is .Some(ur) { return BpyModuleOutcome.Fallback(ur.clone()) }
+                errors += 1
+                outcomes.push(btest.py_embed.TestCaseOutcome {
+                    id: "$module_name.tearDownModule",
+                    status: "error",
+                    duration_us: 0,
+                    detail: format_py_exception(vm, ex),
+                })
+            }
+        }
+    }
+
+    let dur_us: u64 = if btest.shim.Shim.now_ns() > t0 {
+        ((btest.shim.Shim.now_ns() - t0) / 1000).to_u64()
+    } else { 0 }
+
+    BpyModuleOutcome.Executed(btest.py_embed.ModuleRunResult {
+        module: module_name.clone(),
+        ok: failed == 0 && errors == 0,
+        passed,
+        failed,
+        errors,
+        skipped,
+        duration_us: dur_us,
+        path_mutated: false,
+        sigaction_leaked: false,
+        vexec_inproc: 0,
+        vexec_real: 0,
+        vexec_python_real: 0,
+        vexec_sandbox_pool_hits: 0,
+        cached_pass: false,
+        cache_key: cache_key.clone(),
+        invalidated_by: invalidated_by.clone(),
+        tests: outcomes,
+    })
+}
+
+fn collect_test_methods(vm: Vm, cls_id: u64) -> Vec<str> {
+    let seen = Set.new<str>()
+    let out: Vec<str> = []
+    if cls_id >= vm.heap.len() { return out }
+    let mro = if vm.heap[cls_id] is HeapObj.Class(c) { c.mro.clone() } else { return out }
+    for mid in mro {
+        if mid < vm.heap.len() && vm.heap[mid] is HeapObj.Class(mc) {
+            for (k, v) in mc.attrs {
+                if k.starts_with("test") && v is PyVal.Obj(vid) && vid < vm.heap.len() {
+                    if vm.heap[vid] is HeapObj.Function(_) || vm.heap[vid] is HeapObj.Instance(_) {
+                        if seen.insert(k.clone()) {
+                            out.push(k.clone())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+test "bpy_vm_core_language_and_unittest" {
+    provide { std.sys.Host, btest.shim.Shim } {
+        let td = std.r#test.TempDir.with_prefix("btest-bpy-core-") catch {
+            std.sys.IoError { .. } => { assert(false); return () }
+        }
+        let root = td.path().clone()
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let tfile = std.path.join(root, "test_core.py")
+        let src = "import unittest\n\nclass Base:\n    def greet(self, who):\n        return f'hello {who}'\n\nclass Child(Base):\n    def greet(self, who):\n        return super().greet(who).upper()\n\ndef make_adder(n):\n    def add(x):\n        return x + n\n    return add\n\ndef gen_squares(n):\n    for i in range(n):\n        yield i * i\n\nclass TestCore(unittest.TestCase):\n    log = []\n    @classmethod\n    def setUpClass(cls):\n        cls.log.append('cls_up')\n    @classmethod\n    def tearDownClass(cls):\n        cls.log.append('cls_down')\n    def setUp(self):\n        self.base = 10\n    def test_closures_and_comprehensions(self):\n        add5 = make_adder(5)\n        self.assertEqual(add5(7), 12)\n        self.assertEqual([x * 2 for x in range(4) if x % 2 == 1], [2, 6])\n        self.assertEqual({k: k * k for k in range(3)}, {0: 0, 1: 1, 2: 4})\n        self.assertEqual(list(gen_squares(4)), [0, 1, 4, 9])\n    def test_classes_and_super(self):\n        self.assertEqual(Child().greet('blood'), 'HELLO BLOOD')\n    def test_try_except_finally_and_raises(self):\n        trace = []\n        try:\n            try:\n                raise ValueError('bad input')\n            except ValueError as e:\n                trace.append(str(e))\n            finally:\n                trace.append('fin')\n        finally:\n            trace.append('outer')\n        self.assertEqual(trace, ['bad input', 'fin', 'outer'])\n        with self.assertRaisesRegex(ZeroDivisionError, 'zero'):\n            _ = 1 // 0\n    def test_subtest_pass(self):\n        for i in range(3):\n            with self.subTest(i=i):\n                self.assertEqual(self.base + i, 10 + i)\n    @unittest.skip('expected skip')\n    def test_skipped(self):\n        self.fail('should not run')\n    @unittest.expectedFailure\n    def test_xfail(self):\n        self.assertEqual(1, 2)\n"
+        std.sys.write_text(tfile, src) catch { std.sys.IoError { .. } => { assert(false); return () } }
+        match run_python_module_bpy(BpyRunRequest { repo: root.clone(), module_name: "test_core", rel_path: "test_core.py", cache_key: "k1", invalidated_by: [] }) {
+            BpyModuleOutcome.Executed(res) => {
+                if !res.ok {
+                    for t in res.tests {
+                        if t.status != "pass" && t.status != "skip" {
+                            std.sys.Stdio.eprintln("FAIL ${t.id} (${t.status}): ${t.detail}")
+                        }
+                    }
+                }
+                assert(res.ok)
+                assert(res.passed == 5)
+                assert(res.skipped == 1)
+                assert(res.failed == 0)
+                assert(res.errors == 0)
+            }
+            BpyModuleOutcome.Fallback(why) => {
+                std.sys.Stdio.eprintln("unexpected fallback: $why")
+                assert(false)
+            }
+        }
+        assert(btest.shim.Shim.py_is_loaded() == 0)
+    }
+}
+
+test "bpy_vm_stdlib_json_re_sqlite_pathlib_mock" {
+    provide { std.sys.Host, btest.shim.Shim } {
+        let td = std.r#test.TempDir.with_prefix("btest-bpy-std-") catch {
+            std.sys.IoError { .. } => { assert(false); return () }
+        }
+        let root = td.path().clone()
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let tfile = std.path.join(root, "test_std.py")
+        let src = "import unittest, json, re, sqlite3, pathlib, tempfile, hashlib, base64, collections\nfrom unittest.mock import MagicMock, patch\n\nTARGET = {'val': 1}\n\nclass TestStdlib(unittest.TestCase):\n    def test_json(self):\n        data = {'a': [1, True, None, 'hi'], 'b': 2}\n        s = json.dumps(data, sort_keys=True)\n        self.assertEqual(json.loads(s), data)\n    def test_regex(self):\n        m = re.search(r'([a-z]+)-(\\d+)', 'id=item-42!')\n        self.assertIsNotNone(m)\n        self.assertEqual(m.group(1), 'item')\n        self.assertEqual(m.group(2), '42')\n        self.assertEqual(re.sub(r'\\d+', 'X', 'a1b22'), 'aXbX')\n    def test_sqlite_bsqlite(self):\n        with sqlite3.connect(':memory:') as conn:\n            conn.row_factory = sqlite3.Row\n            conn.execute('CREATE TABLE kv (k TEXT, v INTEGER)')\n            conn.executemany('INSERT INTO kv VALUES (?, ?)', [('a', 10), ('b', 20)])\n            rows = conn.execute('SELECT k, v FROM kv ORDER BY k').fetchall()\n            self.assertEqual(len(rows), 2)\n            self.assertEqual(rows[0]['k'], 'a')\n            self.assertEqual(rows[1]['v'], 20)\n    def test_pathlib_and_tempfile(self):\n        with tempfile.TemporaryDirectory() as d:\n            p = pathlib.Path(d) / 'sub' / 'hello.txt'\n            p.parent.mkdir(parents=True, exist_ok=True)\n            p.write_text('blood-native')\n            self.assertTrue(p.exists())\n            self.assertEqual(p.read_text(), 'blood-native')\n    def test_hashlib_base64_collections(self):\n        h = hashlib.sha256(b'abc').hexdigest()\n        self.assertEqual(h, 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad')\n        self.assertEqual(base64.b64decode(base64.b64encode(b'hello')), b'hello')\n        c = collections.Counter(['x', 'y', 'x'])\n        self.assertEqual(c['x'], 2)\n    def test_mock_and_patch(self):\n        m = MagicMock(return_value=99)\n        self.assertEqual(m(1, 2), 99)\n        m.assert_called_once_with(1, 2)\n        with patch.dict(TARGET, {'val': 42}):\n            self.assertEqual(TARGET['val'], 42)\n        self.assertEqual(TARGET['val'], 1)\n"
+        std.sys.write_text(tfile, src) catch { std.sys.IoError { .. } => { assert(false); return () } }
+        match run_python_module_bpy(BpyRunRequest { repo: root.clone(), module_name: "test_std", rel_path: "test_std.py", cache_key: "k2", invalidated_by: [] }) {
+            BpyModuleOutcome.Executed(res) => {
+                if !res.ok {
+                    for t in res.tests {
+                        if t.status != "pass" && t.status != "skip" {
+                            std.sys.Stdio.eprintln("FAIL ${t.id} (${t.status}): ${t.detail}")
+                        }
+                    }
+                }
+                assert(res.ok)
+                assert(res.passed == 6)
+                assert(res.failed == 0)
+                assert(res.errors == 0)
+            }
+            BpyModuleOutcome.Fallback(why) => {
+                std.sys.Stdio.eprintln("unexpected fallback: $why")
+                assert(false)
+            }
+        }
+        assert(btest.shim.Shim.py_is_loaded() == 0)
+    }
+}
+
+test "bpy_vm_fallback_on_cext_and_detects_failures" {
+    provide { std.sys.Host, btest.shim.Shim } {
+        let td = std.r#test.TempDir.with_prefix("btest-bpy-fb-") catch {
+            std.sys.IoError { .. } => { assert(false); return () }
+        }
+        let root = td.path().clone()
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        // 1) C extension -> clean Fallback, never false green!
+        let cfile = std.path.join(root, "test_cext.py")
+        std.sys.write_text(cfile, "import ctypes\nimport unittest\nclass T(unittest.TestCase):\n    def test_a(self): pass\n") catch { std.sys.IoError { .. } => { assert(false); return () } }
+        match run_python_module_bpy(BpyRunRequest { repo: root.clone(), module_name: "test_cext", rel_path: "test_cext.py", cache_key: "k3", invalidated_by: [] }) {
+            BpyModuleOutcome.Fallback(why) => {
+                if !why.contains("ctypes") { std.sys.Stdio.eprintln("GOT FALLBACK: $why") }
+                assert(why.contains("ctypes"))
+            }
+            BpyModuleOutcome.Executed(r) => {
+                std.sys.Stdio.eprintln("UNEXPECTED EXECUTED: ok=${r.ok} err=${r.errors}")
+                assert(false)
+            }
+        }
+        // 2) Deliberate assertion failure -> caught!
+        let ffile = std.path.join(root, "test_fail.py")
+        std.sys.write_text(ffile, "import unittest\nclass T(unittest.TestCase):\n    def test_bad(self):\n        self.assertEqual(2 + 2, 5)\n") catch { std.sys.IoError { .. } => { assert(false); return () } }
+        match run_python_module_bpy(BpyRunRequest { repo: root.clone(), module_name: "test_fail", rel_path: "test_fail.py", cache_key: "k4", invalidated_by: [] }) {
+            BpyModuleOutcome.Executed(res) => {
+                assert(!res.ok)
+                assert(res.failed == 1)
+                assert(res.passed == 0)
+            }
+            BpyModuleOutcome.Fallback(_) => assert(false),
+        }
+        assert(btest.shim.Shim.py_is_loaded() == 0)
+    }
+}

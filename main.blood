@@ -83,6 +83,9 @@ struct RunLedger {
     modules_total: u64
     modules_cached: u64
     modules_executed: u64
+    bpy_executed: u64
+    bpy_fallback_to_embed: u64
+    libpython_loaded: bool
     tests_passed: u64
     tests_failed: u64
     tests_errors: u64
@@ -118,7 +121,7 @@ Usage:
   btest graph --repo PATH [--platform darwin|linux] [--json]
   btest verify-parity --repo PATH [--platform darwin|linux]
   btest mutate-check
-  btest torture-check
+  btest torture-check [--all]
   btest probe-darwin [--iters N]
   btest sandbox-pool-bench [--iters N]
   btest clone-bench --src DIR [--iters N]
@@ -903,6 +906,9 @@ fn cmd_run(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys.F
                     modules_total: summary.modules_total,
                     modules_cached: summary.modules_cached,
                     modules_executed: summary.modules_executed,
+                    bpy_executed: 0,
+                    bpy_fallback_to_embed: 0,
+                    libpython_loaded: false,
                     tests_passed: summary.tests_passed,
                     tests_failed: summary.tests_failed,
                     tests_errors: summary.tests_errors,
@@ -998,12 +1004,21 @@ fn cmd_run(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys.F
     let disc = btest.discover.discover_repo_parallel(repo, platform)?
     let discover_us: u64 = ((btest.shim.Shim.now_ns() - t_disc0) / 1000).to_u64()
 
-    // 2. Host Python + OS kernel fingerprint + Seatbelt .sb fingerprint + runtime env hash + dependency graph
-    let host = btest.py_embed.discover_python_host()?
+    // 2. OS kernel fingerprint + Seatbelt .sb fingerprint + runtime env hash + dependency graph
+    // IMPORTANT: Never probe host python3 or dlopen(libpython) eagerly when running in pure-Blood bpy mode!
+    let host_opt: Option<btest.py_embed.PythonHostInfo> = if requested_engine == btest.engine.EngineKind.Embed {
+        .Some(btest.py_embed.discover_python_host()?)
+    } else {
+        .None
+    }
     let os_fp = btest.shim.get_os_fingerprint()
     let sb_fp = compute_sb_fingerprint(repo)
     let env_h = btest.graph.hex_u64(btest.shim.Shim.env_hash())
-    let env_contract = "py=${host.version}|plat=$platform|darwin_only=$darwin_only|vexec=${!no_vexec}|nonet=$no_network|sb=$sb_fp|env=$env_h"
+    let py_tag = match host_opt {
+        .Some(h) => h.version.clone(),
+        .None => "bpy-0.1.0",
+    }
+    let env_contract = "py=$py_tag|eng=${btest.engine.engine_name(requested_engine)}|plat=$platform|darwin_only=$darwin_only|vexec=${!no_vexec}|nonet=$no_network|sb=$sb_fp|env=$env_h"
 
     let t_graph0 = btest.shim.Shim.now_ns()
     let graph = btest.graph.build_dep_graph(repo)?
@@ -1167,144 +1182,286 @@ fn cmd_run(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys.F
 
     // Map unit index -> executed result
     let executed_map = Map.new<u64, btest.py_embed.ModuleRunResult>()
-    let py_ver = host.version.clone()
+    let py_ver = match host_opt {
+        .Some(h) => h.version.clone(),
+        .None => "bpy-0.1.0",
+    }
     let worker_rss_sum: u64 = 0
+    let bpy_executed: u64 = 0
+    let bpy_fallback_to_embed: u64 = 0
+    let used_embed_stage1 = false
     let t_exec0 = btest.shim.Shim.now_ns()
 
-    if !uncached_indices.is_empty() && effective_jobs <= 1 {
-        // Serial in-process execution (single embedded libpython, zero worker processes)
-        let booted = btest.py_embed.boot_embedded_python(btest.py_embed.EmbedConfig {
-            host: btest.py_embed.PythonHostInfo {
-                lib_path: host.lib_path.clone(),
-                exe_path: host.exe_path.clone(),
-                version: host.version.clone(),
-            },
-            repo: repo.clone(),
-            vexec_enabled: !no_vexec,
-            no_network,
-        })
-        match booted {
-            .Ok(v) => py_ver = v
-            .Err(msg) => {
-                std.sys.Stdio.eprintln("btest: $msg")
-                return 1
+    // Stage 2 (`bpy`) pure-Blood pass (ZERO CPython loaded!)
+    let embed_indices: Vec<u64> = []
+    if !uncached_indices.is_empty() && (requested_engine == btest.engine.EngineKind.Bpy || requested_engine == btest.engine.EngineKind.Auto) {
+        let bpy_candidates: Vec<u64> = []
+        for uidx in uncached_indices {
+            if units[uidx].kind == "module" {
+                bpy_candidates.push(uidx)
+            } else if requested_engine == btest.engine.EngineKind.Auto {
+                embed_indices.push(uidx)
+                bpy_fallback_to_embed += 1
+            } else {
+                // Explicit --engine bpy on selftest script -> error, never false green or dlopen(libpython)
+                bpy_fallback_to_embed += 1
+                executed_map.insert(uidx, btest.py_embed.ModuleRunResult {
+                    module: units[uidx].name.clone(),
+                    ok: false,
+                    passed: 0,
+                    failed: 0,
+                    errors: 1,
+                    skipped: 0,
+                    duration_us: 0,
+                    path_mutated: false,
+                    sigaction_leaked: false,
+                    vexec_inproc: 0,
+                    vexec_real: 0,
+                    vexec_python_real: 0,
+                    vexec_sandbox_pool_hits: 0,
+                    cached_pass: false,
+                    cache_key: units[uidx].cache_key.clone(),
+                    invalidated_by: units[uidx].invalidated_by.clone(),
+                    tests: [btest.py_embed.TestCaseOutcome {
+                        id: units[uidx].name.clone(),
+                        status: "error",
+                        duration_us: 0,
+                        detail: "selftest script requires --engine auto or --engine embed",
+                    }],
+                })
             }
         }
-        let pool = btest.cow_fixture.FixturePool.create()?
-        defer btest.cow_fixture.FixturePool.close(move pool)
 
-        let si: u64 = 0
-        while si < uncached_indices.len() {
-            let uidx = uncached_indices[si]
+        // Run pure-Blood bpy modules in-process (zero child processes, zero libpython, minimal RSS!)
+        let bpy_done_idx: u64 = 0
+        for uidx in bpy_candidates {
             let u = units[uidx]
-            let cow_dir = pool.lease_home(u.name)?
-            let home_dir = if isolate_home { cow_dir.clone() } else { "" }
-            let target = btest.py_embed.RunTarget {
+            let outcome = btest.engine.bpy_run_module(btest.bpy.BpyRunRequest {
                 repo: repo.clone(),
                 module_name: u.name.clone(),
-                script_path: u.full_path.clone(),
-                home_dir,
-                cow_dir,
+                rel_path: u.rel_path.clone(),
                 cache_key: u.cache_key.clone(),
                 invalidated_by: u.invalidated_by.clone(),
+            })
+            bpy_done_idx += 1
+            match move outcome {
+                btest.bpy.BpyModuleOutcome.Executed(res) => {
+                    bpy_executed += 1
+                    if !res.ok && !as_json {
+                        emit_live_failure(res)
+                    }
+                    if !as_json && verbose {
+                        let st_label = if res.ok { "PASS" } else { "FAIL" }
+                        std.sys.Stdio.write_out(
+                            "  [bpy $bpy_done_idx/${bpy_candidates.len()}] $st_label ${res.module} (${res.passed}p/${res.failed}f/${res.errors}e, ${res.duration_us / 1000}ms)\n"
+                        )?
+                    }
+                    executed_map.insert(uidx, move res)
+                }
+                btest.bpy.BpyModuleOutcome.Fallback(reason) => {
+                    bpy_fallback_to_embed += 1
+                    if requested_engine == btest.engine.EngineKind.Auto {
+                        if !as_json && verbose {
+                            std.sys.Stdio.write_out(
+                                "  [bpy->embed] ${units[uidx].name}: $reason\n"
+                            )?
+                        }
+                        embed_indices.push(uidx)
+                    } else {
+                        let u = units[uidx]
+                        let err_res = btest.py_embed.ModuleRunResult {
+                            module: u.name.clone(),
+                            ok: false,
+                            passed: 0,
+                            failed: 0,
+                            errors: 1,
+                            skipped: 0,
+                            duration_us: 0,
+                            path_mutated: false,
+                            sigaction_leaked: false,
+                            vexec_inproc: 0,
+                            vexec_real: 0,
+                            vexec_python_real: 0,
+                            vexec_sandbox_pool_hits: 0,
+                            cached_pass: false,
+                            cache_key: u.cache_key.clone(),
+                            invalidated_by: u.invalidated_by.clone(),
+                            tests: [btest.py_embed.TestCaseOutcome {
+                                id: u.name.clone(),
+                                status: "error",
+                                duration_us: 0,
+                                detail: "bpy unsupported (use --engine auto for Stage 1 fallback): $reason",
+                            }],
+                        }
+                        if !as_json {
+                            emit_live_failure(err_res)
+                        }
+                        executed_map.insert(uidx, move err_res)
+                    }
+                }
             }
-            let res = if u.kind == "selftest" {
-                btest.py_embed.run_selftest_inproc(target)
-            } else {
-                btest.py_embed.run_module_inproc(target)
-            }
-            if !res.ok && !as_json {
-                emit_live_failure(res)
-            }
-            if !as_json && verbose {
-                let st_label = if res.ok { "PASS" } else { "FAIL" }
-                std.sys.Stdio.write_out(
-                    "  [${si + 1}/${uncached_indices.len()}] $st_label ${res.module} (${res.passed}p/${res.failed}f/${res.errors}e, ${res.duration_us / 1000}ms, vexec=${res.vexec_inproc}/${res.vexec_real}, sb_pool=${res.vexec_sandbox_pool_hits})\n"
-                )?
-            }
-            executed_map.insert(uidx, res)
-            si += 1
         }
-        btest.py_embed.shutdown_embedded_python()
-    } else if !uncached_indices.is_empty() {
-        // Multi-core dynamic work-stealing across persistent btest _worker processes
-        // Sort uncached indices by descending priority (LPT: heaviest units start first)
-        let sorted_order = uncached_indices.clone()
-        sorted_order.sort_by(|a, b| {
-            let pa = units[a].priority
-            let pb = units[b].priority
-            if pa > pb { std.Ordering.Less } else if pa < pb { std.Ordering.Greater } else { std.Ordering.Equal }
-        })
+    } else if requested_engine == btest.engine.EngineKind.Embed {
+        for uidx in uncached_indices { embed_indices.push(uidx) }
+    }
 
-        let self_exe = btest.shim.get_self_exe()
-
-        let next_slot = std.sync.Atomic.new(0u64)
-        let units_view = units.view_of()
-        let order_view = sorted_order.view_of()
-
-        let worker_opts = WorkerOpts {
-            no_vexec,
-            no_network,
-            isolate_home,
-            as_json,
-            verbose,
+    // Stage 1 (`embed`) execution ONLY for modules that requested `--engine embed` or fell back under `--engine auto`
+    let embed_jobs: u64 = if embed_indices.len() <= 1 {
+        1
+    } else {
+        std.num.min(requested_jobs, embed_indices.len())
+    }
+    if !embed_indices.is_empty() {
+        used_embed_stage1 = true
+        if host_opt is .None {
+            host_opt = .Some(btest.py_embed.discover_python_host()?)
         }
-        let worker_outputs: Vec<WorkerCollected> = scope {
-            let handles: Vec<std.tasks.Task<WorkerCollected, std.sys.IoError>> = []
-            let wi: u64 = 0
-            while wi < effective_jobs {
-                let t = fork {
-                    run_parallel_worker_task(
-                        self_exe.clone(),
-                        repo.clone(),
-                        worker_opts,
-                        units_view,
-                        order_view,
-                        next_slot
+        let host = match host_opt {
+            .Some(h) => btest.py_embed.PythonHostInfo {
+                lib_path: h.lib_path.clone(),
+                exe_path: h.exe_path.clone(),
+                version: h.version.clone(),
+            },
+            .None => btest.py_embed.discover_python_host()?,
+        }
+        py_ver = if bpy_executed > 0 { "bpy-0.1.0+${host.version}" } else { host.version.clone() }
+
+        if embed_jobs <= 1 {
+            // Serial in-process execution (single embedded libpython, zero worker processes)
+            let booted = btest.py_embed.boot_embedded_python(btest.py_embed.EmbedConfig {
+                host: btest.py_embed.PythonHostInfo {
+                    lib_path: host.lib_path.clone(),
+                    exe_path: host.exe_path.clone(),
+                    version: host.version.clone(),
+                },
+                repo: repo.clone(),
+                vexec_enabled: !no_vexec,
+                no_network,
+            })
+            match booted {
+                .Ok(v) => {
+                    if bpy_executed == 0 { py_ver = v }
+                }
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln("btest: $msg")
+                    return 1
+                }
+            }
+            let pool = btest.cow_fixture.FixturePool.create()?
+            defer btest.cow_fixture.FixturePool.close(move pool)
+
+            let si: u64 = 0
+            while si < embed_indices.len() {
+                let uidx = embed_indices[si]
+                let u = units[uidx]
+                let cow_dir = pool.lease_home(u.name)?
+                let home_dir = if isolate_home { cow_dir.clone() } else { "" }
+                let target = btest.py_embed.RunTarget {
+                    repo: repo.clone(),
+                    module_name: u.name.clone(),
+                    script_path: u.full_path.clone(),
+                    home_dir,
+                    cow_dir,
+                    cache_key: u.cache_key.clone(),
+                    invalidated_by: u.invalidated_by.clone(),
+                }
+                let res = if u.kind == "selftest" {
+                    btest.py_embed.run_selftest_inproc(target)
+                } else {
+                    btest.py_embed.run_module_inproc(target)
+                }
+                if !res.ok && !as_json {
+                    emit_live_failure(res)
+                }
+                if !as_json && verbose {
+                    let st_label = if res.ok { "PASS" } else { "FAIL" }
+                    std.sys.Stdio.write_out(
+                        "  [embed ${si + 1}/${embed_indices.len()}] $st_label ${res.module} (${res.passed}p/${res.failed}f/${res.errors}e, ${res.duration_us / 1000}ms, vexec=${res.vexec_inproc}/${res.vexec_real}, sb_pool=${res.vexec_sandbox_pool_hits})\n"
                     )?
                 }
-                handles.push(move t)
-                wi += 1
+                executed_map.insert(uidx, res)
+                si += 1
             }
-            let all_w: Vec<WorkerCollected> = []
-            let first_err: Option<std.sys.IoError> = .None
-            std.Vec.drain_with(move handles) { move h =>
-                let r = std.tasks.Task.join(move h)
-                match r {
-                    .Ok(wc) => all_w.push(wc)
-                    .Err(e) => if first_err is .None { first_err = .Some(e) }
+            btest.py_embed.shutdown_embedded_python()
+        } else {
+            // Multi-core dynamic work-stealing across persistent btest _worker processes
+            let sorted_order = embed_indices.clone()
+            sorted_order.sort_by(|a, b| {
+                let pa = units[a].priority
+                let pb = units[b].priority
+                if pa > pb { std.Ordering.Less } else if pa < pb { std.Ordering.Greater } else { std.Ordering.Equal }
+            })
+
+            let self_exe = btest.shim.get_self_exe()
+
+            let next_slot = std.sync.Atomic.new(0u64)
+            let units_view = units.view_of()
+            let order_view = sorted_order.view_of()
+
+            let worker_opts = WorkerOpts {
+                no_vexec,
+                no_network,
+                isolate_home,
+                as_json,
+                verbose,
+            }
+            let worker_outputs: Vec<WorkerCollected> = scope {
+                let handles: Vec<std.tasks.Task<WorkerCollected, std.sys.IoError>> = []
+                let wi: u64 = 0
+                while wi < embed_jobs {
+                    let t = fork {
+                        run_parallel_worker_task(
+                            self_exe.clone(),
+                            repo.clone(),
+                            worker_opts,
+                            units_view,
+                            order_view,
+                            next_slot
+                        )?
+                    }
+                    handles.push(move t)
+                    wi += 1
+                }
+                let all_w: Vec<WorkerCollected> = []
+                let first_err: Option<std.sys.IoError> = .None
+                std.Vec.drain_with(move handles) { move h =>
+                    let r = std.tasks.Task.join(move h)
+                    match r {
+                        .Ok(wc) => all_w.push(wc)
+                        .Err(e) => if first_err is .None { first_err = .Some(e) }
+                    }
+                }
+                if first_err is .Some(e) {
+                    fail e
+                }
+                all_w
+            }
+
+            let crashed_all: Vec<u64> = []
+            std.Vec.drain_with(move worker_outputs) { move wc =>
+                worker_rss_sum += wc.peak_rss_kb
+                for cu in wc.crashed_uidxs {
+                    crashed_all.push(cu)
+                }
+                std.Vec.drain_with(move wc.items) { move pair =>
+                    let (uidx, res) = move pair
+                    executed_map.insert(uidx, move res)
                 }
             }
-            if first_err is .Some(e) {
-                fail e
+            for uidx in crashed_all {
+                let u = units[uidx]
+                let iso_res = run_single_isolated_fallback(host.exe_path, repo, u)?
+                if !iso_res.ok && !as_json {
+                    emit_live_failure(iso_res)
+                }
+                if !as_json && verbose {
+                    let st_label = if iso_res.ok { "PASS" } else { "FAIL" }
+                    std.sys.Stdio.write_out(
+                        "  [isolated] $st_label ${iso_res.module} (${iso_res.passed}p/${iso_res.failed}f/${iso_res.errors}e, ${iso_res.duration_us / 1000}ms)\n"
+                    )?
+                }
+                executed_map.insert(uidx, move iso_res)
             }
-            all_w
-        }
-
-        let crashed_all: Vec<u64> = []
-        std.Vec.drain_with(move worker_outputs) { move wc =>
-            worker_rss_sum += wc.peak_rss_kb
-            for cu in wc.crashed_uidxs {
-                crashed_all.push(cu)
-            }
-            std.Vec.drain_with(move wc.items) { move pair =>
-                let (uidx, res) = move pair
-                executed_map.insert(uidx, move res)
-            }
-        }
-        for uidx in crashed_all {
-            let u = units[uidx]
-            let iso_res = run_single_isolated_fallback(host.exe_path, repo, u)?
-            if !iso_res.ok && !as_json {
-                emit_live_failure(iso_res)
-            }
-            if !as_json && verbose {
-                let st_label = if iso_res.ok { "PASS" } else { "FAIL" }
-                std.sys.Stdio.write_out(
-                    "  [isolated] $st_label ${iso_res.module} (${iso_res.passed}p/${iso_res.failed}f/${iso_res.errors}e, ${iso_res.duration_us / 1000}ms)\n"
-                )?
-            }
-            executed_map.insert(uidx, move iso_res)
         }
     }
 
@@ -1391,12 +1548,24 @@ fn cmd_run(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys.F
     let total_us: u64 = ((btest.shim.Shim.now_ns() - t_total0) / 1000).to_u64()
     let parent_rss = btest.shim.Shim.peak_rss_kb()
     let peak_rss = parent_rss + worker_rss_sum
+    let libpython_loaded = used_embed_stage1 || (btest.shim.Shim.py_is_loaded() != 0)
+    let reported_engine = if requested_engine == btest.engine.EngineKind.Auto {
+        if bpy_executed > 0 && !used_embed_stage1 {
+            "bpy"
+        } else if bpy_executed > 0 && used_embed_stage1 {
+            "auto(bpy+embed)"
+        } else {
+            active_engine_name.clone()
+        }
+    } else {
+        active_engine_name.clone()
+    }
 
     let ledger = RunLedger {
         schema: "btest.dod_ledger_detail.v1",
         repo: repo.clone(),
         platform: platform.clone(),
-        engine: active_engine_name.clone(),
+        engine: reported_engine,
         darwin_only,
         jobs: effective_jobs,
         python_version: py_ver,
@@ -1409,6 +1578,9 @@ fn cmd_run(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys.F
         modules_total: units.len(),
         modules_cached,
         modules_executed,
+        bpy_executed,
+        bpy_fallback_to_embed,
+        libpython_loaded,
         tests_passed,
         tests_failed,
         tests_errors,
@@ -1427,7 +1599,14 @@ fn cmd_run(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys.F
     // 5. Optional differential parity shadow check against stock python3
     let parity_failed = false
     if verify_parity {
-        let stock_res = run_stock_python_batch(host.exe_path, repo, parity_items)?
+        let parity_exe = match host_opt {
+            .Some(h) => h.exe_path.clone(),
+            .None => {
+                let h = btest.py_embed.discover_python_host()?
+                h.exe_path
+            }
+        }
+        let stock_res = run_stock_python_batch(parity_exe, repo, parity_items)?
         match stock_res {
             .Err(msg) => {
                 std.sys.Stdio.eprintln("btest --verify-parity error: $msg")
@@ -1462,6 +1641,9 @@ fn cmd_run(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys.F
         )?
         std.sys.Stdio.write_out(
             "  tests: pass=$tests_passed  fail=$tests_failed  error=$tests_errors  skip=$tests_skipped\n"
+        )?
+        std.sys.Stdio.write_out(
+            "  bpy:   executed=$bpy_executed  fallback_to_embed=$bpy_fallback_to_embed  libpython_loaded=$libpython_loaded\n"
         )?
         std.sys.Stdio.write_out(
             "  vexec: inproc=$vexec_inproc  sandbox_pool_hits=$vexec_sandbox_pool_hits  real_spawns=$vexec_real  python3_spawns=$vexec_python_real\n"

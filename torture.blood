@@ -777,50 +777,509 @@ class PosixLockHazardTests(unittest.TestCase):
     .Ok("3/3 POSIX lockf/flock/F_SETLK tests 1:1 with stock python3 (0 in-proc FD collisions, ${res.vexec_python_real} isolated child spawns)")
 }
 
+@derive(std.Json)
+struct BpyLedgerCheck {
+    engine: str
+    bpy_executed: u64
+    bpy_fallback_to_embed: u64
+    libpython_loaded: bool
+    tests_passed: u64
+    tests_failed: u64
+    tests_errors: u64
+    tests_skipped: u64
+    vexec_real: u64
+    vexec_python_real: u64
+    peak_rss_kb: u64
+}
+
+// ============================================================================
+// TORTURE TEST #5: Pure-Blood `bpy` Zero CPython Loaded + <30 MB RSS
+// ============================================================================
+pub fn run_torture_5_bpy_zero_cpython_loaded() -> Result<str, str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("btest-t5-bpy-")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let root = std.path.resolve(tmp.path())?
+    let tests_dir = std.path.join(root, "tests")
+    std.sys.Fs.make_dir_all(tests_dir)?
+
+    std.sys.write_text(
+        std.path.join(tests_dir, "test_bpy_lang.py"),
+        r#"
+import unittest
+
+class Base:
+    def label(self, s):
+        return f"base:{s}"
+
+class Sub(Base):
+    def label(self, s):
+        return super().label(s).upper()
+
+def make_mul(k):
+    def mul(x):
+        return x * k
+    return mul
+
+def gen_chain(n):
+    yield from (i * i for i in range(n))
+
+class TestLang(unittest.TestCase):
+    def setUp(self):
+        self.mul3 = make_mul(3)
+
+    def test_closures_super_generators(self):
+        self.assertEqual(self.mul3(7), 21)
+        self.assertEqual(Sub().label("ok"), "BASE:OK")
+        self.assertEqual(list(gen_chain(5)), [0, 1, 4, 9, 16])
+
+    def test_exceptions_and_subtest(self):
+        trace = []
+        try:
+            try:
+                raise KeyError("missing")
+            except KeyError:
+                trace.append("caught")
+            finally:
+                trace.append("fin")
+        finally:
+            trace.append("done")
+        self.assertEqual(trace, ["caught", "fin", "done"])
+        for i in range(4):
+            with self.subTest(i=i):
+                self.assertEqual(i * 3, self.mul3(i))
+"#
+    )?
+
+    std.sys.write_text(
+        std.path.join(tests_dir, "test_bpy_stdlib.py"),
+        r##"
+import base64, collections, hashlib, json, pathlib, re, sqlite3, tempfile, unittest
+from unittest.mock import MagicMock, patch
+
+CFG = {"mode": "orig"}
+
+class TestNativeStdlib(unittest.TestCase):
+    def test_json_and_regex(self):
+        obj = {"k": [1, True, None, "blood"], "n": 42}
+        s = json.dumps(obj, sort_keys=True)
+        self.assertEqual(json.loads(s), obj)
+        m = re.search(r"([a-z]+)=(\d+)", "ver=23", re.IGNORECASE)
+        self.assertIsNotNone(m)
+        self.assertEqual((m.group(1), m.group(2)), ("ver", "23"))
+        self.assertEqual(re.sub(r"\d+", "#", "a1b23"), "a#b#")
+
+    def test_sqlite_bsqlite_memory_and_file(self):
+        with sqlite3.connect(":memory:") as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("CREATE TABLE items (name TEXT, qty INTEGER)")
+            conn.executemany("INSERT INTO items VALUES (?, ?)", [("a", 3), ("b", 7)])
+            rows = conn.execute("SELECT name, qty FROM items ORDER BY name").fetchall()
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(rows[0]["name"], "a")
+            self.assertEqual(rows[1]["qty"], 7)
+
+    def test_pathlib_tempfile_hash_mock(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = pathlib.Path(d) / "nested" / "data.txt"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("pure-blood")
+            self.assertEqual(p.read_text(), "pure-blood")
+        self.assertEqual(
+            hashlib.sha256(b"abc").hexdigest(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        )
+        self.assertEqual(base64.b64decode(base64.b64encode(b"btest")), b"btest")
+        c = collections.Counter(["a", "b", "a"])
+        self.assertEqual(c["a"], 2)
+        mk = MagicMock(return_value=123)
+        self.assertEqual(mk("x"), 123)
+        mk.assert_called_once_with("x")
+        with patch.dict(CFG, {"mode": "patched"}):
+            self.assertEqual(CFG["mode"], "patched")
+        self.assertEqual(CFG["mode"], "orig")
+"##
+    )?
+
+    // Direct in-process pure-Blood bpy execution verification
+    let r1 = btest.engine.bpy_run_module(btest.bpy.BpyRunRequest { repo: root.clone(), module_name: "test_bpy_lang", rel_path: "tests/test_bpy_lang.py", cache_key: "t5a", invalidated_by: [] })
+    let r2 = btest.engine.bpy_run_module(btest.bpy.BpyRunRequest { repo: root.clone(), module_name: "test_bpy_stdlib", rel_path: "tests/test_bpy_stdlib.py", cache_key: "t5b", invalidated_by: [] })
+    let p_inproc: u64 = 0
+    match r1 {
+        btest.bpy.BpyModuleOutcome.Executed(res) => {
+            if !res.ok || res.passed != 2 { return .Err("test_bpy_lang failed in bpy (ok=${res.ok}, passed=${res.passed})") }
+            p_inproc += res.passed
+        }
+        btest.bpy.BpyModuleOutcome.Fallback(why) => return .Err("test_bpy_lang fell back unexpectedly: $why"),
+    }
+    match r2 {
+        btest.bpy.BpyModuleOutcome.Executed(res) => {
+            if !res.ok || res.passed != 3 { return .Err("test_bpy_stdlib failed in bpy (ok=${res.ok}, passed=${res.passed})") }
+            p_inproc += res.passed
+        }
+        btest.bpy.BpyModuleOutcome.Fallback(why) => return .Err("test_bpy_stdlib fell back unexpectedly: $why"),
+    }
+
+    // Fresh process verification when running as the `btest` binary: proves C-level
+    // `libpython_loaded == false`, `0` python3 spawns, and `< 30 MB` peak RSS!
+    let self_exe = btest.shim.get_self_exe()
+    if self_exe.ends_with("/btest") || self_exe == "btest" {
+        let cmd = std.sys.argv_command([
+            self_exe, "run", "--repo", root.clone(), "--engine", "bpy", "--no-cache", "--json"
+        ])
+        cmd.stdout = .Capture
+        cmd.stderr = .Capture
+        let out = std.sys.Process.run(cmd) catch {
+            std.sys.Nonzero { .. } => return .Err("fresh `btest run --engine bpy --json` exited nonzero")
+            _ => ?
+        }
+        let led = std.json.decode<BpyLedgerCheck>(out.stdout.trim()) catch {
+            std.json.Bad { .. } => return .Err("failed to decode fresh bpy ledger json")
+        }
+        if led.libpython_loaded {
+            return .Err("CRITICAL: libpython_loaded=true under --engine bpy!")
+        }
+        if led.vexec_python_real != 0 || led.vexec_real != 0 {
+            return .Err("CRITICAL: python3/real spawns nonzero under --engine bpy (${led.vexec_python_real}/${led.vexec_real})")
+        }
+        if led.bpy_executed != 2 || led.bpy_fallback_to_embed != 0 || led.tests_passed != 5 || led.tests_failed != 0 || led.tests_errors != 0 {
+            return .Err("unexpected bpy ledger counts: exec=${led.bpy_executed} fb=${led.bpy_fallback_to_embed} pass=${led.tests_passed} fail=${led.tests_failed} err=${led.tests_errors}")
+        }
+        let rss_mb = led.peak_rss_kb / 1024
+        if led.peak_rss_kb >= 30720 {
+            return .Err("bpy peak RSS ${rss_mb}MB exceeded <30MB budget (${led.peak_rss_kb} KB)")
+        }
+        return .Ok("2/2 pure-Python modules (5/5 tests) ran in pure Blood: libpython_loaded=false, 0 python3 spawns, peak_rss=${rss_mb}MB (<30MB)")
+    }
+
+    .Ok("2/2 pure-Python modules ($p_inproc/5 tests) executed natively in pure Blood (in-process unit mode)")
+}
+
+// ============================================================================
+// TORTURE TEST #6: `bpy` Zero False Greens — 20 Deliberate Defects + 5 Controls
+// ============================================================================
+pub fn run_torture_6_bpy_zero_false_greens_mutations() -> Result<str, str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("btest-t6-mut-")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let root = std.path.resolve(tmp.path())?
+    let tests_dir = std.path.join(root, "tests")
+    std.sys.Fs.make_dir_all(tests_dir)?
+
+    // 20 deliberate defects — EVERY SINGLE ONE must fail (`!res.ok`) in pure-Blood bpy!
+    let defects: Vec<(str, str)> = [
+        ("m01_eq", "import unittest\nclass T(unittest.TestCase):\n    def test_d(self): self.assertEqual(2 + 2, 5)\n"),
+        ("m02_neq", "import unittest\nclass T(unittest.TestCase):\n    def test_d(self): self.assertNotEqual('a', 'a')\n"),
+        ("m03_true", "import unittest\nclass T(unittest.TestCase):\n    def test_d(self): self.assertTrue(False)\n"),
+        ("m04_false", "import unittest\nclass T(unittest.TestCase):\n    def test_d(self): self.assertFalse(1)\n"),
+        ("m05_none", "import unittest\nclass T(unittest.TestCase):\n    def test_d(self): self.assertIsNone('not-none')\n"),
+        ("m06_in", "import unittest\nclass T(unittest.TestCase):\n    def test_d(self): self.assertIn('z', 'abc')\n"),
+        ("m07_raises_miss", "import unittest\nclass T(unittest.TestCase):\n    def test_d(self):\n        with self.assertRaises(ValueError):\n            x = 1 + 1\n"),
+        ("m08_raises_regex", "import unittest\nclass T(unittest.TestCase):\n    def test_d(self):\n        with self.assertRaisesRegex(ValueError, 'expected'):\n            raise ValueError('different')\n"),
+        ("m09_divzero", "import unittest\nclass T(unittest.TestCase):\n    def test_d(self): _ = 10 // 0\n"),
+        ("m10_keyerr", "import unittest\nclass T(unittest.TestCase):\n    def test_d(self): _ = {'a': 1}['missing']\n"),
+        ("m11_idxerr", "import unittest\nclass T(unittest.TestCase):\n    def test_d(self): _ = [1, 2][9]\n"),
+        ("m12_syntax", "import unittest\ndef broken(:\n    pass\n"),
+        ("m13_indent", "import unittest\nclass T(unittest.TestCase):\n    def test_d(self):\n        x = 1\n      y = 2\n"),
+        ("m14_setup", "import unittest\nclass T(unittest.TestCase):\n    def setUp(self): raise RuntimeError('setup boom')\n    def test_d(self): self.assertTrue(True)\n"),
+        ("m15_teardown", "import unittest\nclass T(unittest.TestCase):\n    def tearDown(self): raise RuntimeError('teardown boom')\n    def test_d(self): self.assertTrue(True)\n"),
+        ("m16_setupclass", "import unittest\nclass T(unittest.TestCase):\n    @classmethod\n    def setUpClass(cls): raise RuntimeError('cls boom')\n    def test_d(self): self.assertTrue(True)\n"),
+        ("m17_subtest", "import unittest\nclass T(unittest.TestCase):\n    def test_d(self):\n        for i in range(3):\n            with self.subTest(i=i):\n                self.assertLess(i, 2)\n"),
+        ("m18_unexp_succ", "import unittest\nclass T(unittest.TestCase):\n    @unittest.expectedFailure\n    def test_d(self): self.assertEqual(1, 1)\n"),
+        ("m19_sqlite_bad", "import sqlite3, unittest\nclass T(unittest.TestCase):\n    def test_d(self):\n        with sqlite3.connect(':memory:') as c:\n            c.execute('CREATE TABLE t (x INT)')\n            c.execute('INSERT INTO t VALUES (1)')\n            self.assertEqual(c.execute('SELECT x FROM t').fetchone()[0], 99)\n"),
+        ("m20_mock_bad", "import unittest\nfrom unittest.mock import MagicMock\nclass T(unittest.TestCase):\n    def test_d(self):\n        m = MagicMock()\n        m('actual')\n        m.assert_called_once_with('wrong')\n"),
+    ]
+
+    let caught: u64 = 0
+    for (name, src) in defects {
+        let rel = "tests/test_$name.py"
+        std.sys.write_text(std.path.join(root, rel), src)?
+        match btest.engine.bpy_run_module(btest.bpy.BpyRunRequest { repo: root.clone(), module_name: "test_$name", rel_path: rel, cache_key: name.clone(), invalidated_by: [] }) {
+            btest.bpy.BpyModuleOutcome.Executed(res) => {
+                if res.ok {
+                    return .Err("FALSE GREEN in bpy on defect '$name'!")
+                }
+                caught += 1
+            }
+            btest.bpy.BpyModuleOutcome.Fallback(why) => {
+                return .Err("defect '$name' unexpectedly fell back instead of failing in bpy: $why")
+            }
+        }
+    }
+
+    // 5 clean controls — EVERY SINGLE ONE must pass (`res.ok && res.passed >= 1`)!
+    let controls: Vec<(str, str)> = [
+        ("c01_arith", "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertEqual(sum(range(10)), 45)\n"),
+        ("c02_json", "import json, unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertEqual(json.loads(json.dumps({'x': [1, 2]})), {'x': [1, 2]})\n"),
+        ("c03_regex", "import re, unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertEqual(re.findall(r'\\d+', 'a1b22c333'), ['1', '22', '333'])\n"),
+        ("c04_sqlite", "import sqlite3, unittest\nclass T(unittest.TestCase):\n    def test_ok(self):\n        with sqlite3.connect(':memory:') as c:\n            c.execute('CREATE TABLE t (v INT)')\n            c.execute('INSERT INTO t VALUES (7)')\n            self.assertEqual(c.execute('SELECT v FROM t').fetchone()[0], 7)\n"),
+        ("c05_path_mock", "import pathlib, tempfile, unittest\nfrom unittest.mock import MagicMock\nclass T(unittest.TestCase):\n    def test_ok(self):\n        m = MagicMock(return_value='hi')\n        with tempfile.TemporaryDirectory() as d:\n            p = pathlib.Path(d) / 'f.txt'\n            p.write_text(m())\n            self.assertEqual(p.read_text(), 'hi')\n"),
+    ]
+
+    let ctrl_ok: u64 = 0
+    for (name, src) in controls {
+        let rel = "tests/test_$name.py"
+        std.sys.write_text(std.path.join(root, rel), src)?
+        match btest.engine.bpy_run_module(btest.bpy.BpyRunRequest { repo: root.clone(), module_name: "test_$name", rel_path: rel, cache_key: name.clone(), invalidated_by: [] }) {
+            btest.bpy.BpyModuleOutcome.Executed(res) => {
+                if !res.ok || res.passed < 1 {
+                    return .Err("FALSE RED in bpy on clean control '$name'")
+                }
+                ctrl_ok += 1
+            }
+            btest.bpy.BpyModuleOutcome.Fallback(why) => {
+                return .Err("control '$name' unexpectedly fell back: $why")
+            }
+        }
+    }
+
+    .Ok("$caught/20 deliberate Python defects caught in pure-Blood bpy + $ctrl_ok/5 clean controls passed (0 false greens, 0 false reds)")
+}
+
+// ============================================================================
+// TORTURE TEST #7: `--engine auto` Seamless Fallback on C-Extension Modules
+// ============================================================================
+pub fn run_torture_7_bpy_auto_fallback_on_c_ext() -> Result<str, str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("btest-t7-auto-")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let root = std.path.resolve(tmp.path())?
+    let tests_dir = std.path.join(root, "tests")
+    std.sys.Fs.make_dir_all(tests_dir)?
+
+    std.sys.write_text(
+        std.path.join(tests_dir, "test_pure_mod.py"),
+        "import json, unittest\nclass T(unittest.TestCase):\n    def test_pure(self): self.assertEqual(json.loads('{\"ok\":true}')['ok'], True)\n"
+    )?
+    std.sys.write_text(
+        std.path.join(tests_dir, "test_cext_mod.py"),
+        "import ctypes, fcntl, tempfile, unittest\nclass T(unittest.TestCase):\n    def test_cext(self):\n        self.assertEqual(ctypes.c_int(42).value, 42)\n        with tempfile.TemporaryFile() as f:\n            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)\n            fcntl.flock(f, fcntl.LOCK_UN)\n"
+    )?
+
+    // 1. Verify pure module executes in bpy, while C-ext cleanly returns Fallback (never false green!)
+    match btest.engine.bpy_run_module(btest.bpy.BpyRunRequest { repo: root.clone(), module_name: "test_pure_mod", rel_path: "tests/test_pure_mod.py", cache_key: "t7p", invalidated_by: [] }) {
+        btest.bpy.BpyModuleOutcome.Executed(res) => {
+            if !res.ok || res.passed != 1 { return .Err("pure module failed in bpy") }
+        }
+        btest.bpy.BpyModuleOutcome.Fallback(why) => return .Err("pure module unexpectedly fell back: $why"),
+    }
+    match btest.engine.bpy_run_module(btest.bpy.BpyRunRequest { repo: root.clone(), module_name: "test_cext_mod", rel_path: "tests/test_cext_mod.py", cache_key: "t7c", invalidated_by: [] }) {
+        btest.bpy.BpyModuleOutcome.Fallback(_) => (),
+        btest.bpy.BpyModuleOutcome.Executed(_) => return .Err("C-ext module should have returned Fallback, not Executed"),
+    }
+
+    // 2. When running as `./btest`, verify end-to-end `--engine auto --verify-parity --json`
+    let self_exe = btest.shim.get_self_exe()
+    if self_exe.ends_with("/btest") || self_exe == "btest" {
+        let cmd = std.sys.argv_command([
+            self_exe, "run", "--repo", root.clone(), "--engine", "auto", "--no-cache", "--verify-parity", "--json"
+        ])
+        cmd.stdout = .Capture
+        cmd.stderr = .Capture
+        let out = std.sys.Process.run(cmd) catch {
+            std.sys.Nonzero { .. } => return .Err("`btest run --engine auto --verify-parity` failed on mixed batch")
+            _ => ?
+        }
+        let led = std.json.decode<BpyLedgerCheck>(out.stdout.trim()) catch {
+            std.json.Bad { .. } => return .Err("failed to decode auto-fallback ledger json")
+        }
+        if led.bpy_executed != 1 || led.bpy_fallback_to_embed != 1 || led.tests_passed != 2 || led.tests_failed != 0 || led.tests_errors != 0 {
+            return .Err("unexpected auto ledger: bpy_exec=${led.bpy_executed} fb=${led.bpy_fallback_to_embed} pass=${led.tests_passed}")
+        }
+        return .Ok("mixed batch under --engine auto: 1/1 pure-Python ran in bpy + 1/1 ctypes/fcntl cleanly fell back to Stage 1 with 100% stock parity")
+    }
+
+    // In unit-test mode, also verify Stage 1 runs test_cext_mod cleanly
+    let host = btest.py_embed.discover_python_host()?
+    let booted = btest.py_embed.boot_embedded_python(btest.py_embed.EmbedConfig {
+        host,
+        repo: root.clone(),
+        vexec_enabled: true,
+        no_network: false,
+    })
+    if booted is .Err(msg) { return .Err("Stage 1 boot failed: $msg") }
+    let s1 = btest.py_embed.run_module_inproc(btest.py_embed.RunTarget {
+        repo: root.clone(),
+        module_name: "test_cext_mod",
+        script_path: "",
+        home_dir: "",
+        cow_dir: root.clone(),
+        cache_key: "t7c",
+        invalidated_by: ["torture"],
+    })
+    if !s1.ok || s1.passed != 1 { return .Err("Stage 1 fallback failed on test_cext_mod") }
+    .Ok("mixed batch: pure-Python ran in bpy + ctypes/fcntl cleanly fell back to Stage 1 (2/2 pass)")
+}
+
+// ============================================================================
+// TORTURE TEST #8: Real CPython `.pyc` Marshal v4 Decode + Stdlib Parity vs Stock `python3`
+// ============================================================================
+pub fn run_torture_8_bpy_pyc_marshal_and_stdlib_parity() -> Result<str, str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let host = btest.py_embed.discover_python_host()?
+    let tmp = std.r#test.TempDir.with_prefix("btest-t8-pyc-")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let root = std.path.resolve(tmp.path())?
+    let tests_dir = std.path.join(root, "tests")
+    std.sys.Fs.make_dir_all(tests_dir)?
+
+    // Part A: Compile real Python source with host CPython `py_compile` and decode its `.pyc` in pure Blood!
+    let sample_py = std.path.join(root, "sample_mod.py")
+    let sample_pyc = std.path.join(root, "sample_mod.pyc")
+    std.sys.write_text(
+        sample_py,
+        "ANSWER = 42\n\ndef add_pair(x, y):\n    return x + y + ANSWER\n\nclass Widget:\n    def name(self):\n        return 'blood'\n"
+    )?
+    let pyc_cmd = std.sys.argv_command([
+        host.exe_path.clone(), "-c",
+        "import py_compile, sys; py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)",
+        sample_py.clone(), sample_pyc.clone()
+    ])
+    pyc_cmd.stdout = .Capture
+    pyc_cmd.stderr = .Capture
+    let _ = std.sys.Process.run(pyc_cmd) catch {
+        std.sys.Nonzero { .. } => return .Err("host py_compile failed")
+        _ => ?
+    }
+    let decoded = match btest.bpy.decode_pyc_file(sample_pyc) {
+        .Ok(p) => p,
+        .Err(e) => return .Err("pure-Blood .pyc marshal decode failed: $e"),
+    }
+    if decoded.header.magic == 0 || decoded.code.name != "<module>" {
+        return .Err("unexpected .pyc header/root: magic=${decoded.header.magic} name=${decoded.code.name}")
+    }
+    let saw_add_pair = false
+    for nm in decoded.code.names {
+        if nm == "add_pair" { saw_add_pair = true }
+    }
+    let nested_codes: u64 = 0
+    for c in decoded.code.consts {
+        if c is btest.bpy.MarshalVal.Code(_) { nested_codes += 1 }
+    }
+    if !saw_add_pair || nested_codes < 2 {
+        return .Err("decoded .pyc missing expected symbols/code objects (add_pair=$saw_add_pair, nested=$nested_codes)")
+    }
+
+    // Part B: Differential stdlib parity (json, re, sqlite3->bsqlite, pathlib, unittest) vs stock python3!
+    let parity_py = std.path.join(tests_dir, "test_stdlib_parity.py")
+    std.sys.write_text(
+        parity_py,
+        r#"
+import json, pathlib, re, sqlite3, tempfile, unittest
+
+class TestParity(unittest.TestCase):
+    def test_json_roundtrip(self):
+        d = {"nums": [1, 2, 3], "nested": {"flag": False, "none": None}}
+        self.assertEqual(json.loads(json.dumps(d, sort_keys=True)), d)
+        with self.assertRaises(json.JSONDecodeError):
+            json.loads("{bad")
+
+    def test_re_parity(self):
+        self.assertEqual(re.findall(r"[a-z]+\d+", "x1 y22 z333"), ["x1", "y22", "z333"])
+        self.assertEqual(re.sub(r"\s+", "-", "a   b\tc"), "a-b-c")
+        self.assertIsNone(re.fullmatch(r"\d+", "123a"))
+
+    def test_sqlite_parity(self):
+        with sqlite3.connect(":memory:") as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("CREATE TABLE t (k TEXT PRIMARY KEY, v INTEGER)")
+            conn.executemany("INSERT INTO t VALUES (?, ?)", [("k1", 10), ("k2", 25)])
+            r = conn.execute("SELECT SUM(v) AS total FROM t").fetchone()
+            self.assertEqual(r["total"], 35)
+
+    def test_pathlib_parity(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = pathlib.Path(td) / "a" / "b.txt"
+            p.parent.mkdir(parents=True)
+            p.write_text("hello")
+            self.assertEqual((p.name, p.stem, p.suffix), ("b.txt", "b", ".txt"))
+            self.assertEqual(p.read_text(), "hello")
+
+    def test_deliberate_failure_parity(self):
+        self.assertEqual("bpy", "cpython")
+
+    @unittest.skip("skip parity")
+    def test_skip_parity(self):
+        self.fail("skipped")
+"#
+    )?
+
+    let bpy_res = match btest.engine.bpy_run_module(btest.bpy.BpyRunRequest { repo: root.clone(), module_name: "test_stdlib_parity", rel_path: "tests/test_stdlib_parity.py", cache_key: "t8", invalidated_by: [] }) {
+        btest.bpy.BpyModuleOutcome.Executed(r) => r,
+        btest.bpy.BpyModuleOutcome.Fallback(why) => return .Err("test_stdlib_parity fell back: $why"),
+    }
+    let stock_cmd = std.sys.argv_command([
+        host.exe_path.clone(), "-c",
+        "import json, sys, unittest; sys.path.insert(0, sys.argv[1]); s = unittest.TestLoader().loadTestsFromName('test_stdlib_parity'); r = unittest.TestResult(); s.run(r); print(json.dumps({'run': r.testsRun, 'fail': len(r.failures), 'err': len(r.errors), 'skip': len(r.skipped)}))",
+        tests_dir.clone()
+    ])
+    stock_cmd.stdout = .Capture
+    stock_cmd.stderr = .Capture
+    let stock_out = std.sys.Process.run(stock_cmd) catch {
+        std.sys.Nonzero { .. } => return .Err("stock parity script failed")
+        _ => ?
+    }
+    let want_json = stock_out.stdout.trim()
+    // Stock python3: 6 tests total -> 4 pass, 1 fail (test_deliberate_failure_parity), 0 errors, 1 skip
+    if bpy_res.ok || bpy_res.passed != 4 || bpy_res.failed != 1 || bpy_res.errors != 0 || bpy_res.skipped != 1 {
+        return .Err("bpy stdlib parity mismatch: pass=${bpy_res.passed} fail=${bpy_res.failed} err=${bpy_res.errors} skip=${bpy_res.skipped} (stock=$want_json)")
+    }
+    if !want_json.contains("\"fail\": 1") || !want_json.contains("\"skip\": 1") || !want_json.contains("\"err\": 0") {
+        return .Err("stock python3 unexpected parity result: $want_json")
+    }
+
+    .Ok("real CPython ${host.version} .pyc (magic=${decoded.header.magic}, $nested_codes nested code objs) decoded in pure Blood + 6/6 stdlib parity (4p/1f/1s, 0 false greens)")
+}
+
 pub fn run_all_torture_checks() -> u8 needs { btest.sandbox_pool.PoolShim, btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let all_ok = true
+    let passed_count: u64 = 0
 
-    std.sys.Stdio.write_out("btest torture-check (4 adversarial correctness suites)\n")?
+    std.sys.Stdio.write_out("btest torture-check (8 adversarial correctness suites: Stage 1 + Stage 2 bpy)\n")?
 
     match run_torture_1_state_bleed()? {
-        .Ok(msg) => std.sys.Stdio.write_out("  [1/4] PASS state-bleed (12 orders):     $msg\n")?
-        .Err(msg) => {
-            all_ok = false
-            std.sys.Stdio.eprintln("  [1/4] FAIL state-bleed (12 orders):     $msg")
-        }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [1/8] PASS state-bleed (12 orders):     $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [1/8] FAIL state-bleed (12 orders):     $msg") }
     }
 
     match run_torture_2_seatbelt_isolation()? {
-        .Ok(msg) => std.sys.Stdio.write_out("  [2/4] PASS seatbelt-pool isolation:     $msg\n")?
-        .Err(msg) => {
-            all_ok = false
-            std.sys.Stdio.eprintln("  [2/4] FAIL seatbelt-pool isolation:     $msg")
-        }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [2/8] PASS seatbelt-pool isolation:     $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [2/8] FAIL seatbelt-pool isolation:     $msg") }
     }
 
     match run_torture_3_cache_invalidation()? {
-        .Ok(msg) => std.sys.Stdio.write_out("  [3/4] PASS bsqlite non-py invalidation: $msg\n")?
-        .Err(msg) => {
-            all_ok = false
-            std.sys.Stdio.eprintln("  [3/4] FAIL bsqlite non-py invalidation: $msg")
-        }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [3/8] PASS bsqlite non-py invalidation: $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [3/8] FAIL bsqlite non-py invalidation: $msg") }
     }
 
     match run_torture_4_posix_locks()? {
-        .Ok(msg) => std.sys.Stdio.write_out("  [4/4] PASS posix fcntl lock isolation:  $msg\n")?
-        .Err(msg) => {
-            all_ok = false
-            std.sys.Stdio.eprintln("  [4/4] FAIL posix fcntl lock isolation:  $msg")
-        }
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [4/8] PASS posix fcntl lock isolation:  $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [4/8] FAIL posix fcntl lock isolation:  $msg") }
+    }
+
+    match run_torture_5_bpy_zero_cpython_loaded()? {
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [5/8] PASS bpy zero-CPython + <30MB:    $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [5/8] FAIL bpy zero-CPython + <30MB:    $msg") }
+    }
+
+    match run_torture_6_bpy_zero_false_greens_mutations()? {
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [6/8] PASS bpy 20/20 mutations caught:  $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [6/8] FAIL bpy 20/20 mutations caught:  $msg") }
+    }
+
+    match run_torture_7_bpy_auto_fallback_on_c_ext()? {
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [7/8] PASS bpy auto C-ext fallback:     $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [7/8] FAIL bpy auto C-ext fallback:     $msg") }
+    }
+
+    match run_torture_8_bpy_pyc_marshal_and_stdlib_parity()? {
+        .Ok(msg) => { passed_count += 1; std.sys.Stdio.write_out("  [8/8] PASS bpy .pyc marshal + parity:   $msg\n")? }
+        .Err(msg) => { all_ok = false; std.sys.Stdio.eprintln("  [8/8] FAIL bpy .pyc marshal + parity:   $msg") }
     }
 
     btest.py_embed.shutdown_embedded_python()
 
     if all_ok {
-        std.sys.Stdio.write_out("  PASS: 4/4 adversarial torture tests passed (0 state bleed, 0 Seatbelt leak, 0 stale cache, 0 POSIX lock hazard)\n")?
+        std.sys.Stdio.write_out("  PASS: $passed_count/8 adversarial torture tests passed (Stage 1 + Stage 2 bpy: 0 CPython on pure-Python, 0 false greens)\n")?
         0
     } else {
-        std.sys.Stdio.eprintln("  FAIL: one or more torture tests failed")
+        std.sys.Stdio.eprintln("  FAIL: $passed_count/8 torture tests passed")
         1
     }
 }
@@ -849,6 +1308,34 @@ test "torture 3: bsqlite skip cache invalidates on .json/.toml/.sh/.sql mutation
 test "torture 4: VExec automatically isolates POSIX fcntl.lockf and flock callers from in-process FD hazards" {
     provide { std.sys.Host, btest.shim.Shim } {
         let r = run_torture_4_posix_locks()?
+        assert r.is_ok()
+    }
+}
+
+test "torture 5: bpy runs pure-Python suites with zero CPython loaded and <30 MB RSS" {
+    provide { std.sys.Host, btest.shim.Shim } {
+        let r = run_torture_5_bpy_zero_cpython_loaded()?
+        assert r.is_ok()
+    }
+}
+
+test "torture 6: bpy catches 20/20 deliberate Python defects + 5/5 clean controls with 0 false greens" {
+    provide { std.sys.Host, btest.shim.Shim } {
+        let r = run_torture_6_bpy_zero_false_greens_mutations()?
+        assert r.is_ok()
+    }
+}
+
+test "torture 7: --engine auto runs pure-Python in bpy and cleanly falls back to Stage 1 on ctypes/fcntl" {
+    provide { std.sys.Host, btest.shim.Shim } {
+        let r = run_torture_7_bpy_auto_fallback_on_c_ext()?
+        assert r.is_ok()
+    }
+}
+
+test "torture 8: bpy decodes real CPython .pyc marshal v4 files and matches stock python3 stdlib parity" {
+    provide { std.sys.Host, btest.shim.Shim } {
+        let r = run_torture_8_bpy_pyc_marshal_and_stdlib_parity()?
         assert r.is_ok()
     }
 }

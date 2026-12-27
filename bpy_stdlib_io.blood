@@ -1,0 +1,3047 @@
+namespace btest.bpy
+
+// Pure-Blood Python Stdlib Backends — Part 1 (Stage 2)
+// Module importer (stdlib + local .py + clean C-extension fallback),
+// `json` (std.json), `re` (pkg/regex), `sqlite3` (pkg/bsqlite),
+// `os`, `os.path`, `pathlib`, `tempfile`, `shutil`, `io`, `stat`, `glob`,
+// `sys`, `importlib`, `runpy`, `contextlib`, `types`.
+
+pub fn vm_env_get(vm: Vm, key: str) -> Option<str> needs { std.sys.Env } {
+    if vm.env_overlay.lookup(key) is .Some(ov) {
+        return ov
+    }
+    std.sys.Env.var(key)
+}
+
+pub fn vm_env_as_dict(mut vm: Vm) -> PyVal needs { std.sys.Env } {
+    let did = vm_alloc(mut vm, move HeapObj.Dict([]))
+    for (k, v) in std.sys.Env.vars() {
+        if vm.env_overlay.lookup(k) is .Some(ov) {
+            if ov is .Some(vv) {
+                py_dict_set_id(mut vm, did, PyVal.Str(k.clone()), PyVal.Str(vv))
+            }
+        } else {
+            py_dict_set_id(mut vm, did, PyVal.Str(k.clone()), PyVal.Str(v.clone()))
+        }
+    }
+    for k in vm.env_overlay.keys_view() {
+        if vm.env_overlay.lookup(k) is .Some(.Some(vv)) {
+            py_dict_set_id(mut vm, did, PyVal.Str(k.clone()), PyVal.Str(vv))
+        }
+    }
+    PyVal.Obj(did)
+}
+
+fn resolve_path_abs(vm: Vm, p: str) -> str needs { std.sys.Env } {
+    let expanded = if p == "~" {
+        vm_env_get(vm, "HOME") ?? "/"
+    } else if p.starts_with("~/") {
+        let h = vm_env_get(vm, "HOME") ?? "/"
+        std.path.join(h, p[2..p.len()].clone())
+    } else {
+        p.clone()
+    }
+    if std.path.is_abs_in(std.path.host_flavor(), expanded) {
+        std.path.normalize(expanded)
+    } else {
+        std.path.normalize(std.path.join(vm.cwd, expanded))
+    }
+}
+
+pub fn vm_make_path_obj(mut vm: Vm, raw: str) -> PyVal {
+    let p_cls = vm.builtin_classes.lookup("Path") ?? 0
+    let norm = if raw.is_empty() { "." } else {
+        let s = raw.clone()
+        while s.len() > 1 && s.ends_with("/") {
+            s = s[0..(s.len() - 1)].clone()
+        }
+        s
+    }
+    vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+        class_id: p_cls,
+        attrs: [("_path", PyVal.Str(norm))],
+        native_kind: "Path",
+        native_idx: 0,
+    }))
+}
+
+pub fn vm_make_stringio(mut vm: Vm, init: str) -> PyVal {
+    let idx = vm.io_buffers.len()
+    vm.io_buffers.push(IoBufferState {
+        path: "",
+        mode: "r+",
+        is_binary: false,
+        is_mem: true,
+        text_buf: init.clone(),
+        bytes_buf: [],
+        pos: 0,
+        closed: false,
+        dirty: false,
+    })
+    let cls_id = vm.builtin_classes.lookup("StringIO") ?? 0
+    vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+        class_id: cls_id,
+        attrs: [],
+        native_kind: "StringIO",
+        native_idx: idx,
+    }))
+}
+
+pub fn vm_make_bytesio(mut vm: Vm, init: Vec<u8>) -> PyVal {
+    let idx = vm.io_buffers.len()
+    vm.io_buffers.push(IoBufferState {
+        path: "",
+        mode: "r+b",
+        is_binary: true,
+        is_mem: true,
+        text_buf: "",
+        bytes_buf: init.clone(),
+        pos: 0,
+        closed: false,
+        dirty: false,
+    })
+    let cls_id = vm.builtin_classes.lookup("BytesIO") ?? 0
+    vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+        class_id: cls_id,
+        attrs: [],
+        native_kind: "BytesIO",
+        native_idx: idx,
+    }))
+}
+
+pub fn vm_open_file(mut vm: Vm, pos_args: Vec<PyVal>, kw_args: Vec<(str, PyVal)>) -> Result<PyVal, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+    if pos_args.is_empty() { return .Err(vm_exc_err(mut vm, "TypeError", "open() missing required argument 'file'")) }
+    let raw_p = py_str(vm, pos_args[0])
+    let abs_p = resolve_path_abs(vm, raw_p)
+    let mode = if pos_args.len() >= 2 { py_str(vm, pos_args[1]) } else {
+        py_str(vm, attrs_get(kw_args.view_of(), "mode") ?? PyVal.Str("r"))
+    }
+    let is_binary = mode.contains("b")
+    let is_write = mode.contains("w")
+    let is_append = mode.contains("a")
+    let is_create_excl = mode.contains("x")
+
+    let text_buf = ""
+    let bytes_buf: Vec<u8> = []
+    let pos: u64 = 0
+
+    if is_create_excl {
+        let ex = std.sys.Fs.exists(abs_p) catch { std.sys.IoError { .. } => false }
+        if ex { return .Err(vm_exc_err(mut vm, "FileExistsError", "File exists: '$abs_p'")) }
+    }
+
+    if is_write {
+        // Truncate/create immediately
+        std.sys.Fs.write(abs_p, []) catch {
+            std.sys.IoError { .. } => return .Err(vm_exc_err(mut vm, "OSError", "cannot open file for write: '$abs_p'"))
+        }
+    } else if is_append {
+        let existing = std.sys.Fs.read(abs_p) catch { std.sys.IoError { .. } => [] }
+        if is_binary {
+            bytes_buf = existing
+            pos = bytes_buf.len()
+        } else {
+            text_buf = btest.discover.decode_utf8_ascii_fallback(existing.view_of())
+            pos = text_buf.len()
+        }
+    } else {
+        // Read mode
+        let raw = std.sys.Fs.read(abs_p) catch {
+            std.sys.IoError { .. } => return .Err(vm_exc_err(mut vm, "FileNotFoundError", "No such file or directory: '$abs_p'"))
+        }
+        if is_binary {
+            bytes_buf = raw
+        } else {
+            text_buf = btest.discover.decode_utf8_ascii_fallback(raw.view_of())
+        }
+    }
+
+    let idx = vm.io_buffers.len()
+    vm.io_buffers.push(IoBufferState {
+        path: abs_p,
+        mode,
+        is_binary,
+        is_mem: false,
+        text_buf,
+        bytes_buf,
+        pos,
+        closed: false,
+        dirty: is_write,
+    })
+    let cls_id = vm.builtin_classes.lookup("object") ?? 0
+    .Ok(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+        class_id: cls_id,
+        attrs: [],
+        native_kind: "FileObj",
+        native_idx: idx,
+    })))
+}
+
+fn io_flush_idx(mut vm: Vm, idx: u64) -> Result<(), VmErr> needs { std.sys.Fs } {
+    if idx >= vm.io_buffers.len() { return .Ok(()) }
+    if vm.io_buffers[idx].is_mem || !vm.io_buffers[idx].dirty { return .Ok(()) }
+    let p = vm.io_buffers[idx].path.clone()
+    let data: Vec<u8> = if vm.io_buffers[idx].is_binary {
+        vm.io_buffers[idx].bytes_buf.clone()
+    } else {
+        std.bytes.of_str(vm.io_buffers[idx].text_buf)
+    }
+    std.sys.Fs.write(p, data) catch {
+        std.sys.IoError { .. } => return .Err(vm_exc_err(mut vm, "OSError", "failed to flush file"))
+    }
+    vm.io_buffers[idx].dirty = false
+    .Ok(())
+}
+
+// ============================================================================
+// Native Instance Attribute / Property / Method Resolution
+// ============================================================================
+
+pub fn vm_native_instance_getattr(
+    mut vm: Vm,
+    obj: PyVal,
+    nk: str,
+    nidx: u64,
+    attr: str
+) -> Result<Option<PyVal>, VmErr> needs { btest.shim.Shim } {
+    if nk == "Path" {
+        let raw_p = match obj {
+            PyVal.Obj(oid) => {
+                if oid < vm.heap.len() && vm.heap[oid] is HeapObj.Instance(i) {
+                    py_str(vm, attrs_get(i.attrs.view_of(), "_path") ?? PyVal.Str("."))
+                } else { "." }
+            }
+            _ => ".",
+        }
+        if attr == "name" {
+            if raw_p == "/" { return .Ok(.Some(PyVal.Str(""))) }
+            let segs = raw_p.split("/")
+            return .Ok(.Some(PyVal.Str(if segs.is_empty() { "" } else { segs[segs.len() - 1].clone() })))
+        }
+        if attr == "stem" {
+            let nm = if raw_p == "/" { "" } else { let s = raw_p.split("/"); if s.is_empty() { "" } else { s[s.len() - 1].clone() } }
+            let dot = find_last_dot_after_zero(nm)
+            return .Ok(.Some(PyVal.Str(match dot { .Some(d) => nm[0..d].clone(), .None => nm })))
+        }
+        if attr == "suffix" {
+            let nm = if raw_p == "/" { "" } else { let s = raw_p.split("/"); if s.is_empty() { "" } else { s[s.len() - 1].clone() } }
+            let dot = find_last_dot_after_zero(nm)
+            return .Ok(.Some(PyVal.Str(match dot { .Some(d) => nm[d..nm.len()].clone(), .None => "" })))
+        }
+        if attr == "suffixes" {
+            let nm = if raw_p == "/" { "" } else { let s = raw_p.split("/"); if s.is_empty() { "" } else { s[s.len() - 1].clone() } }
+            let out: Vec<PyVal> = []
+            if !nm.starts_with(".") || nm.len() > 1 {
+                let parts = nm.split(".")
+                if parts.len() > 1 {
+                    for i in 1u64..parts.len() {
+                        if !parts[i].is_empty() { out.push(PyVal.Str(".${parts[i]}")) }
+                    }
+                }
+            }
+            return .Ok(.Some(vm_make_list(mut vm, out)))
+        }
+        if attr == "parent" {
+            let par = path_parent_str(raw_p)
+            return .Ok(.Some(vm_make_path_obj(mut vm, par)))
+        }
+        if attr == "parents" {
+            let ps: Vec<PyVal> = []
+            let cur = raw_p.clone()
+            loop {
+                let nxt = path_parent_str(cur)
+                if nxt == cur { break }
+                ps.push(vm_make_path_obj(mut vm, nxt))
+                cur = nxt
+            }
+            let t = vm_make_tuple(mut vm, ps)
+            let cls_id = vm.builtin_classes.lookup("object") ?? 0
+            return .Ok(.Some(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+                class_id: cls_id,
+                attrs: [("_items", t)],
+                native_kind: "PathParents",
+                native_idx: 0,
+            }))))
+        }
+        if attr == "parts" {
+            let out: Vec<PyVal> = []
+            if raw_p.starts_with("/") { out.push(PyVal.Str("/")) }
+            for seg in raw_p.split("/") {
+                if !seg.is_empty() && seg != "." { out.push(PyVal.Str(seg.clone())) }
+            }
+            return .Ok(.Some(vm_make_tuple(mut vm, out)))
+        }
+        if attr == "anchor" || attr == "root" {
+            return .Ok(.Some(PyVal.Str(if raw_p.starts_with("/") { "/" } else { "" })))
+        }
+        return .Ok(.Some(vm_make_bound_builtin(mut vm, "pathlib.Path.$attr", obj)))
+    }
+    if nk == "AssertRaisesCtx" {
+        if attr == "__enter__" { return .Ok(.Some(vm_make_bound_builtin(mut vm, "unittest.AssertRaisesCtx.__enter__", obj))) }
+        if attr == "__exit__" { return .Ok(.Some(vm_make_bound_builtin(mut vm, "unittest.AssertRaisesCtx.__exit__", obj))) }
+    }
+    if nk == "SubTestCtx" {
+        if attr == "__enter__" { return .Ok(.Some(vm_make_bound_builtin(mut vm, "unittest.SubTestCtx.__enter__", obj))) }
+        if attr == "__exit__" { return .Ok(.Some(vm_make_bound_builtin(mut vm, "unittest.SubTestCtx.__exit__", obj))) }
+    }
+    if nk == "SkipDecorator" && attr == "__call__" {
+        return .Ok(.Some(vm_make_bound_builtin(mut vm, "unittest.SkipDecorator.__call__", obj)))
+    }
+    if nk == "Patcher" {
+        if attr == "__enter__" || attr == "__exit__" || attr == "start" || attr == "stop" {
+            return .Ok(.Some(vm_make_bound_builtin(mut vm, "mock.Patcher.$attr", obj)))
+        }
+    }
+    if nk == "Mock" && nidx < vm.mock_states.len() {
+        if attr == "called" { return .Ok(.Some(PyVal.Bool(vm.mock_states[nidx].called))) }
+        if attr == "call_count" { return .Ok(.Some(PyVal.Int(vm.mock_states[nidx].call_count))) }
+        if attr == "call_args" { return .Ok(.Some(vm.mock_states[nidx].call_args.clone())) }
+        if attr == "call_args_list" { return .Ok(.Some(vm_make_list(mut vm, vm.mock_states[nidx].call_args_list.clone()))) }
+        if attr == "return_value" { return .Ok(.Some(vm.mock_states[nidx].return_value.clone())) }
+        if attr == "side_effect" { return .Ok(.Some(vm.mock_states[nidx].side_effect.clone())) }
+        if attr == "assert_called" || attr == "assert_not_called" || attr == "assert_called_once"
+            || attr == "assert_called_with" || attr == "assert_called_once_with" || attr == "reset_mock"
+        {
+            return .Ok(.Some(vm_make_bound_builtin(mut vm, "mock.$attr", obj)))
+        }
+        if attr == "__enter__" { return .Ok(.Some(vm_make_bound_builtin(mut vm, "ctx.self_enter", obj))) }
+        if attr == "__exit__" { return .Ok(.Some(vm_make_bound_builtin(mut vm, "ctx.noop_exit", obj))) }
+        // Check explicit attrs first
+        if obj is PyVal.Obj(oid) && oid < vm.heap.len() && vm.heap[oid] is HeapObj.Instance(inst) {
+            if attrs_get(inst.attrs.view_of(), attr) is .Some(v) { return .Ok(.Some(v)) }
+        }
+        // Auto-create child Mock attribute on first access!
+        if !attr.starts_with("__") {
+            if attrs_get(vm.mock_states[nidx].children.view_of(), attr) is .Some(ch) {
+                return .Ok(.Some(ch))
+            }
+            let child = vm_make_mock(mut vm, vm.mock_states[nidx].is_magic, [], [])
+            vm.mock_states[nidx].children.push((attr.clone(), child.clone()))
+            return .Ok(.Some(child))
+        }
+    }
+    if nk == "RegexPattern" {
+        if attr == "pattern" && nidx < vm.regex_matchers.len() { return .Ok(.Some(PyVal.Str(vm.regex_matchers[nidx].pattern.clone()))) }
+        if attr == "flags" && nidx < vm.regex_matchers.len() { return .Ok(.Some(PyVal.Int(vm.regex_matchers[nidx].flags))) }
+        return .Ok(.Some(vm_make_bound_builtin(mut vm, "re.Pattern.$attr", obj)))
+    }
+    if nk == "RegexMatch" {
+        if attr == "string" && nidx < vm.regex_matches.len() { return .Ok(.Some(PyVal.Str(vm.regex_matches[nidx].text.clone()))) }
+        return .Ok(.Some(vm_make_bound_builtin(mut vm, "re.Match.$attr", obj)))
+    }
+    if nk == "SqliteConn" {
+        if attr == "row_factory" && nidx < vm.sqlite_row_factory.len() {
+            return .Ok(.Some(if vm.sqlite_row_factory[nidx] { PyVal.Str("Row") } else { PyVal.NoneVal }))
+        }
+        return .Ok(.Some(vm_make_bound_builtin(mut vm, "sqlite3.Conn.$attr", obj)))
+    }
+    if nk == "SqliteCursor" {
+        if attr == "rowcount" && nidx < vm.sqlite_cursors.len() { return .Ok(.Some(PyVal.Int(vm.sqlite_cursors[nidx].rowcount))) }
+        if attr == "lastrowid" && nidx < vm.sqlite_cursors.len() { return .Ok(.Some(PyVal.Int(vm.sqlite_cursors[nidx].lastrowid))) }
+        if attr == "description" && nidx < vm.sqlite_cursors.len() {
+            let cs = vm.sqlite_cursors[nidx].col_names.clone()
+            if cs.is_empty() { return .Ok(.Some(PyVal.NoneVal)) }
+            let out: Vec<PyVal> = []
+            for cn in cs {
+                out.push(vm_make_tuple(mut vm, [PyVal.Str(cn.clone()), PyVal.NoneVal, PyVal.NoneVal, PyVal.NoneVal, PyVal.NoneVal, PyVal.NoneVal, PyVal.NoneVal]))
+            }
+            return .Ok(.Some(vm_make_tuple(mut vm, out)))
+        }
+        return .Ok(.Some(vm_make_bound_builtin(mut vm, "sqlite3.Cursor.$attr", obj)))
+    }
+    if nk == "SqliteRow" {
+        if attr == "keys" { return .Ok(.Some(vm_make_bound_builtin(mut vm, "sqlite3.Row.keys", obj))) }
+    }
+    if nk == "FileObj" || nk == "StringIO" || nk == "BytesIO" {
+        if attr == "closed" && nidx < vm.io_buffers.len() { return .Ok(.Some(PyVal.Bool(vm.io_buffers[nidx].closed))) }
+        if attr == "name" && nidx < vm.io_buffers.len() { return .Ok(.Some(PyVal.Str(vm.io_buffers[nidx].path.clone()))) }
+        if attr == "mode" && nidx < vm.io_buffers.len() { return .Ok(.Some(PyVal.Str(vm.io_buffers[nidx].mode.clone()))) }
+        return .Ok(.Some(vm_make_bound_builtin(mut vm, "io.$attr", obj)))
+    }
+    if nk == "TempDirCtx" {
+        if attr == "__enter__" || attr == "__exit__" || attr == "cleanup" {
+            return .Ok(.Some(vm_make_bound_builtin(mut vm, "tempfile.TempDir.$attr", obj)))
+        }
+    }
+    if nk == "Environ" {
+        return .Ok(.Some(vm_make_bound_builtin(mut vm, "os.environ.$attr", obj)))
+    }
+    if nk == "ModDict" {
+        return .Ok(.Some(vm_make_bound_builtin(mut vm, "moddict.$attr", obj)))
+    }
+    if nk == "SysModules" {
+        return .Ok(.Some(vm_make_bound_builtin(mut vm, "sysmodules.$attr", obj)))
+    }
+    if nk == "HashObj" {
+        return .Ok(.Some(vm_make_bound_builtin(mut vm, "hashlib.Hash.$attr", obj)))
+    }
+    if nk == "DefaultDict" || nk == "Counter" || nk == "OrderedDict" {
+        if obj is PyVal.Obj(oid) && oid < vm.heap.len() && vm.heap[oid] is HeapObj.Instance(inst) {
+            if attrs_get(inst.attrs.view_of(), attr) is .Some(v) { return .Ok(.Some(v)) }
+            if nk == "Counter" && attr == "most_common" {
+                return .Ok(.Some(vm_make_bound_builtin(mut vm, "collections.Counter.most_common", obj)))
+            }
+            if nk == "OrderedDict" && attr == "move_to_end" {
+                return .Ok(.Some(vm_make_bound_builtin(mut vm, "collections.OrderedDict.move_to_end", obj)))
+            }
+            if attrs_get(inst.attrs.view_of(), "_dict") is .Some(dv) && builtin_method_exists("dict.$attr") {
+                return .Ok(.Some(vm_make_bound_builtin(mut vm, "dict.$attr", dv)))
+            }
+        }
+    }
+    if nk == "Deque" {
+        return .Ok(.Some(vm_make_bound_builtin(mut vm, "collections.deque.$attr", obj)))
+    }
+    if nk == "DateTime" || nk == "TimeDelta" {
+        if obj is PyVal.Obj(oid) && oid < vm.heap.len() && vm.heap[oid] is HeapObj.Instance(inst) {
+            if attrs_get(inst.attrs.view_of(), attr) is .Some(v) { return .Ok(.Some(v)) }
+        }
+        return .Ok(.Some(vm_make_bound_builtin(mut vm, "datetime.inst.$attr", obj)))
+    }
+    if nk == "GenContextManager" {
+        if attr == "__enter__" || attr == "__exit__" {
+            return .Ok(.Some(vm_make_bound_builtin(mut vm, "contextlib.GenCM.$attr", obj)))
+        }
+    }
+    if nk == "RedirectStd" {
+        if attr == "__enter__" || attr == "__exit__" {
+            return .Ok(.Some(vm_make_bound_builtin(mut vm, "contextlib.Redirect.$attr", obj)))
+        }
+    }
+    if nk == "SuppressCtx" {
+        if attr == "__enter__" { return .Ok(.Some(vm_make_bound_builtin(mut vm, "ctx.none_enter", obj))) }
+        if attr == "__exit__" { return .Ok(.Some(vm_make_bound_builtin(mut vm, "contextlib.Suppress.__exit__", obj))) }
+    }
+    if nk == "NullCtx" {
+        if attr == "__enter__" { return .Ok(.Some(vm_make_bound_builtin(mut vm, "contextlib.Null.__enter__", obj))) }
+        if attr == "__exit__" { return .Ok(.Some(vm_make_bound_builtin(mut vm, "ctx.noop_exit", obj))) }
+    }
+    if nk == "ClosingCtx" {
+        if attr == "__enter__" { return .Ok(.Some(vm_make_bound_builtin(mut vm, "contextlib.Null.__enter__", obj))) }
+        if attr == "__exit__" { return .Ok(.Some(vm_make_bound_builtin(mut vm, "contextlib.Closing.__exit__", obj))) }
+    }
+    if nk == "ExitStack" {
+        return .Ok(.Some(vm_make_bound_builtin(mut vm, "contextlib.ExitStack.$attr", obj)))
+    }
+    if nk == "ImportSpec" {
+        if obj is PyVal.Obj(oid) && oid < vm.heap.len() && vm.heap[oid] is HeapObj.Instance(inst) {
+            if attrs_get(inst.attrs.view_of(), attr) is .Some(v) { return .Ok(.Some(v)) }
+        }
+    }
+    if nk == "ImportLoader" && (attr == "exec_module" || attr == "load_module" || attr == "create_module") {
+        return .Ok(.Some(vm_make_bound_builtin(mut vm, "importlib.loader.$attr", obj)))
+    }
+    if nk == "ArgParser" {
+        return .Ok(.Some(vm_make_bound_builtin(mut vm, "argparse.Parser.$attr", obj)))
+    }
+    if nk == "Logger" {
+        return .Ok(.Some(vm_make_bound_builtin(mut vm, "logging.Logger.$attr", obj)))
+    }
+    .Ok(.None)
+}
+
+fn find_last_dot_after_zero(s: str) -> Option<u64> {
+    let last: Option<u64> = .None
+    let i: u64 = 1
+    while i < s.len() {
+        if s.byte(i) == '.' { last = .Some(i) }
+        i += 1
+    }
+    last
+}
+
+pub fn path_parent_str(p: str) -> str {
+    if p == "/" || p == "." || p.is_empty() { return p.clone() }
+    let s = p.clone()
+    while s.len() > 1 && s.ends_with("/") { s = s[0..(s.len() - 1)].clone() }
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == '/' {
+            if i == 0 { return "/" }
+            return s[0..i].clone()
+        }
+    }
+    "."
+}
+
+// ============================================================================
+// Module Import Engine (Blood-Native Stdlib + Local Repo .py + C-Ext Fallback)
+// ============================================================================
+
+fn is_c_ext_or_unsupported_module(name: str) -> bool {
+    let root = if (try name.find(".")) is .Ok(d) { name[0..d].clone() } else { name.clone() }
+    root == "multiprocessing"
+        || root == "resource"
+        || root == "termios" || root == "tty" || root == "pty" || root == "ssl"
+        || root == "psycopg" || root == "psycopg2" || root == "asyncio"
+        || root == "pickle" || root == "grp"
+        || root == "yaml" || root == "numpy" || root == "scipy" || root == "requests"
+}
+
+pub fn vm_import_module(
+    mut vm: Vm,
+    raw_name: str,
+    level: u64,
+    from_mod_id: u64,
+    return_leaf: bool
+) -> Result<PyVal, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+    let full_name = raw_name.clone()
+    if level > 0 && from_mod_id < vm.heap.len() && vm.heap[from_mod_id] is HeapObj.Module(fm) {
+        let pkg = py_str(vm, attrs_get(fm.attrs.view_of(), "__package__") ?? PyVal.Str(""))
+        if !pkg.is_empty() {
+            let parts = pkg.split(".")
+            let keep = if level <= parts.len() { parts.len() + 1 - level } else { 0 }
+            let base_parts: Vec<str> = []
+            for i in 0u64..std.num.min(keep, parts.len()) { base_parts.push(parts[i].clone()) }
+            if !full_name.is_empty() { base_parts.push(full_name) }
+            full_name = std.text.join(base_parts, ".")
+        }
+    }
+
+    if vm.modules.lookup(full_name) is .Some(cached_id) {
+        if !return_leaf && (try full_name.find(".")) is .Ok(dot) {
+            let top = full_name[0..dot].clone()
+            if vm.modules.lookup(top) is .Some(tid) { return .Ok(PyVal.Obj(tid)) }
+        }
+        return .Ok(PyVal.Obj(cached_id))
+    }
+
+    if is_c_ext_or_unsupported_module(full_name) {
+        return .Err(vm_unsupported(mut vm, "C-extension or Stage-1 stdlib module '$full_name'"))
+    }
+
+    // Try Blood-native stdlib module first!
+    if vm_build_stdlib_module(mut vm, full_name) is .Some(std_mid) {
+        vm.modules.insert(full_name.clone(), std_mid)
+        // Also populate parent.child for dotted stdlib like `unittest.mock`, `os.path`, `urllib.parse`, `importlib.util`
+        if (try full_name.find(".")) is .Ok(dot) {
+            let parent_name = full_name[0..dot].clone()
+            let child_name = full_name[(dot + 1)..full_name.len()].clone()
+            let parent_val = vm_import_module(mut vm, parent_name, 0, from_mod_id, true)?
+            if parent_val is PyVal.Obj(pid) {
+                vm_mod_set(mut vm, pid, child_name, PyVal.Obj(std_mid))
+                if !return_leaf { return .Ok(PyVal.Obj(pid)) }
+            }
+        }
+        return .Ok(PyVal.Obj(std_mid))
+    }
+
+    // Search vm.sys_path for local `.py` files and packages!
+    let rel_slashes = full_name.replace(".", "/")
+    let paths_snapshot = vm.sys_path.clone()
+    // Also check sys.path list object if test mutated `sys.path.insert(...)`!
+    if vm.modules.lookup("sys") is .Some(sys_mid) {
+        if vm_mod_get(vm, sys_mid, "path") is .Some(PyVal.Obj(plid)) && plid < vm.heap.len() {
+            if vm.heap[plid] is HeapObj.List(pxs) {
+                paths_snapshot = []
+                for px in pxs { paths_snapshot.push(py_str(vm, px)) }
+                vm.sys_path = paths_snapshot.clone()
+            }
+        }
+    }
+
+    let found_file: Option<(str, bool)> = .None
+    for base in paths_snapshot {
+        let cand_py = std.path.join(base, "$rel_slashes.py")
+        if (std.sys.Fs.exists(cand_py) catch { std.sys.IoError { .. } => false }) {
+            found_file = .Some((cand_py, false))
+            break
+        }
+        let cand_pkg = std.path.join(base, "$rel_slashes/__init__.py")
+        if (std.sys.Fs.exists(cand_pkg) catch { std.sys.IoError { .. } => false }) {
+            found_file = .Some((cand_pkg, true))
+            break
+        }
+    }
+
+    let .Some((fpath, is_pkg)) = found_file else {
+        return .Err(vm_exc_err(mut vm, "ModuleNotFoundError", "No module named '$full_name'"))
+    }
+
+    // If dotted package import `a.b`, import parent `a` first
+    let top_mod_id: Option<u64> = .None
+    if (try full_name.find(".")) is .Ok(dot) {
+        let last_dot = dot
+        let scan = dot + 1
+        while scan < full_name.len() {
+            if full_name.byte(scan) == '.' { last_dot = scan }
+            scan += 1
+        }
+        let par_name = full_name[0..last_dot].clone()
+        let _ = vm_import_module(mut vm, par_name, 0, from_mod_id, true)?
+        let top_name = full_name[0..dot].clone()
+        top_mod_id = vm.modules.lookup(top_name)
+    }
+
+    let raw = std.sys.Fs.read(fpath) catch {
+        std.sys.IoError { .. } => return .Err(vm_exc_err(mut vm, "ImportError", "cannot read module file '$fpath'"))
+    }
+    let src = btest.discover.decode_utf8_ascii_fallback(raw.view_of())
+    let pkg_name = if is_pkg { full_name.clone() } else if (try full_name.find(".")) is .Ok(d) { full_name[0..d].clone() } else { "" }
+    let mid = vm_alloc(mut vm, move HeapObj.Module(PyModule {
+        name: full_name.clone(),
+        file: fpath.clone(),
+        attrs: [
+            ("__name__", PyVal.Str(full_name.clone())),
+            ("__file__", PyVal.Str(fpath.clone())),
+            ("__package__", PyVal.Str(pkg_name)),
+            ("__doc__", PyVal.NoneVal),
+        ],
+    }))
+    vm.modules.insert(full_name.clone(), mid)
+
+    if vm_exec_source_in_module(mut vm, src, fpath, mid) is .Err(e) {
+        let _ = vm.modules.remove(full_name)
+        return .Err(e)
+    }
+
+    if !return_leaf && top_mod_id is .Some(tid) {
+        return .Ok(PyVal.Obj(tid))
+    }
+    .Ok(PyVal.Obj(mid))
+}
+
+fn vm_make_mod(mut vm: Vm, name: str, attrs: Vec<(str, PyVal)>) -> u64 {
+    let full = attrs.clone()
+    attrs_set(mut full, "__name__", PyVal.Str(name.clone()))
+    vm_alloc(mut vm, move HeapObj.Module(PyModule { name: name.clone(), file: "<bpy-stdlib:$name>", attrs: full }))
+}
+
+fn vm_build_stdlib_module(mut vm: Vm, name: str) -> Option<u64> needs { std.sys.Env } {
+    if name == "unittest" {
+        let mock_mid = vm_build_stdlib_module(mut vm, "unittest.mock") ?? 0
+        vm.modules.insert("unittest.mock", mock_mid)
+        let tc = PyVal.Obj(vm.builtin_classes.lookup("TestCase") ?? 0)
+        let sk_exc = PyVal.Obj(vm.builtin_classes.lookup("SkipTest") ?? 0)
+        return .Some(vm_make_mod(mut vm, "unittest", [
+            ("TestCase", tc),
+            ("SkipTest", sk_exc),
+            ("TestLoader", vm_make_builtin(mut vm, "trap.unittest.TestLoader")),
+            ("TestResult", vm_make_builtin(mut vm, "trap.unittest.TestResult")),
+            ("TestSuite", vm_make_builtin(mut vm, "trap.unittest.TestSuite")),
+            ("TextTestRunner", vm_make_builtin(mut vm, "trap.unittest.TextTestRunner")),
+            ("addModuleCleanup", vm_make_builtin(mut vm, "logging.noop")),
+            ("skip", vm_make_builtin(mut vm, "unittest.skip")),
+            ("skipIf", vm_make_builtin(mut vm, "unittest.skipIf")),
+            ("skipUnless", vm_make_builtin(mut vm, "unittest.skipUnless")),
+            ("expectedFailure", vm_make_builtin(mut vm, "unittest.expectedFailure")),
+            ("main", vm_make_builtin(mut vm, "unittest.main")),
+            ("mock", PyVal.Obj(mock_mid)),
+        ]))
+    }
+    if name == "unittest.loader" {
+        return .Some(vm_make_mod(mut vm, "unittest.loader", [
+            ("TestLoader", vm_make_builtin(mut vm, "trap.unittest.TestLoader")),
+        ]))
+    }
+    if name == "unittest.mock" {
+        let any_cls = vm.builtin_classes.lookup("object") ?? 0
+        let any_obj = vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+            class_id: any_cls, attrs: [], native_kind: "ANY", native_idx: 0
+        }))
+        let patch_fn = vm_make_builtin(mut vm, "mock.patch")
+        // Wrap patch as an instance with `.object` and `.dict` AND `__call__`!
+        let patch_cls = vm_reg_class(mut vm, "_PatchModule", [any_cls], "unittest.mock")
+        let po_fn = vm_make_builtin(mut vm, "mock.patch.object")
+        let pd_fn = vm_make_builtin(mut vm, "mock.patch.dict")
+        let patch_obj = vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+            class_id: patch_cls,
+            attrs: [("object", po_fn), ("dict", pd_fn)],
+            native_kind: "",
+            native_idx: 0,
+        }))
+        let call_b = vm_make_builtin(mut vm, "mock.patch")
+        vm_class_set_attr(mut vm, patch_cls, "__call__", call_b)
+        let _ = patch_fn
+        return .Some(vm_make_mod(mut vm, "unittest.mock", [
+            ("Mock", PyVal.Obj(vm.builtin_classes.lookup("Mock") ?? 0)),
+            ("MagicMock", PyVal.Obj(vm.builtin_classes.lookup("MagicMock") ?? 0)),
+            ("PropertyMock", PyVal.Obj(vm.builtin_classes.lookup("Mock") ?? 0)),
+            ("call", vm_make_builtin(mut vm, "mock.call")),
+            ("ANY", any_obj),
+            ("patch", patch_obj),
+        ]))
+    }
+    if name == "json" {
+        return .Some(vm_make_mod(mut vm, "json", [
+            ("loads", vm_make_builtin(mut vm, "json.loads")),
+            ("dumps", vm_make_builtin(mut vm, "json.dumps")),
+            ("load", vm_make_builtin(mut vm, "json.load")),
+            ("dump", vm_make_builtin(mut vm, "json.dump")),
+            ("JSONDecodeError", PyVal.Obj(vm.builtin_classes.lookup("JSONDecodeError") ?? 0)),
+        ]))
+    }
+    if name == "re" {
+        return .Some(vm_make_mod(mut vm, "re", [
+            ("search", vm_make_builtin(mut vm, "re.search")),
+            ("match", vm_make_builtin(mut vm, "re.match")),
+            ("fullmatch", vm_make_builtin(mut vm, "re.fullmatch")),
+            ("findall", vm_make_builtin(mut vm, "re.findall")),
+            ("finditer", vm_make_builtin(mut vm, "re.finditer")),
+            ("sub", vm_make_builtin(mut vm, "re.sub")),
+            ("subn", vm_make_builtin(mut vm, "re.subn")),
+            ("split", vm_make_builtin(mut vm, "re.split")),
+            ("compile", vm_make_builtin(mut vm, "re.compile")),
+            ("escape", vm_make_builtin(mut vm, "re.escape")),
+            ("IGNORECASE", PyVal.Int(2)),
+            ("I", PyVal.Int(2)),
+            ("MULTILINE", PyVal.Int(8)),
+            ("M", PyVal.Int(8)),
+            ("DOTALL", PyVal.Int(16)),
+            ("S", PyVal.Int(16)),
+            ("VERBOSE", PyVal.Int(64)),
+            ("X", PyVal.Int(64)),
+            ("ASCII", PyVal.Int(256)),
+            ("A", PyVal.Int(256)),
+            ("error", PyVal.Obj(vm.builtin_classes.lookup("ValueError") ?? 0)),
+        ]))
+    }
+    if name == "sqlite3" {
+        let exc_base = vm.builtin_classes.lookup("Exception") ?? 0
+        let err_cls = vm_reg_class(mut vm, "Error", [exc_base], "sqlite3")
+        let db_err = vm_reg_class(mut vm, "DatabaseError", [err_cls], "sqlite3")
+        let op_err = vm_reg_class(mut vm, "OperationalError", [db_err], "sqlite3")
+        let int_err = vm_reg_class(mut vm, "IntegrityError", [db_err], "sqlite3")
+        let prog_err = vm_reg_class(mut vm, "ProgrammingError", [db_err], "sqlite3")
+        let row_cls = vm_reg_class(mut vm, "Row", [vm.builtin_classes.lookup("object") ?? 0], "sqlite3")
+        return .Some(vm_make_mod(mut vm, "sqlite3", [
+            ("connect", vm_make_builtin(mut vm, "sqlite3.connect")),
+            ("Row", PyVal.Obj(row_cls)),
+            ("Error", PyVal.Obj(err_cls)),
+            ("DatabaseError", PyVal.Obj(db_err)),
+            ("OperationalError", PyVal.Obj(op_err)),
+            ("IntegrityError", PyVal.Obj(int_err)),
+            ("ProgrammingError", PyVal.Obj(prog_err)),
+        ]))
+    }
+    if name == "os.path" {
+        return .Some(vm_make_mod(mut vm, "os.path", [
+            ("join", vm_make_builtin(mut vm, "os.path.join")),
+            ("exists", vm_make_builtin(mut vm, "os.path.exists")),
+            ("lexists", vm_make_builtin(mut vm, "os.path.lexists")),
+            ("isfile", vm_make_builtin(mut vm, "os.path.isfile")),
+            ("isdir", vm_make_builtin(mut vm, "os.path.isdir")),
+            ("islink", vm_make_builtin(mut vm, "os.path.islink")),
+            ("isabs", vm_make_builtin(mut vm, "os.path.isabs")),
+            ("abspath", vm_make_builtin(mut vm, "os.path.abspath")),
+            ("realpath", vm_make_builtin(mut vm, "os.path.realpath")),
+            ("normpath", vm_make_builtin(mut vm, "os.path.normpath")),
+            ("dirname", vm_make_builtin(mut vm, "os.path.dirname")),
+            ("basename", vm_make_builtin(mut vm, "os.path.basename")),
+            ("split", vm_make_builtin(mut vm, "os.path.split")),
+            ("splitext", vm_make_builtin(mut vm, "os.path.splitext")),
+            ("expanduser", vm_make_builtin(mut vm, "os.path.expanduser")),
+            ("relpath", vm_make_builtin(mut vm, "os.path.relpath")),
+            ("commonpath", vm_make_builtin(mut vm, "os.path.commonpath")),
+            ("getsize", vm_make_builtin(mut vm, "os.path.getsize")),
+            ("samefile", vm_make_builtin(mut vm, "os.path.samefile")),
+            ("sep", PyVal.Str("/")),
+            ("pathsep", PyVal.Str(":")),
+        ]))
+    }
+    if name == "os" {
+        let path_mid = vm_build_stdlib_module(mut vm, "os.path") ?? 0
+        vm.modules.insert("os.path", path_mid)
+        let obj_cls = vm.builtin_classes.lookup("object") ?? 0
+        let env_obj = vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+            class_id: obj_cls, attrs: [], native_kind: "Environ", native_idx: 0
+        }))
+        return .Some(vm_make_mod(mut vm, "os", [
+            ("path", PyVal.Obj(path_mid)),
+            ("environ", env_obj),
+            ("getenv", vm_make_builtin(mut vm, "os.getenv")),
+            ("getcwd", vm_make_builtin(mut vm, "os.getcwd")),
+            ("chdir", vm_make_builtin(mut vm, "os.chdir")),
+            ("listdir", vm_make_builtin(mut vm, "os.listdir")),
+            ("mkdir", vm_make_builtin(mut vm, "os.mkdir")),
+            ("makedirs", vm_make_builtin(mut vm, "os.makedirs")),
+            ("remove", vm_make_builtin(mut vm, "os.unlink")),
+            ("unlink", vm_make_builtin(mut vm, "os.unlink")),
+            ("rmdir", vm_make_builtin(mut vm, "os.rmdir")),
+            ("rename", vm_make_builtin(mut vm, "os.rename")),
+            ("replace", vm_make_builtin(mut vm, "os.rename")),
+            ("symlink", vm_make_builtin(mut vm, "os.symlink")),
+            ("readlink", vm_make_builtin(mut vm, "os.readlink")),
+            ("chmod", vm_make_builtin(mut vm, "os.chmod")),
+            ("stat", vm_make_builtin(mut vm, "os.stat")),
+            ("lstat", vm_make_builtin(mut vm, "os.lstat")),
+            ("walk", vm_make_builtin(mut vm, "os.walk")),
+            ("fspath", vm_make_builtin(mut vm, "os.fspath")),
+            ("getpid", vm_make_builtin(mut vm, "os.getpid")),
+            ("getuid", vm_make_builtin(mut vm, "os.getuid")),
+            ("geteuid", vm_make_builtin(mut vm, "os.getuid")),
+            ("urandom", vm_make_builtin(mut vm, "os.urandom")),
+            ("sep", PyVal.Str("/")),
+            ("pathsep", PyVal.Str(":")),
+            ("linesep", PyVal.Str("\n")),
+            ("name", PyVal.Str("posix")),
+            ("devnull", PyVal.Str("/dev/null")),
+            ("F_OK", PyVal.Int(0)),
+            ("X_OK", PyVal.Int(1)),
+            ("W_OK", PyVal.Int(2)),
+            ("R_OK", PyVal.Int(4)),
+            ("O_RDONLY", PyVal.Int(0)),
+            ("O_WRONLY", PyVal.Int(1)),
+            ("O_RDWR", PyVal.Int(2)),
+            ("O_CREAT", PyVal.Int(0x200)),
+            ("O_TRUNC", PyVal.Int(0x400)),
+            ("O_EXCL", PyVal.Int(0x800)),
+            ("O_APPEND", PyVal.Int(0x008)),
+            ("O_NOFOLLOW", PyVal.Int(0x100)),
+            ("O_DIRECTORY", PyVal.Int(0x100000)),
+            ("O_CLOEXEC", PyVal.Int(0x1000000)),
+            ("O_NONBLOCK", PyVal.Int(0x004)),
+            ("defpath", PyVal.Str("/bin:/usr/bin")),
+            ("umask", vm_make_builtin(mut vm, "os.umask")),
+            ("utime", vm_make_builtin(mut vm, "logging.noop")),
+            ("open", vm_make_builtin(mut vm, "trap.os.open")),
+            ("close", vm_make_builtin(mut vm, "logging.noop")),
+            ("fdopen", vm_make_builtin(mut vm, "trap.os.fdopen")),
+            ("kill", vm_make_builtin(mut vm, "trap.os.kill")),
+            ("access", vm_make_builtin(mut vm, "os.access")),
+        ]))
+    }
+    if name == "posixpath" {
+        return vm_build_stdlib_module(mut vm, "os.path")
+    }
+    if name == "pathlib" {
+        return .Some(vm_make_mod(mut vm, "pathlib", [
+            ("Path", PyVal.Obj(vm.builtin_classes.lookup("Path") ?? 0)),
+            ("PosixPath", PyVal.Obj(vm.builtin_classes.lookup("PosixPath") ?? 0)),
+            ("PurePath", PyVal.Obj(vm.builtin_classes.lookup("PurePath") ?? 0)),
+            ("PurePosixPath", PyVal.Obj(vm.builtin_classes.lookup("PurePosixPath") ?? 0)),
+        ]))
+    }
+    if name == "tempfile" {
+        return .Some(vm_make_mod(mut vm, "tempfile", [
+            ("TemporaryDirectory", vm_make_builtin(mut vm, "tempfile.TemporaryDirectory")),
+            ("mkdtemp", vm_make_builtin(mut vm, "tempfile.mkdtemp")),
+            ("mkstemp", vm_make_builtin(mut vm, "tempfile.mkstemp")),
+            ("NamedTemporaryFile", vm_make_builtin(mut vm, "tempfile.NamedTemporaryFile")),
+            ("gettempdir", vm_make_builtin(mut vm, "tempfile.gettempdir")),
+        ]))
+    }
+    if name == "shutil" {
+        return .Some(vm_make_mod(mut vm, "shutil", [
+            ("rmtree", vm_make_builtin(mut vm, "shutil.rmtree")),
+            ("copy", vm_make_builtin(mut vm, "shutil.copy")),
+            ("copy2", vm_make_builtin(mut vm, "shutil.copy")),
+            ("copyfile", vm_make_builtin(mut vm, "shutil.copy")),
+            ("copytree", vm_make_builtin(mut vm, "shutil.copytree")),
+            ("move", vm_make_builtin(mut vm, "os.rename")),
+            ("which", vm_make_builtin(mut vm, "shutil.which")),
+            ("ignore_patterns", vm_make_builtin(mut vm, "shutil.ignore_patterns")),
+        ]))
+    }
+    if name == "io" {
+        return .Some(vm_make_mod(mut vm, "io", [
+            ("StringIO", PyVal.Obj(vm.builtin_classes.lookup("StringIO") ?? 0)),
+            ("BytesIO", PyVal.Obj(vm.builtin_classes.lookup("BytesIO") ?? 0)),
+        ]))
+    }
+    if name == "sys" {
+        let sp_items: Vec<PyVal> = []
+        for p in vm.sys_path { sp_items.push(PyVal.Str(p.clone())) }
+        let argv_items: Vec<PyVal> = []
+        for a in vm.sys_argv { argv_items.push(PyVal.Str(a.clone())) }
+        let dict_cls = vm.builtin_classes.lookup("dict") ?? 0
+        let sys_mods_obj = vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+            class_id: dict_cls, attrs: [], native_kind: "SysModules", native_idx: 0
+        }))
+        let stdout_io = vm_make_stringio(mut vm, "")
+        let stderr_io = vm_make_stringio(mut vm, "")
+        let ns_cls = vm.builtin_classes.lookup("SimpleNamespace") ?? 0
+        let flags_obj = vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+            class_id: ns_cls,
+            attrs: [("utf8_mode", PyVal.Int(1)), ("isolated", PyVal.Int(0)), ("dont_write_bytecode", PyVal.Int(1)), ("optimize", PyVal.Int(0))],
+            native_kind: "SimpleNamespace",
+            native_idx: 0,
+        }))
+        return .Some(vm_make_mod(mut vm, "sys", [
+            ("path", vm_make_list(mut vm, sp_items)),
+            ("argv", vm_make_list(mut vm, argv_items)),
+            ("modules", sys_mods_obj),
+            ("platform", PyVal.Str("darwin")),
+            ("version", PyVal.Str("3.12.0 (bpy pure-Blood VM)")),
+            ("version_info", vm_make_tuple(mut vm, [PyVal.Int(3), PyVal.Int(12), PyVal.Int(0), PyVal.Str("final"), PyVal.Int(0)])),
+            ("flags", flags_obj),
+            ("executable", PyVal.Str("bpy")),
+            ("stdout", stdout_io),
+            ("stderr", stderr_io),
+            ("maxsize", PyVal.Int(9223372036854775807)),
+            ("exit", vm_make_builtin(mut vm, "sys.exit")),
+            ("addaudithook", vm_make_builtin(mut vm, "logging.noop")),
+            ("_getframe", vm_make_builtin(mut vm, "trap.sys._getframe")),
+            ("dont_write_bytecode", PyVal.Bool(true)),
+        ]))
+    }
+    if name == "stat" {
+        return .Some(vm_make_mod(mut vm, "stat", [
+            ("S_IMODE", vm_make_builtin(mut vm, "stat.S_IMODE")),
+            ("S_IFMT", vm_make_builtin(mut vm, "stat.S_IFMT")),
+            ("S_ISDIR", vm_make_builtin(mut vm, "stat.S_ISDIR")),
+            ("S_ISREG", vm_make_builtin(mut vm, "stat.S_ISREG")),
+            ("S_ISLNK", vm_make_builtin(mut vm, "stat.S_ISLNK")),
+            ("S_IFDIR", PyVal.Int(0o040000)),
+            ("S_IFREG", PyVal.Int(0o100000)),
+            ("S_IFLNK", PyVal.Int(0o120000)),
+            ("S_IXUSR", PyVal.Int(0o100)),
+            ("S_IRUSR", PyVal.Int(0o400)),
+            ("S_IWUSR", PyVal.Int(0o200)),
+            ("S_IRWXU", PyVal.Int(0o700)),
+            ("S_IRGRP", PyVal.Int(0o040)),
+            ("S_IXGRP", PyVal.Int(0o010)),
+            ("S_IROTH", PyVal.Int(0o004)),
+            ("S_IXOTH", PyVal.Int(0o001)),
+        ]))
+    }
+    if name == "glob" {
+        return .Some(vm_make_mod(mut vm, "glob", [
+            ("glob", vm_make_builtin(mut vm, "glob.glob")),
+        ]))
+    }
+    if name == "contextlib" {
+        return .Some(vm_make_mod(mut vm, "contextlib", [
+            ("contextmanager", vm_make_builtin(mut vm, "contextlib.contextmanager")),
+            ("redirect_stdout", vm_make_builtin(mut vm, "contextlib.redirect_stdout")),
+            ("redirect_stderr", vm_make_builtin(mut vm, "contextlib.redirect_stderr")),
+            ("suppress", vm_make_builtin(mut vm, "contextlib.suppress")),
+            ("nullcontext", vm_make_builtin(mut vm, "contextlib.nullcontext")),
+            ("closing", vm_make_builtin(mut vm, "contextlib.closing")),
+            ("ExitStack", vm_make_builtin(mut vm, "contextlib.ExitStack")),
+        ]))
+    }
+    if name == "types" {
+        return .Some(vm_make_mod(mut vm, "types", [
+            ("SimpleNamespace", PyVal.Obj(vm.builtin_classes.lookup("SimpleNamespace") ?? 0)),
+            ("ModuleType", vm_make_builtin(mut vm, "types.ModuleType")),
+            ("FunctionType", PyVal.Obj(vm.builtin_classes.lookup("function") ?? 0)),
+        ]))
+    }
+    if name == "importlib.util" {
+        return .Some(vm_make_mod(mut vm, "importlib.util", [
+            ("spec_from_file_location", vm_make_builtin(mut vm, "importlib.util.spec_from_file_location")),
+            ("spec_from_loader", vm_make_builtin(mut vm, "importlib.util.spec_from_loader")),
+            ("module_from_spec", vm_make_builtin(mut vm, "importlib.util.module_from_spec")),
+            ("find_spec", vm_make_builtin(mut vm, "importlib.util.find_spec")),
+        ]))
+    }
+    if name == "importlib.machinery" {
+        return .Some(vm_make_mod(mut vm, "importlib.machinery", [
+            ("SourceFileLoader", vm_make_builtin(mut vm, "importlib.machinery.SourceFileLoader")),
+            ("ModuleSpec", vm_make_builtin(mut vm, "importlib.machinery.ModuleSpec")),
+        ]))
+    }
+    if name == "importlib.abc" {
+        let obj_cls = vm.builtin_classes.lookup("object") ?? 0
+        return .Some(vm_make_mod(mut vm, "importlib.abc", [
+            ("Loader", PyVal.Obj(obj_cls)),
+            ("MetaPathFinder", PyVal.Obj(obj_cls)),
+            ("PathEntryFinder", PyVal.Obj(obj_cls)),
+        ]))
+    }
+    if name == "importlib" {
+        let u_mid = vm_build_stdlib_module(mut vm, "importlib.util") ?? 0
+        vm.modules.insert("importlib.util", u_mid)
+        let m_mid = vm_build_stdlib_module(mut vm, "importlib.machinery") ?? 0
+        vm.modules.insert("importlib.machinery", m_mid)
+        let a_mid = vm_build_stdlib_module(mut vm, "importlib.abc") ?? 0
+        vm.modules.insert("importlib.abc", a_mid)
+        return .Some(vm_make_mod(mut vm, "importlib", [
+            ("util", PyVal.Obj(u_mid)),
+            ("machinery", PyVal.Obj(m_mid)),
+            ("abc", PyVal.Obj(a_mid)),
+            ("import_module", vm_make_builtin(mut vm, "importlib.import_module")),
+            ("reload", vm_make_builtin(mut vm, "importlib.reload")),
+        ]))
+    }
+    if name == "runpy" {
+        return .Some(vm_make_mod(mut vm, "runpy", [
+            ("run_path", vm_make_builtin(mut vm, "runpy.run_path")),
+            ("run_module", vm_make_builtin(mut vm, "runpy.run_module")),
+        ]))
+    }
+    // Delegate Part 2 stdlib modules to bpy_stdlib_misc.blood!
+    vm_build_misc_stdlib_module(mut vm, name)
+}
+
+// ============================================================================
+// Blood-Native `json`, `re`, `sqlite3`, `os`, `pathlib`, `tempfile`, `io`, etc.
+// ============================================================================
+
+fn json_val_to_pyval(mut vm: Vm, jv: std.json.Value) -> PyVal {
+    if jv.is_null() { return PyVal.NoneVal }
+    if jv.is_bool() { return PyVal.Bool(jv.as_bool() ?? false) }
+    if jv.is_number() {
+        let enc = jv.encode()
+        if !enc.contains(".") && !enc.contains("e") && !enc.contains("E") {
+            if jv.as_i64() is .Some(n) { return PyVal.Int(n) }
+        }
+        return PyVal.Float(jv.as_f64() ?? 0.0)
+    }
+    if jv.is_str() { return PyVal.Str(jv.as_str() ?? "") }
+    if jv.is_array() {
+        let n = jv.len()
+        let out: Vec<PyVal> = Vec.with_capacity<PyVal>(n)
+        for i in 0u64..n {
+            if jv.at_view(i) is .Some(elem) {
+                out.push(json_val_to_pyval(mut vm, elem.clone()))
+            }
+        }
+        return vm_make_list(mut vm, out)
+    }
+    // Object: parse key/val pairs via std.json.Value or raw JSON decoder
+    let raw = jv.encode()
+    match parse_json_obj_to_pyval(mut vm, raw) {
+        .Ok(pv) => pv,
+        .Err(_) => vm_make_dict(mut vm, []),
+    }
+}
+
+fn parse_json_obj_to_pyval(mut vm: Vm, raw: str) -> Result<PyVal, str> {
+    let bs = std.bytes.of_str(raw)
+    let pos: u64 = 0
+    json_parse_any(mut vm, bs.view_of(), mut pos)
+}
+
+fn json_skip_ws(bs: [u8], mut pos: u64) {
+    while pos < bs.len {
+        let b = bs[pos]
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' { pos += 1 } else { break }
+    }
+}
+
+fn json_parse_any(mut vm: Vm, bs: [u8], mut pos: u64) -> Result<PyVal, str> {
+    json_skip_ws(bs, mut pos)
+    if pos >= bs.len { return .Err("unexpected EOF") }
+    let b = bs[pos]
+    if b == '"' {
+        let s = std.json.get_str(bs, mut pos) catch {
+            std.json.Bad { .. } => return .Err("bad json string")
+        }
+        return .Ok(PyVal.Str(s))
+    }
+    if b == '{' {
+        pos += 1
+        let did = vm_alloc(mut vm, move HeapObj.Dict([]))
+        json_skip_ws(bs, mut pos)
+        if pos < bs.len && bs[pos] == '}' { pos += 1; return .Ok(PyVal.Obj(did)) }
+        loop {
+            json_skip_ws(bs, mut pos)
+            if pos >= bs.len || bs[pos] != '"' { return .Err("expected string key") }
+            let k = std.json.get_str(bs, mut pos) catch { std.json.Bad { .. } => return .Err("bad key") }
+            json_skip_ws(bs, mut pos)
+            if pos >= bs.len || bs[pos] != ':' { return .Err("expected ':'") }
+            pos += 1
+            let v = json_parse_any(mut vm, bs, mut pos)?
+            py_dict_set_id(mut vm, did, PyVal.Str(k), v)
+            json_skip_ws(bs, mut pos)
+            if pos < bs.len && bs[pos] == ',' { pos += 1; continue }
+            if pos < bs.len && bs[pos] == '}' { pos += 1; break }
+            return .Err("expected ',' or '}'")
+        }
+        return .Ok(PyVal.Obj(did))
+    }
+    if b == '[' {
+        pos += 1
+        let xs: Vec<PyVal> = []
+        json_skip_ws(bs, mut pos)
+        if pos < bs.len && bs[pos] == ']' { pos += 1; return .Ok(vm_make_list(mut vm, xs)) }
+        loop {
+            let v = json_parse_any(mut vm, bs, mut pos)?
+            xs.push(v)
+            json_skip_ws(bs, mut pos)
+            if pos < bs.len && bs[pos] == ',' { pos += 1; continue }
+            if pos < bs.len && bs[pos] == ']' { pos += 1; break }
+            return .Err("expected ',' or ']'")
+        }
+        return .Ok(vm_make_list(mut vm, xs))
+    }
+    if b == 't' && pos + 4 <= bs.len { pos += 4; return .Ok(PyVal.Bool(true)) }
+    if b == 'f' && pos + 5 <= bs.len { pos += 5; return .Ok(PyVal.Bool(false)) }
+    if b == 'n' && pos + 4 <= bs.len { pos += 4; return .Ok(PyVal.NoneVal) }
+    // Number
+    let start = pos
+    let is_f = false
+    if pos < bs.len && bs[pos] == '-' { pos += 1 }
+    while pos < bs.len && bs[pos] >= '0' && bs[pos] <= '9' { pos += 1 }
+    if pos < bs.len && bs[pos] == '.' {
+        is_f = true; pos += 1
+        while pos < bs.len && bs[pos] >= '0' && bs[pos] <= '9' { pos += 1 }
+    }
+    if pos < bs.len && (bs[pos] == 'e' || bs[pos] == 'E') {
+        is_f = true; pos += 1
+        if pos < bs.len && (bs[pos] == '+' || bs[pos] == '-') { pos += 1 }
+        while pos < bs.len && bs[pos] >= '0' && bs[pos] <= '9' { pos += 1 }
+    }
+    let ns = btest.discover.decode_utf8_ascii_fallback(bs[start..pos])
+    if is_f {
+        let fv = std.num.parse_f64(ns) catch { std.Malformed { .. } => return .Err("bad float") }
+        return .Ok(PyVal.Float(fv))
+    }
+    let iv = std.num.parse_i64(ns) catch { _ => return .Err("bad int") }
+    .Ok(PyVal.Int(iv))
+}
+
+fn pyval_to_json_str(
+    mut vm: Vm,
+    v: PyVal,
+    sort_keys: bool,
+    indent_opt: Option<u64>,
+    depth: u64,
+    item_sep: str,
+    key_sep: str,
+    default_fn: PyVal
+) -> Result<str, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+    match v {
+        PyVal.NoneVal => .Ok("null"),
+        PyVal.Bool(b) => .Ok(if b { "true" } else { "false" }),
+        PyVal.Int(n) => .Ok(std.text.show(n)),
+        PyVal.Float(f) => {
+            if std.f64.is_nan(f) { .Ok("NaN") }
+            else if std.f64.is_infinite(f) { .Ok(if f < 0.0 { "-Infinity" } else { "Infinity" }) }
+            else { .Ok(py_float_str(f)) }
+        }
+        PyVal.Str(s) => .Ok(std.json.encode(s)),
+        PyVal.Obj(oid) if oid < vm.heap.len() => {
+            match vm.heap[oid] {
+                HeapObj.List(xs) | HeapObj.Tuple(xs) => {
+                    let copy = xs.clone()
+                    if copy.is_empty() { return .Ok("[]") }
+                    let parts: Vec<str> = []
+                    for x in copy {
+                        parts.push(pyval_to_json_str(mut vm, x, sort_keys, indent_opt, depth + 1, item_sep, key_sep, default_fn)?)
+                    }
+                    match indent_opt {
+                        .None => .Ok("[${std.text.join(parts, item_sep)}]"),
+                        .Some(ind) => {
+                            let pad_in = make_spaces((depth + 1) * ind)
+                            let pad_out = make_spaces(depth * ind)
+                            let sep = ",\n$pad_in"
+                            .Ok("[\n$pad_in${std.text.join(parts, sep)}\n$pad_out]")
+                        }
+                    }
+                }
+                HeapObj.Dict(ps) => {
+                    let copy = ps.clone()
+                    if copy.is_empty() { return .Ok("{}") }
+                    let entries: Vec<(str, PyVal)> = []
+                    for (k, val) in copy { entries.push((py_str(vm, k), val.clone())) }
+                    if sort_keys {
+                        entries.sort_by(|a, b| {
+                            let (ka, _) = a; let (kb, _) = b
+                            if ka < kb { std.Ordering.Less } else if ka > kb { std.Ordering.Greater } else { std.Ordering.Equal }
+                        })
+                    }
+                    let parts: Vec<str> = []
+                    for (k, val) in entries {
+                        let ke = std.json.encode(k)
+                        let ve = pyval_to_json_str(mut vm, val, sort_keys, indent_opt, depth + 1, item_sep, key_sep, default_fn)?
+                        parts.push("$ke$key_sep$ve")
+                    }
+                    match indent_opt {
+                        .None => .Ok("{${std.text.join(parts, item_sep)}}"),
+                        .Some(ind) => {
+                            let pad_in = make_spaces((depth + 1) * ind)
+                            let pad_out = make_spaces(depth * ind)
+                            let sep = ",\n$pad_in"
+                            .Ok("{\n$pad_in${std.text.join(parts, sep)}\n$pad_out}")
+                        }
+                    }
+                }
+                HeapObj.Instance(inst) if inst.native_kind == "DefaultDict" || inst.native_kind == "Counter" || inst.native_kind == "OrderedDict" => {
+                    let dv = attrs_get(inst.attrs.view_of(), "_dict") ?? vm_make_dict(mut vm, [])
+                    pyval_to_json_str(mut vm, dv, sort_keys, indent_opt, depth, item_sep, key_sep, default_fn)
+                }
+                _ => {
+                    if !(default_fn is PyVal.NoneVal) {
+                        let conv = vm_call(mut vm, default_fn, [v.clone()], [])?
+                        return pyval_to_json_str(mut vm, conv, sort_keys, indent_opt, depth, item_sep, key_sep, PyVal.NoneVal)
+                    }
+                    .Err(vm_exc_err(mut vm, "TypeError", "Object of type ${py_type_name(vm, v)} is not JSON serializable"))
+                }
+            }
+        }
+        _ => .Err(vm_exc_err(mut vm, "TypeError", "Object is not JSON serializable")),
+    }
+}
+
+fn make_spaces(n: u64) -> str {
+    let s = ""
+    for _ in 0u64..n { s.push(" ") }
+    s
+}
+
+// ============================================================================
+// Blood-Native `re` backed by `pkg/regex`
+// ============================================================================
+
+fn compile_py_regex(mut vm: Vm, pat_val: PyVal, flags: i64) -> Result<u64, VmErr> {
+    if pat_val is PyVal.Obj(pid) && pid < vm.heap.len() && vm.heap[pid] is HeapObj.Instance(inst) && inst.native_kind == "RegexPattern" {
+        return .Ok(inst.native_idx)
+    }
+    let raw_pat = py_str(vm, pat_val)
+    // Python uses `\Z` for end-of-string; Rust/Blood pkg/regex uses `\z`
+    let eff_pat = raw_pat.replace("\\Z", "\\z")
+    let prefix = ""
+    if (flags & 2) != 0 { prefix.push("i") }
+    if (flags & 8) != 0 { prefix.push("m") }
+    if (flags & 16) != 0 { prefix.push("s") }
+    if (flags & 64) != 0 { prefix.push("x") }
+    if !prefix.is_empty() {
+        eff_pat = "(?$prefix)$eff_pat"
+    }
+    let m_opt: Option<regex.Matcher> = try regex.Matcher.compile(eff_pat, regex.CompileOptions {})
+    let idx = vm.regex_matchers.len()
+    vm.regex_matchers.push(RegexCompiled { pattern: raw_pat, flags, matcher: m_opt })
+    .Ok(idx)
+}
+
+fn make_regex_match_obj(mut vm: Vm, text: str, pat: str, caps: regex.Captures, cap_names: [str]) -> PyVal {
+    let n = caps.len()
+    let groups: Vec<Option<str>> = []
+    let spans: Vec<Option<(u64, u64)>> = []
+    for i in 0u64..n {
+        match caps.group(i) {
+            .Some((lo, hi)) => {
+                groups.push(.Some(text[lo..hi].clone()))
+                spans.push(.Some((lo, hi)))
+            }
+            .None => {
+                groups.push(.None)
+                spans.push(.None)
+            }
+        }
+    }
+    let named: Vec<(str, Option<str>)> = []
+    for cn in cap_names {
+        if !cn.is_empty() {
+            match caps.named(cn) {
+                .Some((lo, hi)) => named.push((cn.clone(), .Some(text[lo..hi].clone()))),
+                .None => named.push((cn.clone(), .None)),
+            }
+        }
+    }
+    let midx = vm.regex_matches.len()
+    vm.regex_matches.push(RegexMatchData { text: text.clone(), pattern: pat.clone(), groups, spans, named })
+    let cls_id = vm.builtin_classes.lookup("object") ?? 0
+    vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+        class_id: cls_id,
+        attrs: [],
+        native_kind: "RegexMatch",
+        native_idx: midx,
+    }))
+}
+
+// ============================================================================
+// Blood-Native `sqlite3` backed by `pkg/bsqlite`
+// ============================================================================
+
+fn pyval_to_bsqlite_param(vm: Vm, v: PyVal) -> bsqlite.OwnedVal {
+    match v {
+        PyVal.NoneVal => bsqlite.OwnedVal.Null,
+        PyVal.Bool(b) => bsqlite.OwnedVal.Int(if b { 1 } else { 0 }),
+        PyVal.Int(n) => bsqlite.OwnedVal.Int(n),
+        PyVal.Float(f) => bsqlite.OwnedVal.Real(f),
+        PyVal.Str(s) => bsqlite.OwnedVal.text(s),
+        PyVal.Bytes(bs) => bsqlite.OwnedVal.Blob(bs.clone()),
+        _ => bsqlite.OwnedVal.text(py_str(vm, v)),
+    }
+}
+
+fn bsqlite_val_to_pyval(v: bsqlite.OwnedVal) -> PyVal {
+    match v {
+        bsqlite.OwnedVal.Null => PyVal.NoneVal,
+        bsqlite.OwnedVal.Int(n) => PyVal.Int(n),
+        bsqlite.OwnedVal.Real(f) => PyVal.Float(f),
+        bsqlite.OwnedVal.Text(bs) => PyVal.Str(btest.discover.decode_utf8_ascii_fallback(bs.view_of())),
+        bsqlite.OwnedVal.Blob(bs) => PyVal.Bytes(bs.clone()),
+    }
+}
+
+fn sqlite_exec_sql(mut vm: Vm, db_idx: u64, sql: str, params: Vec<PyVal>) -> Result<(Vec<Vec<PyVal>>, Vec<str>, i64, i64), VmErr> needs { std.sys.Fs } {
+    if db_idx >= vm.sqlite_dbs.len() || vm.sqlite_closed[db_idx] {
+        return .Err(vm_exc_err(mut vm, "ProgrammingError", "Cannot operate on a closed database."))
+    }
+    let bparams: Vec<bsqlite.OwnedVal> = []
+    for p in params { bparams.push(pyval_to_bsqlite_param(vm, p)) }
+
+    let trimmed = sql.trim()
+    let upper = str_to_upper(trimmed)
+    let is_query = upper.starts_with("SELECT") || upper.starts_with("PRAGMA") || upper.starts_with("WITH") || upper.starts_with("EXPLAIN")
+    if is_query {
+        let rs = if bparams.is_empty() {
+            vm.sqlite_dbs[db_idx].query(trimmed) catch {
+                e => return .Err(vm_exc_err(mut vm, "OperationalError", bsqlite.error_text(e)))
+            }
+        } else {
+            vm.sqlite_dbs[db_idx].query_params(trimmed, bparams.view_of()) catch {
+                e => return .Err(vm_exc_err(mut vm, "OperationalError", bsqlite.error_text(e)))
+            }
+        }
+        let col_names: Vec<str> = []
+        for col in rs.columns {
+            col_names.push(col.name.clone())
+        }
+        let out_rows: Vec<Vec<PyVal>> = []
+        let r_idx: u64 = 0
+        while r_idx < rs.len() {
+            let row: Vec<PyVal> = []
+            let ncols = if col_names.is_empty() {
+                match rs.get(r_idx) { .Some(orow) => orow.vals.len(), .None => 0 }
+            } else { col_names.len() }
+            for c_idx in 0u64..ncols {
+                match rs.cell(r_idx, c_idx) {
+                    .Some(cv) => row.push(bsqlite_val_to_pyval(cv.clone())),
+                    .None => row.push(PyVal.NoneVal),
+                }
+            }
+            out_rows.push(row)
+            r_idx += 1
+        }
+        return .Ok((out_rows, col_names, -1, 0))
+    }
+
+    if bparams.is_empty() {
+        let _ = vm.sqlite_dbs[db_idx].exec(trimmed) catch {
+            e => {
+                let msg = bsqlite.error_text(e)
+                let etype = if msg.contains("UNIQUE") || msg.contains("CONSTRAINT") || msg.contains("NOT NULL") {
+                    "IntegrityError"
+                } else { "OperationalError" }
+                return .Err(vm_exc_err(mut vm, etype, msg))
+            }
+        }
+    } else {
+        let _ = vm.sqlite_dbs[db_idx].exec_params(trimmed, bparams.view_of()) catch {
+            e => {
+                let msg = bsqlite.error_text(e)
+                let etype = if msg.contains("UNIQUE") || msg.contains("CONSTRAINT") || msg.contains("NOT NULL") {
+                    "IntegrityError"
+                } else { "OperationalError" }
+                return .Err(vm_exc_err(mut vm, etype, msg))
+            }
+        }
+    }
+    let chg = vm.sqlite_dbs[db_idx].changes()
+    let lrid = vm.sqlite_dbs[db_idx].last_insert_rowid()
+    .Ok(([], [], chg, lrid))
+}
+
+fn sqlite_make_row_val(mut vm: Vm, cols: [str], vals: Vec<PyVal>, as_row: bool) -> PyVal {
+    if !as_row {
+        return vm_make_tuple(mut vm, vals)
+    }
+    let col_vals: Vec<PyVal> = []
+    for c in cols { col_vals.push(PyVal.Str(c.clone())) }
+    let ct = vm_make_tuple(mut vm, col_vals)
+    let vt = vm_make_tuple(mut vm, vals)
+    let cls_id = vm.builtin_classes.lookup("Row") ?? (vm.builtin_classes.lookup("object") ?? 0)
+    vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+        class_id: cls_id,
+        attrs: [("_cols", ct), ("_vals", vt)],
+        native_kind: "SqliteRow",
+        native_idx: 0,
+    }))
+}
+
+// ============================================================================
+// Main Stdlib Dispatch Router
+// ============================================================================
+
+pub fn call_stdlib_builtin(
+    mut vm: Vm,
+    id: str,
+    bound_self: Option<PyVal>,
+    pos_args: Vec<PyVal>,
+    kw_args: Vec<(str, PyVal)>
+) -> Result<PyVal, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+    if id == "ctx.self_enter" { return .Ok(bound_self.clone() ?? PyVal.NoneVal) }
+    if id == "ctx.none_enter" { return .Ok(PyVal.NoneVal) }
+    if id == "ctx.noop_exit" { return .Ok(PyVal.Bool(false)) }
+
+    // --- json ---
+    if id == "json.loads" {
+        let txt = match pos_args[0] {
+            PyVal.Str(s) => s,
+            PyVal.Bytes(bs) => btest.discover.decode_utf8_ascii_fallback(bs.view_of()),
+            _ => return .Err(vm_exc_err(mut vm, "TypeError", "the JSON object must be str or bytes")),
+        }
+        // Validate strictly via Blood `std.json.Value.parse` first!
+        let _jv = std.json.Value.parse(txt) catch {
+            std.json.Bad { .. } => return .Err(vm_exc_err(mut vm, "JSONDecodeError", "Invalid JSON"))
+        }
+        match parse_json_obj_to_pyval(mut vm, txt) {
+            .Ok(v) => return .Ok(v),
+            .Err(msg) => return .Err(vm_exc_err(mut vm, "JSONDecodeError", msg)),
+        }
+    }
+    if id == "json.dumps" {
+        let sort_keys = py_truthy(vm, attrs_get(kw_args.view_of(), "sort_keys") ?? PyVal.Bool(false))
+        let indent_opt: Option<u64> = match attrs_get(kw_args.view_of(), "indent") {
+            .Some(iv) if !(iv is PyVal.NoneVal) => .Some(std.num.max(py_as_i64(iv) ?? 2, 0).to_u64()),
+            _ => .None,
+        }
+        let item_sep = ", "
+        let key_sep = ": "
+        if attrs_get(kw_args.view_of(), "separators") is .Some(sv) && !(sv is PyVal.NoneVal) {
+            let sp = vm_to_vec(mut vm, sv)?
+            if sp.len() == 2 {
+                item_sep = py_str(vm, sp[0])
+                key_sep = py_str(vm, sp[1])
+            }
+        }
+        let def_fn = attrs_get(kw_args.view_of(), "default") ?? PyVal.NoneVal
+        let s = pyval_to_json_str(mut vm, pos_args[0], sort_keys, indent_opt, 0, item_sep, key_sep, def_fn)?
+        return .Ok(PyVal.Str(s))
+    }
+    if id == "json.load" {
+        let rfn = vm_getattr(mut vm, pos_args[0], "read")?
+        let txt = vm_call(mut vm, rfn, [], [])?
+        return call_stdlib_builtin(mut vm, "json.loads", .None, [txt], kw_args)
+    }
+    if id == "json.dump" {
+        let s = call_stdlib_builtin(mut vm, "json.dumps", .None, [pos_args[0].clone()], kw_args)?
+        let wfn = vm_getattr(mut vm, pos_args[1], "write")?
+        let _ = vm_call(mut vm, wfn, [s], [])?
+        return .Ok(PyVal.NoneVal)
+    }
+
+    // --- re (backed by Blood pkg/regex) ---
+    if id == "re.compile" {
+        let flags = if pos_args.len() >= 2 { py_as_i64(pos_args[1]) ?? 0 } else {
+            py_as_i64(attrs_get(kw_args.view_of(), "flags") ?? PyVal.Int(0)) ?? 0
+        }
+        let midx = compile_py_regex(mut vm, pos_args[0], flags)?
+        let cls_id = vm.builtin_classes.lookup("object") ?? 0
+        return .Ok(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+            class_id: cls_id, attrs: [], native_kind: "RegexPattern", native_idx: midx
+        })))
+    }
+    if id == "re.escape" {
+        let s = py_str(vm, pos_args[0])
+        let out = std.bytes.Bytes.new()
+        let specials = "()[]{}?*+-|^$\\.&~# \t\n\r"
+        for b in std.bytes.of_str(s) {
+            let is_sp = for sb in std.bytes.of_str(specials) { if b == sb { break true } } else { false }
+            if is_sp { out.push_byte('\\') }
+            out.push_byte(b)
+        }
+        return .Ok(PyVal.Str(btest.discover.decode_utf8_ascii_fallback(out.view_of())))
+    }
+    if id == "re.search" || id == "re.match" || id == "re.fullmatch"
+        || id == "re.Pattern.search" || id == "re.Pattern.match" || id == "re.Pattern.fullmatch"
+    {
+        let is_pat = id.starts_with("re.Pattern.")
+        let midx: u64 = if is_pat {
+            if bound_self is .Some(PyVal.Obj(oid)) && oid < vm.heap.len() && vm.heap[oid] is HeapObj.Instance(inst) { inst.native_idx } else { 0 }
+        } else {
+            let fl = if pos_args.len() >= 3 { py_as_i64(pos_args[2]) ?? 0 } else {
+                py_as_i64(attrs_get(kw_args.view_of(), "flags") ?? PyVal.Int(0)) ?? 0
+            }
+            compile_py_regex(mut vm, pos_args[0], fl)?
+        }
+        let text = py_str(vm, if is_pat { pos_args[0] } else { pos_args[1] })
+        let pat_str = vm.regex_matchers[midx].pattern.clone()
+        let .Some(rm) = vm.regex_matchers[midx].matcher else {
+            return .Err(vm_unsupported(mut vm, "regex pattern refused by pkg/regex: $pat_str"))
+        }
+        let cnames = rm.capture_names()
+        let is_full = id.ends_with("fullmatch")
+        let is_m = id.ends_with(".match")
+        if is_full {
+            if rm.captures(text) is .Some(caps) {
+                if caps.group(0) is .Some((lo, hi)) && lo == 0 && hi == text.len() {
+                    return .Ok(make_regex_match_obj(mut vm, text, pat_str, caps, cnames))
+                }
+            }
+            return .Ok(PyVal.NoneVal)
+        }
+        if is_m {
+            if rm.captures_at(text, 0) is .Some(caps) {
+                if caps.group(0) is .Some((lo, _)) && lo == 0 {
+                    return .Ok(make_regex_match_obj(mut vm, text, pat_str, caps, cnames))
+                }
+            }
+            return .Ok(PyVal.NoneVal)
+        }
+        match rm.captures(text) {
+            .Some(caps) => return .Ok(make_regex_match_obj(mut vm, text, pat_str, caps, cnames)),
+            .None => return .Ok(PyVal.NoneVal),
+        }
+    }
+    if id == "re.findall" || id == "re.finditer" || id == "re.Pattern.findall" || id == "re.Pattern.finditer" {
+        let is_pat = id.starts_with("re.Pattern.")
+        let is_iter = id.ends_with("finditer")
+        let midx: u64 = if is_pat {
+            if bound_self is .Some(PyVal.Obj(oid)) && oid < vm.heap.len() && vm.heap[oid] is HeapObj.Instance(inst) { inst.native_idx } else { 0 }
+        } else {
+            let fl = if pos_args.len() >= 3 { py_as_i64(pos_args[2]) ?? 0 } else {
+                py_as_i64(attrs_get(kw_args.view_of(), "flags") ?? PyVal.Int(0)) ?? 0
+            }
+            compile_py_regex(mut vm, pos_args[0], fl)?
+        }
+        let text = py_str(vm, if is_pat { pos_args[0] } else { pos_args[1] })
+        let pat_str = vm.regex_matchers[midx].pattern.clone()
+        let .Some(rm) = vm.regex_matchers[midx].matcher else {
+            return .Err(vm_unsupported(mut vm, "regex pattern refused by pkg/regex: $pat_str"))
+        }
+        let cnames = rm.capture_names()
+        let all_caps = rm.captures_all(text)
+        let out: Vec<PyVal> = []
+        for caps in all_caps {
+            if is_iter {
+                out.push(make_regex_match_obj(mut vm, text, pat_str, caps, cnames))
+            } else {
+                let ng = caps.len()
+                if ng <= 1 {
+                    let t = match caps.group(0) { .Some((lo, hi)) => text[lo..hi].clone(), .None => "" }
+                    out.push(PyVal.Str(t))
+                } else if ng == 2 {
+                    let t = match caps.group(1) { .Some((lo, hi)) => text[lo..hi].clone(), .None => "" }
+                    out.push(PyVal.Str(t))
+                } else {
+                    let tup: Vec<PyVal> = []
+                    for gi in 1u64..ng {
+                        let t = match caps.group(gi) { .Some((lo, hi)) => text[lo..hi].clone(), .None => "" }
+                        tup.push(PyVal.Str(t))
+                    }
+                    out.push(vm_make_tuple(mut vm, tup))
+                }
+            }
+        }
+        if is_iter {
+            return .Ok(vm_alloc_val(mut vm, move HeapObj.Iter(PyIter { items: out, idx: 0, is_gen: false, gen_id: 0 })))
+        }
+        return .Ok(vm_make_list(mut vm, out))
+    }
+    if id == "re.sub" || id == "re.subn" || id == "re.Pattern.sub" || id == "re.Pattern.subn" {
+        let is_pat = id.starts_with("re.Pattern.")
+        let is_n = id.ends_with("subn")
+        let midx: u64 = if is_pat {
+            if bound_self is .Some(PyVal.Obj(oid)) && oid < vm.heap.len() && vm.heap[oid] is HeapObj.Instance(inst) { inst.native_idx } else { 0 }
+        } else {
+            let fl = if pos_args.len() >= 5 { py_as_i64(pos_args[4]) ?? 0 } else {
+                py_as_i64(attrs_get(kw_args.view_of(), "flags") ?? PyVal.Int(0)) ?? 0
+            }
+            compile_py_regex(mut vm, pos_args[0], fl)?
+        }
+        let repl_v = if is_pat { pos_args[0] } else { pos_args[1] }
+        let text = py_str(vm, if is_pat { pos_args[1] } else { pos_args[2] })
+        let max_c: i64 = if is_pat {
+            if pos_args.len() >= 3 { py_as_i64(pos_args[2]) ?? 0 } else { py_as_i64(attrs_get(kw_args.view_of(), "count") ?? PyVal.Int(0)) ?? 0 }
+        } else {
+            if pos_args.len() >= 4 { py_as_i64(pos_args[3]) ?? 0 } else { py_as_i64(attrs_get(kw_args.view_of(), "count") ?? PyVal.Int(0)) ?? 0 }
+        }
+        let pat_str = vm.regex_matchers[midx].pattern.clone()
+        let cnames: Vec<str> = []
+        let all_caps: Vec<regex.Captures> = match vm.regex_matchers[midx].matcher {
+            .Some(rm) => {
+                for cn in rm.capture_names() { cnames.push(cn.clone()) }
+                rm.captures_all(text)
+            }
+            .None => return .Err(vm_unsupported(mut vm, "regex pattern refused by pkg/regex: $pat_str")),
+        }
+        let out = ""
+        let last: u64 = 0
+        let count: i64 = 0
+        for caps in all_caps {
+            if max_c > 0 && count >= max_c { break }
+            if caps.group(0) is .Some((lo, hi)) {
+                if lo < last { continue }
+                out.push(text[last..lo])
+                let piece = if repl_v is PyVal.Str(rs) {
+                    expand_regex_repl(rs, text, caps)
+                } else {
+                    let mo = make_regex_match_obj(mut vm, text, pat_str, caps, cnames)
+                    py_str(vm, vm_call(mut vm, repl_v, [mo], [])?)
+                }
+                out.push(piece)
+                last = hi
+                count += 1
+            }
+        }
+        out.push(text[last..text.len()])
+        if is_n { return .Ok(vm_make_tuple(mut vm, [PyVal.Str(out), PyVal.Int(count)])) }
+        return .Ok(PyVal.Str(out))
+    }
+    if id == "re.split" || id == "re.Pattern.split" {
+        let is_pat = id.starts_with("re.Pattern.")
+        let midx: u64 = if is_pat {
+            if bound_self is .Some(PyVal.Obj(oid)) && oid < vm.heap.len() && vm.heap[oid] is HeapObj.Instance(inst) { inst.native_idx } else { 0 }
+        } else {
+            let fl = if pos_args.len() >= 4 { py_as_i64(pos_args[3]) ?? 0 } else {
+                py_as_i64(attrs_get(kw_args.view_of(), "flags") ?? PyVal.Int(0)) ?? 0
+            }
+            compile_py_regex(mut vm, pos_args[0], fl)?
+        }
+        let text = py_str(vm, if is_pat { pos_args[0] } else { pos_args[1] })
+        let maxsplit = if is_pat {
+            if pos_args.len() >= 2 { py_as_i64(pos_args[1]) ?? 0 } else { 0 }
+        } else {
+            if pos_args.len() >= 3 { py_as_i64(pos_args[2]) ?? 0 } else { 0 }
+        }
+        let pat_str = vm.regex_matchers[midx].pattern.clone()
+        let all_caps: Vec<regex.Captures> = match vm.regex_matchers[midx].matcher {
+            .Some(rm) => rm.captures_all(text),
+            .None => return .Err(vm_unsupported(mut vm, "regex pattern refused by pkg/regex: $pat_str")),
+        }
+        let out: Vec<PyVal> = []
+        let last: u64 = 0
+        let nsplits: i64 = 0
+        for caps in all_caps {
+            if maxsplit > 0 && nsplits >= maxsplit { break }
+            if caps.group(0) is .Some((lo, hi)) {
+                if lo < last { continue }
+                out.push(PyVal.Str(text[last..lo].clone()))
+                for gi in 1u64..caps.len() {
+                    match caps.group(gi) {
+                        .Some((glo, ghi)) => out.push(PyVal.Str(text[glo..ghi].clone())),
+                        .None => out.push(PyVal.NoneVal),
+                    }
+                }
+                last = hi
+                nsplits += 1
+            }
+        }
+        out.push(PyVal.Str(text[last..text.len()].clone()))
+        return .Ok(vm_make_list(mut vm, out))
+    }
+    if id.starts_with("re.Match.") {
+        let .Some(PyVal.Obj(oid)) = bound_self else { return .Ok(PyVal.NoneVal) }
+        let midx = if oid < vm.heap.len() && vm.heap[oid] is HeapObj.Instance(i) { i.native_idx } else { 0 }
+        if midx >= vm.regex_matches.len() { return .Ok(PyVal.NoneVal) }
+        let md = vm.regex_matches[midx].clone()
+        if id == "re.Match.group" {
+            if pos_args.len() <= 1 {
+                let g = if pos_args.is_empty() { PyVal.Int(0) } else { pos_args[0].clone() }
+                return match_get_group(mut vm, md, g)
+            }
+            let out: Vec<PyVal> = []
+            for a in pos_args { out.push(match_get_group(mut vm, md, a)?) }
+            return .Ok(vm_make_tuple(mut vm, out))
+        }
+        if id == "re.Match.groups" {
+            let def = if !pos_args.is_empty() { pos_args[0].clone() } else { PyVal.NoneVal }
+            let n_grp: u64 = if md.groups.len() > 1 { md.groups.len() - 1 } else { 0 }
+            let out = Vec.filled<PyVal>(n_grp, def)
+            for i in 1u64..md.groups.len() {
+                if md.groups[i] is .Some(s) { out[i - 1] = PyVal.Str(s.clone()) }
+            }
+            return .Ok(vm_make_tuple(mut vm, out))
+        }
+        if id == "re.Match.groupdict" {
+            let def = if !pos_args.is_empty() { pos_args[0].clone() } else { PyVal.NoneVal }
+            let did = vm_alloc(mut vm, move HeapObj.Dict([]))
+            for (k, vo) in md.named {
+                match vo {
+                    .Some(s) => py_dict_set_id(mut vm, did, PyVal.Str(k.clone()), PyVal.Str(s.clone())),
+                    .None => py_dict_set_id(mut vm, did, PyVal.Str(k.clone()), def),
+                }
+            }
+            return .Ok(PyVal.Obj(did))
+        }
+        if id == "re.Match.start" || id == "re.Match.end" || id == "re.Match.span" {
+            let gi = if !pos_args.is_empty() { (py_as_i64(pos_args[0]) ?? 0).to_u64() } else { 0 }
+            let (lo, hi): (i64, i64) = if gi < md.spans.len() {
+                match md.spans[gi] { .Some((a, b)) => (a.to_i64(), b.to_i64()), .None => (-1, -1) }
+            } else { (-1, -1) }
+            if id == "re.Match.start" { return .Ok(PyVal.Int(lo)) }
+            if id == "re.Match.end" { return .Ok(PyVal.Int(hi)) }
+            return .Ok(vm_make_tuple(mut vm, [PyVal.Int(lo), PyVal.Int(hi)]))
+        }
+    }
+
+    // --- sqlite3 (backed by Blood pkg/bsqlite) ---
+    if id == "sqlite3.connect" {
+        let target = py_str(vm, pos_args[0])
+        let db = if target == ":memory:" || target.is_empty() {
+            bsqlite.Database.open_memory_rw() catch {
+                e => return .Err(vm_exc_err(mut vm, "OperationalError", bsqlite.error_text(e)))
+            }
+        } else {
+            let abs = resolve_path_abs(vm, target)
+            bsqlite.Database.open_rw(abs) catch {
+                e => return .Err(vm_exc_err(mut vm, "OperationalError", bsqlite.error_text(e)))
+            }
+        }
+        let idx = vm.sqlite_dbs.len()
+        vm.sqlite_dbs.push(move db)
+        vm.sqlite_closed.push(false)
+        vm.sqlite_row_factory.push(false)
+        let cls_id = vm.builtin_classes.lookup("object") ?? 0
+        return .Ok(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+            class_id: cls_id, attrs: [], native_kind: "SqliteConn", native_idx: idx
+        })))
+    }
+    if id.starts_with("sqlite3.Conn.") {
+        let .Some(PyVal.Obj(oid)) = bound_self else { return .Ok(PyVal.NoneVal) }
+        let db_idx = if oid < vm.heap.len() && vm.heap[oid] is HeapObj.Instance(i) { i.native_idx } else { 0 }
+        if id == "sqlite3.Conn.__enter__" { return .Ok(bound_self.clone() ?? PyVal.NoneVal) }
+        if id == "sqlite3.Conn.__exit__" || id == "sqlite3.Conn.commit" || id == "sqlite3.Conn.rollback" {
+            return .Ok(PyVal.Bool(false))
+        }
+        if id == "sqlite3.Conn.close" {
+            if db_idx < vm.sqlite_closed.len() { vm.sqlite_closed[db_idx] = true }
+            return .Ok(PyVal.NoneVal)
+        }
+        if id == "sqlite3.Conn.cursor" {
+            let rf = if db_idx < vm.sqlite_row_factory.len() { vm.sqlite_row_factory[db_idx] } else { false }
+            let cidx = vm.sqlite_cursors.len()
+            vm.sqlite_cursors.push(SqliteCursorState { db_idx, rows: [], col_names: [], pos: 0, rowcount: -1, lastrowid: 0, row_factory_is_row: rf })
+            let cls_id = vm.builtin_classes.lookup("object") ?? 0
+            return .Ok(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+                class_id: cls_id, attrs: [], native_kind: "SqliteCursor", native_idx: cidx
+            })))
+        }
+        if id == "sqlite3.Conn.execute" || id == "sqlite3.Conn.executemany" || id == "sqlite3.Conn.executescript" {
+            let cur = call_stdlib_builtin(mut vm, "sqlite3.Conn.cursor", bound_self, [], [])?
+            let sub = "sqlite3.Cursor.${id[13..id.len()]}"
+            return call_stdlib_builtin(mut vm, sub, .Some(cur), pos_args, kw_args)
+        }
+    }
+    if id.starts_with("sqlite3.Cursor.") {
+        let .Some(PyVal.Obj(oid)) = bound_self else { return .Ok(PyVal.NoneVal) }
+        let cidx = if oid < vm.heap.len() && vm.heap[oid] is HeapObj.Instance(i) { i.native_idx } else { 0 }
+        if cidx >= vm.sqlite_cursors.len() { return .Ok(PyVal.NoneVal) }
+        if id == "sqlite3.Cursor.execute" {
+            let sql = py_str(vm, pos_args[0])
+            let params: Vec<PyVal> = if pos_args.len() >= 2 { vm_to_vec(mut vm, pos_args[1])? } else { [] }
+            let db_idx = vm.sqlite_cursors[cidx].db_idx
+            let (rows, cols, rc, lrid) = sqlite_exec_sql(mut vm, db_idx, sql, params)?
+            vm.sqlite_cursors[cidx].rows = rows
+            vm.sqlite_cursors[cidx].col_names = cols
+            vm.sqlite_cursors[cidx].pos = 0
+            vm.sqlite_cursors[cidx].rowcount = rc
+            vm.sqlite_cursors[cidx].lastrowid = lrid
+            if db_idx < vm.sqlite_row_factory.len() {
+                vm.sqlite_cursors[cidx].row_factory_is_row = vm.sqlite_row_factory[db_idx]
+            }
+            return .Ok(bound_self.clone() ?? PyVal.NoneVal)
+        }
+        if id == "sqlite3.Cursor.executemany" {
+            let sql = py_str(vm, pos_args[0])
+            let seq = vm_to_vec(mut vm, pos_args[1])?
+            let db_idx = vm.sqlite_cursors[cidx].db_idx
+            let total_chg: i64 = 0
+            for item in seq {
+                let ps = vm_to_vec(mut vm, item)?
+                let (_, _, rc, lrid) = sqlite_exec_sql(mut vm, db_idx, sql, ps)?
+                if rc > 0 { total_chg += rc }
+                vm.sqlite_cursors[cidx].lastrowid = lrid
+            }
+            vm.sqlite_cursors[cidx].rowcount = total_chg
+            return .Ok(bound_self.clone() ?? PyVal.NoneVal)
+        }
+        if id == "sqlite3.Cursor.executescript" {
+            let script = py_str(vm, pos_args[0])
+            let db_idx = vm.sqlite_cursors[cidx].db_idx
+            for stmt in script.split(";") {
+                let t = stmt.trim()
+                if !t.is_empty() {
+                    let _ = sqlite_exec_sql(mut vm, db_idx, t, [])?
+                }
+            }
+            return .Ok(bound_self.clone() ?? PyVal.NoneVal)
+        }
+        if id == "sqlite3.Cursor.fetchone" {
+            let pos = vm.sqlite_cursors[cidx].pos
+            if pos >= vm.sqlite_cursors[cidx].rows.len() { return .Ok(PyVal.NoneVal) }
+            let r = vm.sqlite_cursors[cidx].rows[pos].clone()
+            let cols = vm.sqlite_cursors[cidx].col_names.clone()
+            let as_row = vm.sqlite_cursors[cidx].row_factory_is_row
+            vm.sqlite_cursors[cidx].pos = pos + 1
+            return .Ok(sqlite_make_row_val(mut vm, cols.view_of(), r, as_row))
+        }
+        if id == "sqlite3.Cursor.fetchall" {
+            let pos = vm.sqlite_cursors[cidx].pos
+            let total = vm.sqlite_cursors[cidx].rows.len()
+            let cols = vm.sqlite_cursors[cidx].col_names.clone()
+            let as_row = vm.sqlite_cursors[cidx].row_factory_is_row
+            let out: Vec<PyVal> = []
+            let i = pos
+            while i < total {
+                let r = vm.sqlite_cursors[cidx].rows[i].clone()
+                out.push(sqlite_make_row_val(mut vm, cols.view_of(), r, as_row))
+                i += 1
+            }
+            vm.sqlite_cursors[cidx].pos = total
+            return .Ok(vm_make_list(mut vm, out))
+        }
+        if id == "sqlite3.Cursor.fetchmany" {
+            let sz = if !pos_args.is_empty() { std.num.max(py_as_i64(pos_args[0]) ?? 1, 0).to_u64() } else { 1 }
+            let pos = vm.sqlite_cursors[cidx].pos
+            let end = std.num.min(pos + sz, vm.sqlite_cursors[cidx].rows.len())
+            let cols = vm.sqlite_cursors[cidx].col_names.clone()
+            let as_row = vm.sqlite_cursors[cidx].row_factory_is_row
+            let out: Vec<PyVal> = []
+            for i in pos..end {
+                let r = vm.sqlite_cursors[cidx].rows[i].clone()
+                out.push(sqlite_make_row_val(mut vm, cols.view_of(), r, as_row))
+            }
+            vm.sqlite_cursors[cidx].pos = end
+            return .Ok(vm_make_list(mut vm, out))
+        }
+        if id == "sqlite3.Cursor.close" { return .Ok(PyVal.NoneVal) }
+    }
+    if id == "sqlite3.Row.keys" {
+        if bound_self is .Some(PyVal.Obj(oid)) && oid < vm.heap.len() && vm.heap[oid] is HeapObj.Instance(inst) {
+            if attrs_get(inst.attrs.view_of(), "_cols") is .Some(cv) {
+                let xs = vm_to_vec(mut vm, cv)?
+                return .Ok(vm_make_list(mut vm, xs))
+            }
+        }
+        return .Ok(vm_make_list(mut vm, []))
+    }
+
+    // --- io / FileObj / StringIO / BytesIO ---
+    if id.starts_with("io.") {
+        return call_io_method(mut vm, id, bound_self, pos_args)
+    }
+
+    // --- pathlib.Path ---
+    if id.starts_with("pathlib.") || id.starts_with("Path.") || id.starts_with("PosixPath.") {
+        return call_pathlib_method(mut vm, id, bound_self, pos_args, kw_args)
+    }
+
+    // --- os & os.path & tempfile & shutil & stat & glob ---
+    if id.starts_with("os.") || id.starts_with("tempfile.") || id.starts_with("shutil.") || id.starts_with("stat.") || id.starts_with("glob.") {
+        return call_os_fs_builtin(mut vm, id, bound_self, pos_args, kw_args)
+    }
+
+    // --- sys, contextlib, types, importlib, runpy ---
+    if id == "sys.exit" {
+        let code = if !pos_args.is_empty() { pos_args[0].clone() } else { PyVal.Int(0) }
+        return .Err(VmErr.PyExc(vm_make_exc_args(mut vm, "SystemExit", [code])))
+    }
+    if id.starts_with("contextlib.") || id.starts_with("types.") || id.starts_with("importlib.") || id.starts_with("runpy.") {
+        return call_runtime_stdlib(mut vm, id, bound_self, pos_args, kw_args)
+    }
+
+    // Delegate remaining stdlib calls to bpy_stdlib_misc.blood!
+    call_misc_stdlib_builtin(mut vm, id, bound_self, pos_args, kw_args)
+}
+
+fn match_get_group(mut vm: Vm, md: RegexMatchData, arg: PyVal) -> Result<PyVal, VmErr> {
+    if py_as_i64(arg) is .Some(gi) {
+        let idx = gi.to_u64()
+        if idx >= md.groups.len() { return .Err(vm_exc_err(mut vm, "IndexError", "no such group")) }
+        return .Ok(match md.groups[idx] { .Some(s) => PyVal.Str(s.clone()), .None => PyVal.NoneVal })
+    }
+    if arg is PyVal.Str(nm) {
+        for (k, vo) in md.named {
+            if k == nm {
+                return .Ok(match vo { .Some(s) => PyVal.Str(s.clone()), .None => PyVal.NoneVal })
+            }
+        }
+        return .Err(vm_exc_err(mut vm, "IndexError", "no such group '$nm'"))
+    }
+    .Err(vm_exc_err(mut vm, "IndexError", "invalid group key"))
+}
+
+fn expand_regex_repl(repl: str, hay: str, caps: regex.Captures) -> str {
+    let bs = std.bytes.of_str(repl)
+    let n = bs.len()
+    let i: u64 = 0
+    let out = ""
+    while i < n {
+        if bs[i] == '\\' && i + 1 < n {
+            let nxt = bs[i + 1]
+            if nxt >= '0' && nxt <= '9' {
+                let gi = (nxt - '0').to_u64()
+                if caps.group(gi) is .Some((lo, hi)) { out.push(hay[lo..hi]) }
+                i += 2; continue
+            } else if nxt == 'g' && i + 3 < n && bs[i + 2] == '<' {
+                let s = i + 3
+                let e = s
+                while e < n && bs[e] != '>' { e += 1 }
+                let gname = btest.discover.decode_utf8_ascii_fallback(bs.view_of()[s..e])
+                let gi_opt: Option<u64> = try std.num.parse_u64(gname)
+                if gi_opt is .Some(gi) {
+                    if caps.group(gi) is .Some((lo, hi)) { out.push(hay[lo..hi]) }
+                } else {
+                    if caps.named(gname) is .Some((lo, hi)) { out.push(hay[lo..hi]) }
+                }
+                i = if e < n { e + 1 } else { n }
+                continue
+            } else if nxt == 'n' { out.push("\n"); i += 2; continue }
+            else if nxt == 't' { out.push("\t"); i += 2; continue }
+            else if nxt == '\\' { out.push("\\"); i += 2; continue }
+        }
+        let start = i
+        i += 1
+        while i < n && bs[i] != '\\' { i += 1 }
+        out.push(repl[start..i])
+    }
+    out
+}
+
+fn call_io_method(mut vm: Vm, id: str, bound_self: Option<PyVal>, pos_args: Vec<PyVal>) -> Result<PyVal, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+    let .Some(PyVal.Obj(oid)) = bound_self else { return .Ok(PyVal.NoneVal) }
+    let idx = if oid < vm.heap.len() && vm.heap[oid] is HeapObj.Instance(i) { i.native_idx } else { 0 }
+    if idx >= vm.io_buffers.len() { return .Ok(PyVal.NoneVal) }
+
+    if id == "io.__enter__" { return .Ok(bound_self.clone() ?? PyVal.NoneVal) }
+    if id == "io.__exit__" {
+        let _ = io_flush_idx(mut vm, idx)
+        vm.io_buffers[idx].closed = true
+        return .Ok(PyVal.Bool(false))
+    }
+    if id == "io.close" {
+        io_flush_idx(mut vm, idx)?
+        vm.io_buffers[idx].closed = true
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "io.flush" {
+        io_flush_idx(mut vm, idx)?
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "io.getvalue" {
+        if vm.io_buffers[idx].is_binary {
+            return .Ok(PyVal.Bytes(vm.io_buffers[idx].bytes_buf.clone()))
+        }
+        return .Ok(PyVal.Str(vm.io_buffers[idx].text_buf.clone()))
+    }
+    if id == "io.seek" {
+        let p = std.num.max(py_as_i64(pos_args[0]) ?? 0, 0).to_u64()
+        vm.io_buffers[idx].pos = p
+        return .Ok(PyVal.Int(p.to_i64()))
+    }
+    if id == "io.tell" {
+        return .Ok(PyVal.Int(vm.io_buffers[idx].pos.to_i64()))
+    }
+    if id == "io.truncate" {
+        let sz = if !pos_args.is_empty() && !(pos_args[0] is PyVal.NoneVal) {
+            std.num.max(py_as_i64(pos_args[0]) ?? 0, 0).to_u64()
+        } else { vm.io_buffers[idx].pos }
+        if vm.io_buffers[idx].is_binary {
+            while vm.io_buffers[idx].bytes_buf.len() > sz {
+                let _ = vm.io_buffers[idx].bytes_buf.pop() catch { std.NotFound { .. } => break }
+            }
+        } else {
+            let t = vm.io_buffers[idx].text_buf.clone()
+            if sz < t.len() { vm.io_buffers[idx].text_buf = t[0..t.floor_char_boundary(sz)].clone() }
+        }
+        vm.io_buffers[idx].dirty = true
+        return .Ok(PyVal.Int(sz.to_i64()))
+    }
+    if id == "io.write" {
+        if vm.io_buffers[idx].is_binary {
+            let bs = match pos_args[0] {
+                PyVal.Bytes(b) => b.clone(),
+                PyVal.Str(s) => std.bytes.of_str(s),
+                _ => return .Err(vm_exc_err(mut vm, "TypeError", "a bytes-like object is required")),
+            }
+            let n = bs.len()
+            for b in bs { vm.io_buffers[idx].bytes_buf.push(b) }
+            vm.io_buffers[idx].pos = vm.io_buffers[idx].bytes_buf.len()
+            vm.io_buffers[idx].dirty = true
+            return .Ok(PyVal.Int(n.to_i64()))
+        }
+        let s = py_str(vm, pos_args[0])
+        let n = s.len()
+        vm.io_buffers[idx].text_buf.push(s)
+        vm.io_buffers[idx].pos = vm.io_buffers[idx].text_buf.len()
+        vm.io_buffers[idx].dirty = true
+        return .Ok(PyVal.Int(n.to_i64()))
+    }
+    if id == "io.writelines" {
+        let items = vm_to_vec(mut vm, pos_args[0])?
+        for it in items {
+            let _ = call_io_method(mut vm, "io.write", bound_self, [it.clone()])?
+        }
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "io.read" {
+        let size_opt: Option<i64> = if !pos_args.is_empty() && !(pos_args[0] is PyVal.NoneVal) { py_as_i64(pos_args[0]) } else { .None }
+        let pos = vm.io_buffers[idx].pos
+        if vm.io_buffers[idx].is_binary {
+            let total = vm.io_buffers[idx].bytes_buf.len()
+            if pos >= total { return .Ok(PyVal.Bytes([])) }
+            let end = match size_opt { .Some(n) if n >= 0 => std.num.min(pos + n.to_u64(), total), _ => total }
+            let out: Vec<u8> = []
+            for i in pos..end { out.push(vm.io_buffers[idx].bytes_buf[i]) }
+            vm.io_buffers[idx].pos = end
+            return .Ok(PyVal.Bytes(out))
+        }
+        let total = vm.io_buffers[idx].text_buf.len()
+        if pos >= total { return .Ok(PyVal.Str("")) }
+        let end = match size_opt { .Some(n) if n >= 0 => std.num.min(pos + n.to_u64(), total), _ => total }
+        let slice = vm.io_buffers[idx].text_buf[pos..vm.io_buffers[idx].text_buf.floor_char_boundary(end)].clone()
+        vm.io_buffers[idx].pos = end
+        return .Ok(PyVal.Str(slice))
+    }
+    if id == "io.readline" {
+        let pos = vm.io_buffers[idx].pos
+        let txt = vm.io_buffers[idx].text_buf.clone()
+        if pos >= txt.len() { return .Ok(PyVal.Str("")) }
+        let end = match try txt.find_from("\n", pos) {
+            .Ok(ni) => ni + 1,
+            .Err(_) => txt.len(),
+        }
+        vm.io_buffers[idx].pos = end
+        return .Ok(PyVal.Str(txt[pos..end].clone()))
+    }
+    if id == "io.readlines" {
+        let out: Vec<PyVal> = []
+        loop {
+            let line = call_io_method(mut vm, "io.readline", bound_self, [])?
+            let is_empty = if line is PyVal.Str(s) { s.is_empty() } else { false }
+            if is_empty { break }
+            out.push(line)
+        }
+        return .Ok(vm_make_list(mut vm, out))
+    }
+    if id == "io.isatty" { return .Ok(PyVal.Bool(false)) }
+    .Err(vm_unsupported(mut vm, "unsupported io method: $id"))
+}
+
+fn call_pathlib_method(
+    mut vm: Vm,
+    id: str,
+    bound_self: Option<PyVal>,
+    pos_args: Vec<PyVal>,
+    kw_args: Vec<(str, PyVal)>
+) -> Result<PyVal, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+    if id == "pathlib.Path" {
+        let acc = ""
+        for a in pos_args {
+            let s = py_str(vm, a)
+            if acc.is_empty() || s.starts_with("/") { acc = s }
+            else { acc = std.path.join(acc, s) }
+        }
+        if acc.is_empty() { acc = "." }
+        return .Ok(vm_make_path_obj(mut vm, acc))
+    }
+    if id == "Path.cwd" || id == "PosixPath.cwd" || id == "pathlib.Path.cwd" {
+        return .Ok(vm_make_path_obj(mut vm, vm.cwd.clone()))
+    }
+    if id == "Path.home" || id == "PosixPath.home" || id == "pathlib.Path.home" {
+        return .Ok(vm_make_path_obj(mut vm, vm_env_get(vm, "HOME") ?? "/"))
+    }
+    let raw_p = match bound_self {
+        .Some(PyVal.Obj(oid)) => {
+            if oid < vm.heap.len() && vm.heap[oid] is HeapObj.Instance(i) {
+                py_str(vm, attrs_get(i.attrs.view_of(), "_path") ?? PyVal.Str("."))
+            } else { "." }
+        }
+        _ => ".",
+    }
+    let abs_p = resolve_path_abs(vm, raw_p)
+
+    if id == "pathlib.Path.__truediv__" || id == "pathlib.Path.joinpath" {
+        let acc = raw_p.clone()
+        for a in pos_args {
+            let part = py_str(vm, a)
+            if part.starts_with("/") { acc = part } else { acc = std.path.join(acc, part) }
+        }
+        return .Ok(vm_make_path_obj(mut vm, acc))
+    }
+    if id == "pathlib.Path.as_posix" || id == "pathlib.Path.__fspath__" { return .Ok(PyVal.Str(raw_p)) }
+    if id == "pathlib.Path.is_absolute" { return .Ok(PyVal.Bool(raw_p.starts_with("/"))) }
+    if id == "pathlib.Path.expanduser" {
+        if raw_p == "~" { return .Ok(vm_make_path_obj(mut vm, vm_env_get(vm, "HOME") ?? "/")) }
+        if raw_p.starts_with("~/") {
+            let h = vm_env_get(vm, "HOME") ?? "/"
+            return .Ok(vm_make_path_obj(mut vm, std.path.join(h, raw_p[2..raw_p.len()].clone())))
+        }
+        return .Ok(vm_make_path_obj(mut vm, raw_p))
+    }
+    if id == "pathlib.Path.resolve" || id == "pathlib.Path.absolute" {
+        let buf = Vec.filled<u8>(4096, 0)
+        let out_len: u64 = 0
+        let rc = btest.shim.Shim.fs_realpath(std.bytes.of_str(abs_p).view_of(), mut buf.items.slice_mut(0, 4096), mut out_len)
+        if rc == 0 && out_len > 0 && out_len <= 4096 {
+            let resolved = btest.discover.decode_utf8_ascii_fallback(buf.view_of()[0..out_len])
+            return .Ok(vm_make_path_obj(mut vm, resolved))
+        }
+        // Fallback: resolve longest existing prefix so non-existent tail paths resolve symlinks cleanly (matches CPython!)
+        let tail_parts: Vec<str> = []
+        let cur = abs_p.clone()
+        while cur != "/" && !cur.is_empty() {
+            let rc2 = btest.shim.Shim.fs_realpath(std.bytes.of_str(cur).view_of(), mut buf.items.slice_mut(0, 4096), mut out_len)
+            if rc2 == 0 && out_len > 0 && out_len <= 4096 {
+                let base_r = btest.discover.decode_utf8_ascii_fallback(buf.view_of()[0..out_len])
+                let ti = tail_parts.len()
+                while ti > 0 {
+                    ti -= 1
+                    base_r = std.path.join(base_r, tail_parts[ti])
+                }
+                return .Ok(vm_make_path_obj(mut vm, base_r))
+            }
+            let par = path_parent_str(cur)
+            if par == cur { break }
+            let segs = cur.split("/")
+            if !segs.is_empty() { tail_parts.push(segs[segs.len() - 1].clone()) }
+            cur = par
+        }
+        return .Ok(vm_make_path_obj(mut vm, abs_p))
+    }
+    if id == "pathlib.Path.with_name" {
+        let nn = py_str(vm, pos_args[0])
+        let par = path_parent_str(raw_p)
+        return .Ok(vm_make_path_obj(mut vm, if par == "." { nn } else { std.path.join(par, nn) }))
+    }
+    if id == "pathlib.Path.with_suffix" {
+        let suf = py_str(vm, pos_args[0])
+        let par = path_parent_str(raw_p)
+        let segs = raw_p.split("/")
+        let nm = if segs.is_empty() { "" } else { segs[segs.len() - 1].clone() }
+        let base = match find_last_dot_after_zero(nm) { .Some(d) => nm[0..d].clone(), .None => nm }
+        let nn = "$base$suf"
+        return .Ok(vm_make_path_obj(mut vm, if par == "." { nn } else { std.path.join(par, nn) }))
+    }
+    if id == "pathlib.Path.with_stem" {
+        let st = py_str(vm, pos_args[0])
+        let par = path_parent_str(raw_p)
+        let segs = raw_p.split("/")
+        let nm = if segs.is_empty() { "" } else { segs[segs.len() - 1].clone() }
+        let suf = match find_last_dot_after_zero(nm) { .Some(d) => nm[d..nm.len()].clone(), .None => "" }
+        let nn = "$st$suf"
+        return .Ok(vm_make_path_obj(mut vm, if par == "." { nn } else { std.path.join(par, nn) }))
+    }
+    if id == "pathlib.Path.relative_to" || id == "pathlib.Path.is_relative_to" {
+        let other = py_str(vm, pos_args[0])
+        let a = std.path.normalize(raw_p)
+        let b = std.path.normalize(other)
+        let is_rel = a == b || (b == "/" && a.starts_with("/")) || a.starts_with("$b/")
+        if id == "pathlib.Path.is_relative_to" { return .Ok(PyVal.Bool(is_rel)) }
+        if !is_rel { return .Err(vm_exc_err(mut vm, "ValueError", "'$raw_p' is not in the subpath of '$other'")) }
+        let rel = if a == b { "." } else if b == "/" { a[1..a.len()].clone() } else { a[(b.len() + 1)..a.len()].clone() }
+        return .Ok(vm_make_path_obj(mut vm, rel))
+    }
+    if id == "pathlib.Path.exists" {
+        let mode: u64 = 0; let sz: u64 = 0; let mt: i64 = 0
+        let rc = btest.shim.Shim.fs_stat_info(std.bytes.of_str(abs_p).view_of(), 1, mut mode, mut sz, mut mt)
+        return .Ok(PyVal.Bool(rc == 0))
+    }
+    if id == "pathlib.Path.is_file" {
+        let mode: u64 = 0; let sz: u64 = 0; let mt: i64 = 0
+        let rc = btest.shim.Shim.fs_stat_info(std.bytes.of_str(abs_p).view_of(), 1, mut mode, mut sz, mut mt)
+        return .Ok(PyVal.Bool(rc == 0 && (mode & 0o170000u64) == 0o100000u64))
+    }
+    if id == "pathlib.Path.is_dir" {
+        let mode: u64 = 0; let sz: u64 = 0; let mt: i64 = 0
+        let rc = btest.shim.Shim.fs_stat_info(std.bytes.of_str(abs_p).view_of(), 1, mut mode, mut sz, mut mt)
+        return .Ok(PyVal.Bool(rc == 0 && (mode & 0o170000u64) == 0o040000u64))
+    }
+    if id == "pathlib.Path.is_symlink" {
+        let mode: u64 = 0; let sz: u64 = 0; let mt: i64 = 0
+        let rc = btest.shim.Shim.fs_stat_info(std.bytes.of_str(abs_p).view_of(), 0, mut mode, mut sz, mut mt)
+        return .Ok(PyVal.Bool(rc == 0 && (mode & 0o170000u64) == 0o120000u64))
+    }
+    if id == "pathlib.Path.read_text" {
+        let raw = std.sys.Fs.read(abs_p) catch {
+            std.sys.IoError { .. } => return .Err(vm_exc_err(mut vm, "FileNotFoundError", "No such file: '$abs_p'"))
+        }
+        return .Ok(PyVal.Str(btest.discover.decode_utf8_ascii_fallback(raw.view_of())))
+    }
+    if id == "pathlib.Path.read_bytes" {
+        let raw = std.sys.Fs.read(abs_p) catch {
+            std.sys.IoError { .. } => return .Err(vm_exc_err(mut vm, "FileNotFoundError", "No such file: '$abs_p'"))
+        }
+        return .Ok(PyVal.Bytes(raw))
+    }
+    if id == "pathlib.Path.write_text" {
+        let txt = py_str(vm, pos_args[0])
+        std.sys.write_text(abs_p, txt) catch {
+            std.sys.IoError { .. } => return .Err(vm_exc_err(mut vm, "OSError", "failed to write '$abs_p'"))
+        }
+        return .Ok(PyVal.Int(txt.len().to_i64()))
+    }
+    if id == "pathlib.Path.write_bytes" {
+        let bs = match pos_args[0] { PyVal.Bytes(b) => b.clone(), _ => std.bytes.of_str(py_str(vm, pos_args[0])) }
+        let n = bs.len()
+        std.sys.Fs.write(abs_p, bs) catch {
+            std.sys.IoError { .. } => return .Err(vm_exc_err(mut vm, "OSError", "failed to write '$abs_p'"))
+        }
+        return .Ok(PyVal.Int(n.to_i64()))
+    }
+    if id == "pathlib.Path.touch" {
+        let exists = std.sys.Fs.exists(abs_p) catch { std.sys.IoError { .. } => false }
+        if !exists {
+            std.sys.Fs.write(abs_p, []) catch {
+                std.sys.IoError { .. } => return .Err(vm_exc_err(mut vm, "OSError", "failed to touch '$abs_p'"))
+            }
+        }
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "pathlib.Path.mkdir" {
+        let parents = py_truthy(vm, attrs_get(kw_args.view_of(), "parents") ?? PyVal.Bool(false))
+        let exist_ok = py_truthy(vm, attrs_get(kw_args.view_of(), "exist_ok") ?? PyVal.Bool(false))
+        let exists = std.sys.Fs.exists(abs_p) catch { std.sys.IoError { .. } => false }
+        if exists {
+            if exist_ok { return .Ok(PyVal.NoneVal) }
+            return .Err(vm_exc_err(mut vm, "FileExistsError", "File exists: '$abs_p'"))
+        }
+        if parents {
+            std.sys.Fs.make_dir_all(abs_p) catch {
+                std.sys.IoError { .. } => return .Err(vm_exc_err(mut vm, "OSError", "mkdir failed: '$abs_p'"))
+            }
+        } else {
+            std.sys.Fs.create_dir(abs_p) catch {
+                std.sys.IoError { .. } => return .Err(vm_exc_err(mut vm, "FileNotFoundError", "mkdir failed: '$abs_p'"))
+            }
+        }
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "pathlib.Path.unlink" {
+        let missing_ok = py_truthy(vm, attrs_get(kw_args.view_of(), "missing_ok") ?? PyVal.Bool(false))
+        let rc = btest.shim.Shim.fs_unlink(std.bytes.of_str(abs_p).view_of())
+        if rc != 0 && !(missing_ok && rc == 2) {
+            return .Err(vm_exc_err(mut vm, if rc == 2 { "FileNotFoundError" } else { "OSError" }, "unlink failed: '$abs_p'"))
+        }
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "pathlib.Path.rmdir" {
+        let rc = btest.shim.Shim.fs_rmdir(std.bytes.of_str(abs_p).view_of())
+        if rc != 0 { return .Err(vm_exc_err(mut vm, "OSError", "rmdir failed: '$abs_p'")) }
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "pathlib.Path.symlink_to" {
+        let tgt = py_str(vm, pos_args[0])
+        let rc = btest.shim.Shim.fs_symlink(std.bytes.of_str(tgt).view_of(), std.bytes.of_str(abs_p).view_of())
+        if rc != 0 { return .Err(vm_exc_err(mut vm, "OSError", "symlink failed: '$abs_p' -> '$tgt'")) }
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "pathlib.Path.readlink" {
+        let buf = Vec.filled<u8>(4096, 0)
+        let olen: u64 = 0
+        let rc = btest.shim.Shim.fs_readlink(std.bytes.of_str(abs_p).view_of(), mut buf.items.slice_mut(0, 4096), mut olen)
+        if rc != 0 { return .Err(vm_exc_err(mut vm, "OSError", "readlink failed: '$abs_p'")) }
+        return .Ok(vm_make_path_obj(mut vm, btest.discover.decode_utf8_ascii_fallback(buf.view_of()[0..olen])))
+    }
+    if id == "pathlib.Path.chmod" {
+        let m = (py_as_i64(pos_args[0]) ?? 0o644).to_u32()
+        let rc = btest.shim.Shim.fs_chmod(std.bytes.of_str(abs_p).view_of(), m)
+        if rc != 0 { return .Err(vm_exc_err(mut vm, "OSError", "chmod failed: '$abs_p'")) }
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "pathlib.Path.rename" || id == "pathlib.Path.replace" {
+        let dst_raw = py_str(vm, pos_args[0])
+        let dst = resolve_path_abs(vm, dst_raw)
+        let rc = btest.shim.Shim.fs_rename(std.bytes.of_str(abs_p).view_of(), std.bytes.of_str(dst).view_of())
+        if rc != 0 { return .Err(vm_exc_err(mut vm, "OSError", "rename failed")) }
+        return .Ok(vm_make_path_obj(mut vm, dst_raw))
+    }
+    if id == "pathlib.Path.stat" || id == "pathlib.Path.lstat" {
+        let follow: i32 = if id == "pathlib.Path.stat" { 1 } else { 0 }
+        return make_stat_result(mut vm, abs_p, follow)
+    }
+    if id == "pathlib.Path.open" {
+        let open_pos: Vec<PyVal> = [PyVal.Str(abs_p)]
+        for a in pos_args { open_pos.push(a.clone()) }
+        return vm_open_file(mut vm, open_pos, kw_args)
+    }
+    if id == "pathlib.Path.iterdir" {
+        let ents = std.sys.Fs.list(abs_p) catch {
+            std.sys.IoError { .. } => return .Err(vm_exc_err(mut vm, "FileNotFoundError", "iterdir failed: '$abs_p'"))
+        }
+        let out: Vec<PyVal> = []
+        for e in ents { out.push(vm_make_path_obj(mut vm, std.path.join(raw_p, e.name))) }
+        return .Ok(vm_alloc_val(mut vm, move HeapObj.Iter(PyIter { items: out, idx: 0, is_gen: false, gen_id: 0 })))
+    }
+    if id == "pathlib.Path.glob" || id == "pathlib.Path.rglob" {
+        let pat = py_str(vm, pos_args[0])
+        let is_rec = id == "pathlib.Path.rglob" || pat.contains("**")
+        let matched: Vec<str> = []
+        glob_collect(abs_p, raw_p, pat, is_rec, 0, mut matched)
+        matched.sort()
+        let out: Vec<PyVal> = []
+        for mp in matched { out.push(vm_make_path_obj(mut vm, mp)) }
+        return .Ok(vm_alloc_val(mut vm, move HeapObj.Iter(PyIter { items: out, idx: 0, is_gen: false, gen_id: 0 })))
+    }
+    if id == "pathlib.Path.match" {
+        let pat = py_str(vm, pos_args[0])
+        return .Ok(PyVal.Bool(fnmatch_simple(raw_p, pat) || fnmatch_simple(path_basename(raw_p), pat)))
+    }
+    if id == "pathlib.Path.samefile" {
+        let other = resolve_path_abs(vm, py_str(vm, pos_args[0]))
+        let b1 = Vec.filled<u8>(4096, 0); let l1: u64 = 0
+        let b2 = Vec.filled<u8>(4096, 0); let l2: u64 = 0
+        let r1 = btest.shim.Shim.fs_realpath(std.bytes.of_str(abs_p).view_of(), mut b1.items.slice_mut(0, 4096), mut l1)
+        let r2 = btest.shim.Shim.fs_realpath(std.bytes.of_str(other).view_of(), mut b2.items.slice_mut(0, 4096), mut l2)
+        if r1 != 0 || r2 != 0 { return .Err(vm_exc_err(mut vm, "FileNotFoundError", "samefile target missing")) }
+        let s1 = btest.discover.decode_utf8_ascii_fallback(b1.view_of()[0..l1])
+        let s2 = btest.discover.decode_utf8_ascii_fallback(b2.view_of()[0..l2])
+        return .Ok(PyVal.Bool(s1 == s2))
+    }
+    .Err(vm_unsupported(mut vm, "unsupported pathlib method: $id"))
+}
+
+fn path_basename(p: str) -> str {
+    let s = p.clone()
+    while s.len() > 1 && s.ends_with("/") { s = s[0..(s.len() - 1)].clone() }
+    let segs = s.split("/")
+    if segs.is_empty() { "" } else { segs[segs.len() - 1].clone() }
+}
+
+fn glob_collect(abs_dir: str, disp_dir: str, pat: str, recursive: bool, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    if depth > 12 { return () }
+    let ents = std.sys.Fs.list(abs_dir) catch { std.sys.IoError { .. } => return () }
+    let leaf_pat = if pat.starts_with("**/") { pat[3..pat.len()].clone() } else { pat.clone() }
+    for e in ents {
+        let child_abs = std.path.join(abs_dir, e.name)
+        let child_disp = std.path.join(disp_dir, e.name)
+        if fnmatch_simple(e.name, leaf_pat) || fnmatch_simple(child_disp, pat) {
+            out.push(child_disp.clone())
+        }
+        if recursive && e.kind == .Dir {
+            glob_collect(child_abs, child_disp, pat, true, depth + 1, mut out)
+        }
+    }
+}
+
+fn make_stat_result(mut vm: Vm, abs_p: str, follow: i32) -> Result<PyVal, VmErr> needs { btest.shim.Shim } {
+    let mode: u64 = 0; let sz: u64 = 0; let mt: i64 = 0
+    let rc = btest.shim.Shim.fs_stat_info(std.bytes.of_str(abs_p).view_of(), follow, mut mode, mut sz, mut mt)
+    if rc != 0 { return .Err(vm_exc_err(mut vm, "FileNotFoundError", "stat failed: '$abs_p'")) }
+    let cls_id = vm.builtin_classes.lookup("SimpleNamespace") ?? 0
+    let mtime_f = mt.to_f64() / 1000000000.0
+    .Ok(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+        class_id: cls_id,
+        attrs: [
+            ("st_mode", PyVal.Int(mode.to_i64())),
+            ("st_size", PyVal.Int(sz.to_i64())),
+            ("st_mtime", PyVal.Float(mtime_f)),
+            ("st_mtime_ns", PyVal.Int(mt)),
+            ("st_ctime_ns", PyVal.Int(mt)),
+            ("st_atime_ns", PyVal.Int(mt)),
+            ("st_uid", PyVal.Int(501)),
+            ("st_gid", PyVal.Int(20)),
+            ("st_ino", PyVal.Int(1)),
+            ("st_dev", PyVal.Int(1)),
+            ("st_nlink", PyVal.Int(1)),
+        ],
+        native_kind: "SimpleNamespace",
+        native_idx: 0,
+    })))
+}
+
+fn call_os_fs_builtin(
+    mut vm: Vm,
+    id: str,
+    bound_self: Option<PyVal>,
+    pos_args: Vec<PyVal>,
+    kw_args: Vec<(str, PyVal)>
+) -> Result<PyVal, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+    let _ = bound_self
+    if id == "os.fspath" { return .Ok(PyVal.Str(py_str(vm, pos_args[0]))) }
+    if id == "os.getpid" { return .Ok(PyVal.Int(1000)) }
+    if id == "os.getuid" { return .Ok(PyVal.Int(501)) }
+    if id == "os.umask" { return .Ok(PyVal.Int(0o022)) }
+    if id == "os.urandom" {
+        let n = std.num.max(py_as_i64(pos_args[0]) ?? 0, 0).to_u64()
+        let out: Vec<u8> = Vec.with_capacity<u8>(n)
+        let seed: u64 = (btest.shim.Shim.now_ns().to_u64() ^ 0x9e3779b97f4a7c15u64) | 1u64
+        for _ in 0u64..n {
+            seed = seed ^ (seed << 13u64)
+            seed = seed ^ (seed >> 7u64)
+            seed = seed ^ (seed << 17u64)
+            out.push((seed & 0xffu64).to_u8())
+        }
+        return .Ok(PyVal.Bytes(out))
+    }
+    if id == "os.getenv" {
+        let k = py_str(vm, pos_args[0])
+        let def = if pos_args.len() >= 2 { pos_args[1].clone() } else { PyVal.NoneVal }
+        return .Ok(match vm_env_get(vm, k) { .Some(v) => PyVal.Str(v), .None => def })
+    }
+    if id == "os.getcwd" { return .Ok(PyVal.Str(vm.cwd.clone())) }
+    if id == "os.chdir" {
+        let d = resolve_path_abs(vm, py_str(vm, pos_args[0]))
+        let mode: u64 = 0; let sz: u64 = 0; let mt: i64 = 0
+        let rc = btest.shim.Shim.fs_stat_info(std.bytes.of_str(d).view_of(), 1, mut mode, mut sz, mut mt)
+        if rc != 0 || (mode & 0o170000u64) != 0o040000u64 {
+            return .Err(vm_exc_err(mut vm, "FileNotFoundError", "No such directory: '$d'"))
+        }
+        vm.cwd = d
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "os.listdir" {
+        let p = if pos_args.is_empty() { vm.cwd.clone() } else { resolve_path_abs(vm, py_str(vm, pos_args[0])) }
+        let ents = std.sys.Fs.list(p) catch {
+            std.sys.IoError { .. } => return .Err(vm_exc_err(mut vm, "FileNotFoundError", "listdir failed: '$p'"))
+        }
+        let out: Vec<PyVal> = []
+        for e in ents { out.push(PyVal.Str(e.name.clone())) }
+        return .Ok(vm_make_list(mut vm, out))
+    }
+    if id == "os.mkdir" {
+        let p = resolve_path_abs(vm, py_str(vm, pos_args[0]))
+        std.sys.Fs.create_dir(p) catch {
+            std.sys.IoError { .. } => return .Err(vm_exc_err(mut vm, "OSError", "mkdir failed: '$p'"))
+        }
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "os.makedirs" {
+        let p = resolve_path_abs(vm, py_str(vm, pos_args[0]))
+        let exist_ok = py_truthy(vm, attrs_get(kw_args.view_of(), "exist_ok") ?? PyVal.Bool(false))
+        let ex = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
+        if ex && !exist_ok { return .Err(vm_exc_err(mut vm, "FileExistsError", "File exists: '$p'")) }
+        std.sys.Fs.make_dir_all(p) catch {
+            std.sys.IoError { .. } => return .Err(vm_exc_err(mut vm, "OSError", "makedirs failed: '$p'"))
+        }
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "os.unlink" {
+        let p = resolve_path_abs(vm, py_str(vm, pos_args[0]))
+        let rc = btest.shim.Shim.fs_unlink(std.bytes.of_str(p).view_of())
+        if rc != 0 { return .Err(vm_exc_err(mut vm, if rc == 2 { "FileNotFoundError" } else { "OSError" }, "unlink failed: '$p'")) }
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "os.rmdir" {
+        let p = resolve_path_abs(vm, py_str(vm, pos_args[0]))
+        let rc = btest.shim.Shim.fs_rmdir(std.bytes.of_str(p).view_of())
+        if rc != 0 { return .Err(vm_exc_err(mut vm, "OSError", "rmdir failed: '$p'")) }
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "os.rename" {
+        let s = resolve_path_abs(vm, py_str(vm, pos_args[0]))
+        let d = resolve_path_abs(vm, py_str(vm, pos_args[1]))
+        let rc = btest.shim.Shim.fs_rename(std.bytes.of_str(s).view_of(), std.bytes.of_str(d).view_of())
+        if rc != 0 { return .Err(vm_exc_err(mut vm, "OSError", "rename failed")) }
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "os.symlink" {
+        let t = py_str(vm, pos_args[0])
+        let l = resolve_path_abs(vm, py_str(vm, pos_args[1]))
+        let rc = btest.shim.Shim.fs_symlink(std.bytes.of_str(t).view_of(), std.bytes.of_str(l).view_of())
+        if rc != 0 { return .Err(vm_exc_err(mut vm, "OSError", "symlink failed")) }
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "os.readlink" {
+        let p = resolve_path_abs(vm, py_str(vm, pos_args[0]))
+        let buf = Vec.filled<u8>(4096, 0); let olen: u64 = 0
+        let rc = btest.shim.Shim.fs_readlink(std.bytes.of_str(p).view_of(), mut buf.items.slice_mut(0, 4096), mut olen)
+        if rc != 0 { return .Err(vm_exc_err(mut vm, "OSError", "readlink failed")) }
+        return .Ok(PyVal.Str(btest.discover.decode_utf8_ascii_fallback(buf.view_of()[0..olen])))
+    }
+    if id == "os.chmod" {
+        let p = resolve_path_abs(vm, py_str(vm, pos_args[0]))
+        let m = (py_as_i64(pos_args[1]) ?? 0o644).to_u32()
+        let rc = btest.shim.Shim.fs_chmod(std.bytes.of_str(p).view_of(), m)
+        if rc != 0 { return .Err(vm_exc_err(mut vm, "OSError", "chmod failed")) }
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "os.stat" { return make_stat_result(mut vm, resolve_path_abs(vm, py_str(vm, pos_args[0])), 1) }
+    if id == "os.lstat" { return make_stat_result(mut vm, resolve_path_abs(vm, py_str(vm, pos_args[0])), 0) }
+    if id == "os.access" {
+        let p = resolve_path_abs(vm, py_str(vm, pos_args[0]))
+        let mode_req = py_as_i64(pos_args[1]) ?? 0
+        let mode: u64 = 0; let sz: u64 = 0; let mt: i64 = 0
+        let rc = btest.shim.Shim.fs_stat_info(std.bytes.of_str(p).view_of(), 1, mut mode, mut sz, mut mt)
+        if rc != 0 { return .Ok(PyVal.Bool(false)) }
+        if (mode_req & 1) != 0 { return .Ok(PyVal.Bool((mode & 0o111u64) != 0)) }
+        return .Ok(PyVal.Bool(true))
+    }
+    if id == "os.walk" {
+        let root = py_str(vm, pos_args[0])
+        let out: Vec<PyVal> = []
+        os_walk_collect(mut vm, root, resolve_path_abs(vm, root), 0, mut out)
+        return .Ok(vm_alloc_val(mut vm, move HeapObj.Iter(PyIter { items: out, idx: 0, is_gen: false, gen_id: 0 })))
+    }
+    if id.starts_with("os.environ.") {
+        if id == "os.environ.get" {
+            let k = py_str(vm, pos_args[0])
+            let def = if pos_args.len() >= 2 { pos_args[1].clone() } else { PyVal.NoneVal }
+            return .Ok(match vm_env_get(vm, k) { .Some(v) => PyVal.Str(v), .None => def })
+        }
+        if id == "os.environ.pop" {
+            let k = py_str(vm, pos_args[0])
+            let prev = vm_env_get(vm, k)
+            if prev is .Some(v) {
+                vm.env_overlay.insert(k, .None)
+                return .Ok(PyVal.Str(v))
+            }
+            if pos_args.len() >= 2 { return .Ok(pos_args[1].clone()) }
+            return .Err(vm_exc_err(mut vm, "KeyError", k))
+        }
+        if id == "os.environ.copy" { return .Ok(vm_env_as_dict(mut vm)) }
+        if id == "os.environ.keys" || id == "os.environ.values" || id == "os.environ.items" {
+            let d = vm_env_as_dict(mut vm)
+            let sub = "dict.${id[11..id.len()]}"
+            return call_dict_method(mut vm, sub, .Some(d), [], [])
+        }
+        if id == "os.environ.update" {
+            let d = vm_call_builtin_id(mut vm, "builtin.dict", .None, pos_args, kw_args)?
+            if d is PyVal.Obj(did) && did < vm.heap.len() && vm.heap[did] is HeapObj.Dict(ps) {
+                for (k, v) in ps { vm.env_overlay.insert(py_str(vm, k), .Some(py_str(vm, v))) }
+            }
+            return .Ok(PyVal.NoneVal)
+        }
+        if id == "os.environ.clear" {
+            let cur = vm_env_as_dict(mut vm)
+            if cur is PyVal.Obj(did) && did < vm.heap.len() && vm.heap[did] is HeapObj.Dict(ps) {
+                let copy = ps.clone()
+                for (k, _) in copy { vm.env_overlay.insert(py_str(vm, k), .None) }
+            }
+            return .Ok(PyVal.NoneVal)
+        }
+        if id == "os.environ.setdefault" {
+            let k = py_str(vm, pos_args[0])
+            if vm_env_get(vm, k) is .Some(v) { return .Ok(PyVal.Str(v)) }
+            let val = if pos_args.len() >= 2 { py_str(vm, pos_args[1]) } else { "" }
+            vm.env_overlay.insert(k, .Some(val.clone()))
+            return .Ok(PyVal.Str(val))
+        }
+    }
+    if id.starts_with("os.path.") {
+        if id == "os.path.join" {
+            let acc = ""
+            for a in pos_args {
+                let s = py_str(vm, a)
+                if acc.is_empty() || s.starts_with("/") { acc = s }
+                else if !s.is_empty() { acc = std.path.join(acc, s) }
+            }
+            return .Ok(PyVal.Str(acc))
+        }
+        let p = py_str(vm, pos_args[0])
+        let abs = resolve_path_abs(vm, p)
+        if id == "os.path.exists" {
+            let m: u64 = 0; let s: u64 = 0; let mt: i64 = 0
+            return .Ok(PyVal.Bool(btest.shim.Shim.fs_stat_info(std.bytes.of_str(abs).view_of(), 1, mut m, mut s, mut mt) == 0))
+        }
+        if id == "os.path.lexists" {
+            let m: u64 = 0; let s: u64 = 0; let mt: i64 = 0
+            return .Ok(PyVal.Bool(btest.shim.Shim.fs_stat_info(std.bytes.of_str(abs).view_of(), 0, mut m, mut s, mut mt) == 0))
+        }
+        if id == "os.path.isfile" {
+            let m: u64 = 0; let s: u64 = 0; let mt: i64 = 0
+            return .Ok(PyVal.Bool(btest.shim.Shim.fs_stat_info(std.bytes.of_str(abs).view_of(), 1, mut m, mut s, mut mt) == 0 && (m & 0o170000u64) == 0o100000u64))
+        }
+        if id == "os.path.isdir" {
+            let m: u64 = 0; let s: u64 = 0; let mt: i64 = 0
+            return .Ok(PyVal.Bool(btest.shim.Shim.fs_stat_info(std.bytes.of_str(abs).view_of(), 1, mut m, mut s, mut mt) == 0 && (m & 0o170000u64) == 0o040000u64))
+        }
+        if id == "os.path.islink" {
+            let m: u64 = 0; let s: u64 = 0; let mt: i64 = 0
+            return .Ok(PyVal.Bool(btest.shim.Shim.fs_stat_info(std.bytes.of_str(abs).view_of(), 0, mut m, mut s, mut mt) == 0 && (m & 0o170000u64) == 0o120000u64))
+        }
+        if id == "os.path.isabs" { return .Ok(PyVal.Bool(p.starts_with("/"))) }
+        if id == "os.path.abspath" { return .Ok(PyVal.Str(abs)) }
+        if id == "os.path.normpath" { return .Ok(PyVal.Str(std.path.normalize(p))) }
+        if id == "os.path.realpath" {
+            let po = vm_make_path_obj(mut vm, p)
+            let res = call_pathlib_method(mut vm, "pathlib.Path.resolve", .Some(po), [], [])?
+            return .Ok(PyVal.Str(py_str(vm, res)))
+        }
+        if id == "os.path.dirname" {
+            let par = path_parent_str(p)
+            return .Ok(PyVal.Str(if par == "." && !p.starts_with("./") { "" } else { par }))
+        }
+        if id == "os.path.basename" {
+            if p.ends_with("/") { return .Ok(PyVal.Str("")) }
+            return .Ok(PyVal.Str(path_basename(p)))
+        }
+        if id == "os.path.split" {
+            let d = py_str(vm, call_os_fs_builtin(mut vm, "os.path.dirname", .None, [pos_args[0].clone()], [])?)
+            let b = py_str(vm, call_os_fs_builtin(mut vm, "os.path.basename", .None, [pos_args[0].clone()], [])?)
+            return .Ok(vm_make_tuple(mut vm, [PyVal.Str(d), PyVal.Str(b)]))
+        }
+        if id == "os.path.splitext" {
+            let nm = path_basename(p)
+            match find_last_dot_after_zero(nm) {
+                .Some(d) => {
+                    let suf = nm[d..nm.len()].clone()
+                    let root = p[0..(p.len() - suf.len())].clone()
+                    return .Ok(vm_make_tuple(mut vm, [PyVal.Str(root), PyVal.Str(suf)]))
+                }
+                .None => return .Ok(vm_make_tuple(mut vm, [PyVal.Str(p), PyVal.Str("")])),
+            }
+        }
+        if id == "os.path.expanduser" {
+            if p == "~" { return .Ok(PyVal.Str(vm_env_get(vm, "HOME") ?? "/")) }
+            if p.starts_with("~/") { return .Ok(PyVal.Str(std.path.join(vm_env_get(vm, "HOME") ?? "/", p[2..p.len()].clone()))) }
+            return .Ok(PyVal.Str(p))
+        }
+        if id == "os.path.relpath" {
+            let base = if pos_args.len() >= 2 { resolve_path_abs(vm, py_str(vm, pos_args[1])) } else { vm.cwd.clone() }
+            return .Ok(PyVal.Str(std.path.relative(base, abs)))
+        }
+        if id == "os.path.commonpath" {
+            let xs = vm_to_vec(mut vm, pos_args[0])?
+            if xs.is_empty() { return .Err(vm_exc_err(mut vm, "ValueError", "commonpath() arg is an empty sequence")) }
+            let parts0 = py_str(vm, xs[0]).split("/")
+            let common_len = parts0.len()
+            for i in 1u64..xs.len() {
+                let pi = py_str(vm, xs[i]).split("/")
+                let k: u64 = 0
+                while k < common_len && k < pi.len() && parts0[k] == pi[k] { k += 1 }
+                common_len = k
+            }
+            let out_p: Vec<str> = []
+            for i in 0u64..common_len { out_p.push(parts0[i].clone()) }
+            let joined = std.text.join(out_p, "/")
+            return .Ok(PyVal.Str(if joined.is_empty() && py_str(vm, xs[0]).starts_with("/") { "/" } else { joined }))
+        }
+        if id == "os.path.getsize" {
+            let m: u64 = 0; let s: u64 = 0; let mt: i64 = 0
+            let rc = btest.shim.Shim.fs_stat_info(std.bytes.of_str(abs).view_of(), 1, mut m, mut s, mut mt)
+            if rc != 0 { return .Err(vm_exc_err(mut vm, "FileNotFoundError", "getsize failed: '$abs'")) }
+            return .Ok(PyVal.Int(s.to_i64()))
+        }
+        if id == "os.path.samefile" {
+            let p1 = vm_make_path_obj(mut vm, p)
+            return call_pathlib_method(mut vm, "pathlib.Path.samefile", .Some(p1), [pos_args[1].clone()], [])
+        }
+    }
+    if id == "tempfile.gettempdir" {
+        return .Ok(PyVal.Str(vm_env_get(vm, "TMPDIR") ?? "/tmp"))
+    }
+    if id == "tempfile.mkdtemp" || id == "tempfile.TemporaryDirectory" {
+        let pref = match attrs_get(kw_args.view_of(), "prefix") { .Some(v) => py_str(vm, v), .None => "bpy-tmp-" }
+        let td = std.r#test.TempDir.with_prefix(pref) catch {
+            std.sys.IoError { .. } => return .Err(vm_exc_err(mut vm, "OSError", "failed to create temp dir"))
+        }
+        let path = std.r#test.TempDir.keep(move td)
+        vm.temp_dirs.push(path.clone())
+        if id == "tempfile.mkdtemp" {
+            return .Ok(PyVal.Str(path))
+        }
+        let cls_id = vm.builtin_classes.lookup("object") ?? 0
+        return .Ok(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+            class_id: cls_id,
+            attrs: [("name", PyVal.Str(path))],
+            native_kind: "TempDirCtx",
+            native_idx: 0,
+        })))
+    }
+    if id == "tempfile.TempDir.__enter__" {
+        if bound_self is .Some(PyVal.Obj(oid)) && oid < vm.heap.len() && vm.heap[oid] is HeapObj.Instance(inst) {
+            return .Ok(attrs_get(inst.attrs.view_of(), "name") ?? PyVal.Str(""))
+        }
+        return .Ok(PyVal.Str(""))
+    }
+    if id == "tempfile.TempDir.__exit__" || id == "tempfile.TempDir.cleanup" {
+        if bound_self is .Some(PyVal.Obj(oid)) && oid < vm.heap.len() && vm.heap[oid] is HeapObj.Instance(inst) {
+            if attrs_get(inst.attrs.view_of(), "name") is .Some(PyVal.Str(p)) {
+                let _ = btest.shim.Shim.fs_rmtree(std.bytes.of_str(p).view_of())
+            }
+        }
+        return .Ok(PyVal.Bool(false))
+    }
+    if id == "tempfile.mkstemp" {
+        let pref = match attrs_get(kw_args.view_of(), "prefix") { .Some(v) => py_str(vm, v), .None => "bpy-tmp-" }
+        let suf = match attrs_get(kw_args.view_of(), "suffix") { .Some(v) => py_str(vm, v), .None => "" }
+        let td = std.r#test.TempDir.with_prefix(pref) catch {
+            std.sys.IoError { .. } => return .Err(vm_exc_err(mut vm, "OSError", "mkstemp failed"))
+        }
+        let dir = std.r#test.TempDir.keep(move td)
+        vm.temp_dirs.push(dir.clone())
+        let fp = std.path.join(dir, "f$suf")
+        let _ = std.sys.Fs.write(fp, []) catch {
+            std.sys.IoError { .. } => return .Err(vm_exc_err(mut vm, "OSError", "mkstemp write failed"))
+        }
+        return .Ok(vm_make_tuple(mut vm, [PyVal.Int(3), PyVal.Str(fp)]))
+    }
+    if id == "tempfile.NamedTemporaryFile" {
+        let mode = py_str(vm, attrs_get(kw_args.view_of(), "mode") ?? PyVal.Str("w+b"))
+        let suffix = py_str(vm, attrs_get(kw_args.view_of(), "suffix") ?? PyVal.Str(""))
+        let td = std.r#test.TempDir.with_prefix("bpy-ntf-") catch {
+            std.sys.IoError { .. } => return .Err(vm_exc_err(mut vm, "OSError", "NamedTemporaryFile failed"))
+        }
+        let dir = std.r#test.TempDir.keep(move td)
+        vm.temp_dirs.push(dir.clone())
+        let fp = std.path.join(dir, "tmp$suffix")
+        return vm_open_file(mut vm, [PyVal.Str(fp), PyVal.Str(mode)], [])
+    }
+    if id == "shutil.rmtree" {
+        let p = resolve_path_abs(vm, py_str(vm, pos_args[0]))
+        let ignore = py_truthy(vm, attrs_get(kw_args.view_of(), "ignore_errors") ?? PyVal.Bool(false))
+        let rc = btest.shim.Shim.fs_rmtree(std.bytes.of_str(p).view_of())
+        if rc != 0 && !ignore {
+            return .Err(vm_exc_err(mut vm, if rc == 2 { "FileNotFoundError" } else { "OSError" }, "rmtree failed: '$p'"))
+        }
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "shutil.copy" {
+        let src = resolve_path_abs(vm, py_str(vm, pos_args[0]))
+        let dst = resolve_path_abs(vm, py_str(vm, pos_args[1]))
+        let m: u64 = 0; let sz: u64 = 0; let mt: i64 = 0
+        if btest.shim.Shim.fs_stat_info(std.bytes.of_str(dst).view_of(), 1, mut m, mut sz, mut mt) == 0 && (m & 0o170000u64) == 0o040000u64 {
+            dst = std.path.join(dst, path_basename(src))
+        }
+        let _ = std.sys.Fs.copy_file(src, dst) catch {
+            std.sys.IoError { .. } => return .Err(vm_exc_err(mut vm, "OSError", "copy failed"))
+        }
+        return .Ok(PyVal.Str(dst))
+    }
+    if id == "shutil.copytree" {
+        let src = resolve_path_abs(vm, py_str(vm, pos_args[0]))
+        let dst = resolve_path_abs(vm, py_str(vm, pos_args[1]))
+        let par = path_parent_str(dst)
+        if !par.is_empty() {
+            std.sys.Fs.make_dir_all(par) catch {
+                std.sys.IoError { .. } => return .Err(vm_exc_err(mut vm, "OSError", "copytree parent mkdir failed: $par"))
+            }
+        }
+        let rc = btest.shim.Shim.clone_dir(std.bytes.of_str(src).view_of(), std.bytes.of_str(dst).view_of())
+        if rc != 0 { return .Err(vm_exc_err(mut vm, "OSError", "copytree failed: errno=$rc")) }
+        return .Ok(PyVal.Str(dst))
+    }
+    if id == "shutil.ignore_patterns" { return .Ok(vm_make_builtin(mut vm, "logging.noop")) }
+    if id == "shutil.which" {
+        let cmd = py_str(vm, pos_args[0])
+        let path_env = vm_env_get(vm, "PATH") ?? "/usr/bin:/bin"
+        for dir in path_env.split(":") {
+            if dir.is_empty() { continue }
+            let cand = std.path.join(dir, cmd)
+            let m: u64 = 0; let sz: u64 = 0; let mt: i64 = 0
+            if btest.shim.Shim.fs_stat_info(std.bytes.of_str(cand).view_of(), 1, mut m, mut sz, mut mt) == 0
+                && (m & 0o170000u64) == 0o100000u64 && (m & 0o111u64) != 0
+            {
+                return .Ok(PyVal.Str(cand))
+            }
+        }
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "stat.S_IMODE" { return .Ok(PyVal.Int((py_as_i64(pos_args[0]) ?? 0) & 0o7777)) }
+    if id == "stat.S_IFMT" { return .Ok(PyVal.Int((py_as_i64(pos_args[0]) ?? 0) & 0o170000)) }
+    if id == "stat.S_ISDIR" { return .Ok(PyVal.Bool(((py_as_i64(pos_args[0]) ?? 0) & 0o170000) == 0o040000)) }
+    if id == "stat.S_ISREG" { return .Ok(PyVal.Bool(((py_as_i64(pos_args[0]) ?? 0) & 0o170000) == 0o100000)) }
+    if id == "stat.S_ISLNK" { return .Ok(PyVal.Bool(((py_as_i64(pos_args[0]) ?? 0) & 0o170000) == 0o120000)) }
+    if id == "glob.glob" {
+        let pat = py_str(vm, pos_args[0])
+        let dir = path_parent_str(pat)
+        let leaf = path_basename(pat)
+        let matched: Vec<str> = []
+        glob_collect(resolve_path_abs(vm, dir), dir, leaf, pat.contains("**"), 0, mut matched)
+        matched.sort()
+        let out: Vec<PyVal> = []
+        for mp in matched { out.push(PyVal.Str(mp.clone())) }
+        return .Ok(vm_make_list(mut vm, out))
+    }
+    .Err(vm_unsupported(mut vm, "unsupported os/fs builtin: $id"))
+}
+
+fn os_walk_collect(mut vm: Vm, disp: str, abs_dir: str, depth: u64, mut out: Vec<PyVal>) needs { std.sys.Fs } {
+    if depth > 12 { return () }
+    let ents = std.sys.Fs.list(abs_dir) catch { std.sys.IoError { .. } => return () }
+    let dirs: Vec<str> = []
+    let files: Vec<str> = []
+    for e in ents {
+        if e.kind == .Dir { dirs.push(e.name.clone()) } else { files.push(e.name.clone()) }
+    }
+    dirs.sort(); files.sort()
+    let dvals: Vec<PyVal> = []
+    let fvals: Vec<PyVal> = []
+    for d in dirs { dvals.push(PyVal.Str(d.clone())) }
+    for f in files { fvals.push(PyVal.Str(f.clone())) }
+    out.push(vm_make_tuple(mut vm, [PyVal.Str(disp.clone()), vm_make_list(mut vm, dvals), vm_make_list(mut vm, fvals)]))
+    for d in dirs {
+        os_walk_collect(mut vm, std.path.join(disp, d), std.path.join(abs_dir, d), depth + 1, mut out)
+    }
+}
+
+fn call_runtime_stdlib(
+    mut vm: Vm,
+    id: str,
+    bound_self: Option<PyVal>,
+    pos_args: Vec<PyVal>,
+    kw_args: Vec<(str, PyVal)>
+) -> Result<PyVal, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+    let _ = kw_args
+    let obj_cls = vm.builtin_classes.lookup("object") ?? 0
+    if id == "contextlib.contextmanager" {
+        return .Ok(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+            class_id: obj_cls,
+            attrs: [("_fn", pos_args[0].clone())],
+            native_kind: "ContextManagerFactory",
+            native_idx: 0,
+        })))
+    }
+    if id == "contextlib.GenCM.__enter__" {
+        if bound_self is .Some(PyVal.Obj(oid)) && oid < vm.heap.len() && vm.heap[oid] is HeapObj.Instance(inst) {
+            if attrs_get(inst.attrs.view_of(), "_gen") is .Some(gv) {
+                match vm_iter_next_obj(mut vm, gv)? {
+                    .Some(v) => return .Ok(v),
+                    .None => return .Err(vm_exc_err(mut vm, "RuntimeError", "generator didn't yield")),
+                }
+            }
+        }
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "contextlib.GenCM.__exit__" {
+        if bound_self is .Some(PyVal.Obj(oid)) && oid < vm.heap.len() && vm.heap[oid] is HeapObj.Instance(inst) {
+            if attrs_get(inst.attrs.view_of(), "_gen") is .Some(gv) {
+                let _ = vm_iter_next_obj(mut vm, gv)?
+            }
+        }
+        return .Ok(PyVal.Bool(false))
+    }
+    if id == "contextlib.redirect_stdout" || id == "contextlib.redirect_stderr" {
+        let is_err = id == "contextlib.redirect_stderr"
+        return .Ok(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+            class_id: obj_cls,
+            attrs: [("_target", pos_args[0].clone()), ("_is_err", PyVal.Bool(is_err)), ("_prev", PyVal.NoneVal)],
+            native_kind: "RedirectStd",
+            native_idx: 0,
+        })))
+    }
+    if id == "contextlib.Redirect.__enter__" {
+        if bound_self is .Some(PyVal.Obj(oid)) && oid < vm.heap.len() && vm.heap[oid] is HeapObj.Instance(inst) {
+            let tgt = attrs_get(inst.attrs.view_of(), "_target") ?? PyVal.NoneVal
+            let is_err = py_truthy(vm, attrs_get(inst.attrs.view_of(), "_is_err") ?? PyVal.Bool(false))
+            if is_err {
+                let prev = vm.stderr_override.clone() ?? PyVal.NoneVal
+                let _ = vm_setattr(mut vm, PyVal.Obj(oid), "_prev", prev)
+                vm.stderr_override = .Some(tgt.clone())
+            } else {
+                let prev = vm.stdout_override.clone() ?? PyVal.NoneVal
+                let _ = vm_setattr(mut vm, PyVal.Obj(oid), "_prev", prev)
+                vm.stdout_override = .Some(tgt.clone())
+            }
+            return .Ok(tgt)
+        }
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "contextlib.Redirect.__exit__" {
+        if bound_self is .Some(PyVal.Obj(oid)) && oid < vm.heap.len() && vm.heap[oid] is HeapObj.Instance(inst) {
+            let prev = attrs_get(inst.attrs.view_of(), "_prev") ?? PyVal.NoneVal
+            let is_err = py_truthy(vm, attrs_get(inst.attrs.view_of(), "_is_err") ?? PyVal.Bool(false))
+            let opt: Option<PyVal> = if prev is PyVal.NoneVal { .None } else { .Some(prev) }
+            if is_err { vm.stderr_override = opt } else { vm.stdout_override = opt }
+        }
+        return .Ok(PyVal.Bool(false))
+    }
+    if id == "contextlib.suppress" {
+        let excs = vm_make_tuple(mut vm, pos_args)
+        return .Ok(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+            class_id: obj_cls,
+            attrs: [("_excs", excs)],
+            native_kind: "SuppressCtx",
+            native_idx: 0,
+        })))
+    }
+    if id == "contextlib.Suppress.__exit__" {
+        let exc_type = pos_args[0]
+        let exc_val = pos_args[1]
+        if exc_type is PyVal.NoneVal { return .Ok(PyVal.Bool(false)) }
+        if bound_self is .Some(PyVal.Obj(oid)) && oid < vm.heap.len() && vm.heap[oid] is HeapObj.Instance(inst) {
+            if attrs_get(inst.attrs.view_of(), "_excs") is .Some(excs) {
+                return .Ok(PyVal.Bool(py_exc_matches(vm, exc_val, excs)))
+            }
+        }
+        return .Ok(PyVal.Bool(false))
+    }
+    if id == "contextlib.nullcontext" {
+        let rv = if !pos_args.is_empty() { pos_args[0].clone() } else { PyVal.NoneVal }
+        return .Ok(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+            class_id: obj_cls, attrs: [("_val", rv)], native_kind: "NullCtx", native_idx: 0
+        })))
+    }
+    if id == "contextlib.closing" {
+        let rv = if !pos_args.is_empty() { pos_args[0].clone() } else { PyVal.NoneVal }
+        return .Ok(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+            class_id: obj_cls, attrs: [("_val", rv)], native_kind: "ClosingCtx", native_idx: 0
+        })))
+    }
+    if id == "contextlib.Closing.__exit__" {
+        if bound_self is .Some(PyVal.Obj(oid)) && oid < vm.heap.len() && vm.heap[oid] is HeapObj.Instance(inst) {
+            if attrs_get(inst.attrs.view_of(), "_val") is .Some(v) {
+                if vm_getattr(mut vm, v, "close") is .Ok(cfn) {
+                    let _ = vm_call(mut vm, cfn, [], [])?
+                }
+            }
+        }
+        return .Ok(PyVal.Bool(false))
+    }
+    if id == "contextlib.Null.__enter__" {
+        if bound_self is .Some(PyVal.Obj(oid)) && oid < vm.heap.len() && vm.heap[oid] is HeapObj.Instance(inst) {
+            return .Ok(attrs_get(inst.attrs.view_of(), "_val") ?? PyVal.NoneVal)
+        }
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "contextlib.ExitStack" {
+        let cbs = vm_make_list(mut vm, [])
+        return .Ok(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+            class_id: obj_cls, attrs: [("_cbs", cbs)], native_kind: "ExitStack", native_idx: 0
+        })))
+    }
+    if id == "contextlib.ExitStack.__enter__" { return .Ok(bound_self.clone() ?? PyVal.NoneVal) }
+    if id == "contextlib.ExitStack.enter_context" {
+        let cm = pos_args[0]
+        let exit_fn = vm_getattr(mut vm, cm, "__exit__")?
+        let enter_fn = vm_getattr(mut vm, cm, "__enter__")?
+        let res = vm_call(mut vm, enter_fn, [], [])?
+        if bound_self is .Some(PyVal.Obj(oid)) && oid < vm.heap.len() && vm.heap[oid] is HeapObj.Instance(inst) {
+            if attrs_get(inst.attrs.view_of(), "_cbs") is .Some(PyVal.Obj(lid)) {
+                vm_list_push(mut vm, lid, exit_fn)
+            }
+        }
+        return .Ok(res)
+    }
+    if id == "contextlib.ExitStack.__exit__" || id == "contextlib.ExitStack.close" {
+        if bound_self is .Some(PyVal.Obj(oid)) && oid < vm.heap.len() && vm.heap[oid] is HeapObj.Instance(inst) {
+            let cbs: Vec<PyVal> = if attrs_get(inst.attrs.view_of(), "_cbs") is .Some(PyVal.Obj(lid)) && lid < vm.heap.len() {
+                if vm.heap[lid] is HeapObj.List(xs) { xs.clone() } else { [] }
+            } else { [] }
+            let i = cbs.len()
+            while i > 0 {
+                i -= 1
+                let _ = vm_call(mut vm, cbs[i].clone(), [PyVal.NoneVal, PyVal.NoneVal, PyVal.NoneVal], [])?
+            }
+        }
+        return .Ok(PyVal.Bool(false))
+    }
+    if id == "types.SimpleNamespace" {
+        let ns_cls = vm.builtin_classes.lookup("SimpleNamespace") ?? obj_cls
+        let attrs: Vec<(str, PyVal)> = []
+        for (k, v) in kw_args { attrs_set(mut attrs, k, v) }
+        return .Ok(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+            class_id: ns_cls, attrs, native_kind: "SimpleNamespace", native_idx: 0
+        })))
+    }
+    if id == "types.ModuleType" {
+        let nm = py_str(vm, pos_args[0])
+        let doc = if pos_args.len() >= 2 { pos_args[1].clone() } else { PyVal.NoneVal }
+        let mid = vm_alloc(mut vm, move HeapObj.Module(PyModule {
+            name: nm.clone(), file: "", attrs: [("__name__", PyVal.Str(nm)), ("__doc__", doc)]
+        }))
+        return .Ok(PyVal.Obj(mid))
+    }
+    if id == "importlib.import_module" {
+        let nm = py_str(vm, pos_args[0])
+        return vm_import_module(mut vm, nm, 0, 0, true)
+    }
+    if id == "importlib.reload" {
+        return .Ok(pos_args[0].clone())
+    }
+    if id == "importlib.machinery.SourceFileLoader" {
+        let nm = py_str(vm, pos_args[0])
+        let loc = resolve_path_abs(vm, py_str(vm, pos_args[1]))
+        return .Ok(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+            class_id: obj_cls,
+            attrs: [("name", PyVal.Str(nm)), ("path", PyVal.Str(loc))],
+            native_kind: "ImportLoader",
+            native_idx: 0,
+        })))
+    }
+    if id == "importlib.machinery.ModuleSpec" {
+        let nm = py_str(vm, pos_args[0])
+        let loader = if pos_args.len() >= 2 { pos_args[1].clone() } else { PyVal.NoneVal }
+        let orig = match attrs_get(kw_args.view_of(), "origin") {
+            .Some(v) => py_str(vm, v),
+            .None => "",
+        }
+        return .Ok(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+            class_id: obj_cls,
+            attrs: [("name", PyVal.Str(nm)), ("origin", PyVal.Str(orig)), ("loader", loader)],
+            native_kind: "ImportSpec",
+            native_idx: 0,
+        })))
+    }
+    if id == "importlib.util.find_spec" {
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "importlib.util.spec_from_loader" {
+        let nm = py_str(vm, pos_args[0])
+        let loader = if pos_args.len() >= 2 { pos_args[1].clone() } else { PyVal.NoneVal }
+        let orig = match attrs_get(kw_args.view_of(), "origin") {
+            .Some(v) => py_str(vm, v),
+            .None => if loader is PyVal.Obj(lid) && lid < vm.heap.len() && vm.heap[lid] is HeapObj.Instance(li) {
+                py_str(vm, attrs_get(li.attrs.view_of(), "path") ?? PyVal.Str(""))
+            } else { "" },
+        }
+        return .Ok(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+            class_id: obj_cls,
+            attrs: [("name", PyVal.Str(nm)), ("origin", PyVal.Str(orig)), ("loader", loader)],
+            native_kind: "ImportSpec",
+            native_idx: 0,
+        })))
+    }
+    if id == "importlib.util.spec_from_file_location" {
+        let nm = py_str(vm, pos_args[0])
+        let loc = resolve_path_abs(vm, py_str(vm, pos_args[1]))
+        let loader = match attrs_get(kw_args.view_of(), "loader") {
+            .Some(lv) if !(lv is PyVal.NoneVal) => lv,
+            _ => vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+                class_id: obj_cls,
+                attrs: [("name", PyVal.Str(nm.clone())), ("path", PyVal.Str(loc.clone()))],
+                native_kind: "ImportLoader",
+                native_idx: 0,
+            })),
+        }
+        return .Ok(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+            class_id: obj_cls,
+            attrs: [("name", PyVal.Str(nm)), ("origin", PyVal.Str(loc)), ("loader", loader)],
+            native_kind: "ImportSpec",
+            native_idx: 0,
+        })))
+    }
+    if id == "importlib.util.module_from_spec" {
+        let spec = pos_args[0]
+        let nm = py_str(vm, vm_getattr(mut vm, spec, "name")?)
+        let orig = py_str(vm, vm_getattr(mut vm, spec, "origin")?)
+        let mid = vm_alloc(mut vm, move HeapObj.Module(PyModule {
+            name: nm.clone(),
+            file: orig.clone(),
+            attrs: [("__name__", PyVal.Str(nm)), ("__file__", PyVal.Str(orig)), ("__package__", PyVal.Str(""))],
+        }))
+        return .Ok(PyVal.Obj(mid))
+    }
+    if id == "importlib.loader.create_module" { return .Ok(PyVal.NoneVal) }
+    if id == "importlib.loader.load_module" {
+        let (nm, fpath) = if bound_self is .Some(PyVal.Obj(lid)) && lid < vm.heap.len() && vm.heap[lid] is HeapObj.Instance(inst) {
+            (py_str(vm, attrs_get(inst.attrs.view_of(), "name") ?? PyVal.Str("")),
+             py_str(vm, attrs_get(inst.attrs.view_of(), "path") ?? PyVal.Str("")))
+        } else { ("", "") }
+        let mod_name = if !pos_args.is_empty() { py_str(vm, pos_args[0]) } else { nm }
+        let raw = std.sys.Fs.read(fpath) catch {
+            std.sys.IoError { .. } => return .Err(vm_exc_err(mut vm, "FileNotFoundError", "cannot read '$fpath'"))
+        }
+        let src = btest.discover.decode_utf8_ascii_fallback(raw.view_of())
+        let mid = vm_alloc(mut vm, move HeapObj.Module(PyModule {
+            name: mod_name.clone(),
+            file: fpath.clone(),
+            attrs: [("__name__", PyVal.Str(mod_name.clone())), ("__file__", PyVal.Str(fpath.clone())), ("__package__", PyVal.Str(""))],
+        }))
+        vm.modules.insert(mod_name, mid)
+        let _ = vm_exec_source_in_module(mut vm, src, fpath, mid)?
+        return .Ok(PyVal.Obj(mid))
+    }
+    if id == "importlib.loader.exec_module" {
+        let mod_val = pos_args[0]
+        let PyVal.Obj(mid) = mod_val else { return .Ok(PyVal.NoneVal) }
+        let fpath = if bound_self is .Some(PyVal.Obj(lid)) && lid < vm.heap.len() && vm.heap[lid] is HeapObj.Instance(inst) {
+            py_str(vm, attrs_get(inst.attrs.view_of(), "path") ?? PyVal.Str(""))
+        } else { "" }
+        let raw = std.sys.Fs.read(fpath) catch {
+            std.sys.IoError { .. } => return .Err(vm_exc_err(mut vm, "FileNotFoundError", "cannot read '$fpath'"))
+        }
+        let src = btest.discover.decode_utf8_ascii_fallback(raw.view_of())
+        let _ = vm_exec_source_in_module(mut vm, src, fpath, mid)?
+        return .Ok(PyVal.NoneVal)
+    }
+    if id == "runpy.run_path" {
+        let fpath = resolve_path_abs(vm, py_str(vm, pos_args[0]))
+        let run_name = match attrs_get(kw_args.view_of(), "run_name") {
+            .Some(v) if !(v is PyVal.NoneVal) => py_str(vm, v),
+            _ => "<run_path>",
+        }
+        let raw = std.sys.Fs.read(fpath) catch {
+            std.sys.IoError { .. } => return .Err(vm_exc_err(mut vm, "FileNotFoundError", "No such file: '$fpath'"))
+        }
+        let src = btest.discover.decode_utf8_ascii_fallback(raw.view_of())
+        let mid = vm_alloc(mut vm, move HeapObj.Module(PyModule {
+            name: run_name.clone(),
+            file: fpath.clone(),
+            attrs: [("__name__", PyVal.Str(run_name)), ("__file__", PyVal.Str(fpath.clone())), ("__package__", PyVal.Str(""))],
+        }))
+        if attrs_get(kw_args.view_of(), "init_globals") is .Some(PyVal.Obj(gid)) && gid < vm.heap.len() {
+            if vm.heap[gid] is HeapObj.Dict(ps) {
+                let copy = ps.clone()
+                for (k, v) in copy { vm_mod_set(mut vm, mid, py_str(vm, k), v) }
+            }
+        }
+        let _ = vm_exec_source_in_module(mut vm, src, fpath, mid)?
+        let out_ps: Vec<(PyVal, PyVal)> = []
+        if vm.heap[mid] is HeapObj.Module(m) {
+            for (k, v) in m.attrs { out_ps.push((PyVal.Str(k.clone()), v.clone())) }
+        }
+        return .Ok(vm_make_dict(mut vm, out_ps))
+    }
+    .Err(vm_unsupported(mut vm, "unsupported runtime stdlib: $id"))
+}

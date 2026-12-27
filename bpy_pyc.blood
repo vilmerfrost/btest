@@ -1,0 +1,649 @@
+namespace btest.bpy
+
+// Real CPython `.pyc` Header & `marshal` v4 Binary Reader (Stage 2)
+// Decodes real CPython `.pyc` files (Python 3.8–3.15) natively in pure Blood
+// without loading `libpython` or spawning `python3`.
+
+@derive(Copy)
+pub struct PycHeader {
+    pub magic: u16
+    pub bitfield: u32
+    pub timestamp: u32
+    pub source_size: u32
+    pub hash_lo: u32
+    pub hash_hi: u32
+}
+
+pub enum MarshalVal {
+    Null,
+    NoneVal,
+    StopIter,
+    Ellipsis,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Bytes(Vec<u8>),
+    Str(str),
+    Tuple(Vec<MarshalVal>),
+    List(Vec<MarshalVal>),
+    Set(Vec<MarshalVal>),
+    FrozenSet(Vec<MarshalVal>),
+    Dict(Vec<(MarshalVal, MarshalVal)>),
+    Code(Box<PycCodeObject>),
+}
+
+pub struct PycCodeObject {
+    pub argcount: i32
+    pub posonlyargcount: i32
+    pub kwonlyargcount: i32
+    pub nlocals: i32
+    pub stacksize: i32
+    pub flags: i32
+    pub code: Vec<u8>
+    pub consts: Vec<MarshalVal>
+    pub names: Vec<str>
+    pub varnames: Vec<str>
+    pub freevars: Vec<str>
+    pub cellvars: Vec<str>
+    pub filename: str
+    pub name: str
+    pub qualname: str
+    pub firstlineno: i32
+    pub linetable: Vec<u8>
+    pub exceptiontable: Vec<u8>
+}
+
+pub struct PycFile {
+    pub header: PycHeader
+    pub code: PycCodeObject
+}
+
+struct MarshalReader {
+    data: Vec<u8>
+    pos: u64
+    magic: u16
+    refs: Vec<MarshalVal>
+}
+
+fn mr_read_u8(mut r: MarshalReader) -> Result<u8, str> {
+    if r.pos >= r.data.len() {
+        return .Err("unexpected EOF in marshal stream")
+    }
+    let b = r.data[r.pos]
+    r.pos += 1
+    .Ok(b)
+}
+
+fn mr_read_u32_le(mut r: MarshalReader) -> Result<u32, str> {
+    if r.pos + 4 > r.data.len() {
+        return .Err("unexpected EOF reading u32 in marshal stream")
+    }
+    let b0 = r.data[r.pos].to_u32()
+    let b1 = r.data[r.pos + 1].to_u32()
+    let b2 = r.data[r.pos + 2].to_u32()
+    let b3 = r.data[r.pos + 3].to_u32()
+    r.pos += 4
+    .Ok(b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32))
+}
+
+fn mr_read_i32_le(mut r: MarshalReader) -> Result<i32, str> {
+    let u = mr_read_u32_le(mut r)?
+    .Ok(u.to_i32())
+}
+
+@overflow(wrap)
+fn mr_read_u64_le(mut r: MarshalReader) -> Result<u64, str> {
+    let lo = mr_read_u32_le(mut r)?.to_u64()
+    let hi = mr_read_u32_le(mut r)?.to_u64()
+    .Ok(lo | (hi << 32u64))
+}
+
+fn mr_read_bytes(mut r: MarshalReader, n: u64) -> Result<Vec<u8>, str> {
+    if r.pos + n > r.data.len() {
+        return .Err("unexpected EOF reading $n bytes in marshal stream")
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0
+    while i < n {
+        out.push(r.data[r.pos + i])
+        i += 1
+    }
+    r.pos += n
+    .Ok(out)
+}
+
+fn ieee754_u64_to_f64(bits: u64) -> f64 {
+    let sign_bit = (bits >> 63u64) & 1u64
+    let exp_bits = (bits >> 52u64) & 0x7ffu64
+    let frac_bits = bits & 0x000fffffffffffffu64
+    if exp_bits == 0x7ffu64 {
+        if frac_bits != 0 {
+            return std.f64.NAN
+        }
+        return if sign_bit != 0 { std.f64.NEG_INFINITY } else { std.f64.INFINITY }
+    }
+    if exp_bits == 0 && frac_bits == 0 {
+        return if sign_bit != 0 { -0.0 } else { 0.0 }
+    }
+    let mant: f64 = if exp_bits == 0 {
+        frac_bits.to_f64() / 4503599627370496.0
+    } else {
+        1.0 + (frac_bits.to_f64() / 4503599627370496.0)
+    }
+    let exp: i64 = if exp_bits == 0 {
+        -1022
+    } else {
+        exp_bits.to_i64() - 1023
+    }
+    let val = mant
+    if exp > 0 {
+        let e = exp
+        let scale: f64 = 2.0
+        while e > 0 {
+            if (e & 1) != 0 {
+                val = val * scale
+            }
+            scale = scale * scale
+            e = e >> 1
+        }
+    } else if exp < 0 {
+        let e = -exp
+        let scale: f64 = 0.5
+        while e > 0 {
+            if (e & 1) != 0 {
+                val = val * scale
+            }
+            scale = scale * scale
+            e = e >> 1
+        }
+    }
+    if sign_bit != 0 { -val } else { val }
+}
+
+fn clone_marshal_val(v: MarshalVal) -> MarshalVal {
+    match v {
+        MarshalVal.Null => MarshalVal.Null,
+        MarshalVal.NoneVal => MarshalVal.NoneVal,
+        MarshalVal.StopIter => MarshalVal.StopIter,
+        MarshalVal.Ellipsis => MarshalVal.Ellipsis,
+        MarshalVal.Bool(b) => MarshalVal.Bool(b),
+        MarshalVal.Int(n) => MarshalVal.Int(n),
+        MarshalVal.Float(f) => MarshalVal.Float(f),
+        MarshalVal.Bytes(bs) => MarshalVal.Bytes(bs.clone()),
+        MarshalVal.Str(s) => MarshalVal.Str(s.clone()),
+        MarshalVal.Tuple(xs) => {
+            let out: Vec<MarshalVal> = Vec.with_capacity<MarshalVal>(xs.len())
+            for x in xs { out.push(clone_marshal_val(x)) }
+            MarshalVal.Tuple(out)
+        }
+        MarshalVal.List(xs) => {
+            let out: Vec<MarshalVal> = Vec.with_capacity<MarshalVal>(xs.len())
+            for x in xs { out.push(clone_marshal_val(x)) }
+            MarshalVal.List(out)
+        }
+        MarshalVal.Set(xs) => {
+            let out: Vec<MarshalVal> = Vec.with_capacity<MarshalVal>(xs.len())
+            for x in xs { out.push(clone_marshal_val(x)) }
+            MarshalVal.Set(out)
+        }
+        MarshalVal.FrozenSet(xs) => {
+            let out: Vec<MarshalVal> = Vec.with_capacity<MarshalVal>(xs.len())
+            for x in xs { out.push(clone_marshal_val(x)) }
+            MarshalVal.FrozenSet(out)
+        }
+        MarshalVal.Dict(pairs) => {
+            let out: Vec<(MarshalVal, MarshalVal)> = Vec.with_capacity<(MarshalVal, MarshalVal)>(pairs.len())
+            for (k, val) in pairs {
+                out.push((clone_marshal_val(k), clone_marshal_val(val)))
+            }
+            MarshalVal.Dict(out)
+        }
+        MarshalVal.Code(c) => MarshalVal.Code(Box.new(clone_pyc_code(c.view()))),
+    }
+}
+
+fn clone_pyc_code(c: PycCodeObject) -> PycCodeObject {
+    let cs: Vec<MarshalVal> = Vec.with_capacity<MarshalVal>(c.consts.len())
+    for x in c.consts { cs.push(clone_marshal_val(x)) }
+    PycCodeObject {
+        argcount: c.argcount,
+        posonlyargcount: c.posonlyargcount,
+        kwonlyargcount: c.kwonlyargcount,
+        nlocals: c.nlocals,
+        stacksize: c.stacksize,
+        flags: c.flags,
+        code: c.code.clone(),
+        consts: cs,
+        names: c.names.clone(),
+        varnames: c.varnames.clone(),
+        freevars: c.freevars.clone(),
+        cellvars: c.cellvars.clone(),
+        filename: c.filename.clone(),
+        name: c.name.clone(),
+        qualname: c.qualname.clone(),
+        firstlineno: c.firstlineno,
+        linetable: c.linetable.clone(),
+        exceptiontable: c.exceptiontable.clone(),
+    }
+}
+
+fn marshal_val_to_str_vec(v: MarshalVal) -> Vec<str> {
+    let out: Vec<str> = []
+    match v {
+        MarshalVal.Tuple(xs) | MarshalVal.List(xs) => {
+            for x in xs {
+                match x {
+                    MarshalVal.Str(s) => out.push(s.clone()),
+                    MarshalVal.Bytes(bs) => out.push(btest.discover.decode_utf8_ascii_fallback(bs.view_of())),
+                    _ => out.push(""),
+                }
+            }
+        }
+        _ => ()
+    }
+    out
+}
+
+fn marshal_val_to_bytes(v: MarshalVal) -> Vec<u8> {
+    match v {
+        MarshalVal.Bytes(bs) => bs.clone(),
+        MarshalVal.Str(s) => std.bytes.of_str(s),
+        _ => [],
+    }
+}
+
+fn marshal_val_to_str(v: MarshalVal) -> str {
+    match v {
+        MarshalVal.Str(s) => s.clone(),
+        MarshalVal.Bytes(bs) => btest.discover.decode_utf8_ascii_fallback(bs.view_of()),
+        _ => "",
+    }
+}
+
+@overflow(wrap)
+fn mr_read_object(mut r: MarshalReader, depth: u64) -> Result<MarshalVal, str> {
+    if depth > 128 {
+        return .Err("marshal recursion depth exceeded")
+    }
+    let raw_tag = mr_read_u8(mut r)?
+    let has_ref = (raw_tag & 0x80u8) != 0
+    let tag = raw_tag & 0x7fu8
+
+    // Reserve ref slot BEFORE decoding children (matches CPython's FLAG_REF pre-order indexing)
+    let ref_idx: Option<u64> = if has_ref {
+        let idx = r.refs.len()
+        r.refs.push(MarshalVal.Null)
+        .Some(idx)
+    } else {
+        .None
+    }
+
+    let val: MarshalVal = if tag == '0' {
+        MarshalVal.Null
+    } else if tag == 'N' {
+        MarshalVal.NoneVal
+    } else if tag == 'F' {
+        MarshalVal.Bool(false)
+    } else if tag == 'T' {
+        MarshalVal.Bool(true)
+    } else if tag == 'S' {
+        MarshalVal.StopIter
+    } else if tag == '.' {
+        MarshalVal.Ellipsis
+    } else if tag == 'i' {
+        let n = mr_read_i32_le(mut r)?
+        MarshalVal.Int(n.to_i64())
+    } else if tag == 'I' {
+        let u = mr_read_u64_le(mut r)?
+        MarshalVal.Int(u.to_i64())
+    } else if tag == 'g' {
+        let bits = mr_read_u64_le(mut r)?
+        MarshalVal.Float(ieee754_u64_to_f64(bits))
+    } else if tag == 'f' {
+        let slen = mr_read_u8(mut r)?.to_u64()
+        let bs = mr_read_bytes(mut r, slen)?
+        let s = btest.discover.decode_utf8_ascii_fallback(bs.view_of())
+        let fv = std.num.parse_f64(s) catch {
+            std.Malformed { .. } => 0.0
+        }
+        MarshalVal.Float(fv)
+    } else if tag == 'l' {
+        // CPython arbitrary-precision long: i32 signed count of 15-bit limbs
+        let ndigits_signed = mr_read_i32_le(mut r)?
+        let neg = ndigits_signed < 0
+        let ndigits: u64 = if neg { (-ndigits_signed).to_u64() } else { ndigits_signed.to_u64() }
+        let acc: i64 = 0
+        let shift: u64 = 0
+        let di: u64 = 0
+        while di < ndigits {
+            let lo = mr_read_u8(mut r)?.to_u64()
+            let hi = mr_read_u8(mut r)?.to_u64()
+            let digit = (lo | (hi << 8u64)).to_i64()
+            if shift < 63 {
+                acc = acc + (digit << shift.to_i64())
+            }
+            shift += 15
+            di += 1
+        }
+        MarshalVal.Int(if neg { -acc } else { acc })
+    } else if tag == 's' {
+        let n = mr_read_u32_le(mut r)?.to_u64()
+        let bs = mr_read_bytes(mut r, n)?
+        MarshalVal.Bytes(bs)
+    } else if tag == 't' || tag == 'u' || tag == 'a' || tag == 'A' {
+        let n = mr_read_u32_le(mut r)?.to_u64()
+        let bs = mr_read_bytes(mut r, n)?
+        MarshalVal.Str(btest.discover.decode_utf8_ascii_fallback(bs.view_of()))
+    } else if tag == 'z' || tag == 'Z' {
+        let n = mr_read_u8(mut r)?.to_u64()
+        let bs = mr_read_bytes(mut r, n)?
+        MarshalVal.Str(btest.discover.decode_utf8_ascii_fallback(bs.view_of()))
+    } else if tag == '(' || tag == ')' {
+        let n: u64 = if tag == ')' {
+            mr_read_u8(mut r)?.to_u64()
+        } else {
+            mr_read_u32_le(mut r)?.to_u64()
+        }
+        let items: Vec<MarshalVal> = Vec.with_capacity<MarshalVal>(n)
+        let i: u64 = 0
+        while i < n {
+            items.push(mr_read_object(mut r, depth + 1)?)
+            i += 1
+        }
+        MarshalVal.Tuple(items)
+    } else if tag == '[' {
+        let n = mr_read_u32_le(mut r)?.to_u64()
+        let items: Vec<MarshalVal> = Vec.with_capacity<MarshalVal>(n)
+        let i: u64 = 0
+        while i < n {
+            items.push(mr_read_object(mut r, depth + 1)?)
+            i += 1
+        }
+        MarshalVal.List(items)
+    } else if tag == '<' || tag == '>' {
+        let n = mr_read_u32_le(mut r)?.to_u64()
+        let items: Vec<MarshalVal> = Vec.with_capacity<MarshalVal>(n)
+        let i: u64 = 0
+        while i < n {
+            items.push(mr_read_object(mut r, depth + 1)?)
+            i += 1
+        }
+        if tag == '<' { MarshalVal.Set(items) } else { MarshalVal.FrozenSet(items) }
+    } else if tag == '{' {
+        let pairs: Vec<(MarshalVal, MarshalVal)> = []
+        loop {
+            let k = mr_read_object(mut r, depth + 1)?
+            if k is MarshalVal.Null {
+                break
+            }
+            let v = mr_read_object(mut r, depth + 1)?
+            pairs.push((k, v))
+        }
+        MarshalVal.Dict(pairs)
+    } else if tag == 'r' {
+        let idx = mr_read_u32_le(mut r)?.to_u64()
+        if idx >= r.refs.len() {
+            return .Err("marshal TYPE_REF out of bounds: $idx >= ${r.refs.len()}")
+        }
+        clone_marshal_val(r.refs[idx])
+    } else if tag == 'C' {
+        // Python 3.14+ TYPE_SLICE (start, stop, step)
+        let s0 = mr_read_object(mut r, depth + 1)?
+        let s1 = mr_read_object(mut r, depth + 1)?
+        let s2 = mr_read_object(mut r, depth + 1)?
+        MarshalVal.Tuple([s0, s1, s2])
+    } else if tag == 'y' {
+        // TYPE_BINARY_COMPLEX (real f64, imag f64)
+        let _re = mr_read_u64_le(mut r)?
+        let _im = mr_read_u64_le(mut r)?
+        MarshalVal.Float(ieee754_u64_to_f64(_re))
+    } else if tag == 'c' {
+        let argcount = mr_read_i32_le(mut r)?
+        let posonlyargcount = mr_read_i32_le(mut r)?
+        let kwonlyargcount = mr_read_i32_le(mut r)?
+        if r.magic >= 3450u16 {
+            // Python 3.11–3.15 code object layout
+            let stacksize = mr_read_i32_le(mut r)?
+            let flags = mr_read_i32_le(mut r)?
+            let code_v = mr_read_object(mut r, depth + 1)?
+            let consts_v = mr_read_object(mut r, depth + 1)?
+            let names_v = mr_read_object(mut r, depth + 1)?
+            let localsplusnames_v = mr_read_object(mut r, depth + 1)?
+            let localspluskinds_v = mr_read_object(mut r, depth + 1)?
+            let filename_v = mr_read_object(mut r, depth + 1)?
+            let name_v = mr_read_object(mut r, depth + 1)?
+            let qualname_v = mr_read_object(mut r, depth + 1)?
+            let firstlineno = mr_read_i32_le(mut r)?
+            let linetable_v = mr_read_object(mut r, depth + 1)?
+            let exceptiontable_v = mr_read_object(mut r, depth + 1)?
+
+            let all_locals = marshal_val_to_str_vec(localsplusnames_v)
+            let kinds = marshal_val_to_bytes(localspluskinds_v)
+            let varnames: Vec<str> = []
+            let cellvars: Vec<str> = []
+            let freevars: Vec<str> = []
+            let li: u64 = 0
+            while li < all_locals.len() {
+                let k: u8 = if li < kinds.len() { kinds[li] } else { 0x20u8 }
+                // CPython CO_FAST_LOCAL=0x20, CO_FAST_CELL=0x40, CO_FAST_FREE=0x80
+                if (k & 0x20u8) != 0 {
+                    varnames.push(all_locals[li].clone())
+                }
+                if (k & 0x40u8) != 0 {
+                    cellvars.push(all_locals[li].clone())
+                }
+                if (k & 0x80u8) != 0 {
+                    freevars.push(all_locals[li].clone())
+                }
+                li += 1
+            }
+            let consts: Vec<MarshalVal> = match consts_v {
+                MarshalVal.Tuple(xs) => xs,
+                _ => [],
+            }
+            let co = PycCodeObject {
+                argcount,
+                posonlyargcount,
+                kwonlyargcount,
+                nlocals: varnames.len().to_i32(),
+                stacksize,
+                flags,
+                code: marshal_val_to_bytes(code_v),
+                consts,
+                names: marshal_val_to_str_vec(names_v),
+                varnames,
+                freevars,
+                cellvars,
+                filename: marshal_val_to_str(filename_v),
+                name: marshal_val_to_str(name_v),
+                qualname: marshal_val_to_str(qualname_v),
+                firstlineno,
+                linetable: marshal_val_to_bytes(linetable_v),
+                exceptiontable: marshal_val_to_bytes(exceptiontable_v),
+            }
+            MarshalVal.Code(Box.new(co))
+        } else {
+            // Python 3.8–3.10 code object layout
+            let nlocals = mr_read_i32_le(mut r)?
+            let stacksize = mr_read_i32_le(mut r)?
+            let flags = mr_read_i32_le(mut r)?
+            let code_v = mr_read_object(mut r, depth + 1)?
+            let consts_v = mr_read_object(mut r, depth + 1)?
+            let names_v = mr_read_object(mut r, depth + 1)?
+            let varnames_v = mr_read_object(mut r, depth + 1)?
+            let freevars_v = mr_read_object(mut r, depth + 1)?
+            let cellvars_v = mr_read_object(mut r, depth + 1)?
+            let filename_v = mr_read_object(mut r, depth + 1)?
+            let name_v = mr_read_object(mut r, depth + 1)?
+            let firstlineno = mr_read_i32_le(mut r)?
+            let lnotab_v = mr_read_object(mut r, depth + 1)?
+            let consts: Vec<MarshalVal> = match consts_v {
+                MarshalVal.Tuple(xs) => xs,
+                _ => [],
+            }
+            let nm = marshal_val_to_str(name_v)
+            let co = PycCodeObject {
+                argcount,
+                posonlyargcount,
+                kwonlyargcount,
+                nlocals,
+                stacksize,
+                flags,
+                code: marshal_val_to_bytes(code_v),
+                consts,
+                names: marshal_val_to_str_vec(names_v),
+                varnames: marshal_val_to_str_vec(varnames_v),
+                freevars: marshal_val_to_str_vec(freevars_v),
+                cellvars: marshal_val_to_str_vec(cellvars_v),
+                filename: marshal_val_to_str(filename_v),
+                name: nm.clone(),
+                qualname: nm,
+                firstlineno,
+                linetable: marshal_val_to_bytes(lnotab_v),
+                exceptiontable: [],
+            }
+            MarshalVal.Code(Box.new(co))
+        }
+    } else {
+        return .Err("unsupported marshal type tag: $tag")
+    }
+
+    if ref_idx is .Some(idx) {
+        r.refs[idx] = clone_marshal_val(val)
+    }
+    .Ok(val)
+}
+
+pub fn decode_pyc(bytes: [u8]) -> Result<PycFile, str> {
+    if bytes.len < 16 {
+        return .Err("pyc file too short (${bytes.len} bytes < 16)")
+    }
+    let magic: u16 = bytes[0].to_u16() | (bytes[1].to_u16() << 8u16)
+    if bytes[2] != 13u8 || bytes[3] != 10u8 {
+        return .Err("invalid pyc magic trailer (expected CRLF)")
+    }
+    let bitfield: u32 = bytes[4].to_u32()
+        | (bytes[5].to_u32() << 8u32)
+        | (bytes[6].to_u32() << 16u32)
+        | (bytes[7].to_u32() << 24u32)
+    let w2: u32 = bytes[8].to_u32()
+        | (bytes[9].to_u32() << 8u32)
+        | (bytes[10].to_u32() << 16u32)
+        | (bytes[11].to_u32() << 24u32)
+    let w3: u32 = bytes[12].to_u32()
+        | (bytes[13].to_u32() << 8u32)
+        | (bytes[14].to_u32() << 16u32)
+        | (bytes[15].to_u32() << 24u32)
+
+    let is_hash = (bitfield & 1u32) != 0
+    let header = PycHeader {
+        magic,
+        bitfield,
+        timestamp: if is_hash { 0u32 } else { w2 },
+        source_size: if is_hash { 0u32 } else { w3 },
+        hash_lo: if is_hash { w2 } else { 0u32 },
+        hash_hi: if is_hash { w3 } else { 0u32 },
+    }
+
+    let body: Vec<u8> = Vec.with_capacity<u8>(bytes.len - 16)
+    let i: u64 = 16
+    while i < bytes.len {
+        body.push(bytes[i])
+        i += 1
+    }
+    let reader = MarshalReader {
+        data: body,
+        pos: 0,
+        magic,
+        refs: [],
+    }
+    let root = mr_read_object(mut reader, 0)?
+    match root {
+        MarshalVal.Code(co) => .Ok(PycFile { header, code: clone_pyc_code(co.view()) }),
+        _ => .Err("pyc root marshal object is not a code object"),
+    }
+}
+
+pub fn decode_pyc_file(path: str) -> Result<PycFile, str> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => return .Err("failed to read pyc file: $path")
+    }
+    decode_pyc(raw.view_of())
+}
+
+test "bpy_pyc decodes synthetic Python 3.11+ marshal v4 .pyc header and code object" {
+    let b = std.bytes.Bytes.new()
+    // Header: magic 3531 (Python 3.12), CRLF, bitfield=0, mtime=12345, size=42
+    b.push_u16_le(3531u16)
+    b.push_byte(13u8)
+    b.push_byte(10u8)
+    b.push_u32_le(0u32)
+    b.push_u32_le(12345u32)
+    b.push_u32_le(42u32)
+    // TYPE_CODE | FLAG_REF
+    b.push_byte(0xe3u8)
+    b.push_u32_le(1u32) // argcount
+    b.push_u32_le(0u32) // posonly
+    b.push_u32_le(0u32) // kwonly
+    b.push_u32_le(2u32) // stacksize
+    b.push_u32_le(3u32) // flags
+    // code bytes: 's' len=2 [0x7c, 0x00]
+    b.push_byte('s')
+    b.push_u32_le(2u32)
+    b.push_byte(0x7cu8)
+    b.push_byte(0x00u8)
+    // consts: ')' len=2 [None, Int(99)]
+    b.push_byte(')')
+    b.push_byte(2u8)
+    b.push_byte('N')
+    b.push_byte('i')
+    b.push_u32_le(99u32)
+    // names: ')' len=1 ['z' "foo"]
+    b.push_byte(')')
+    b.push_byte(1u8)
+    b.push_byte('z')
+    b.push_byte(3u8)
+    b.push_str("foo")
+    // localsplusnames: ')' len=1 ['z' "x"]
+    b.push_byte(')')
+    b.push_byte(1u8)
+    b.push_byte('z')
+    b.push_byte(1u8)
+    b.push_str("x")
+    // localspluskinds: 's' len=1 [0x20]
+    b.push_byte('s')
+    b.push_u32_le(1u32)
+    b.push_byte(0x20u8)
+    // filename: 'z' "demo.py"
+    b.push_byte('z')
+    b.push_byte(7u8)
+    b.push_str("demo.py")
+    // name: 'z' "inc"
+    b.push_byte('z')
+    b.push_byte(3u8)
+    b.push_str("inc")
+    // qualname: 'z' "inc"
+    b.push_byte('z')
+    b.push_byte(3u8)
+    b.push_str("inc")
+    // firstlineno = 1
+    b.push_u32_le(1u32)
+    // linetable: 's' len=0
+    b.push_byte('s')
+    b.push_u32_le(0u32)
+    // exceptiontable: 's' len=0
+    b.push_byte('s')
+    b.push_u32_le(0u32)
+
+    let res = decode_pyc(b.view_of())
+    assert res.is_ok()
+    let .Ok(pyc) = res else { return () }
+    assert pyc.header.magic == 3531u16
+    assert pyc.header.source_size == 42u32
+    assert pyc.code.name == "inc"
+    assert pyc.code.filename == "demo.py"
+    assert pyc.code.argcount == 1
+    assert pyc.code.names.len() == 1 && pyc.code.names[0] == "foo"
+    assert pyc.code.varnames.len() == 1 && pyc.code.varnames[0] == "x"
+    assert pyc.code.consts.len() == 2
+}
