@@ -106,12 +106,33 @@ BTEST_EXPORT int64_t btest_now_ns(void) {
 }
 
 BTEST_EXPORT uint64_t btest_peak_rss_kb(void) {
+#ifdef __APPLE__
     struct rusage ru;
     memset(&ru, 0, sizeof(ru));
     if (getrusage(RUSAGE_SELF, &ru) != 0) return 0;
-#ifdef __APPLE__
     return (uint64_t)ru.ru_maxrss / 1024ULL;
 #else
+    /* On Linux, fork()+execve() inherits the parent's hiwater_rss into
+       getrusage(RUSAGE_SELF).ru_maxrss; /proc/self/status VmHWM resets cleanly
+       at execve() and reports this process's true peak RSS in KiB. */
+    FILE *f = fopen("/proc/self/status", "r");
+    if (f) {
+        char line[256];
+        uint64_t hwm_kb = 0;
+        while (fgets(line, sizeof(line), f)) {
+            if (strncmp(line, "VmHWM:", 6) == 0) {
+                const char *p = line + 6;
+                while (*p == ' ' || *p == '\t') p++;
+                hwm_kb = (uint64_t)strtoull(p, NULL, 10);
+                break;
+            }
+        }
+        fclose(f);
+        if (hwm_kb > 0) return hwm_kb;
+    }
+    struct rusage ru;
+    memset(&ru, 0, sizeof(ru));
+    if (getrusage(RUSAGE_SELF, &ru) != 0) return 0;
     return (uint64_t)ru.ru_maxrss;
 #endif
 }
