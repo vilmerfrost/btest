@@ -18,6 +18,11 @@ pub fn vm_create(repo: str, module_name: str) -> Vm {
         pg_closed: [],
         pg_dict_row: [],
         pg_cursors: [],
+        pg_tx_rollback: false,
+        pg_worker_db: "",
+        pg_has_pooled: false,
+        pg_pooled_in_use: false,
+        pg_tx_fallback_reason: .None,
         sockets: [],
         http_servers: [],
         open_os_fds: [],
@@ -82,6 +87,7 @@ pub fn vm_create(repo: str, module_name: str) -> Vm {
 
     // Exception class hierarchy
     let base_exc = vm_reg_class(mut vm, "BaseException", [obj_id], "builtins")
+    vm_class_set_attr(mut vm, base_exc, "__init__", vm_make_builtin(mut vm, "builtin.BaseException.__init__"))
     let exc_id = vm_reg_class(mut vm, "Exception", [base_exc], "builtins")
     let _ = vm_reg_class(mut vm, "SystemExit", [base_exc], "builtins")
     let _ = vm_reg_class(mut vm, "KeyboardInterrupt", [base_exc], "builtins")
@@ -335,7 +341,7 @@ pub fn builtin_method_exists(id: str) -> bool {
         return id == "bytes.decode" || id == "bytes.startswith" || id == "bytes.endswith"
             || id == "bytes.strip" || id == "bytes.lstrip" || id == "bytes.rstrip"
             || id == "bytes.split" || id == "bytes.splitlines" || id == "bytes.replace"
-            || id == "bytes.find" || id == "bytes.count" || id == "bytes.join" || id == "bytes.hex"
+            || id == "bytes.find" || id == "bytes.rfind" || id == "bytes.count" || id == "bytes.join" || id == "bytes.hex"
             || id == "bytes.fromhex"
     }
     if id.starts_with("list.") {
@@ -569,6 +575,17 @@ pub fn vm_try_call_builtin_class(
         if cls_id < vm.heap.len() && vm.heap[cls_id] is HeapObj.Class(c) {
             if c.mro.contains(base_exc) {
                 let ex = vm_make_exc_args(mut vm, cname, pos_args)
+                if py_class_lookup_attr(vm, cls_id, "__init__") is .Some(init_fn) {
+                    let is_base_init = init_fn is PyVal.Obj(iid) && iid < vm.heap.len() && match vm.heap[iid] {
+                        HeapObj.Builtin(b) => b.id == "builtin.BaseException.__init__",
+                        _ => false,
+                    }
+                    if !is_base_init {
+                        let init_pos: Vec<PyVal> = [ex.clone()]
+                        for a in pos_args { init_pos.push(a.clone()) }
+                        let _ = vm_call(mut vm, init_fn, init_pos, kw_args)?
+                    }
+                }
                 return .Ok(.Some(ex))
             }
         }
@@ -599,7 +616,9 @@ pub fn vm_try_call_builtin_class(
 }
 
 pub fn vm_make_mock(mut vm: Vm, is_magic: bool, pos_args: Vec<PyVal>, kw_args: Vec<(str, PyVal)>) -> PyVal {
-    let rv = attrs_get(kw_args.view_of(), "return_value") ?? PyVal.NoneVal
+    let rv_opt = attrs_get(kw_args.view_of(), "return_value")
+    let rv_set = rv_opt.is_some()
+    let rv = rv_opt ?? PyVal.NoneVal
     let se = attrs_get(kw_args.view_of(), "side_effect") ?? PyVal.NoneVal
     let name = match attrs_get(kw_args.view_of(), "name") {
         .Some(v) => py_str(vm, v),
@@ -609,6 +628,7 @@ pub fn vm_make_mock(mut vm: Vm, is_magic: bool, pos_args: Vec<PyVal>, kw_args: V
     vm.mock_states.push(MockState {
         name,
         return_value: rv.clone(),
+        return_value_set: rv_set,
         side_effect: se.clone(),
         called: false,
         call_count: 0,
@@ -644,7 +664,14 @@ pub fn vm_call_mock(
     let kw_pairs: Vec<(PyVal, PyVal)> = []
     for (k, v) in kw_args { kw_pairs.push((PyVal.Str(k.clone()), v.clone())) }
     let kw_dict = vm_make_dict(mut vm, kw_pairs)
-    let call_rec = vm_make_tuple(mut vm, [pos_tup, kw_dict])
+    let call_tup = vm_make_tuple(mut vm, [pos_tup.clone(), kw_dict.clone()])
+    let obj_cls = vm.builtin_classes.lookup("object") ?? 0
+    let call_rec = vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+        class_id: obj_cls,
+        attrs: [("args", pos_tup), ("kwargs", kw_dict), ("_tuple", call_tup)],
+        native_kind: "MockCall",
+        native_idx: 0,
+    }))
 
     vm.mock_states[mock_idx].called = true
     vm.mock_states[mock_idx].call_count += 1
@@ -681,10 +708,10 @@ pub fn vm_call_mock(
         }
     }
     let rv = vm.mock_states[mock_idx].return_value.clone()
-    if rv is PyVal.NoneVal {
-        // Check if return_value was explicitly set to None vs default auto-child MagicMock
+    if !vm.mock_states[mock_idx].return_value_set && rv is PyVal.NoneVal {
         let child = vm_make_mock(mut vm, vm.mock_states[mock_idx].is_magic, [], [])
         vm.mock_states[mock_idx].return_value = child.clone()
+        vm.mock_states[mock_idx].return_value_set = true
         return .Ok(child)
     }
     .Ok(rv)
@@ -872,24 +899,22 @@ pub fn vm_call_builtin_id(
     call_stdlib_builtin(mut vm, id, bound_self, pos_args, kw_args)
 }
 
-fn call_core_builtin(
-    mut vm: Vm,
+fn call_core_builtin_part_1(mut vm: Vm,
     id: str,
     pos_args: Vec<PyVal>,
-    kw_args: Vec<(str, PyVal)>
-) -> Result<PyVal, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    kw_args: Vec<(str, PyVal)>) -> Result<Option<PyVal>, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
     if id == "builtin.memoryview" {
-        if pos_args.is_empty() { return .Ok(PyVal.Bytes([])) }
+        if pos_args.is_empty() { return .Ok(.Some(PyVal.Bytes([]))) }
         match pos_args[0] {
-            PyVal.Bytes(bs) => return .Ok(PyVal.Bytes(bs.clone())),
-            PyVal.Str(s) => return .Ok(PyVal.Bytes(std.bytes.of_str(s))),
+            PyVal.Bytes(bs) => return .Ok(.Some(PyVal.Bytes(bs.clone()))),
+            PyVal.Str(s) => return .Ok(.Some(PyVal.Bytes(std.bytes.of_str(s)))),
             _ => return .Err(vm_exc_err(mut vm, "TypeError", "memoryview: a bytes-like object is required")),
         }
     }
     if id == "builtin.len" {
         if pos_args.len() != 1 { return .Err(vm_exc_err(mut vm, "TypeError", "len() takes exactly one argument")) }
         let v = pos_args[0]
-        return match v {
+        let res: Result<PyVal, VmErr> = match v {
             PyVal.Str(s) => {
                 let c: i64 = 0
                 for _ in s.chars() { c += 1 }
@@ -903,32 +928,35 @@ fn call_core_builtin(
                     HeapObj.Set { items, .. } => .Ok(PyVal.Int(items.len().to_i64())),
                     HeapObj.Range { start, stop, step } => .Ok(PyVal.Int(range_len(start, stop, step).to_i64())),
                     HeapObj.Instance(inst) => {
-                        if inst.native_kind == "Deque" {
+                        if inst.native_kind == "Deque" || inst.native_kind == "DictKeys" {
                             if attrs_get(inst.attrs.view_of(), "_items") is .Some(lv) {
-                                return call_core_builtin(mut vm, "builtin.len", [lv], [])
+                                return .Ok(.Some(call_core_builtin(mut vm, "builtin.len", [lv], [])?))
                             }
+                        }
+                        if inst.native_kind == "PgColumn" {
+                            return .Ok(.Some(PyVal.Int(7)))
                         }
                         if inst.native_kind == "DefaultDict" || inst.native_kind == "Counter" || inst.native_kind == "OrderedDict" {
                             if attrs_get(inst.attrs.view_of(), "_dict") is .Some(dv) {
-                                return call_core_builtin(mut vm, "builtin.len", [dv], [])
+                                return .Ok(.Some(call_core_builtin(mut vm, "builtin.len", [dv], [])?))
                             }
                         }
                         if inst.native_kind == "PathParents" {
                             if attrs_get(inst.attrs.view_of(), "_items") is .Some(iv) {
-                                return call_core_builtin(mut vm, "builtin.len", [iv], [])
+                                return .Ok(.Some(call_core_builtin(mut vm, "builtin.len", [iv], [])?))
                             }
                         }
                         if inst.native_kind == "SqliteRow" {
                             if attrs_get(inst.attrs.view_of(), "_vals") is .Some(vv) {
-                                return call_core_builtin(mut vm, "builtin.len", [vv], [])
+                                return .Ok(.Some(call_core_builtin(mut vm, "builtin.len", [vv], [])?))
                             }
                         }
                         if inst.native_kind == "Environ" {
                             let d = vm_env_as_dict(mut vm)
-                            return call_core_builtin(mut vm, "builtin.len", [d], [])
+                            return .Ok(.Some(call_core_builtin(mut vm, "builtin.len", [d], [])?))
                         }
                         if py_class_lookup_attr(vm, inst.class_id, "__len__") is .Some(lfn) {
-                            return vm_call(mut vm, lfn, [v.clone()], [])
+                            return .Ok(.Some(vm_call(mut vm, lfn, [v.clone()], [])?))
                         }
                         .Err(vm_exc_err(mut vm, "TypeError", "object of type '${py_type_name(vm, v)}' has no len()"))
                     }
@@ -937,6 +965,7 @@ fn call_core_builtin(
             }
             _ => .Err(vm_exc_err(mut vm, "TypeError", "object of type '${py_type_name(vm, v)}' has no len()")),
         }
+        return .Ok(.Some(res?))
     }
     if id == "builtin.range" {
         let (start, stop, step): (i64, i64, i64) = if pos_args.len() == 1 {
@@ -949,7 +978,7 @@ fn call_core_builtin(
             return .Err(vm_exc_err(mut vm, "TypeError", "range expected 1 to 3 arguments"))
         }
         if step == 0 { return .Err(vm_exc_err(mut vm, "ValueError", "range() arg 3 must not be zero")) }
-        return .Ok(vm_alloc_val(mut vm, move HeapObj.Range { start, stop, step }))
+        return .Ok(.Some(vm_alloc_val(mut vm, move HeapObj.Range { start, stop, step })))
     }
     if id == "builtin.slice" {
         let (a, b, c): (Option<i64>, Option<i64>, Option<i64>) = if pos_args.len() == 1 {
@@ -959,20 +988,27 @@ fn call_core_builtin(
         } else {
             (py_as_i64(pos_args[0]), py_as_i64(pos_args[1]), py_as_i64(pos_args[2]))
         }
-        return .Ok(vm_alloc_val(mut vm, move HeapObj.Slice { start: a, stop: b, step: c }))
+        return .Ok(.Some(vm_alloc_val(mut vm, move HeapObj.Slice { start: a, stop: b, step: c })))
     }
     if id == "builtin.bool" {
-        return .Ok(PyVal.Bool(if pos_args.is_empty() { false } else { py_truthy(vm, pos_args[0]) }))
+        return .Ok(.Some(PyVal.Bool(if pos_args.is_empty() { false } else { py_truthy(vm, pos_args[0]) })))
     }
+    .Ok(.None)
+}
+
+fn call_core_builtin_part_2(mut vm: Vm,
+    id: str,
+    pos_args: Vec<PyVal>,
+    kw_args: Vec<(str, PyVal)>) -> Result<Option<PyVal>, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
     if id == "builtin.int" {
-        if pos_args.is_empty() { return .Ok(PyVal.Int(0)) }
+        if pos_args.is_empty() { return .Ok(.Some(PyVal.Int(0))) }
         let base_opt: Option<i64> = if pos_args.len() >= 2 { py_as_i64(pos_args[1]) } else {
             match attrs_get(kw_args.view_of(), "base") { .Some(bv) => py_as_i64(bv), .None => .None }
         }
         match pos_args[0] {
-            PyVal.Int(n) => return .Ok(PyVal.Int(n)),
-            PyVal.Bool(b) => return .Ok(PyVal.Int(if b { 1 } else { 0 })),
-            PyVal.Float(f) => return .Ok(PyVal.Int(f.to_i64())),
+            PyVal.Int(n) => return .Ok(.Some(PyVal.Int(n))),
+            PyVal.Bool(b) => return .Ok(.Some(PyVal.Int(if b { 1 } else { 0 }))),
+            PyVal.Float(f) => return .Ok(.Some(PyVal.Int(f.to_i64()))),
             PyVal.Str(s) => {
                 let t = s.trim()
                 let base = base_opt ?? 10
@@ -981,28 +1017,28 @@ fn call_core_builtin(
                     let iv = std.num.parse_i64(clean) catch {
                         _ => return .Err(vm_exc_err(mut vm, "ValueError", "invalid literal for int() with base 10: '$s'"))
                     }
-                    return .Ok(PyVal.Int(iv))
+                    return .Ok(.Some(PyVal.Int(iv)))
                 }
-                return parse_int_radix(mut vm, t, base)
+                return .Ok(.Some(parse_int_radix(mut vm, t, base)?))
             }
             PyVal.Bytes(bs) => {
                 let s = btest.discover.decode_utf8_ascii_fallback(bs.view_of()).trim()
-                return parse_int_radix(mut vm, s, base_opt ?? 10)
+                return .Ok(.Some(parse_int_radix(mut vm, s, base_opt ?? 10)?))
             }
             PyVal.Obj(oid) if oid < vm.heap.len() => {
                 match vm.heap[oid] {
-                    HeapObj.BigInt { .. } => return .Ok(pos_args[0].clone()),
+                    HeapObj.BigInt { .. } => return .Ok(.Some(pos_args[0].clone())),
                     HeapObj.Instance(inst) => {
                         if inst.native_kind == "EnumMember" {
                             if attrs_get(inst.attrs.view_of(), "value") is .Some(vv) {
-                                if py_as_i64(vv) is .Some(n) { return .Ok(PyVal.Int(n)) }
+                                if py_as_i64(vv) is .Some(n) { return .Ok(.Some(PyVal.Int(n))) }
                                 if vv is PyVal.Obj(vvid) && vvid < vm.heap.len() && vm.heap[vvid] is HeapObj.Tuple(ts) && !ts.is_empty() {
-                                    if py_as_i64(ts[0]) is .Some(n) { return .Ok(PyVal.Int(n)) }
+                                    if py_as_i64(ts[0]) is .Some(n) { return .Ok(.Some(PyVal.Int(n))) }
                                 }
                             }
                         }
                         if py_class_lookup_attr(vm, inst.class_id, "__int__") is .Some(ifn) {
-                            return vm_call(mut vm, ifn, [pos_args[0].clone()], [])
+                            return .Ok(.Some(vm_call(mut vm, ifn, [pos_args[0].clone()], [])?))
                         }
                         return .Err(vm_exc_err(mut vm, "TypeError", "int() argument must be a string or a number"))
                     }
@@ -1013,54 +1049,72 @@ fn call_core_builtin(
         }
     }
     if id == "builtin.float" {
-        if pos_args.is_empty() { return .Ok(PyVal.Float(0.0)) }
-        if py_as_f64(pos_args[0]) is .Some(f) { return .Ok(PyVal.Float(f)) }
+        if pos_args.is_empty() { return .Ok(.Some(PyVal.Float(0.0))) }
+        if py_as_f64(pos_args[0]) is .Some(f) { return .Ok(.Some(PyVal.Float(f))) }
         if pos_args[0] is PyVal.Str(s) {
             let t = s.trim()
-            if t == "inf" || t == "+inf" || t == "Infinity" { return .Ok(PyVal.Float(std.f64.INFINITY)) }
-            if t == "-inf" || t == "-Infinity" { return .Ok(PyVal.Float(std.f64.NEG_INFINITY)) }
-            if t == "nan" || t == "NaN" { return .Ok(PyVal.Float(std.f64.NAN)) }
+            if t == "inf" || t == "+inf" || t == "Infinity" { return .Ok(.Some(PyVal.Float(std.f64.INFINITY))) }
+            if t == "-inf" || t == "-Infinity" { return .Ok(.Some(PyVal.Float(std.f64.NEG_INFINITY))) }
+            if t == "nan" || t == "NaN" { return .Ok(.Some(PyVal.Float(std.f64.NAN))) }
             let fv = std.num.parse_f64(t.replace("_", "")) catch {
                 std.Malformed { .. } => return .Err(vm_exc_err(mut vm, "ValueError", "could not convert string to float: '$s'"))
             }
-            return .Ok(PyVal.Float(fv))
+            return .Ok(.Some(PyVal.Float(fv)))
         }
         return .Err(vm_exc_err(mut vm, "TypeError", "float() argument must be a string or a real number"))
     }
+    if id == "builtin.BaseException.__init__" {
+        if !pos_args.is_empty() && pos_args[0] is PyVal.Obj(eid) && eid < vm.heap.len() {
+            let new_args: Vec<PyVal> = []
+            for i in 1u64..pos_args.len() { new_args.push(pos_args[i].clone()) }
+            let new_msg = if !new_args.is_empty() { py_str(vm, new_args[0]) } else { "" }
+            let h = vm_heap_take(mut vm, eid)
+            match move h {
+                HeapObj.ExceptionObj(ex) => {
+                    let ex2 = ex
+                    ex2.args = new_args
+                    ex2.msg = new_msg
+                    vm_heap_put(mut vm, eid, move HeapObj.ExceptionObj(move ex2))
+                }
+                other => vm_heap_put(mut vm, eid, move other),
+            }
+        }
+        return .Ok(.Some(PyVal.NoneVal))
+    }
     if id == "builtin.str" {
-        if pos_args.is_empty() { return .Ok(PyVal.Str("")) }
+        if pos_args.is_empty() { return .Ok(.Some(PyVal.Str(""))) }
         if pos_args[0] is PyVal.Bytes(bs) && (pos_args.len() >= 2 || !kw_args.is_empty()) {
-            return .Ok(PyVal.Str(btest.discover.decode_utf8_ascii_fallback(bs.view_of())))
+            return .Ok(.Some(PyVal.Str(btest.discover.decode_utf8_ascii_fallback(bs.view_of()))))
         }
         // Check custom __str__
         if pos_args[0] is PyVal.Obj(oid) && oid < vm.heap.len() {
-            if vm.heap[oid] is HeapObj.Instance(inst) && inst.native_kind.is_empty() {
+            if vm.heap[oid] is HeapObj.Instance(inst) && (inst.native_kind.is_empty() || inst.native_kind == "Dataclass") {
                 if py_class_lookup_attr(vm, inst.class_id, "__str__") is .Some(sfn) {
-                    return vm_call(mut vm, sfn, [pos_args[0].clone()], [])
+                    return .Ok(.Some(vm_call(mut vm, sfn, [pos_args[0].clone()], [])?))
                 }
             }
         }
-        return .Ok(PyVal.Str(py_str(vm, pos_args[0])))
+        return .Ok(.Some(PyVal.Str(py_str(vm, pos_args[0]))))
     }
     if id == "builtin.repr" || id == "builtin.ascii" {
         if pos_args.is_empty() { return .Err(vm_exc_err(mut vm, "TypeError", "repr() takes 1 argument")) }
         if pos_args[0] is PyVal.Obj(oid) && oid < vm.heap.len() {
-            if vm.heap[oid] is HeapObj.Instance(inst) && inst.native_kind.is_empty() {
+            if vm.heap[oid] is HeapObj.Instance(inst) && (inst.native_kind.is_empty() || inst.native_kind == "Dataclass") {
                 if py_class_lookup_attr(vm, inst.class_id, "__repr__") is .Some(rfn) {
-                    return vm_call(mut vm, rfn, [pos_args[0].clone()], [])
+                    return .Ok(.Some(vm_call(mut vm, rfn, [pos_args[0].clone()], [])?))
                 }
             }
         }
-        return .Ok(PyVal.Str(py_repr(vm, pos_args[0])))
+        return .Ok(.Some(PyVal.Str(py_repr(vm, pos_args[0]))))
     }
     if id == "builtin.bytes" {
-        if pos_args.is_empty() { return .Ok(PyVal.Bytes([])) }
+        if pos_args.is_empty() { return .Ok(.Some(PyVal.Bytes([]))) }
         match pos_args[0] {
-            PyVal.Bytes(bs) => return .Ok(PyVal.Bytes(bs.clone())),
-            PyVal.Str(s) => return .Ok(PyVal.Bytes(std.bytes.of_str(s))),
+            PyVal.Bytes(bs) => return .Ok(.Some(PyVal.Bytes(bs.clone()))),
+            PyVal.Str(s) => return .Ok(.Some(PyVal.Bytes(std.bytes.of_str(s)))),
             PyVal.Int(n) => {
                 if n < 0 { return .Err(vm_exc_err(mut vm, "ValueError", "negative count")) }
-                return .Ok(PyVal.Bytes(Vec.filled<u8>(n.to_u64(), 0u8)))
+                return .Ok(.Some(PyVal.Bytes(Vec.filled<u8>(n.to_u64(), 0u8))))
             }
             _ => {
                 let xs = vm_to_vec(mut vm, pos_args[0])?
@@ -1070,25 +1124,32 @@ fn call_core_builtin(
                     if v < 0 || v > 255 { return .Err(vm_exc_err(mut vm, "ValueError", "bytes must be in range(0, 256)")) }
                     out.push(v.to_u8())
                 }
-                return .Ok(PyVal.Bytes(out))
+                return .Ok(.Some(PyVal.Bytes(out)))
             }
         }
     }
     if id == "builtin.list" {
-        if pos_args.is_empty() { return .Ok(vm_make_list(mut vm, [])) }
+        if pos_args.is_empty() { return .Ok(.Some(vm_make_list(mut vm, []))) }
         let xs = vm_to_vec(mut vm, pos_args[0])?
-        return .Ok(vm_make_list(mut vm, xs))
+        return .Ok(.Some(vm_make_list(mut vm, xs)))
     }
     if id == "builtin.tuple" {
-        if pos_args.is_empty() { return .Ok(vm_make_tuple(mut vm, [])) }
+        if pos_args.is_empty() { return .Ok(.Some(vm_make_tuple(mut vm, []))) }
         let xs = vm_to_vec(mut vm, pos_args[0])?
-        return .Ok(vm_make_tuple(mut vm, xs))
+        return .Ok(.Some(vm_make_tuple(mut vm, xs)))
     }
+    .Ok(.None)
+}
+
+fn call_core_builtin_part_3(mut vm: Vm,
+    id: str,
+    pos_args: Vec<PyVal>,
+    kw_args: Vec<(str, PyVal)>) -> Result<Option<PyVal>, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
     if id == "builtin.set" || id == "builtin.frozenset" {
         let frozen = id == "builtin.frozenset"
-        if pos_args.is_empty() { return .Ok(vm_make_set(mut vm, [], frozen)) }
+        if pos_args.is_empty() { return .Ok(.Some(vm_make_set(mut vm, [], frozen))) }
         let xs = vm_to_vec(mut vm, pos_args[0])?
-        return .Ok(vm_make_set(mut vm, xs, frozen))
+        return .Ok(.Some(vm_make_set(mut vm, xs, frozen)))
     }
     if id == "builtin.dict" {
         let did = vm_alloc(mut vm, move HeapObj.Dict([]))
@@ -1122,7 +1183,7 @@ fn call_core_builtin(
             }
         }
         for (k, v) in kw_args { py_dict_set_id(mut vm, did, PyVal.Str(k.clone()), v) }
-        return .Ok(PyVal.Obj(did))
+        return .Ok(.Some(PyVal.Obj(did)))
     }
     if id == "builtin.enumerate" {
         if pos_args.is_empty() { return .Err(vm_exc_err(mut vm, "TypeError", "enumerate() missing iterable")) }
@@ -1136,10 +1197,10 @@ fn call_core_builtin(
             out.push(vm_make_tuple(mut vm, [PyVal.Int(idx), x.clone()]))
             idx += 1
         }
-        return .Ok(vm_alloc_val(mut vm, move HeapObj.Iter(PyIter { items: out, idx: 0, is_gen: false, gen_id: 0 })))
+        return .Ok(.Some(vm_alloc_val(mut vm, move HeapObj.Iter(PyIter { items: out, idx: 0, is_gen: false, gen_id: 0 }))))
     }
     if id == "builtin.zip" {
-        if pos_args.is_empty() { return .Ok(vm_alloc_val(mut vm, move HeapObj.Iter(PyIter { items: [], idx: 0, is_gen: false, gen_id: 0 }))) }
+        if pos_args.is_empty() { return .Ok(.Some(vm_alloc_val(mut vm, move HeapObj.Iter(PyIter { items: [], idx: 0, is_gen: false, gen_id: 0 })))) }
         let seqs: Vec<Vec<PyVal>> = []
         let min_len: u64 = 1000000000u64
         for a in pos_args {
@@ -1153,7 +1214,7 @@ fn call_core_builtin(
             for s in seqs { tup.push(s[i].clone()) }
             out.push(vm_make_tuple(mut vm, tup))
         }
-        return .Ok(vm_alloc_val(mut vm, move HeapObj.Iter(PyIter { items: out, idx: 0, is_gen: false, gen_id: 0 })))
+        return .Ok(.Some(vm_alloc_val(mut vm, move HeapObj.Iter(PyIter { items: out, idx: 0, is_gen: false, gen_id: 0 }))))
     }
     if id == "builtin.map" {
         if pos_args.len() < 2 { return .Err(vm_exc_err(mut vm, "TypeError", "map() requires at least 2 arguments")) }
@@ -1171,7 +1232,7 @@ fn call_core_builtin(
             for s in seqs { call_a.push(s[idx].clone()) }
             out.push(vm_call(mut vm, fn_val, call_a, [])?)
         }
-        return .Ok(vm_alloc_val(mut vm, move HeapObj.Iter(PyIter { items: out, idx: 0, is_gen: false, gen_id: 0 })))
+        return .Ok(.Some(vm_alloc_val(mut vm, move HeapObj.Iter(PyIter { items: out, idx: 0, is_gen: false, gen_id: 0 }))))
     }
     if id == "builtin.filter" {
         if pos_args.len() != 2 { return .Err(vm_exc_err(mut vm, "TypeError", "filter() takes 2 arguments")) }
@@ -1186,7 +1247,7 @@ fn call_core_builtin(
             }
             if keep { out.push(x.clone()) }
         }
-        return .Ok(vm_alloc_val(mut vm, move HeapObj.Iter(PyIter { items: out, idx: 0, is_gen: false, gen_id: 0 })))
+        return .Ok(.Some(vm_alloc_val(mut vm, move HeapObj.Iter(PyIter { items: out, idx: 0, is_gen: false, gen_id: 0 }))))
     }
     if id == "builtin.sorted" {
         if pos_args.is_empty() { return .Err(vm_exc_err(mut vm, "TypeError", "sorted() missing iterable")) }
@@ -1194,7 +1255,7 @@ fn call_core_builtin(
         let key_fn = attrs_get(kw_args.view_of(), "key") ?? PyVal.NoneVal
         let reverse = py_truthy(vm, attrs_get(kw_args.view_of(), "reverse") ?? PyVal.Bool(false))
         let sorted_xs = vm_sort_vec(mut vm, xs, key_fn, reverse)?
-        return .Ok(vm_make_list(mut vm, sorted_xs))
+        return .Ok(.Some(vm_make_list(mut vm, sorted_xs)))
     }
     if id == "builtin.reversed" {
         if pos_args.is_empty() { return .Err(vm_exc_err(mut vm, "TypeError", "reversed() missing sequence")) }
@@ -1202,17 +1263,24 @@ fn call_core_builtin(
         let out: Vec<PyVal> = []
         let i = xs.len()
         while i > 0 { i -= 1; out.push(xs[i].clone()) }
-        return .Ok(vm_alloc_val(mut vm, move HeapObj.Iter(PyIter { items: out, idx: 0, is_gen: false, gen_id: 0 })))
+        return .Ok(.Some(vm_alloc_val(mut vm, move HeapObj.Iter(PyIter { items: out, idx: 0, is_gen: false, gen_id: 0 }))))
     }
+    .Ok(.None)
+}
+
+fn call_core_builtin_part_4(mut vm: Vm,
+    id: str,
+    pos_args: Vec<PyVal>,
+    kw_args: Vec<(str, PyVal)>) -> Result<Option<PyVal>, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
     if id == "builtin.any" {
         let xs = vm_to_vec(mut vm, pos_args[0])?
-        for x in xs { if py_truthy(vm, x) { return .Ok(PyVal.Bool(true)) } }
-        return .Ok(PyVal.Bool(false))
+        for x in xs { if py_truthy(vm, x) { return .Ok(.Some(PyVal.Bool(true))) } }
+        return .Ok(.Some(PyVal.Bool(false)))
     }
     if id == "builtin.all" {
         let xs = vm_to_vec(mut vm, pos_args[0])?
-        for x in xs { if !py_truthy(vm, x) { return .Ok(PyVal.Bool(false)) } }
-        return .Ok(PyVal.Bool(true))
+        for x in xs { if !py_truthy(vm, x) { return .Ok(.Some(PyVal.Bool(false))) } }
+        return .Ok(.Some(PyVal.Bool(true)))
     }
     if id == "builtin.sum" {
         let xs = vm_to_vec(mut vm, pos_args[0])?
@@ -1222,7 +1290,7 @@ fn call_core_builtin(
         for x in xs {
             acc = vm_binop(mut vm, Op.BinAdd, acc, x)?
         }
-        return .Ok(acc)
+        return .Ok(.Some(acc))
     }
     if id == "builtin.min" || id == "builtin.max" {
         let is_max = id == "builtin.max"
@@ -1230,7 +1298,7 @@ fn call_core_builtin(
         let default_opt = attrs_get(kw_args.view_of(), "default")
         let items: Vec<PyVal> = if pos_args.len() == 1 { vm_to_vec(mut vm, pos_args[0])? } else { pos_args.clone() }
         if items.is_empty() {
-            if default_opt is .Some(dv) { return .Ok(dv) }
+            if default_opt is .Some(dv) { return .Ok(.Some(dv)) }
             return .Err(vm_exc_err(mut vm, "ValueError", "min/max() arg is an empty sequence"))
         }
         let best = items[0].clone()
@@ -1246,21 +1314,21 @@ fn call_core_builtin(
             }
             i += 1
         }
-        return .Ok(best)
+        return .Ok(.Some(best))
     }
     if id == "builtin.abs" {
         let v = pos_args[0]
-        if py_as_i64(v) is .Some(n) { return .Ok(PyVal.Int(if n < 0 { -n } else { n })) }
-        if py_as_f64(v) is .Some(f) { return .Ok(PyVal.Float(if f < 0.0 { -f } else { f })) }
+        if py_as_i64(v) is .Some(n) { return .Ok(.Some(PyVal.Int(if n < 0 { -n } else { n }))) }
+        if py_as_f64(v) is .Some(f) { return .Ok(.Some(PyVal.Float(if f < 0.0 { -f } else { f }))) }
         return .Err(vm_exc_err(mut vm, "TypeError", "bad operand type for abs()"))
     }
     if id == "builtin.round" {
         let v = pos_args[0]
         if pos_args.len() == 1 {
-            if py_as_i64(v) is .Some(n) { return .Ok(PyVal.Int(n)) }
+            if py_as_i64(v) is .Some(n) { return .Ok(.Some(PyVal.Int(n))) }
             let f = py_as_f64(v) ?? 0.0
             let r: i64 = if f >= 0.0 { (f + 0.5).to_i64() } else { (f - 0.5).to_i64() }
-            return .Ok(PyVal.Int(r))
+            return .Ok(.Some(PyVal.Int(r)))
         }
         let ndigits = py_as_i64(pos_args[1]) ?? 0
         let f = py_as_f64(v) ?? 0.0
@@ -1268,38 +1336,38 @@ fn call_core_builtin(
             let scale: f64 = 1.0
             for _ in 0u64..ndigits.to_u64() { scale = scale * 10.0 }
             let r = if f >= 0.0 { (f * scale + 0.5).to_i64().to_f64() / scale } else { (f * scale - 0.5).to_i64().to_f64() / scale }
-            return .Ok(PyVal.Float(r))
+            return .Ok(.Some(PyVal.Float(r)))
         }
-        return .Ok(PyVal.Float(f))
+        return .Ok(.Some(PyVal.Float(f)))
     }
     if id == "builtin.divmod" {
         let q = vm_binop(mut vm, Op.BinFloorDiv, pos_args[0], pos_args[1])?
         let r = vm_binop(mut vm, Op.BinMod, pos_args[0], pos_args[1])?
-        return .Ok(vm_make_tuple(mut vm, [q, r]))
+        return .Ok(.Some(vm_make_tuple(mut vm, [q, r])))
     }
     if id == "builtin.pow" {
         let r = vm_binop(mut vm, Op.BinPow, pos_args[0], pos_args[1])?
         if pos_args.len() >= 3 && !(pos_args[2] is PyVal.NoneVal) {
-            return vm_binop(mut vm, Op.BinMod, r, pos_args[2])
+            return .Ok(.Some(vm_binop(mut vm, Op.BinMod, r, pos_args[2])?))
         }
-        return .Ok(r)
+        return .Ok(.Some(r))
     }
     if id == "builtin.isinstance" {
-        return .Ok(PyVal.Bool(py_isinstance(vm, pos_args[0], pos_args[1])))
+        return .Ok(.Some(PyVal.Bool(py_isinstance(vm, pos_args[0], pos_args[1]))))
     }
     if id == "builtin.issubclass" {
-        return .Ok(PyVal.Bool(py_issubclass(vm, pos_args[0], pos_args[1])))
+        return .Ok(.Some(PyVal.Bool(py_issubclass(vm, pos_args[0], pos_args[1]))))
     }
     if id == "builtin.hasattr" {
         let attr = py_str(vm, pos_args[1])
-        return .Ok(PyVal.Bool(vm_getattr(mut vm, pos_args[0], attr).is_ok()))
+        return .Ok(.Some(PyVal.Bool(vm_getattr(mut vm, pos_args[0], attr).is_ok())))
     }
     if id == "builtin.getattr" {
         let attr = py_str(vm, pos_args[1])
         match vm_getattr(mut vm, pos_args[0], attr) {
-            .Ok(v) => return .Ok(v),
+            .Ok(v) => return .Ok(.Some(v)),
             .Err(e) => {
-                if pos_args.len() >= 3 { return .Ok(pos_args[2].clone()) }
+                if pos_args.len() >= 3 { return .Ok(.Some(pos_args[2].clone())) }
                 return .Err(e)
             }
         }
@@ -1307,26 +1375,33 @@ fn call_core_builtin(
     if id == "builtin.setattr" {
         let attr = py_str(vm, pos_args[1])
         vm_setattr(mut vm, pos_args[0], attr, pos_args[2])?
-        return .Ok(PyVal.NoneVal)
+        return .Ok(.Some(PyVal.NoneVal))
     }
     if id == "builtin.delattr" {
         let attr = py_str(vm, pos_args[1])
         vm_delattr(mut vm, pos_args[0], attr)?
-        return .Ok(PyVal.NoneVal)
+        return .Ok(.Some(PyVal.NoneVal))
     }
+    .Ok(.None)
+}
+
+fn call_core_builtin_part_5(mut vm: Vm,
+    id: str,
+    pos_args: Vec<PyVal>,
+    kw_args: Vec<(str, PyVal)>) -> Result<Option<PyVal>, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
     if id == "builtin.type" {
         if pos_args.len() == 1 {
             let v = pos_args[0]
             if v is PyVal.Obj(oid) && oid < vm.heap.len() {
                 if vm.heap[oid] is HeapObj.Instance(inst) {
-                    return .Ok(PyVal.Obj(inst.class_id))
+                    return .Ok(.Some(PyVal.Obj(inst.class_id)))
                 }
             }
             let tn = py_type_name(vm, v)
             if vm.builtin_classes.lookup(tn) is .Some(cid) {
-                return .Ok(PyVal.Obj(cid))
+                return .Ok(.Some(PyVal.Obj(cid)))
             }
-            return .Ok(PyVal.Obj(vm.builtin_classes.lookup("object") ?? 0))
+            return .Ok(.Some(PyVal.Obj(vm.builtin_classes.lookup("object") ?? 0)))
         }
         if pos_args.len() == 3 {
             // Dynamic class creation: type(name, bases, dict)
@@ -1341,52 +1416,52 @@ fn call_core_builtin(
             let cid = vm.heap.len()
             let mro = py_compute_mro(vm, cid, bids.view_of())
             let _ = vm_alloc(mut vm, move HeapObj.Class(PyClass { id: cid, name: cname, bases: bids, mro, attrs, module: "__main__" }))
-            return .Ok(PyVal.Obj(cid))
+            return .Ok(.Some(PyVal.Obj(cid)))
         }
         return .Err(vm_exc_err(mut vm, "TypeError", "type() takes 1 or 3 arguments"))
     }
     if id == "builtin.id" {
         let v = pos_args[0]
         return match v {
-            PyVal.Obj(oid) => .Ok(PyVal.Int((oid + 1000).to_i64())),
-            PyVal.Int(n) => .Ok(PyVal.Int(n)),
-            _ => .Ok(PyVal.Int(42)),
+            PyVal.Obj(oid) => .Ok(.Some(PyVal.Int((oid + 1000).to_i64()))),
+            PyVal.Int(n) => .Ok(.Some(PyVal.Int(n))),
+            _ => .Ok(.Some(PyVal.Int(42))),
         }
     }
     if id == "builtin.hash" {
         let s = py_repr(vm, pos_args[0])
         let h = btest.discover.fnv1a_bytes(std.bytes.of_str(s).view_of())
-        return .Ok(PyVal.Int(h.to_i64()))
+        return .Ok(.Some(PyVal.Int(h.to_i64())))
     }
     if id == "builtin.chr" {
         let cp = (py_as_i64(pos_args[0]) ?? 0).to_u32()
         let b = std.bytes.Bytes.new()
         push_utf8_scalar(mut b, cp)
-        return .Ok(PyVal.Str(btest.discover.decode_utf8_ascii_fallback(b.view_of())))
+        return .Ok(.Some(PyVal.Str(btest.discover.decode_utf8_ascii_fallback(b.view_of()))))
     }
     if id == "builtin.ord" {
         match pos_args[0] {
             PyVal.Str(s) => {
-                for ch in s.chars() { return .Ok(PyVal.Int(ch.to_i64())) }
+                for ch in s.chars() { return .Ok(.Some(PyVal.Int(ch.to_i64()))) }
                 return .Err(vm_exc_err(mut vm, "TypeError", "ord() expected a character"))
             }
-            PyVal.Bytes(bs) if bs.len() == 1 => return .Ok(PyVal.Int(bs[0].to_i64())),
+            PyVal.Bytes(bs) if bs.len() == 1 => return .Ok(.Some(PyVal.Int(bs[0].to_i64()))),
             _ => return .Err(vm_exc_err(mut vm, "TypeError", "ord() expected string of length 1")),
         }
     }
     if id == "builtin.hex" {
         if py_is_bigint_obj(vm, pos_args[0]) {
             if py_as_bigint(vm, pos_args[0]) is .Some((neg, hi, lo)) {
-                return .Ok(PyVal.Str(bigint_to_hex_str(neg, hi, lo)))
+                return .Ok(.Some(PyVal.Str(bigint_to_hex_str(neg, hi, lo))))
             }
         }
-        return .Ok(PyVal.Str(py_format_with_spec(vm, pos_args[0], "#x")))
+        return .Ok(.Some(PyVal.Str(py_format_with_spec(vm, pos_args[0], "#x"))))
     }
-    if id == "builtin.oct" { return .Ok(PyVal.Str(py_format_with_spec(vm, pos_args[0], "#o"))) }
-    if id == "builtin.bin" { return .Ok(PyVal.Str(py_format_with_spec(vm, pos_args[0], "#b"))) }
+    if id == "builtin.oct" { return .Ok(.Some(PyVal.Str(py_format_with_spec(vm, pos_args[0], "#o")))) }
+    if id == "builtin.bin" { return .Ok(.Some(PyVal.Str(py_format_with_spec(vm, pos_args[0], "#b")))) }
     if id == "builtin.format" {
         let spec = if pos_args.len() >= 2 { py_str(vm, pos_args[1]) } else { "" }
-        return .Ok(PyVal.Str(py_format_with_spec(vm, pos_args[0], spec)))
+        return .Ok(.Some(PyVal.Str(py_format_with_spec(vm, pos_args[0], spec))))
     }
     if id == "builtin.callable" {
         let ok = if pos_args[0] is PyVal.Obj(oid) && oid < vm.heap.len() {
@@ -1398,39 +1473,46 @@ fn call_core_builtin(
                 _ => false,
             }
         } else { false }
-        return .Ok(PyVal.Bool(ok))
+        return .Ok(.Some(PyVal.Bool(ok)))
     }
     if id == "builtin.iter" {
-        return vm_get_iter(mut vm, pos_args[0])
+        return .Ok(.Some(vm_get_iter(mut vm, pos_args[0])?))
     }
     if id == "builtin.next" {
         match vm_iter_next_obj(mut vm, pos_args[0])? {
-            .Some(v) => return .Ok(v),
+            .Some(v) => return .Ok(.Some(v)),
             .None => {
-                if pos_args.len() >= 2 { return .Ok(pos_args[1].clone()) }
+                if pos_args.len() >= 2 { return .Ok(.Some(pos_args[1].clone())) }
                 return .Err(vm_exc_err(mut vm, "StopIteration", ""))
             }
         }
     }
     if id == "builtin.vars" {
-        if pos_args.is_empty() { return .Ok(vm_make_dict(mut vm, [])) }
-        return vm_getattr(mut vm, pos_args[0], "__dict__")
+        if pos_args.is_empty() { return .Ok(.Some(vm_make_dict(mut vm, []))) }
+        return .Ok(.Some(vm_getattr(mut vm, pos_args[0], "__dict__")?))
     }
     if id == "builtin.globals" || id == "builtin.locals" {
         let mid = vm.current_globals_mod
         let cls_id = vm.builtin_classes.lookup("dict") ?? 0
-        return .Ok(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+        return .Ok(.Some(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
             class_id: cls_id,
             attrs: [],
             native_kind: "ModDict",
             native_idx: mid,
-        })))
+        }))))
     }
     if id == "builtin.compile" {
         return .Err(vm_unsupported(mut vm, "builtin compile() requires Stage 1 embed"))
     }
+    .Ok(.None)
+}
+
+fn call_core_builtin_part_6(mut vm: Vm,
+    id: str,
+    pos_args: Vec<PyVal>,
+    kw_args: Vec<(str, PyVal)>) -> Result<Option<PyVal>, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
     if id == "builtin.dir" {
-        if pos_args.is_empty() { return .Ok(vm_make_list(mut vm, [])) }
+        if pos_args.is_empty() { return .Ok(.Some(vm_make_list(mut vm, []))) }
         let names: Vec<str> = []
         if pos_args[0] is PyVal.Obj(oid) && oid < vm.heap.len() {
             match vm.heap[oid] {
@@ -1448,7 +1530,7 @@ fn call_core_builtin(
         names.sort()
         let out: Vec<PyVal> = []
         for nm in names { out.push(PyVal.Str(nm.clone())) }
-        return .Ok(vm_make_list(mut vm, out))
+        return .Ok(.Some(vm_make_list(mut vm, out)))
     }
     if id == "builtin.print" {
         let sep = match attrs_get(kw_args.view_of(), "sep") { .Some(v) if !(v is PyVal.NoneVal) => py_str(vm, v), _ => " " }
@@ -1468,16 +1550,16 @@ fn call_core_builtin(
             }
             .None => vm.stdout_buf.push(txt),
         }
-        return .Ok(PyVal.NoneVal)
+        return .Ok(.Some(PyVal.NoneVal))
     }
     if id == "builtin.open" {
-        return vm_open_file(mut vm, pos_args, kw_args)
+        return .Ok(.Some(vm_open_file(mut vm, pos_args, kw_args)?))
     }
     if id == "builtin.__import__" {
         let name = py_str(vm, pos_args[0])
         let fl_val = if pos_args.len() >= 4 { pos_args[3].clone() } else { attrs_get(kw_args.view_of(), "fromlist") ?? PyVal.NoneVal }
         let ret_leaf = py_truthy(vm, fl_val)
-        return vm_import_module(mut vm, name, 0, 0, ret_leaf)
+        return .Ok(.Some(vm_import_module(mut vm, name, 0, 0, ret_leaf)?))
     }
     if id == "builtin.eval" {
         let src = py_str(vm, pos_args[0])
@@ -1490,7 +1572,7 @@ fn call_core_builtin(
             let lcopy = if vm.heap[lid] is HeapObj.Dict(ps) { ps.clone() } else { [] }
             for (k, v) in lcopy { vm_mod_set(mut vm, mid, py_str(vm, k), v) }
         }
-        return vm_eval_expr_in_module(mut vm, src, mid)
+        return .Ok(.Some(vm_eval_expr_in_module(mut vm, src, mid)?))
     }
     if id == "builtin.exec" {
         let src = py_str(vm, pos_args[0])
@@ -1504,8 +1586,23 @@ fn call_core_builtin(
             let pairs = if vm.heap[mid] is HeapObj.Module(m) { m.attrs.clone() } else { [] }
             for (k, v) in pairs { py_dict_set_id(mut vm, gid, PyVal.Str(k.clone()), v) }
         }
-        return .Ok(PyVal.NoneVal)
+        return .Ok(.Some(PyVal.NoneVal))
     }
+    .Ok(.None)
+}
+
+fn call_core_builtin(
+    mut vm: Vm,
+    id: str,
+    pos_args: Vec<PyVal>,
+    kw_args: Vec<(str, PyVal)>
+) -> Result<PyVal, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    if call_core_builtin_part_1(mut vm, id, pos_args, kw_args)? is .Some(v) { return .Ok(v) }
+    if call_core_builtin_part_2(mut vm, id, pos_args, kw_args)? is .Some(v) { return .Ok(v) }
+    if call_core_builtin_part_3(mut vm, id, pos_args, kw_args)? is .Some(v) { return .Ok(v) }
+    if call_core_builtin_part_4(mut vm, id, pos_args, kw_args)? is .Some(v) { return .Ok(v) }
+    if call_core_builtin_part_5(mut vm, id, pos_args, kw_args)? is .Some(v) { return .Ok(v) }
+    if call_core_builtin_part_6(mut vm, id, pos_args, kw_args)? is .Some(v) { return .Ok(v) }
     .Err(vm_unsupported(mut vm, "unsupported builtin: $id"))
 }
 
@@ -1531,6 +1628,11 @@ fn parse_int_radix(mut vm: Vm, s: str, base_in: i64) -> Result<PyVal, VmErr> {
         return .Err(vm_exc_err(mut vm, "ValueError", "invalid literal for int() with base $base_in: '$s'"))
     }
     let acc: i64 = 0
+    let big = false
+    let hi: u64 = 0
+    let lo: u64 = 0
+    let max_i64: i64 = 9223372036854775807i64
+    let ub = base.to_u64()
     for b in std.bytes.of_str(t) {
         let d: i64 = if b >= '0' && b <= '9' { (b - '0').to_i64() }
             else if b >= 'a' && b <= 'z' { (b - 'a' + 10u8).to_i64() }
@@ -1539,9 +1641,45 @@ fn parse_int_radix(mut vm: Vm, s: str, base_in: i64) -> Result<PyVal, VmErr> {
         if d < 0 || d >= base {
             return .Err(vm_exc_err(mut vm, "ValueError", "invalid literal for int() with base $base_in: '$s'"))
         }
-        acc = acc * base + d
+        if !big {
+            if acc <= (max_i64 - d) / base {
+                acc = acc * base + d
+            } else {
+                big = true
+                lo = acc.to_u64()
+                hi = 0
+                let (nhi, nlo) = u128_mul_add_u64(hi, lo, ub, d.to_u64())
+                hi = nhi
+                lo = nlo
+            }
+        } else {
+            let (nhi, nlo) = u128_mul_add_u64(hi, lo, ub, d.to_u64())
+            hi = nhi
+            lo = nlo
+        }
+    }
+    if big {
+        return .Ok(vm_alloc_val(mut vm, move HeapObj.BigInt { neg, hi, lo }))
     }
     .Ok(PyVal.Int(if neg { -acc } else { acc }))
+}
+
+fn u128_mul_add_u64(hi: u64, lo: u64, mul: u64, add: u64) -> (u64, u64) {
+    // 128-bit unsigned (hi:lo) * mul + add using 32-bit limbs (overflow-safe)
+    let lo_l = lo & 0xffffffffu64
+    let lo_h = lo >> 32
+    let p0 = lo_l * mul + add
+    let c0 = p0 >> 32
+    let p1 = lo_h * mul + c0
+    let c1 = p1 >> 32
+    let nlo = (p0 & 0xffffffffu64) | ((p1 & 0xffffffffu64) << 32)
+    let hi_l = hi & 0xffffffffu64
+    let hi_h = hi >> 32
+    let p2 = hi_l * mul + c1
+    let c2 = p2 >> 32
+    let p3 = hi_h * mul + c2
+    let nhi = (p2 & 0xffffffffu64) | ((p3 & 0xffffffffu64) << 32)
+    (nhi, nlo)
 }
 
 pub fn vm_sort_vec(mut vm: Vm, items: Vec<PyVal>, key_fn: PyVal, reverse: bool) -> Result<Vec<PyVal>, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
@@ -1699,52 +1837,26 @@ fn str_format_brace(mut vm: Vm, tpl: str, pos_args: Vec<PyVal>, kw_args: Vec<(st
     .Ok(out)
 }
 
-fn call_str_method(
-    mut vm: Vm,
+fn call_str_method_part_1(mut vm: Vm,
     id: str,
     bound_self: Option<PyVal>,
     pos_args: Vec<PyVal>,
-    kw_args: Vec<(str, PyVal)>
-) -> Result<PyVal, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
-    if id == "str.maketrans" {
-        let did = vm_alloc(mut vm, move HeapObj.Dict([]))
-        if pos_args.len() >= 2 {
-            let s1 = py_str(vm, pos_args[0])
-            let s2 = py_str(vm, pos_args[1])
-            let c1: Vec<i64> = []
-            for ch in s1.chars() { c1.push(ch.to_i64()) }
-            let c2: Vec<i64> = []
-            for ch in s2.chars() { c2.push(ch.to_i64()) }
-            for i in 0u64..std.num.min(c1.len(), c2.len()) {
-                py_dict_set_id(mut vm, did, PyVal.Int(c1[i]), PyVal.Int(c2[i]))
-            }
-            if pos_args.len() >= 3 {
-                for ch in py_str(vm, pos_args[2]).chars() {
-                    py_dict_set_id(mut vm, did, PyVal.Int(ch.to_i64()), PyVal.NoneVal)
-                }
-            }
-        }
-        return .Ok(PyVal.Obj(did))
-    }
-    let s = match bound_self {
-        .Some(PyVal.Str(x)) => x.clone(),
-        _ => return .Err(vm_exc_err(mut vm, "TypeError", "str method requires str receiver")),
-    }
+    kw_args: Vec<(str, PyVal)>, s: str) -> Result<Option<PyVal>, VmErr> needs { btest.shim.Shim } {
     if id == "str.strip" || id == "str.lstrip" || id == "str.rstrip" {
         let chars: Option<str> = if !pos_args.is_empty() && !(pos_args[0] is PyVal.NoneVal) {
             .Some(py_str(vm, pos_args[0]))
         } else { .None }
         let l = id == "str.strip" || id == "str.lstrip"
         let r = id == "str.strip" || id == "str.rstrip"
-        return .Ok(PyVal.Str(str_strip_chars(s, chars, l, r)))
+        return .Ok(.Some(PyVal.Str(str_strip_chars(s, chars, l, r))))
     }
-    if id == "str.lower" || id == "str.casefold" { return .Ok(PyVal.Str(str_to_lower(s))) }
-    if id == "str.upper" { return .Ok(PyVal.Str(str_to_upper(s))) }
+    if id == "str.lower" || id == "str.casefold" { return .Ok(.Some(PyVal.Str(str_to_lower(s)))) }
+    if id == "str.upper" { return .Ok(.Some(PyVal.Str(str_to_upper(s)))) }
     if id == "str.capitalize" {
-        if s.is_empty() { return .Ok(PyVal.Str("")) }
+        if s.is_empty() { return .Ok(.Some(PyVal.Str(""))) }
         let lo = str_to_lower(s)
         let first = str_to_upper(lo[0..1].clone())
-        return .Ok(PyVal.Str("$first${lo[1..lo.len()]}"))
+        return .Ok(.Some(PyVal.Str("$first${lo[1..lo.len()]}")))
     }
     if id == "str.title" {
         let out = std.bytes.Bytes.new()
@@ -1760,7 +1872,7 @@ fn call_str_method(
             }
             prev_alpha = is_a
         }
-        return .Ok(PyVal.Str(btest.discover.decode_utf8_ascii_fallback(out.view_of())))
+        return .Ok(.Some(PyVal.Str(btest.discover.decode_utf8_ascii_fallback(out.view_of()))))
     }
     if id == "str.split" {
         let maxsplit = if pos_args.len() >= 2 { py_as_i64(pos_args[1]) ?? -1 } else {
@@ -1801,7 +1913,7 @@ fn call_str_method(
         }
         let out: Vec<PyVal> = []
         for p in parts { out.push(PyVal.Str(p.clone())) }
-        return .Ok(vm_make_list(mut vm, out))
+        return .Ok(.Some(vm_make_list(mut vm, out)))
     }
     if id == "str.rsplit" {
         let maxsplit = if pos_args.len() >= 2 { py_as_i64(pos_args[1]) ?? -1 } else {
@@ -1827,8 +1939,16 @@ fn call_str_method(
         }
         let out: Vec<PyVal> = []
         for p in res { out.push(PyVal.Str(p.clone())) }
-        return .Ok(vm_make_list(mut vm, out))
+        return .Ok(.Some(vm_make_list(mut vm, out)))
     }
+    .Ok(.None)
+}
+
+fn call_str_method_part_2(mut vm: Vm,
+    id: str,
+    bound_self: Option<PyVal>,
+    pos_args: Vec<PyVal>,
+    kw_args: Vec<(str, PyVal)>, s: str) -> Result<Option<PyVal>, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
     if id == "str.splitlines" {
         let keepends = if !pos_args.is_empty() { py_truthy(vm, pos_args[0]) } else {
             py_truthy(vm, attrs_get(kw_args.view_of(), "keepends") ?? PyVal.Bool(false))
@@ -1847,7 +1967,7 @@ fn call_str_method(
             let slice_end = if keepends { i } else { end }
             out.push(PyVal.Str(btest.discover.decode_utf8_ascii_fallback(bs.view_of()[start..slice_end])))
         }
-        return .Ok(vm_make_list(mut vm, out))
+        return .Ok(.Some(vm_make_list(mut vm, out)))
     }
     if id == "str.join" {
         let xs = vm_to_vec(mut vm, pos_args[0])?
@@ -1856,14 +1976,14 @@ fn call_str_method(
             let PyVal.Str(ps) = x else { return .Err(vm_exc_err(mut vm, "TypeError", "sequence item: expected str instance")) }
             parts.push(ps.clone())
         }
-        return .Ok(PyVal.Str(std.text.join(parts, s)))
+        return .Ok(.Some(PyVal.Str(std.text.join(parts, s))))
     }
     if id == "str.replace" {
         let old = py_str(vm, pos_args[0])
         let new = py_str(vm, pos_args[1])
         let count = if pos_args.len() >= 3 { py_as_i64(pos_args[2]) ?? -1 } else { -1 }
         if count < 0 {
-            return .Ok(PyVal.Str(s.replace(old, new)))
+            return .Ok(.Some(PyVal.Str(s.replace(old, new))))
         }
         let out = ""
         let pos: u64 = 0
@@ -1880,20 +2000,20 @@ fn call_str_method(
             }
         }
         out.push(s[pos..s.len()])
-        return .Ok(PyVal.Str(out))
+        return .Ok(.Some(PyVal.Str(out)))
     }
     if id == "str.startswith" || id == "str.endswith" {
         let is_sw = id == "str.startswith"
         match pos_args[0] {
-            PyVal.Str(p) => return .Ok(PyVal.Bool(if is_sw { s.starts_with(p) } else { s.ends_with(p) })),
+            PyVal.Str(p) => return .Ok(.Some(PyVal.Bool(if is_sw { s.starts_with(p) } else { s.ends_with(p) }))),
             PyVal.Obj(tid) => {
                 if tid < vm.heap.len() && vm.heap[tid] is HeapObj.Tuple(xs) {
                     for x in xs {
                         if x is PyVal.Str(p) && (if is_sw { s.starts_with(p) } else { s.ends_with(p) }) {
-                            return .Ok(PyVal.Bool(true))
+                            return .Ok(.Some(PyVal.Bool(true)))
                         }
                     }
-                    return .Ok(PyVal.Bool(false))
+                    return .Ok(.Some(PyVal.Bool(false)))
                 }
                 return .Err(vm_exc_err(mut vm, "TypeError", "startswith/endswith first arg must be str or tuple of str"))
             }
@@ -1905,10 +2025,10 @@ fn call_str_method(
         let start = if pos_args.len() >= 2 { std.num.max(py_as_i64(pos_args[1]) ?? 0, 0).to_u64() } else { 0 }
         let found_opt: Option<u64> = if start <= s.len() { try s.find_from(sub, start) } else { .None }
         match found_opt {
-            .Some(idx) => return .Ok(PyVal.Int(idx.to_i64())),
+            .Some(idx) => return .Ok(.Some(PyVal.Int(idx.to_i64()))),
             .None => {
                 if id == "str.index" { return .Err(vm_exc_err(mut vm, "ValueError", "substring not found")) }
-                return .Ok(PyVal.Int(-1))
+                return .Ok(.Some(PyVal.Int(-1)))
             }
         }
     }
@@ -1926,11 +2046,11 @@ fn call_str_method(
             }
         }
         if last < 0 && id == "str.rindex" { return .Err(vm_exc_err(mut vm, "ValueError", "substring not found")) }
-        return .Ok(PyVal.Int(last))
+        return .Ok(.Some(PyVal.Int(last)))
     }
     if id == "str.count" {
         let sub = py_str(vm, pos_args[0])
-        if sub.is_empty() { return .Ok(PyVal.Int((s.len() + 1).to_i64())) }
+        if sub.is_empty() { return .Ok(.Some(PyVal.Int((s.len() + 1).to_i64()))) }
         let c: i64 = 0
         let pos: u64 = 0
         while pos + sub.len() <= s.len() {
@@ -1939,19 +2059,27 @@ fn call_str_method(
                 .Err(_) => break,
             }
         }
-        return .Ok(PyVal.Int(c))
+        return .Ok(.Some(PyVal.Int(c)))
     }
+    .Ok(.None)
+}
+
+fn call_str_method_part_3(mut vm: Vm,
+    id: str,
+    bound_self: Option<PyVal>,
+    pos_args: Vec<PyVal>,
+    kw_args: Vec<(str, PyVal)>, s: str) -> Result<Option<PyVal>, VmErr> needs { btest.shim.Shim } {
     if id == "str.partition" || id == "str.rpartition" {
         let sep = py_str(vm, pos_args[0])
         if sep.is_empty() { return .Err(vm_exc_err(mut vm, "ValueError", "empty separator")) }
         if id == "str.partition" {
             match try s.find(sep) {
-                .Ok(idx) => return .Ok(vm_make_tuple(mut vm, [
+                .Ok(idx) => return .Ok(.Some(vm_make_tuple(mut vm, [
                     PyVal.Str(s[0..idx].clone()),
                     PyVal.Str(sep.clone()),
                     PyVal.Str(s[(idx + sep.len())..s.len()].clone()),
-                ])),
-                .Err(_) => return .Ok(vm_make_tuple(mut vm, [PyVal.Str(s), PyVal.Str(""), PyVal.Str("")])),
+                ]))),
+                .Err(_) => return .Ok(.Some(vm_make_tuple(mut vm, [PyVal.Str(s.clone()), PyVal.Str(""), PyVal.Str("")]))),
             }
         } else {
             let last: Option<u64> = .None
@@ -1963,110 +2091,118 @@ fn call_str_method(
                 }
             }
             match last {
-                .Some(idx) => return .Ok(vm_make_tuple(mut vm, [
+                .Some(idx) => return .Ok(.Some(vm_make_tuple(mut vm, [
                     PyVal.Str(s[0..idx].clone()),
                     PyVal.Str(sep.clone()),
                     PyVal.Str(s[(idx + sep.len())..s.len()].clone()),
-                ])),
-                .None => return .Ok(vm_make_tuple(mut vm, [PyVal.Str(""), PyVal.Str(""), PyVal.Str(s)])),
+                ]))),
+                .None => return .Ok(.Some(vm_make_tuple(mut vm, [PyVal.Str(""), PyVal.Str(""), PyVal.Str(s.clone())]))),
             }
         }
     }
     if id == "str.removeprefix" {
         let p = py_str(vm, pos_args[0])
-        return .Ok(PyVal.Str(if s.starts_with(p) { s[p.len()..s.len()].clone() } else { s }))
+        return .Ok(.Some(PyVal.Str(if s.starts_with(p) { s[p.len()..s.len()].clone() } else { s })))
     }
     if id == "str.removesuffix" {
         let suf = py_str(vm, pos_args[0])
-        return .Ok(PyVal.Str(if !suf.is_empty() && s.ends_with(suf) { s[0..(s.len() - suf.len())].clone() } else { s }))
+        return .Ok(.Some(PyVal.Str(if !suf.is_empty() && s.ends_with(suf) { s[0..(s.len() - suf.len())].clone() } else { s })))
     }
     if id == "str.encode" {
-        return .Ok(PyVal.Bytes(std.bytes.of_str(s)))
+        return .Ok(.Some(PyVal.Bytes(std.bytes.of_str(s))))
     }
     if id == "str.format" {
-        return .Ok(PyVal.Str(str_format_brace(mut vm, s, pos_args, kw_args)?))
+        return .Ok(.Some(PyVal.Str(str_format_brace(mut vm, s, pos_args, kw_args)?)))
     }
     if id == "str.isdigit" {
-        if s.is_empty() { return .Ok(PyVal.Bool(false)) }
-        for b in std.bytes.of_str(s) { if !(b >= '0' && b <= '9') { return .Ok(PyVal.Bool(false)) } }
-        return .Ok(PyVal.Bool(true))
+        if s.is_empty() { return .Ok(.Some(PyVal.Bool(false))) }
+        for b in std.bytes.of_str(s) { if !(b >= '0' && b <= '9') { return .Ok(.Some(PyVal.Bool(false))) } }
+        return .Ok(.Some(PyVal.Bool(true)))
     }
     if id == "str.isprintable" {
-        for b in std.bytes.of_str(s) { if b < 32u8 || b == 127u8 { return .Ok(PyVal.Bool(false)) } }
-        return .Ok(PyVal.Bool(true))
+        for b in std.bytes.of_str(s) { if b < 32u8 || b == 127u8 { return .Ok(.Some(PyVal.Bool(false))) } }
+        return .Ok(.Some(PyVal.Bool(true)))
     }
     if id == "str.isalpha" {
-        if s.is_empty() { return .Ok(PyVal.Bool(false)) }
-        for b in std.bytes.of_str(s) { if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')) { return .Ok(PyVal.Bool(false)) } }
-        return .Ok(PyVal.Bool(true))
+        if s.is_empty() { return .Ok(.Some(PyVal.Bool(false))) }
+        for b in std.bytes.of_str(s) { if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')) { return .Ok(.Some(PyVal.Bool(false))) } }
+        return .Ok(.Some(PyVal.Bool(true)))
     }
     if id == "str.isalnum" {
-        if s.is_empty() { return .Ok(PyVal.Bool(false)) }
-        for b in std.bytes.of_str(s) { if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')) { return .Ok(PyVal.Bool(false)) } }
-        return .Ok(PyVal.Bool(true))
+        if s.is_empty() { return .Ok(.Some(PyVal.Bool(false))) }
+        for b in std.bytes.of_str(s) { if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')) { return .Ok(.Some(PyVal.Bool(false))) } }
+        return .Ok(.Some(PyVal.Bool(true)))
     }
     if id == "str.isspace" {
-        if s.is_empty() { return .Ok(PyVal.Bool(false)) }
-        for b in std.bytes.of_str(s) { if !is_ascii_ws(b) { return .Ok(PyVal.Bool(false)) } }
-        return .Ok(PyVal.Bool(true))
+        if s.is_empty() { return .Ok(.Some(PyVal.Bool(false))) }
+        for b in std.bytes.of_str(s) { if !is_ascii_ws(b) { return .Ok(.Some(PyVal.Bool(false))) } }
+        return .Ok(.Some(PyVal.Bool(true)))
     }
     if id == "str.islower" {
         let has = false
         for b in std.bytes.of_str(s) {
-            if b >= 'A' && b <= 'Z' { return .Ok(PyVal.Bool(false)) }
+            if b >= 'A' && b <= 'Z' { return .Ok(.Some(PyVal.Bool(false))) }
             if b >= 'a' && b <= 'z' { has = true }
         }
-        return .Ok(PyVal.Bool(has))
+        return .Ok(.Some(PyVal.Bool(has)))
     }
     if id == "str.isupper" {
         let has = false
         for b in std.bytes.of_str(s) {
-            if b >= 'a' && b <= 'z' { return .Ok(PyVal.Bool(false)) }
+            if b >= 'a' && b <= 'z' { return .Ok(.Some(PyVal.Bool(false))) }
             if b >= 'A' && b <= 'Z' { has = true }
         }
-        return .Ok(PyVal.Bool(has))
+        return .Ok(.Some(PyVal.Bool(has)))
     }
     if id == "str.isascii" {
-        for b in std.bytes.of_str(s) { if b >= 128u8 { return .Ok(PyVal.Bool(false)) } }
-        return .Ok(PyVal.Bool(true))
+        for b in std.bytes.of_str(s) { if b >= 128u8 { return .Ok(.Some(PyVal.Bool(false))) } }
+        return .Ok(.Some(PyVal.Bool(true)))
     }
     if id == "str.isidentifier" {
-        if s.is_empty() { return .Ok(PyVal.Bool(false)) }
+        if s.is_empty() { return .Ok(.Some(PyVal.Bool(false))) }
         let bs = std.bytes.of_str(s)
-        if !is_py_ident_start(bs[0]) { return .Ok(PyVal.Bool(false)) }
-        for i in 1u64..bs.len() { if !is_py_ident_cont(bs[i]) { return .Ok(PyVal.Bool(false)) } }
-        return .Ok(PyVal.Bool(true))
+        if !is_py_ident_start(bs[0]) { return .Ok(.Some(PyVal.Bool(false))) }
+        for i in 1u64..bs.len() { if !is_py_ident_cont(bs[i]) { return .Ok(.Some(PyVal.Bool(false))) } }
+        return .Ok(.Some(PyVal.Bool(true)))
     }
     if id == "str.zfill" {
         let w = std.num.max(py_as_i64(pos_args[0]) ?? 0, 0).to_u64()
-        if s.len() >= w { return .Ok(PyVal.Str(s)) }
+        if s.len() >= w { return .Ok(.Some(PyVal.Str(s.clone()))) }
         let pad = ""
         for _ in 0u64..(w - s.len()) { pad.push("0") }
         if s.starts_with("-") || s.starts_with("+") {
-            return .Ok(PyVal.Str("${s[0..1]}$pad${s[1..s.len()]}"))
+            return .Ok(.Some(PyVal.Str("${s[0..1]}$pad${s[1..s.len()]}")))
         }
-        return .Ok(PyVal.Str("$pad$s"))
+        return .Ok(.Some(PyVal.Str("$pad$s")))
     }
+    .Ok(.None)
+}
+
+fn call_str_method_part_4(mut vm: Vm,
+    id: str,
+    bound_self: Option<PyVal>,
+    pos_args: Vec<PyVal>,
+    kw_args: Vec<(str, PyVal)>, s: str) -> Result<Option<PyVal>, VmErr> needs { btest.shim.Shim } {
     if id == "str.ljust" || id == "str.rjust" || id == "str.center" {
         let w = std.num.max(py_as_i64(pos_args[0]) ?? 0, 0).to_u64()
         let fill = if pos_args.len() >= 2 { py_str(vm, pos_args[1]) } else { " " }
-        if s.len() >= w { return .Ok(PyVal.Str(s)) }
+        if s.len() >= w { return .Ok(.Some(PyVal.Str(s.clone()))) }
         let diff = w - s.len()
         if id == "str.ljust" {
             let p = ""
             for _ in 0u64..diff { p.push(fill) }
-            return .Ok(PyVal.Str("$s$p"))
+            return .Ok(.Some(PyVal.Str("$s$p")))
         } else if id == "str.rjust" {
             let p = ""
             for _ in 0u64..diff { p.push(fill) }
-            return .Ok(PyVal.Str("$p$s"))
+            return .Ok(.Some(PyVal.Str("$p$s")))
         } else {
             let lp = ""
             let rp = ""
             let l = diff / 2
             for _ in 0u64..l { lp.push(fill) }
             for _ in 0u64..(diff - l) { rp.push(fill) }
-            return .Ok(PyVal.Str("$lp$s$rp"))
+            return .Ok(.Some(PyVal.Str("$lp$s$rp")))
         }
     }
     if id == "str.translate" {
@@ -2084,7 +2220,7 @@ fn call_str_method(
                 .Some(_) => push_utf8_scalar(mut out, ch.to_i64().to_u32()),
             }
         }
-        return .Ok(PyVal.Str(btest.discover.decode_utf8_ascii_fallback(out.view_of())))
+        return .Ok(.Some(PyVal.Str(btest.discover.decode_utf8_ascii_fallback(out.view_of()))))
     }
     if id == "str.expandtabs" {
         let ts = if !pos_args.is_empty() { std.num.max(py_as_i64(pos_args[0]) ?? 8, 1).to_u64() } else { 8 }
@@ -2100,8 +2236,46 @@ fn call_str_method(
                 out.push_byte(b); col += 1
             }
         }
-        return .Ok(PyVal.Str(btest.discover.decode_utf8_ascii_fallback(out.view_of())))
+        return .Ok(.Some(PyVal.Str(btest.discover.decode_utf8_ascii_fallback(out.view_of()))))
     }
+    .Ok(.None)
+}
+
+fn call_str_method(
+    mut vm: Vm,
+    id: str,
+    bound_self: Option<PyVal>,
+    pos_args: Vec<PyVal>,
+    kw_args: Vec<(str, PyVal)>
+) -> Result<PyVal, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    if id == "str.maketrans" {
+        let did = vm_alloc(mut vm, move HeapObj.Dict([]))
+        if pos_args.len() >= 2 {
+            let s1 = py_str(vm, pos_args[0])
+            let s2 = py_str(vm, pos_args[1])
+            let c1: Vec<i64> = []
+            for ch in s1.chars() { c1.push(ch.to_i64()) }
+            let c2: Vec<i64> = []
+            for ch in s2.chars() { c2.push(ch.to_i64()) }
+            for i in 0u64..std.num.min(c1.len(), c2.len()) {
+                py_dict_set_id(mut vm, did, PyVal.Int(c1[i]), PyVal.Int(c2[i]))
+            }
+            if pos_args.len() >= 3 {
+                for ch in py_str(vm, pos_args[2]).chars() {
+                    py_dict_set_id(mut vm, did, PyVal.Int(ch.to_i64()), PyVal.NoneVal)
+                }
+            }
+        }
+        return .Ok(PyVal.Obj(did))
+    }
+    let s = match bound_self {
+        .Some(PyVal.Str(x)) => x.clone(),
+        _ => return .Err(vm_exc_err(mut vm, "TypeError", "str method requires str receiver")),
+    }
+    if call_str_method_part_1(mut vm, id, bound_self, pos_args, kw_args, s)? is .Some(v) { return .Ok(v) }
+    if call_str_method_part_2(mut vm, id, bound_self, pos_args, kw_args, s)? is .Some(v) { return .Ok(v) }
+    if call_str_method_part_3(mut vm, id, bound_self, pos_args, kw_args, s)? is .Some(v) { return .Ok(v) }
+    if call_str_method_part_4(mut vm, id, bound_self, pos_args, kw_args, s)? is .Some(v) { return .Ok(v) }
     .Err(vm_unsupported(mut vm, "unsupported str method: $id"))
 }
 
@@ -2304,7 +2478,14 @@ fn call_dict_method(
     if id == "dict.keys" {
         let ks: Vec<PyVal> = []
         if vm.heap[did] is HeapObj.Dict(ps) { for (k, _) in ps { ks.push(k.clone()) } }
-        return .Ok(vm_make_list(mut vm, ks))
+        let items_l = vm_make_list(mut vm, ks)
+        let obj_cls = vm.builtin_classes.lookup("object") ?? 0
+        return .Ok(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+            class_id: obj_cls,
+            attrs: [("_items", items_l)],
+            native_kind: "DictKeys",
+            native_idx: 0,
+        })))
     }
     if id == "dict.values" {
         let vs: Vec<PyVal> = []
@@ -2514,30 +2695,28 @@ fn ut_fail(mut vm: Vm, msg: str, user_msg: Option<PyVal>) -> VmErr {
     vm_exc_err(mut vm, "AssertionError", full)
 }
 
-fn call_unittest_builtin(
-    mut vm: Vm,
+fn call_unittest_builtin_part_1(mut vm: Vm,
     id: str,
     bound_self: Option<PyVal>,
     pos_args: Vec<PyVal>,
-    kw_args: Vec<(str, PyVal)>
-) -> Result<PyVal, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    kw_args: Vec<(str, PyVal)>, msg_opt: Option<PyVal>) -> Result<Option<PyVal>, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
     if id == "unittest.TestCase.setUp" || id == "unittest.TestCase.tearDown" || id == "unittest.main"
         || id == "unittest.TestCase.doCleanups" || id == "unittest.TestCase.addClassCleanup"
     {
-        return .Ok(PyVal.NoneVal)
+        return .Ok(.Some(PyVal.NoneVal))
     }
     if id == "unittest.TestCase.enterContext" || id == "unittest.TestCase.enterClassContext" {
         let cm = pos_args[0]
         let enter_fn = vm_getattr(mut vm, cm, "__enter__")?
-        return vm_call(mut vm, enter_fn, [], [])
+        return .Ok(.Some(vm_call(mut vm, enter_fn, [], [])?))
     }
     if id == "unittest.TestCase.id" {
         if bound_self is .Some(PyVal.Obj(sid)) && sid < vm.heap.len() && vm.heap[sid] is HeapObj.Instance(inst) {
-            if attrs_get(inst.attrs.view_of(), "_testId") is .Some(tv) { return .Ok(tv) }
+            if attrs_get(inst.attrs.view_of(), "_testId") is .Some(tv) { return .Ok(.Some(tv)) }
         }
-        return .Ok(PyVal.Str(vm.current_test_id.clone()))
+        return .Ok(.Some(PyVal.Str(vm.current_test_id.clone())))
     }
-    if id == "unittest.TestCase.shortDescription" { return .Ok(PyVal.NoneVal) }
+    if id == "unittest.TestCase.shortDescription" { return .Ok(.Some(PyVal.NoneVal)) }
     if id == "unittest.TestCase.fail" {
         let m = if !pos_args.is_empty() { py_str(vm, pos_args[0]) } else { "AssertionError" }
         return .Err(vm_exc_err(mut vm, "AssertionError", m))
@@ -2558,10 +2737,9 @@ fn call_unittest_builtin(
                 vm_list_push(mut vm, clid, rec)
             }
         }
-        return .Ok(PyVal.NoneVal)
+        return .Ok(.Some(PyVal.NoneVal))
     }
 
-    let msg_opt: Option<PyVal> = attrs_get(kw_args.view_of(), "msg")
 
     if id == "unittest.TestCase.assertEqual" || id == "unittest.TestCase.assertDictEqual"
         || id == "unittest.TestCase.assertListEqual" || id == "unittest.TestCase.assertSetEqual"
@@ -2572,76 +2750,84 @@ fn call_unittest_builtin(
         let umsg: Option<PyVal> = if pos_args.len() >= 3 { Option.Some(pos_args[2].clone()) } else { msg_opt }
         let eq = vm_compare(mut vm, Op.CmpEq, a, b)?
         if !eq { return .Err(ut_fail(mut vm, "${py_repr(vm, a)} != ${py_repr(vm, b)}", umsg)) }
-        return .Ok(PyVal.NoneVal)
+        return .Ok(.Some(PyVal.NoneVal))
     }
     if id == "unittest.TestCase.assertNotEqual" {
         let a = pos_args[0]; let b = pos_args[1]
         let umsg: Option<PyVal> = if pos_args.len() >= 3 { Option.Some(pos_args[2].clone()) } else { msg_opt }
         let eq = vm_compare(mut vm, Op.CmpEq, a, b)?
         if eq { return .Err(ut_fail(mut vm, "${py_repr(vm, a)} == ${py_repr(vm, b)}", umsg)) }
-        return .Ok(PyVal.NoneVal)
+        return .Ok(.Some(PyVal.NoneVal))
     }
     if id == "unittest.TestCase.assertTrue" {
         let umsg: Option<PyVal> = if pos_args.len() >= 2 { Option.Some(pos_args[1].clone()) } else { msg_opt }
         if !py_truthy(vm, pos_args[0]) { return .Err(ut_fail(mut vm, "${py_repr(vm, pos_args[0])} is not true", umsg)) }
-        return .Ok(PyVal.NoneVal)
+        return .Ok(.Some(PyVal.NoneVal))
     }
     if id == "unittest.TestCase.assertFalse" {
         let umsg: Option<PyVal> = if pos_args.len() >= 2 { Option.Some(pos_args[1].clone()) } else { msg_opt }
         if py_truthy(vm, pos_args[0]) { return .Err(ut_fail(mut vm, "${py_repr(vm, pos_args[0])} is not false", umsg)) }
-        return .Ok(PyVal.NoneVal)
+        return .Ok(.Some(PyVal.NoneVal))
     }
     if id == "unittest.TestCase.assertIs" {
         let umsg: Option<PyVal> = if pos_args.len() >= 3 { Option.Some(pos_args[2].clone()) } else { msg_opt }
         if !py_is_same(pos_args[0], pos_args[1]) {
             return .Err(ut_fail(mut vm, "${py_repr(vm, pos_args[0])} is not ${py_repr(vm, pos_args[1])}", umsg))
         }
-        return .Ok(PyVal.NoneVal)
+        return .Ok(.Some(PyVal.NoneVal))
     }
     if id == "unittest.TestCase.assertIsNot" {
         let umsg: Option<PyVal> = if pos_args.len() >= 3 { Option.Some(pos_args[2].clone()) } else { msg_opt }
         if py_is_same(pos_args[0], pos_args[1]) {
             return .Err(ut_fail(mut vm, "unexpectedly identical: ${py_repr(vm, pos_args[0])}", umsg))
         }
-        return .Ok(PyVal.NoneVal)
+        return .Ok(.Some(PyVal.NoneVal))
     }
     if id == "unittest.TestCase.assertIsNone" {
         let umsg: Option<PyVal> = if pos_args.len() >= 2 { Option.Some(pos_args[1].clone()) } else { msg_opt }
         if !(pos_args[0] is PyVal.NoneVal) { return .Err(ut_fail(mut vm, "${py_repr(vm, pos_args[0])} is not None", umsg)) }
-        return .Ok(PyVal.NoneVal)
+        return .Ok(.Some(PyVal.NoneVal))
     }
     if id == "unittest.TestCase.assertIsNotNone" {
         let umsg: Option<PyVal> = if pos_args.len() >= 2 { Option.Some(pos_args[1].clone()) } else { msg_opt }
         if pos_args[0] is PyVal.NoneVal { return .Err(ut_fail(mut vm, "unexpectedly None", umsg)) }
-        return .Ok(PyVal.NoneVal)
+        return .Ok(.Some(PyVal.NoneVal))
     }
     if id == "unittest.TestCase.assertIn" {
         let umsg: Option<PyVal> = if pos_args.len() >= 3 { Option.Some(pos_args[2].clone()) } else { msg_opt }
         if !vm_contains(mut vm, pos_args[0], pos_args[1])? {
             return .Err(ut_fail(mut vm, "${py_repr(vm, pos_args[0])} not found in ${py_repr(vm, pos_args[1])}", umsg))
         }
-        return .Ok(PyVal.NoneVal)
+        return .Ok(.Some(PyVal.NoneVal))
     }
     if id == "unittest.TestCase.assertNotIn" {
         let umsg: Option<PyVal> = if pos_args.len() >= 3 { Option.Some(pos_args[2].clone()) } else { msg_opt }
         if vm_contains(mut vm, pos_args[0], pos_args[1])? {
             return .Err(ut_fail(mut vm, "${py_repr(vm, pos_args[0])} unexpectedly found in ${py_repr(vm, pos_args[1])}", umsg))
         }
-        return .Ok(PyVal.NoneVal)
+        return .Ok(.Some(PyVal.NoneVal))
     }
     if id == "unittest.TestCase.assertIsInstance" {
         let umsg: Option<PyVal> = if pos_args.len() >= 3 { Option.Some(pos_args[2].clone()) } else { msg_opt }
         if !py_isinstance(vm, pos_args[0], pos_args[1]) {
             return .Err(ut_fail(mut vm, "${py_repr(vm, pos_args[0])} is not an instance of ${py_repr(vm, pos_args[1])}", umsg))
         }
-        return .Ok(PyVal.NoneVal)
+        return .Ok(.Some(PyVal.NoneVal))
     }
+    .Ok(.None)
+}
+
+fn call_unittest_builtin_part_2(mut vm: Vm,
+    id: str,
+    bound_self: Option<PyVal>,
+    pos_args: Vec<PyVal>,
+    kw_args: Vec<(str, PyVal)>, msg_opt: Option<PyVal>) -> Result<Option<PyVal>, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
     if id == "unittest.TestCase.assertNotIsInstance" {
         let umsg: Option<PyVal> = if pos_args.len() >= 3 { Option.Some(pos_args[2].clone()) } else { msg_opt }
         if py_isinstance(vm, pos_args[0], pos_args[1]) {
             return .Err(ut_fail(mut vm, "${py_repr(vm, pos_args[0])} is an instance of ${py_repr(vm, pos_args[1])}", umsg))
         }
-        return .Ok(PyVal.NoneVal)
+        return .Ok(.Some(PyVal.NoneVal))
     }
     if id == "unittest.TestCase.assertGreater" || id == "unittest.TestCase.assertGreaterEqual"
         || id == "unittest.TestCase.assertLess" || id == "unittest.TestCase.assertLessEqual"
@@ -2654,7 +2840,7 @@ fn call_unittest_builtin(
         if !vm_compare(mut vm, op, pos_args[0], pos_args[1])? {
             return .Err(ut_fail(mut vm, "comparison failed: ${py_repr(vm, pos_args[0])} vs ${py_repr(vm, pos_args[1])}", umsg))
         }
-        return .Ok(PyVal.NoneVal)
+        return .Ok(.Some(PyVal.NoneVal))
     }
     if id == "unittest.TestCase.assertAlmostEqual" || id == "unittest.TestCase.assertNotAlmostEqual" {
         let is_not = id == "unittest.TestCase.assertNotAlmostEqual"
@@ -2676,7 +2862,7 @@ fn call_unittest_builtin(
         if (!is_not && !close) || (is_not && close) {
             return .Err(ut_fail(mut vm, "$fa != $fb within $places places (diff=$diff)", msg_opt))
         }
-        return .Ok(PyVal.NoneVal)
+        return .Ok(.Some(PyVal.NoneVal))
     }
     if id == "unittest.TestCase.assertRegex" || id == "unittest.TestCase.assertNotRegex" {
         let is_not = id == "unittest.TestCase.assertNotRegex"
@@ -2688,7 +2874,7 @@ fn call_unittest_builtin(
         if (!is_not && !matched) || (is_not && matched) {
             return .Err(ut_fail(mut vm, "Regex assertion failed: ${py_repr(vm, pat)} against ${py_repr(vm, text)}", umsg))
         }
-        return .Ok(PyVal.NoneVal)
+        return .Ok(.Some(PyVal.NoneVal))
     }
     if id == "unittest.TestCase.assertCountEqual" {
         let umsg: Option<PyVal> = if pos_args.len() >= 3 { Option.Some(pos_args[2].clone()) } else { msg_opt }
@@ -2704,7 +2890,7 @@ fn call_unittest_builtin(
             } else { false }
             if !found { return .Err(ut_fail(mut vm, "Element counts differ", umsg)) }
         }
-        return .Ok(PyVal.NoneVal)
+        return .Ok(.Some(PyVal.NoneVal))
     }
     if id == "unittest.TestCase.assertRaises" || id == "unittest.TestCase.assertRaisesRegex" {
         let is_rx = id == "unittest.TestCase.assertRaisesRegex"
@@ -2729,18 +2915,18 @@ fn call_unittest_builtin(
                             return .Err(vm_exc_err(mut vm, "AssertionError", "regex did not match exception message '${py_str(vm, ex)}'"))
                         }
                     }
-                    return .Ok(PyVal.NoneVal)
+                    return .Ok(.Some(PyVal.NoneVal))
                 }
             }
         }
         // Context manager form: `with self.assertRaises(Exc) as cm:`
         let cls_id = vm.builtin_classes.lookup("object") ?? 0
-        return .Ok(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+        return .Ok(.Some(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
             class_id: cls_id,
             attrs: [("expected", expected_exc.clone()), ("regex", rx_val), ("exception", PyVal.NoneVal)],
             native_kind: "AssertRaisesCtx",
             native_idx: 0,
-        })))
+        }))))
     }
     if id == "unittest.TestCase.subTest" {
         let parts: Vec<str> = []
@@ -2748,13 +2934,21 @@ fn call_unittest_builtin(
         for (k, v) in kw_args { parts.push("$k=${py_repr(vm, v)}") }
         let label = std.text.join(parts, ", ")
         let cls_id = vm.builtin_classes.lookup("object") ?? 0
-        return .Ok(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+        return .Ok(.Some(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
             class_id: cls_id,
             attrs: [("label", PyVal.Str(label))],
             native_kind: "SubTestCtx",
             native_idx: 0,
-        })))
+        }))))
     }
+    .Ok(.None)
+}
+
+fn call_unittest_builtin_part_3(mut vm: Vm,
+    id: str,
+    bound_self: Option<PyVal>,
+    pos_args: Vec<PyVal>,
+    kw_args: Vec<(str, PyVal)>, msg_opt: Option<PyVal>) -> Result<Option<PyVal>, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
     if id == "unittest.skip" || id == "unittest.skipIf" || id == "unittest.skipUnless" || id == "unittest.expectedFailure" {
         let do_skip = if id == "unittest.skip" { true }
             else if id == "unittest.skipIf" { py_truthy(vm, pos_args[0]) }
@@ -2766,15 +2960,15 @@ fn call_unittest_builtin(
         if id == "unittest.expectedFailure" && !pos_args.is_empty() {
             let target = pos_args[0].clone()
             let _ = vm_setattr(mut vm, target, "__unittest_expecting_failure__", PyVal.Bool(true))
-            return .Ok(target)
+            return .Ok(.Some(target))
         }
         let cls_id = vm.builtin_classes.lookup("object") ?? 0
-        return .Ok(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+        return .Ok(.Some(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
             class_id: cls_id,
             attrs: [("_do_skip", PyVal.Bool(do_skip)), ("_why", PyVal.Str(why))],
             native_kind: "SkipDecorator",
             native_idx: 0,
-        })))
+        }))))
     }
     if id == "unittest.SkipDecorator.__call__" {
         let target = pos_args[0].clone()
@@ -2785,13 +2979,13 @@ fn call_unittest_builtin(
                 let _ = vm_setattr(mut vm, target, "__unittest_skip_why__", why)
             }
         }
-        return .Ok(target)
+        return .Ok(.Some(target))
     }
     if id == "unittest.AssertRaisesCtx.__enter__" {
-        return .Ok(bound_self.clone() ?? PyVal.NoneVal)
+        return .Ok(.Some(bound_self.clone() ?? PyVal.NoneVal))
     }
     if id == "unittest.AssertRaisesCtx.__exit__" {
-        let .Some(PyVal.Obj(cid)) = bound_self else { return .Ok(PyVal.Bool(false)) }
+        let .Some(PyVal.Obj(cid)) = bound_self else { return .Ok(.Some(PyVal.Bool(false))) }
         let (exp, rx) = if cid < vm.heap.len() && vm.heap[cid] is HeapObj.Instance(inst) {
             (attrs_get(inst.attrs.view_of(), "expected") ?? PyVal.NoneVal, attrs_get(inst.attrs.view_of(), "regex") ?? PyVal.NoneVal)
         } else { (PyVal.NoneVal, PyVal.NoneVal) }
@@ -2801,7 +2995,7 @@ fn call_unittest_builtin(
             return .Err(vm_exc_err(mut vm, "AssertionError", "${py_repr(vm, exp)} not raised"))
         }
         if !py_exc_matches(vm, exc_val, exp) {
-            return .Ok(PyVal.Bool(false))
+            return .Ok(.Some(PyVal.Bool(false)))
         }
         if !(rx is PyVal.NoneVal) {
             let m = call_stdlib_builtin(mut vm, "re.search", .None, [rx, PyVal.Str(py_str(vm, exc_val))], [])?
@@ -2810,21 +3004,35 @@ fn call_unittest_builtin(
             }
         }
         let _ = vm_setattr(mut vm, PyVal.Obj(cid), "exception", exc_val)
-        return .Ok(PyVal.Bool(true))
+        return .Ok(.Some(PyVal.Bool(true)))
     }
-    if id == "unittest.SubTestCtx.__enter__" { return .Ok(PyVal.NoneVal) }
+    if id == "unittest.SubTestCtx.__enter__" { return .Ok(.Some(PyVal.NoneVal)) }
     if id == "unittest.SubTestCtx.__exit__" {
         let exc_type = pos_args[0]
         let exc_val = pos_args[1]
-        if exc_type is PyVal.NoneVal { return .Ok(PyVal.Bool(false)) }
+        if exc_type is PyVal.NoneVal { return .Ok(.Some(PyVal.Bool(false))) }
         let label = if bound_self is .Some(PyVal.Obj(cid)) && cid < vm.heap.len() && vm.heap[cid] is HeapObj.Instance(inst) {
             py_str(vm, attrs_get(inst.attrs.view_of(), "label") ?? PyVal.Str(""))
         } else { "" }
         let st = if py_exc_matches(vm, exc_val, PyVal.Str("AssertionError")) { "fail" } else { "error" }
         let sub_id = if label.is_empty() { vm.current_test_id.clone() } else { "${vm.current_test_id} ($label)" }
         vm.subtest_failures.push(SubTestFailure { id: sub_id, status: st, detail: format_py_exception(vm, exc_val) })
-        return .Ok(PyVal.Bool(true))
+        return .Ok(.Some(PyVal.Bool(true)))
     }
+    .Ok(.None)
+}
+
+fn call_unittest_builtin(
+    mut vm: Vm,
+    id: str,
+    bound_self: Option<PyVal>,
+    pos_args: Vec<PyVal>,
+    kw_args: Vec<(str, PyVal)>
+) -> Result<PyVal, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let msg_opt: Option<PyVal> = attrs_get(kw_args.view_of(), "msg")
+    if call_unittest_builtin_part_1(mut vm, id, bound_self, pos_args, kw_args, msg_opt)? is .Some(v) { return .Ok(v) }
+    if call_unittest_builtin_part_2(mut vm, id, bound_self, pos_args, kw_args, msg_opt)? is .Some(v) { return .Ok(v) }
+    if call_unittest_builtin_part_3(mut vm, id, bound_self, pos_args, kw_args, msg_opt)? is .Some(v) { return .Ok(v) }
     .Err(vm_unsupported(mut vm, "unsupported unittest builtin: $id"))
 }
 

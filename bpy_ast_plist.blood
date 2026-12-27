@@ -1,0 +1,1094 @@
+namespace btest.bpy
+
+// Pure-Blood Python `ast` (parse / walk / literal_eval / get_docstring)
+// and XML `plistlib` (loads / load / dumps / dump) — Stage 6 Pillar 6C.
+// All functions are kept modular (<120 lines) to preserve fast cold-build RSS.
+
+// ============================================================================
+// Pure-Blood `ast` Node Builder (backed by `bpy_ast.blood` `parse_module`)
+// ============================================================================
+
+fn ast_class_id(mut vm: Vm, name: str) -> u64 {
+    let key = "ast.$name"
+    if vm.builtin_classes.lookup(key) is .Some(cid) {
+        return cid
+    }
+    let obj_cls = vm.builtin_classes.lookup("object") ?? 0
+    let ast_base = vm.builtin_classes.lookup("ast.AST") ?? {
+        let base_id = vm_reg_class(mut vm, "AST", [obj_cls], "ast")
+        vm.builtin_classes.insert("ast.AST", base_id)
+        base_id
+    }
+    if name == "AST" {
+        return ast_base
+    }
+    let cid = vm_reg_class(mut vm, name, [ast_base], "ast")
+    vm.builtin_classes.insert(key, cid)
+    cid
+}
+
+fn ast_make_node(mut vm: Vm, name: str, attrs: Vec<(str, PyVal)>, lineno: u64) -> PyVal {
+    let cid = ast_class_id(mut vm, name)
+    let fnames: Vec<PyVal> = []
+    for (k, _) in attrs {
+        fnames.push(PyVal.Str(k.clone()))
+    }
+    let full = attrs.clone()
+    full.push(("_fields", vm_make_tuple(mut vm, fnames)))
+    full.push(("lineno", PyVal.Int(lineno.to_i64())))
+    full.push(("col_offset", PyVal.Int(0)))
+    vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+        class_id: cid,
+        attrs: full,
+        native_kind: "AstNode",
+        native_idx: 0,
+    }))
+}
+
+fn ast_convert_expr(mut vm: Vm, e: Expr, lineno: u64) -> PyVal {
+    match e {
+        Expr.NoneLit => ast_make_node(mut vm, "Constant", [("value", PyVal.NoneVal)], lineno),
+        Expr.BoolLit(b) => ast_make_node(mut vm, "Constant", [("value", PyVal.Bool(b))], lineno),
+        Expr.IntLit(n) => ast_make_node(mut vm, "Constant", [("value", PyVal.Int(n))], lineno),
+        Expr.BigIntLit(hi, lo) => {
+            let v = vm_alloc_val(mut vm, move HeapObj.BigInt { neg: false, hi, lo })
+            ast_make_node(mut vm, "Constant", [("value", v)], lineno)
+        }
+        Expr.FloatLit(f) => ast_make_node(mut vm, "Constant", [("value", PyVal.Float(f))], lineno),
+        Expr.StrLit(s) => ast_make_node(mut vm, "Constant", [("value", PyVal.Str(s.clone()))], lineno),
+        Expr.BytesLit(bs) => ast_make_node(mut vm, "Constant", [("value", PyVal.Bytes(bs.clone()))], lineno),
+        Expr.EllipsisLit => ast_make_node(mut vm, "Constant", [("value", PyVal.Ellipsis)], lineno),
+        Expr.Name(id) => ast_make_node(mut vm, "Name", [("id", PyVal.Str(id.clone()))], lineno),
+        Expr.Attr { value, attr } => {
+            let v = ast_convert_expr(mut vm, value.view(), lineno)
+            ast_make_node(mut vm, "Attribute", [("value", v), ("attr", PyVal.Str(attr.clone()))], lineno)
+        }
+        Expr.Call { func, args } => {
+            let fv = ast_convert_expr(mut vm, func.view(), lineno)
+            let pos: Vec<PyVal> = []
+            let kws: Vec<PyVal> = []
+            for a in args {
+                if a.name is .Some(kn) {
+                    let av = ast_convert_expr(mut vm, a.value, lineno)
+                    kws.push(ast_make_node(mut vm, "keyword", [("arg", PyVal.Str(kn.clone())), ("value", av)], lineno))
+                } else if a.is_kwstar {
+                    let av = ast_convert_expr(mut vm, a.value, lineno)
+                    kws.push(ast_make_node(mut vm, "keyword", [("arg", PyVal.NoneVal), ("value", av)], lineno))
+                } else if a.is_star {
+                    let av = ast_convert_expr(mut vm, a.value, lineno)
+                    pos.push(ast_make_node(mut vm, "Starred", [("value", av)], lineno))
+                } else {
+                    pos.push(ast_convert_expr(mut vm, a.value, lineno))
+                }
+            }
+            ast_make_node(mut vm, "Call", [("func", fv), ("args", vm_make_list(mut vm, pos)), ("keywords", vm_make_list(mut vm, kws))], lineno)
+        }
+        _ => ast_convert_expr_ext(mut vm, e, lineno),
+    }
+}
+
+fn ast_convert_expr_ext(mut vm: Vm, e: Expr, lineno: u64) -> PyVal {
+    match e {
+        Expr.List(xs) => {
+            let out: Vec<PyVal> = []
+            for x in xs { out.push(ast_convert_expr(mut vm, x, lineno)) }
+            ast_make_node(mut vm, "List", [("elts", vm_make_list(mut vm, out))], lineno)
+        }
+        Expr.Tuple(xs) => {
+            let out: Vec<PyVal> = []
+            for x in xs { out.push(ast_convert_expr(mut vm, x, lineno)) }
+            ast_make_node(mut vm, "Tuple", [("elts", vm_make_list(mut vm, out))], lineno)
+        }
+        Expr.Set(xs) => {
+            let out: Vec<PyVal> = []
+            for x in xs { out.push(ast_convert_expr(mut vm, x, lineno)) }
+            ast_make_node(mut vm, "Set", [("elts", vm_make_list(mut vm, out))], lineno)
+        }
+        Expr.Dict(ps) => {
+            let ks: Vec<PyVal> = []
+            let vs: Vec<PyVal> = []
+            for (ko, v) in ps {
+                ks.push(match ko { .Some(ke) => ast_convert_expr(mut vm, ke, lineno), .None => PyVal.NoneVal })
+                vs.push(ast_convert_expr(mut vm, v, lineno))
+            }
+            ast_make_node(mut vm, "Dict", [("keys", vm_make_list(mut vm, ks)), ("values", vm_make_list(mut vm, vs))], lineno)
+        }
+        Expr.Subscript { value, index } => {
+            let v = ast_convert_expr(mut vm, value.view(), lineno)
+            let sl = ast_convert_expr(mut vm, index.view(), lineno)
+            ast_make_node(mut vm, "Subscript", [("value", v), ("slice", sl)], lineno)
+        }
+        Expr.Binary { left, right, .. } => {
+            let l = ast_convert_expr(mut vm, left.view(), lineno)
+            let r = ast_convert_expr(mut vm, right.view(), lineno)
+            ast_make_node(mut vm, "BinOp", [("left", l), ("right", r)], lineno)
+        }
+        Expr.Unary { operand, .. } => {
+            let v = ast_convert_expr(mut vm, operand.view(), lineno)
+            ast_make_node(mut vm, "UnaryOp", [("operand", v)], lineno)
+        }
+        Expr.BoolOp { values, .. } => {
+            let vs: Vec<PyVal> = []
+            for x in values { vs.push(ast_convert_expr(mut vm, x, lineno)) }
+            ast_make_node(mut vm, "BoolOp", [("values", vm_make_list(mut vm, vs))], lineno)
+        }
+        Expr.Compare { left, comparators, .. } => {
+            let l = ast_convert_expr(mut vm, left.view(), lineno)
+            let cs: Vec<PyVal> = []
+            for c in comparators { cs.push(ast_convert_expr(mut vm, c, lineno)) }
+            ast_make_node(mut vm, "Compare", [("left", l), ("comparators", vm_make_list(mut vm, cs))], lineno)
+        }
+        Expr.IfExp { cond, body, orelse } => {
+            let t = ast_convert_expr(mut vm, cond.view(), lineno)
+            let b = ast_convert_expr(mut vm, body.view(), lineno)
+            let o = ast_convert_expr(mut vm, orelse.view(), lineno)
+            ast_make_node(mut vm, "IfExp", [("test", t), ("body", b), ("orelse", o)], lineno)
+        }
+        Expr.FStr(parts) => {
+            let vs: Vec<PyVal> = []
+            for p in parts {
+                match p {
+                    FStrPart.Lit(s) => vs.push(ast_make_node(mut vm, "Constant", [("value", PyVal.Str(s.clone()))], lineno)),
+                    FStrPart.Expr { expr, .. } => {
+                        let ev = ast_convert_expr(mut vm, expr, lineno)
+                        vs.push(ast_make_node(mut vm, "FormattedValue", [("value", ev)], lineno))
+                    }
+                }
+            }
+            ast_make_node(mut vm, "JoinedStr", [("values", vm_make_list(mut vm, vs))], lineno)
+        }
+        Expr.Starred(inner) => {
+            let v = ast_convert_expr(mut vm, inner.view(), lineno)
+            ast_make_node(mut vm, "Starred", [("value", v)], lineno)
+        }
+        Expr.Lambda { params, body } => {
+            let args_n = ast_convert_params(mut vm, params, lineno)
+            let b = ast_convert_expr(mut vm, body.view(), lineno)
+            ast_make_node(mut vm, "Lambda", [("args", args_n), ("body", b)], lineno)
+        }
+        Expr.Yield(opt) => {
+            let v = match opt { .Some(bx) => ast_convert_expr(mut vm, bx.view(), lineno), .None => PyVal.NoneVal }
+            ast_make_node(mut vm, "Yield", [("value", v)], lineno)
+        }
+        Expr.YieldFrom(bx) => {
+            let v = ast_convert_expr(mut vm, bx.view(), lineno)
+            ast_make_node(mut vm, "YieldFrom", [("value", v)], lineno)
+        }
+        Expr.Await(bx) => {
+            let v = ast_convert_expr(mut vm, bx.view(), lineno)
+            ast_make_node(mut vm, "Await", [("value", v)], lineno)
+        }
+        Expr.ListComp { elt, clauses } => {
+            let ev = ast_convert_expr(mut vm, elt.view(), lineno)
+            let gs = ast_convert_clauses(mut vm, clauses, lineno)
+            ast_make_node(mut vm, "ListComp", [("elt", ev), ("generators", gs)], lineno)
+        }
+        Expr.SetComp { elt, clauses } => {
+            let ev = ast_convert_expr(mut vm, elt.view(), lineno)
+            let gs = ast_convert_clauses(mut vm, clauses, lineno)
+            ast_make_node(mut vm, "SetComp", [("elt", ev), ("generators", gs)], lineno)
+        }
+        Expr.GenExp { elt, clauses } => {
+            let ev = ast_convert_expr(mut vm, elt.view(), lineno)
+            let gs = ast_convert_clauses(mut vm, clauses, lineno)
+            ast_make_node(mut vm, "GeneratorExp", [("elt", ev), ("generators", gs)], lineno)
+        }
+        Expr.DictComp { key, val, clauses } => {
+            let kv = ast_convert_expr(mut vm, key.view(), lineno)
+            let vv = ast_convert_expr(mut vm, val.view(), lineno)
+            let gs = ast_convert_clauses(mut vm, clauses, lineno)
+            ast_make_node(mut vm, "DictComp", [("key", kv), ("value", vv), ("generators", gs)], lineno)
+        }
+        Expr.NamedExpr { target, value } => {
+            let tv = ast_make_node(mut vm, "Name", [("id", PyVal.Str(target.clone()))], lineno)
+            let vv = ast_convert_expr(mut vm, value.view(), lineno)
+            ast_make_node(mut vm, "NamedExpr", [("target", tv), ("value", vv)], lineno)
+        }
+        Expr.Slice { start, stop, step } => {
+            let lo = match start { .Some(bx) => ast_convert_expr(mut vm, bx.view(), lineno), .None => PyVal.NoneVal }
+            let hi = match stop { .Some(bx) => ast_convert_expr(mut vm, bx.view(), lineno), .None => PyVal.NoneVal }
+            let st = match step { .Some(bx) => ast_convert_expr(mut vm, bx.view(), lineno), .None => PyVal.NoneVal }
+            ast_make_node(mut vm, "Slice", [("lower", lo), ("upper", hi), ("step", st)], lineno)
+        }
+        _ => ast_make_node(mut vm, "Constant", [("value", PyVal.NoneVal)], lineno),
+    }
+}
+
+fn ast_convert_clauses(mut vm: Vm, clauses: Vec<CompClause>, lineno: u64) -> PyVal {
+    let out: Vec<PyVal> = []
+    for cl in clauses {
+        let t = ast_convert_expr(mut vm, cl.target, lineno)
+        let it = ast_convert_expr(mut vm, cl.iter, lineno)
+        let ifs: Vec<PyVal> = []
+        for ic in cl.ifs { ifs.push(ast_convert_expr(mut vm, ic, lineno)) }
+        out.push(ast_make_node(mut vm, "comprehension", [("target", t), ("iter", it), ("ifs", vm_make_list(mut vm, ifs))], lineno))
+    }
+    vm_make_list(mut vm, out)
+}
+
+fn ast_convert_params(mut vm: Vm, params: Vec<Param>, lineno: u64) -> PyVal {
+    let pos: Vec<PyVal> = []
+    let kwonly: Vec<PyVal> = []
+    let defs: Vec<PyVal> = []
+    let kwdefs: Vec<PyVal> = []
+    let vararg = PyVal.NoneVal
+    let kwarg = PyVal.NoneVal
+    for p in params {
+        let an = ast_make_node(mut vm, "arg", [("arg", PyVal.Str(p.name.clone()))], lineno)
+        match p.kind {
+            ParamKind.Pos => {
+                pos.push(an)
+                if p.default is .Some(d) { defs.push(ast_convert_expr(mut vm, d, lineno)) }
+            }
+            ParamKind.KwOnly => {
+                kwonly.push(an)
+                kwdefs.push(match p.default { .Some(d) => ast_convert_expr(mut vm, d, lineno), .None => PyVal.NoneVal })
+            }
+            ParamKind.StarArgs => vararg = an,
+            ParamKind.KwArgs => kwarg = an,
+        }
+    }
+    ast_make_node(mut vm, "arguments", [
+        ("posonlyargs", vm_make_list(mut vm, [])),
+        ("args", vm_make_list(mut vm, pos)),
+        ("vararg", vararg),
+        ("kwonlyargs", vm_make_list(mut vm, kwonly)),
+        ("kw_defaults", vm_make_list(mut vm, kwdefs)),
+        ("kwarg", kwarg),
+        ("defaults", vm_make_list(mut vm, defs)),
+    ], lineno)
+}
+
+fn ast_convert_stmts(mut vm: Vm, stmts: Vec<Stmt>) -> PyVal {
+    let out: Vec<PyVal> = []
+    for st in stmts { out.push(ast_convert_stmt(mut vm, st)) }
+    vm_make_list(mut vm, out)
+}
+
+fn ast_convert_stmt(mut vm: Vm, st: Stmt) -> PyVal {
+    match st {
+        Stmt.Import { items, line } => {
+            let ns: Vec<PyVal> = []
+            for it in items {
+                let asname = match it.alias { .Some(a) => PyVal.Str(a.clone()), .None => PyVal.NoneVal }
+                ns.push(ast_make_node(mut vm, "alias", [("name", PyVal.Str(it.name.clone())), ("asname", asname)], line))
+            }
+            ast_make_node(mut vm, "Import", [("names", vm_make_list(mut vm, ns))], line)
+        }
+        Stmt.ImportFrom { module, level, items, line } => {
+            let ns: Vec<PyVal> = []
+            for it in items {
+                let asname = match it.alias { .Some(a) => PyVal.Str(a.clone()), .None => PyVal.NoneVal }
+                ns.push(ast_make_node(mut vm, "alias", [("name", PyVal.Str(it.name.clone())), ("asname", asname)], line))
+            }
+            let mv = if module.is_empty() { PyVal.NoneVal } else { PyVal.Str(module.clone()) }
+            ast_make_node(mut vm, "ImportFrom", [("module", mv), ("names", vm_make_list(mut vm, ns)), ("level", PyVal.Int(level.to_i64()))], line)
+        }
+        Stmt.FuncDef { name, params, body, decorators, is_async, line } => {
+            let args_n = ast_convert_params(mut vm, params, line)
+            let decs: Vec<PyVal> = []
+            for d in decorators { decs.push(ast_convert_expr(mut vm, d, line)) }
+            let b = ast_convert_stmts(mut vm, body)
+            ast_make_node(mut vm, if is_async { "AsyncFunctionDef" } else { "FunctionDef" }, [
+                ("name", PyVal.Str(name.clone())),
+                ("args", args_n),
+                ("body", b),
+                ("decorator_list", vm_make_list(mut vm, decs)),
+            ], line)
+        }
+        Stmt.ClassDef { name, bases, keywords, body, decorators, line } => {
+            let bs: Vec<PyVal> = []
+            for b in bases { bs.push(ast_convert_expr(mut vm, b, line)) }
+            let kws: Vec<PyVal> = []
+            for (k, v) in keywords {
+                let kv = ast_convert_expr(mut vm, v, line)
+                kws.push(ast_make_node(mut vm, "keyword", [("arg", PyVal.Str(k.clone())), ("value", kv)], line))
+            }
+            let decs: Vec<PyVal> = []
+            for d in decorators { decs.push(ast_convert_expr(mut vm, d, line)) }
+            let bd = ast_convert_stmts(mut vm, body)
+            ast_make_node(mut vm, "ClassDef", [
+                ("name", PyVal.Str(name.clone())),
+                ("bases", vm_make_list(mut vm, bs)),
+                ("keywords", vm_make_list(mut vm, kws)),
+                ("body", bd),
+                ("decorator_list", vm_make_list(mut vm, decs)),
+            ], line)
+        }
+        Stmt.ExprStmt { expr, line } => {
+            let v = ast_convert_expr(mut vm, expr, line)
+            ast_make_node(mut vm, "Expr", [("value", v)], line)
+        }
+        Stmt.Assign { targets, value, line } => {
+            let ts: Vec<PyVal> = []
+            for t in targets { ts.push(ast_convert_expr(mut vm, t, line)) }
+            let v = ast_convert_expr(mut vm, value, line)
+            ast_make_node(mut vm, "Assign", [("targets", vm_make_list(mut vm, ts)), ("value", v)], line)
+        }
+        Stmt.AnnAssign { target, value, line } => {
+            let t = ast_convert_expr(mut vm, target, line)
+            let v = match value { .Some(e) => ast_convert_expr(mut vm, e, line), .None => PyVal.NoneVal }
+            ast_make_node(mut vm, "AnnAssign", [("target", t), ("value", v)], line)
+        }
+        Stmt.AugAssign { target, value, line, .. } => {
+            let t = ast_convert_expr(mut vm, target, line)
+            let v = ast_convert_expr(mut vm, value, line)
+            ast_make_node(mut vm, "AugAssign", [("target", t), ("value", v)], line)
+        }
+        Stmt.Return { value, line } => {
+            let v = match value { .Some(e) => ast_convert_expr(mut vm, e, line), .None => PyVal.NoneVal }
+            ast_make_node(mut vm, "Return", [("value", v)], line)
+        }
+        _ => ast_convert_stmt_ctrl(mut vm, st),
+    }
+}
+
+fn ast_convert_stmt_ctrl(mut vm: Vm, st: Stmt) -> PyVal {
+    match st {
+        Stmt.If { cond, body, orelse, line } => {
+            let t = ast_convert_expr(mut vm, cond, line)
+            let b = ast_convert_stmts(mut vm, body)
+            let o = ast_convert_stmts(mut vm, orelse)
+            ast_make_node(mut vm, "If", [("test", t), ("body", b), ("orelse", o)], line)
+        }
+        Stmt.For { target, iter, body, orelse, line } => {
+            let t = ast_convert_expr(mut vm, target, line)
+            let it = ast_convert_expr(mut vm, iter, line)
+            let b = ast_convert_stmts(mut vm, body)
+            let o = ast_convert_stmts(mut vm, orelse)
+            ast_make_node(mut vm, "For", [("target", t), ("iter", it), ("body", b), ("orelse", o)], line)
+        }
+        Stmt.While { cond, body, orelse, line } => {
+            let t = ast_convert_expr(mut vm, cond, line)
+            let b = ast_convert_stmts(mut vm, body)
+            let o = ast_convert_stmts(mut vm, orelse)
+            ast_make_node(mut vm, "While", [("test", t), ("body", b), ("orelse", o)], line)
+        }
+        Stmt.With { items, body, line } => {
+            let ws: Vec<PyVal> = []
+            for wi in items {
+                let ctx = ast_convert_expr(mut vm, wi.context, line)
+                let av = match wi.as_var { .Some(e) => ast_convert_expr(mut vm, e, line), .None => PyVal.NoneVal }
+                ws.push(ast_make_node(mut vm, "withitem", [("context_expr", ctx), ("optional_vars", av)], line))
+            }
+            let b = ast_convert_stmts(mut vm, body)
+            ast_make_node(mut vm, "With", [("items", vm_make_list(mut vm, ws)), ("body", b)], line)
+        }
+        Stmt.Try { body, handlers, orelse, finalbody, line } => {
+            let b = ast_convert_stmts(mut vm, body)
+            let hs: Vec<PyVal> = []
+            for h in handlers {
+                let ht = match h.exc_type { .Some(e) => ast_convert_expr(mut vm, e, h.line), .None => PyVal.NoneVal }
+                let hn = match h.name { .Some(s) => PyVal.Str(s.clone()), .None => PyVal.NoneVal }
+                let hb = ast_convert_stmts(mut vm, h.body)
+                hs.push(ast_make_node(mut vm, "ExceptHandler", [("type", ht), ("name", hn), ("body", hb)], h.line))
+            }
+            let o = ast_convert_stmts(mut vm, orelse)
+            let fb = ast_convert_stmts(mut vm, finalbody)
+            ast_make_node(mut vm, "Try", [("body", b), ("handlers", vm_make_list(mut vm, hs)), ("orelse", o), ("finalbody", fb)], line)
+        }
+        Stmt.Raise { exc, cause, line } => {
+            let ev = match exc { .Some(e) => ast_convert_expr(mut vm, e, line), .None => PyVal.NoneVal }
+            let cv = match cause { .Some(e) => ast_convert_expr(mut vm, e, line), .None => PyVal.NoneVal }
+            ast_make_node(mut vm, "Raise", [("exc", ev), ("cause", cv)], line)
+        }
+        Stmt.Assert { cond, msg, line } => {
+            let tv = ast_convert_expr(mut vm, cond, line)
+            let mv = match msg { .Some(e) => ast_convert_expr(mut vm, e, line), .None => PyVal.NoneVal }
+            ast_make_node(mut vm, "Assert", [("test", tv), ("msg", mv)], line)
+        }
+        Stmt.Del { targets, line } => {
+            let ts: Vec<PyVal> = []
+            for t in targets { ts.push(ast_convert_expr(mut vm, t, line)) }
+            ast_make_node(mut vm, "Delete", [("targets", vm_make_list(mut vm, ts))], line)
+        }
+        Stmt.Global { names, line } => {
+            let ns: Vec<PyVal> = []
+            for n in names { ns.push(PyVal.Str(n.clone())) }
+            ast_make_node(mut vm, "Global", [("names", vm_make_list(mut vm, ns))], line)
+        }
+        Stmt.Nonlocal { names, line } => {
+            let ns: Vec<PyVal> = []
+            for n in names { ns.push(PyVal.Str(n.clone())) }
+            ast_make_node(mut vm, "Nonlocal", [("names", vm_make_list(mut vm, ns))], line)
+        }
+        Stmt.Pass { line } => ast_make_node(mut vm, "Pass", [], line),
+        Stmt.Break { line } => ast_make_node(mut vm, "Break", [], line),
+        Stmt.Continue { line } => ast_make_node(mut vm, "Continue", [], line),
+        _ => ast_make_node(mut vm, "Pass", [], 1),
+    }
+}
+
+fn ast_walk_collect(vm: Vm, root: PyVal) -> Vec<PyVal> {
+    let out: Vec<PyVal> = []
+    let queue: Vec<PyVal> = [root.clone()]
+    let qi: u64 = 0
+    while qi < queue.len() {
+        let cur = queue[qi].clone()
+        qi += 1
+        out.push(cur.clone())
+        if cur is PyVal.Obj(oid) && oid < vm.heap.len() && vm.heap[oid] is HeapObj.Instance(inst) {
+            for (k, v) in inst.attrs {
+                if k == "_fields" || k == "lineno" || k == "col_offset" { continue }
+                if v is PyVal.Obj(vid) && vid < vm.heap.len() {
+                    match vm.heap[vid] {
+                        HeapObj.Instance(ci) if ci.native_kind == "AstNode" => queue.push(v.clone()),
+                        HeapObj.List(xs) => {
+                            for x in xs {
+                                if x is PyVal.Obj(xid) && xid < vm.heap.len() && vm.heap[xid] is HeapObj.Instance(xi) && xi.native_kind == "AstNode" {
+                                    queue.push(x.clone())
+                                }
+                            }
+                        }
+                        _ => ()
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn ast_literal_eval_expr(mut vm: Vm, e: Expr) -> Result<PyVal, VmErr> {
+    match e {
+        Expr.NoneLit => .Ok(PyVal.NoneVal),
+        Expr.BoolLit(b) => .Ok(PyVal.Bool(b)),
+        Expr.IntLit(n) => .Ok(PyVal.Int(n)),
+        Expr.BigIntLit(hi, lo) => .Ok(vm_alloc_val(mut vm, move HeapObj.BigInt { neg: false, hi, lo })),
+        Expr.FloatLit(f) => .Ok(PyVal.Float(f)),
+        Expr.StrLit(s) => .Ok(PyVal.Str(s.clone())),
+        Expr.BytesLit(bs) => .Ok(PyVal.Bytes(bs.clone())),
+        Expr.Unary { op: UnOp.Neg, operand } => {
+            match ast_literal_eval_expr(mut vm, operand.view())? {
+                PyVal.Int(n) => .Ok(PyVal.Int(-n)),
+                PyVal.Float(f) => .Ok(PyVal.Float(-f)),
+                _ => .Err(vm_exc_err(mut vm, "ValueError", "malformed node or string")),
+            }
+        }
+        Expr.List(xs) => {
+            let out: Vec<PyVal> = []
+            for x in xs { out.push(ast_literal_eval_expr(mut vm, x)?) }
+            .Ok(vm_make_list(mut vm, out))
+        }
+        Expr.Tuple(xs) => {
+            let out: Vec<PyVal> = []
+            for x in xs { out.push(ast_literal_eval_expr(mut vm, x)?) }
+            .Ok(vm_make_tuple(mut vm, out))
+        }
+        Expr.Set(xs) => {
+            let out: Vec<PyVal> = []
+            for x in xs { out.push(ast_literal_eval_expr(mut vm, x)?) }
+            .Ok(vm_alloc_val(mut vm, move HeapObj.Set { items: out, frozen: false }))
+        }
+        Expr.Dict(ps) => {
+            let pairs: Vec<(PyVal, PyVal)> = []
+            for (ko, v) in ps {
+                let .Some(ke) = ko else { return .Err(vm_exc_err(mut vm, "ValueError", "malformed dict literal")) }
+                let kv = ast_literal_eval_expr(mut vm, ke)?
+                let vv = ast_literal_eval_expr(mut vm, v)?
+                pairs.push((kv, vv))
+            }
+            .Ok(vm_make_dict(mut vm, pairs))
+        }
+        _ => .Err(vm_exc_err(mut vm, "ValueError", "malformed node or string")),
+    }
+}
+
+pub fn vm_build_ast_module(mut vm: Vm, obj_cls: u64) -> u64 {
+    let ast_cls = ast_class_id(mut vm, "AST")
+    let empty_t = vm_make_tuple(mut vm, [])
+    vm_class_set_attr(mut vm, ast_cls, "_fields", empty_t)
+    let node_names: [str; 48] = [
+        "Module", "FunctionDef", "AsyncFunctionDef", "ClassDef", "Import", "ImportFrom",
+        "Call", "Name", "Constant", "Attribute", "Assign", "AnnAssign", "AugAssign",
+        "Expr", "Lambda", "Return", "If", "For", "AsyncFor", "While", "With", "AsyncWith",
+        "Try", "ExceptHandler", "Dict", "List", "Tuple", "Set", "Subscript", "BinOp",
+        "BoolOp", "UnaryOp", "IfExp", "DictComp", "ListComp", "SetComp", "GeneratorExp",
+        "NamedExpr", "FormattedValue", "Slice", "Starred", "Pass", "Break", "Continue",
+        "Raise", "Assert", "Compare", "JoinedStr",
+    ]
+    let attrs: Vec<(str, PyVal)> = [
+        ("NodeVisitor", PyVal.Obj(obj_cls)),
+        ("NodeTransformer", PyVal.Obj(obj_cls)),
+        ("AST", PyVal.Obj(ast_cls)),
+        ("alias", PyVal.Obj(ast_class_id(mut vm, "alias"))),
+        ("arg", PyVal.Obj(ast_class_id(mut vm, "arg"))),
+        ("arguments", PyVal.Obj(ast_class_id(mut vm, "arguments"))),
+        ("keyword", PyVal.Obj(ast_class_id(mut vm, "keyword"))),
+        ("withitem", PyVal.Obj(ast_class_id(mut vm, "withitem"))),
+        ("comprehension", PyVal.Obj(ast_class_id(mut vm, "comprehension"))),
+        ("Delete", PyVal.Obj(ast_class_id(mut vm, "Delete"))),
+        ("Global", PyVal.Obj(ast_class_id(mut vm, "Global"))),
+        ("Nonlocal", PyVal.Obj(ast_class_id(mut vm, "Nonlocal"))),
+        ("Yield", PyVal.Obj(ast_class_id(mut vm, "Yield"))),
+        ("YieldFrom", PyVal.Obj(ast_class_id(mut vm, "YieldFrom"))),
+        ("Await", PyVal.Obj(ast_class_id(mut vm, "Await"))),
+        ("Load", PyVal.Obj(ast_class_id(mut vm, "Load"))),
+        ("Store", PyVal.Obj(ast_class_id(mut vm, "Store"))),
+        ("Del", PyVal.Obj(ast_class_id(mut vm, "Del"))),
+        ("parse", vm_make_builtin(mut vm, "ast.parse")),
+        ("walk", vm_make_builtin(mut vm, "ast.walk")),
+        ("iter_child_nodes", vm_make_builtin(mut vm, "ast.iter_child_nodes")),
+        ("literal_eval", vm_make_builtin(mut vm, "ast.literal_eval")),
+        ("get_docstring", vm_make_builtin(mut vm, "ast.get_docstring")),
+        ("unparse", vm_make_builtin(mut vm, "trap.ast.unparse")),
+    ]
+    for nm in node_names {
+        let cid = ast_class_id(mut vm, nm)
+        attrs.push((nm.clone(), PyVal.Obj(cid)))
+    }
+    vm_make_mod(mut vm, "ast", attrs)
+}
+
+// ============================================================================
+// Pure-Blood XML `plistlib` (loads / load / dumps / dump)
+// ============================================================================
+
+fn plist_unescape(s: str) -> str {
+    s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
+}
+
+fn plist_skip_ws(s: str, start: u64) -> u64 {
+    let pos = start
+    let n = s.len()
+    while pos < n {
+        let b = s.byte(pos)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            pos += 1
+            continue
+        }
+        // Skip XML comments, <?xml ...?>, <!DOCTYPE ...>
+        if b == '<' && pos + 1 < n {
+            let b1 = s.byte(pos + 1)
+            if b1 == '?' || b1 == '!' {
+                if s[pos..n].starts_with("<!--") {
+                    if (try s[pos..n].find("-->")) is .Ok(rel) {
+                        pos = pos + rel + 3
+                        continue
+                    }
+                }
+                if (try s[pos..n].find(">")) is .Ok(rel) {
+                    pos = pos + rel + 1
+                    continue
+                }
+            }
+        }
+        break
+    }
+    pos
+}
+
+fn plist_read_tag(s: str, start: u64) -> Option<(str, bool, u64)> {
+    let p = plist_skip_ws(s, start)
+    let n = s.len()
+    if p >= n || s.byte(p) != '<' { return .None }
+    let gt = match try s[p..n].find(">") {
+        .Ok(rel) => p + rel,
+        .Err(_) => return .None,
+    }
+    let raw = s[(p + 1)..gt].trim()
+    let self_close = raw.ends_with("/")
+    let inner = if self_close { raw[0..(raw.len() - 1)].trim() } else { raw }
+    // Strip attributes if present (e.g. `plist version="1.0"`)
+    let tag = match try inner.find(" ") {
+        .Ok(sp) => inner[0..sp].clone(),
+        .Err(_) => inner,
+    }
+    .Some((tag, self_close, gt + 1))
+}
+
+fn plist_read_text_until(s: str, start: u64, end_tag: str) -> Option<(str, u64)> {
+    let needle = "</$end_tag>"
+    let n = s.len()
+    let rel = match try s[start..n].find(needle) {
+        .Ok(r) => r,
+        .Err(_) => return .None,
+    }
+    .Some((plist_unescape(s[start..(start + rel)].clone()), start + rel + needle.len()))
+}
+
+fn plist_parse_value(mut vm: Vm, s: str, start: u64) -> Result<(PyVal, u64), str> {
+    let .Some((tag, self_close, after)) = plist_read_tag(s, start) else {
+        return .Err("unexpected EOF in plist")
+    }
+    if tag == "plist" {
+        let (v, p2) = plist_parse_value(mut vm, s, after)?
+        return .Ok((v, p2))
+    }
+    if tag == "true" { return .Ok((PyVal.Bool(true), after)) }
+    if tag == "false" { return .Ok((PyVal.Bool(false), after)) }
+    if tag == "string" || tag == "date" {
+        if self_close { return .Ok((PyVal.Str(""), after)) }
+        let .Some((txt, nxt)) = plist_read_text_until(s, after, tag) else {
+            return .Err("unclosed <$tag>")
+        }
+        return .Ok((PyVal.Str(txt), nxt))
+    }
+    if tag == "integer" {
+        let .Some((txt, nxt)) = plist_read_text_until(s, after, "integer") else {
+            return .Err("unclosed <integer>")
+        }
+        let n = std.num.parse_i64(txt.trim()) catch {
+            std.Malformed { .. } => return .Err("invalid <integer> '$txt'")
+            std.Overflow { .. } => return .Err("overflow <integer> '$txt'")
+        }
+        return .Ok((PyVal.Int(n), nxt))
+    }
+    if tag == "real" {
+        let .Some((txt, nxt)) = plist_read_text_until(s, after, "real") else {
+            return .Err("unclosed <real>")
+        }
+        let f = std.num.parse_f64(txt.trim()) catch {
+            std.Malformed { .. } => return .Err("invalid <real> '$txt'")
+        }
+        return .Ok((PyVal.Float(f), nxt))
+    }
+    if tag == "data" {
+        if self_close { return .Ok((PyVal.Bytes([]), after)) }
+        let .Some((txt, nxt)) = plist_read_text_until(s, after, "data") else {
+            return .Err("unclosed <data>")
+        }
+        let cleaned = txt.replace("\n", "").replace("\r", "").replace(" ", "").replace("\t", "")
+        let dec = std.enc.base64_decode_vec(std.bytes.of_str(cleaned).view_of(), std.enc.Base64.Standard) catch {
+            std.Malformed { .. } => return .Err("invalid base64 in <data>")
+        }
+        return .Ok((PyVal.Bytes(dec), nxt))
+    }
+    if tag == "array" {
+        if self_close { return .Ok((vm_make_list(mut vm, []), after)) }
+        let items: Vec<PyVal> = []
+        let pos = after
+        loop {
+            let p2 = plist_skip_ws(s, pos)
+            if p2 < s.len() && s[p2..s.len()].starts_with("</array>") {
+                return .Ok((vm_make_list(mut vm, items), p2 + 8))
+            }
+            let (v, nxt) = plist_parse_value(mut vm, s, p2)?
+            items.push(v)
+            pos = nxt
+        }
+    }
+    if tag == "dict" {
+        if self_close { return .Ok((vm_make_dict(mut vm, []), after)) }
+        let pairs: Vec<(PyVal, PyVal)> = []
+        let pos = after
+        loop {
+            let p2 = plist_skip_ws(s, pos)
+            if p2 < s.len() && s[p2..s.len()].starts_with("</dict>") {
+                return .Ok((vm_make_dict(mut vm, pairs), p2 + 7))
+            }
+            let .Some((ktag, ksc, kafter)) = plist_read_tag(s, p2) else {
+                return .Err("expected <key> in plist <dict>")
+            }
+            if ktag != "key" { return .Err("expected <key>, got <$ktag>") }
+            let (key_s, after_k) = if ksc { ("", kafter) } else {
+                match plist_read_text_until(s, kafter, "key") {
+                    .Some(t) => t,
+                    .None => return .Err("unclosed <key>"),
+                }
+            }
+            let (val, nxt) = plist_parse_value(mut vm, s, after_k)?
+            pairs.push((PyVal.Str(key_s), val))
+            pos = nxt
+        }
+    }
+    .Err("unsupported plist tag <$tag>")
+}
+
+fn plist_dump_val(vm: Vm, v: PyVal) -> str {
+    match v {
+        PyVal.Bool(b) => if b { "<true/>" } else { "<false/>" },
+        PyVal.Int(n) => "<integer>$n</integer>",
+        PyVal.Float(f) => "<real>$f</real>",
+        PyVal.Str(s) => {
+            let esc = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            "<string>$esc</string>"
+        }
+        PyVal.Bytes(bs) => "<data>${std.enc.base64_str(bs.view_of(), std.enc.Base64.Standard)}</data>",
+        PyVal.Obj(oid) if oid < vm.heap.len() => {
+            match vm.heap[oid] {
+                HeapObj.List(xs) | HeapObj.Tuple(xs) => {
+                    let parts: Vec<str> = ["<array>"]
+                    for x in xs { parts.push(plist_dump_val(vm, x)) }
+                    parts.push("</array>")
+                    std.text.join(parts, "\n")
+                }
+                HeapObj.Dict(ps) => {
+                    let parts: Vec<str> = ["<dict>"]
+                    for (k, val) in ps {
+                        let ks = py_str(vm, k).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                        parts.push("<key>$ks</key>")
+                        parts.push(plist_dump_val(vm, val))
+                    }
+                    parts.push("</dict>")
+                    std.text.join(parts, "\n")
+                }
+                _ => "<string></string>",
+            }
+        }
+        _ => "<string></string>",
+    }
+}
+
+pub fn call_ast_plist_builtin(
+    mut vm: Vm,
+    id: str,
+    bound_self: Option<PyVal>,
+    pos_args: Vec<PyVal>
+) -> Result<Option<PyVal>, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    if id == "ast.parse" {
+        if pos_args.is_empty() { return .Err(vm_exc_err(mut vm, "TypeError", "ast.parse() requires source")) }
+        let src = match pos_args[0] {
+            PyVal.Bytes(bs) => btest.discover.decode_utf8_ascii_fallback(bs.view_of()),
+            other => py_str(vm, other),
+        }
+        let stmts = match parse_python_module(src) {
+            .Ok(st) => st,
+            .Err(msg) => return .Err(vm_exc_err(mut vm, "SyntaxError", msg)),
+        }
+        let body = ast_convert_stmts(mut vm, stmts)
+        return .Ok(.Some(ast_make_node(mut vm, "Module", [("body", body), ("type_ignores", vm_make_list(mut vm, []))], 1)))
+    }
+    if id == "ast.walk" {
+        if pos_args.is_empty() { return .Ok(.Some(vm_make_list(mut vm, []))) }
+        let nodes = ast_walk_collect(vm, pos_args[0])
+        return .Ok(.Some(vm_alloc_val(mut vm, move HeapObj.Iter(PyIter { items: nodes, idx: 0, is_gen: false, gen_id: 0 }))))
+    }
+    if id == "ast.iter_child_nodes" {
+        let out: Vec<PyVal> = []
+        if !pos_args.is_empty() && pos_args[0] is PyVal.Obj(oid) && oid < vm.heap.len() && vm.heap[oid] is HeapObj.Instance(inst) {
+            for (k, v) in inst.attrs {
+                if k == "_fields" || k == "lineno" || k == "col_offset" { continue }
+                if v is PyVal.Obj(vid) && vid < vm.heap.len() {
+                    match vm.heap[vid] {
+                        HeapObj.Instance(ci) if ci.native_kind == "AstNode" => out.push(v.clone()),
+                        HeapObj.List(xs) => {
+                            for x in xs {
+                                if x is PyVal.Obj(xid) && xid < vm.heap.len() && vm.heap[xid] is HeapObj.Instance(xi) && xi.native_kind == "AstNode" {
+                                    out.push(x.clone())
+                                }
+                            }
+                        }
+                        _ => ()
+                    }
+                }
+            }
+        }
+        return .Ok(.Some(vm_make_list(mut vm, out)))
+    }
+    if id == "ast.literal_eval" {
+        if pos_args.is_empty() { return .Err(vm_exc_err(mut vm, "TypeError", "literal_eval() requires 1 argument")) }
+        if pos_args[0] is PyVal.Obj(oid) && oid < vm.heap.len() && vm.heap[oid] is HeapObj.Instance(inst) && inst.native_kind == "AstNode" {
+            return .Ok(.Some(ast_literal_eval_node(mut vm, pos_args[0])?))
+        }
+        let src = py_str(vm, pos_args[0]).trim()
+        let stmts = match parse_python_module(src) {
+            .Ok(st) => st,
+            .Err(msg) => return .Err(vm_exc_err(mut vm, "SyntaxError", msg)),
+        }
+        if stmts.len() == 1 && stmts[0] is Stmt.ExprStmt { expr, .. } {
+            return .Ok(.Some(ast_literal_eval_expr(mut vm, expr)?))
+        }
+        return .Err(vm_exc_err(mut vm, "ValueError", "malformed node or string"))
+    }
+    if id == "ast.get_docstring" {
+        if !pos_args.is_empty() && pos_args[0] is PyVal.Obj(oid) && oid < vm.heap.len() && vm.heap[oid] is HeapObj.Instance(inst) {
+            if attrs_get(inst.attrs.view_of(), "body") is .Some(PyVal.Obj(bid)) && bid < vm.heap.len() && vm.heap[bid] is HeapObj.List(bs) && !bs.is_empty() {
+                if bs[0] is PyVal.Obj(s0) && s0 < vm.heap.len() && vm.heap[s0] is HeapObj.Instance(si) {
+                    if attrs_get(si.attrs.view_of(), "value") is .Some(PyVal.Obj(cid)) && cid < vm.heap.len() && vm.heap[cid] is HeapObj.Instance(ci) {
+                        if attrs_get(ci.attrs.view_of(), "value") is .Some(PyVal.Str(doc)) {
+                            return .Ok(.Some(PyVal.Str(doc)))
+                        }
+                    }
+                }
+            }
+        }
+        return .Ok(.Some(PyVal.NoneVal))
+    }
+    if id == "plistlib.loads" || id == "plistlib.load" {
+        if pos_args.is_empty() { return .Err(vm_exc_err(mut vm, "TypeError", "plistlib.loads() requires data")) }
+        let raw_val = if id == "plistlib.load" {
+            let rfn = vm_getattr(mut vm, pos_args[0], "read")?
+            vm_call(mut vm, rfn, [], [])?
+        } else { pos_args[0].clone() }
+        let txt = match raw_val {
+            PyVal.Bytes(bs) => {
+                if bs.len() >= 6 && bs[0] == 'b' && bs[1] == 'p' && bs[2] == 'l' && bs[3] == 'i' && bs[4] == 's' && bs[5] == 't' {
+                    return .Err(vm_unsupported(mut vm, "binary plist (bplist) requires Stage 1 embed"))
+                }
+                btest.discover.decode_utf8_ascii_fallback(bs.view_of())
+            }
+            other => py_str(vm, other),
+        }
+        match plist_parse_value(mut vm, txt, 0) {
+            .Ok((v, _)) => return .Ok(.Some(v)),
+            .Err(msg) => return .Err(vm_exc_err(mut vm, "ValueError", "Invalid plist: $msg")),
+        }
+    }
+    if id == "plistlib.dumps" {
+        if pos_args.is_empty() { return .Err(vm_exc_err(mut vm, "TypeError", "plistlib.dumps() requires value")) }
+        let body = plist_dump_val(vm, pos_args[0])
+        let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n$body\n</plist>\n"
+        return .Ok(.Some(PyVal.Bytes(std.bytes.of_str(xml))))
+    }
+    if id == "plistlib.dump" {
+        if pos_args.len() < 2 { return .Err(vm_exc_err(mut vm, "TypeError", "plistlib.dump(value, fp)")) }
+        let data = call_ast_plist_builtin(mut vm, "plistlib.dumps", .None, [pos_args[0].clone()])? ?? PyVal.Bytes([])
+        let wfn = vm_getattr(mut vm, pos_args[1], "write")?
+        let _ = vm_call(mut vm, wfn, [data], [])?
+        return .Ok(.Some(PyVal.NoneVal))
+    }
+    if id == "html.parser.HTMLParser.feed" {
+        let (p_obj, data_v) = match bound_self {
+            .Some(sv) => if !pos_args.is_empty() { (sv.clone(), pos_args[0].clone()) } else { return .Ok(.Some(PyVal.NoneVal)) },
+            .None => if pos_args.len() >= 2 { (pos_args[0].clone(), pos_args[1].clone()) } else { return .Ok(.Some(PyVal.NoneVal)) },
+        }
+        html_parser_feed(mut vm, p_obj, py_str(vm, data_v))?
+        return .Ok(.Some(PyVal.NoneVal))
+    }
+    if id.starts_with("decimal.Decimal.") {
+        return call_decimal_builtin(mut vm, id, bound_self, pos_args)
+    }
+    if id.starts_with("queue.") {
+        return call_queue_builtin(mut vm, id, bound_self, pos_args)
+    }
+    .Ok(.None)
+}
+
+fn call_queue_builtin(mut vm: Vm, id: str, bound_self: Option<PyVal>, pos_args: Vec<PyVal>) -> Result<Option<PyVal>, VmErr> {
+    let (self_v, arg0_opt): (PyVal, Option<PyVal>) = match bound_self {
+        .Some(sv) => (sv.clone(), if !pos_args.is_empty() { .Some(pos_args[0].clone()) } else { .None }),
+        .None => if !pos_args.is_empty() {
+            (pos_args[0].clone(), if pos_args.len() >= 2 { .Some(pos_args[1].clone()) } else { .None })
+        } else { return .Ok(.Some(PyVal.NoneVal)) },
+    }
+    let PyVal.Obj(oid) = self_v else { return .Ok(.Some(PyVal.NoneVal)) }
+    if oid >= vm.heap.len() { return .Ok(.Some(PyVal.NoneVal)) }
+    if id == "queue.Queue.__init__" {
+        let items = vm_make_list(mut vm, [])
+        let maxsz = match arg0_opt { .Some(v) => py_as_i64(v) ?? 0, .None => 0 }
+        vm_inst_set_attr(mut vm, oid, "_items", items)
+        vm_inst_set_attr(mut vm, oid, "maxsize", PyVal.Int(maxsz))
+        return .Ok(.Some(PyVal.NoneVal))
+    }
+    let lid_opt: Option<u64> = if vm.heap[oid] is HeapObj.Instance(inst) {
+        match attrs_get(inst.attrs.view_of(), "_items") {
+            .Some(PyVal.Obj(l)) => .Some(l),
+            _ => .None,
+        }
+    } else { .None }
+    let .Some(lid) = lid_opt else { return .Ok(.Some(PyVal.NoneVal)) }
+    if id == "queue.Queue.put" {
+        if arg0_opt is .Some(v) {
+            vm_list_push(mut vm, lid, v)
+        }
+        return .Ok(.Some(PyVal.NoneVal))
+    }
+    if id == "queue.Queue.qsize" {
+        let n: i64 = if lid < vm.heap.len() && vm.heap[lid] is HeapObj.List(xs) { xs.len().to_i64() } else { 0 }
+        return .Ok(.Some(PyVal.Int(n)))
+    }
+    if id == "queue.Queue.empty" {
+        let emp = !(lid < vm.heap.len() && vm.heap[lid] is HeapObj.List(xs) && !xs.is_empty())
+        return .Ok(.Some(PyVal.Bool(emp)))
+    }
+    if id == "queue.Queue.full" {
+        return .Ok(.Some(PyVal.Bool(false)))
+    }
+    if id == "queue.Queue.get" || id == "queue.LifoQueue.get" {
+        let is_lifo = id == "queue.LifoQueue.get"
+        let cur: Vec<PyVal> = if lid < vm.heap.len() && vm.heap[lid] is HeapObj.List(xs) { xs.clone() } else { [] }
+        if cur.is_empty() {
+            return .Err(vm_exc_err(mut vm, "Empty", ""))
+        }
+        if is_lifo {
+            let item = cur[cur.len() - 1].clone()
+            let rem = cur.slice(0, cur.len() - 1)
+            vm_heap_put(mut vm, lid, move HeapObj.List(rem))
+            return .Ok(.Some(item))
+        }
+        let item = cur[0].clone()
+        let rem = cur.slice(1, cur.len())
+        vm_heap_put(mut vm, lid, move HeapObj.List(rem))
+        return .Ok(.Some(item))
+    }
+    .Ok(.None)
+}
+
+fn call_decimal_builtin(mut vm: Vm, id: str, bound_self: Option<PyVal>, pos_args: Vec<PyVal>) -> Result<Option<PyVal>, VmErr> {
+    let (self_v, arg0_opt): (PyVal, Option<PyVal>) = match bound_self {
+        .Some(sv) => (sv.clone(), if !pos_args.is_empty() { .Some(pos_args[0].clone()) } else { .None }),
+        .None => if !pos_args.is_empty() {
+            (pos_args[0].clone(), if pos_args.len() >= 2 { .Some(pos_args[1].clone()) } else { .None })
+        } else { return .Ok(.Some(PyVal.NoneVal)) },
+    }
+    if id == "decimal.Decimal.__init__" {
+        let raw_v = arg0_opt ?? PyVal.Int(0)
+        let (fval, sval): (f64, str) = match raw_v {
+            PyVal.Int(n) => (n.to_f64(), "$n"),
+            PyVal.Float(f) => (f, "$f"),
+            PyVal.Str(s) => {
+                let st = s.trim()
+                let f = std.num.parse_f64(st) catch {
+                    std.Malformed { .. } => return .Err(vm_exc_err(mut vm, "InvalidOperation", "invalid Decimal literal '$s'"))
+                }
+                (f, st)
+            }
+            PyVal.Obj(oid) if oid < vm.heap.len() => {
+                if vm.heap[oid] is HeapObj.Instance(inst) && inst.native_kind == "Decimal" {
+                    let fv = py_as_f64(attrs_get(inst.attrs.view_of(), "_val") ?? PyVal.Float(0.0)) ?? 0.0
+                    let sv = py_str(vm, attrs_get(inst.attrs.view_of(), "_str") ?? PyVal.Str("0"))
+                    (fv, sv)
+                } else {
+                    return .Err(vm_exc_err(mut vm, "InvalidOperation", "invalid Decimal argument"))
+                }
+            }
+            _ => return .Err(vm_exc_err(mut vm, "InvalidOperation", "invalid Decimal argument")),
+        }
+        if self_v is PyVal.Obj(sid) {
+            vm_inst_set_attr(mut vm, sid, "_val", PyVal.Float(fval))
+            vm_inst_set_attr(mut vm, sid, "_str", PyVal.Str(sval))
+            vm_inst_set_kind(mut vm, sid, "Decimal")
+        }
+        return .Ok(.Some(PyVal.NoneVal))
+    }
+    let (fv, sv): (f64, str) = if self_v is PyVal.Obj(oid) && oid < vm.heap.len() && vm.heap[oid] is HeapObj.Instance(inst) {
+        (
+            py_as_f64(attrs_get(inst.attrs.view_of(), "_val") ?? PyVal.Float(0.0)) ?? 0.0,
+            py_str(vm, attrs_get(inst.attrs.view_of(), "_str") ?? PyVal.Str("0")),
+        )
+    } else { (0.0, "0") }
+    if id == "decimal.Decimal.__str__" { return .Ok(.Some(PyVal.Str(sv))) }
+    if id == "decimal.Decimal.__repr__" { return .Ok(.Some(PyVal.Str("Decimal('$sv')"))) }
+    if id == "decimal.Decimal.__float__" { return .Ok(.Some(PyVal.Float(fv))) }
+    if id == "decimal.Decimal.__int__" { return .Ok(.Some(PyVal.Int(fv.to_i64()))) }
+    if id == "decimal.Decimal.quantize" { return .Ok(.Some(self_v.clone())) }
+    .Ok(.None)
+}
+
+fn ast_literal_eval_node(mut vm: Vm, node: PyVal) -> Result<PyVal, VmErr> {
+    let PyVal.Obj(oid) = node else { return .Err(vm_exc_err(mut vm, "ValueError", "malformed node")) }
+    if oid >= vm.heap.len() { return .Err(vm_exc_err(mut vm, "ValueError", "malformed node")) }
+    let (cname, attrs) = if vm.heap[oid] is HeapObj.Instance(inst) {
+        let cn = if inst.class_id < vm.heap.len() && vm.heap[inst.class_id] is HeapObj.Class(c) { c.name.clone() } else { "" }
+        (cn, inst.attrs.clone())
+    } else { return .Err(vm_exc_err(mut vm, "ValueError", "malformed node")) }
+    if cname == "Constant" {
+        return .Ok(attrs_get(attrs.view_of(), "value") ?? PyVal.NoneVal)
+    }
+    if cname == "Tuple" || cname == "List" || cname == "Set" {
+        let out: Vec<PyVal> = []
+        if attrs_get(attrs.view_of(), "elts") is .Some(PyVal.Obj(lid)) && lid < vm.heap.len() && vm.heap[lid] is HeapObj.List(xs) {
+            let xcopy = xs.clone()
+            for x in xcopy { out.push(ast_literal_eval_node(mut vm, x)?) }
+        }
+        if cname == "Tuple" { return .Ok(vm_make_tuple(mut vm, out)) }
+        if cname == "List" { return .Ok(vm_make_list(mut vm, out)) }
+        return .Ok(vm_alloc_val(mut vm, move HeapObj.Set { items: out, frozen: false }))
+    }
+    if cname == "Dict" {
+        let pairs: Vec<(PyVal, PyVal)> = []
+        if attrs_get(attrs.view_of(), "keys") is .Some(PyVal.Obj(kid)) && attrs_get(attrs.view_of(), "values") is .Some(PyVal.Obj(vid))
+            && kid < vm.heap.len() && vid < vm.heap.len()
+        {
+            if vm.heap[kid] is HeapObj.List(ks) && vm.heap[vid] is HeapObj.List(vs) {
+                let kcopy = ks.clone()
+                let vcopy = vs.clone()
+                for i in 0u64..std.num.min(kcopy.len(), vcopy.len()) {
+                    let kv = ast_literal_eval_node(mut vm, kcopy[i])?
+                    let vv = ast_literal_eval_node(mut vm, vcopy[i])?
+                    pairs.push((kv, vv))
+                }
+            }
+        }
+        return .Ok(vm_make_dict(mut vm, pairs))
+    }
+    .Err(vm_exc_err(mut vm, "ValueError", "malformed node or string: $cname"))
+}
+
+fn html_parse_attrs(mut vm: Vm, raw: str) -> PyVal {
+    let out: Vec<PyVal> = []
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (raw.byte(i) == ' ' || raw.byte(i) == '\t' || raw.byte(i) == '\n' || raw.byte(i) == '\r') { i += 1 }
+        if i >= n { break }
+        let ks = i
+        while i < n && raw.byte(i) != '=' && raw.byte(i) != ' ' && raw.byte(i) != '\t' && raw.byte(i) != '\n' && raw.byte(i) != '/' { i += 1 }
+        let key = str_to_lower(raw[ks..i].clone())
+        if key.is_empty() { i += 1; continue }
+        while i < n && (raw.byte(i) == ' ' || raw.byte(i) == '\t') { i += 1 }
+        let val = PyVal.NoneVal
+        if i < n && raw.byte(i) == '=' {
+            i += 1
+            while i < n && (raw.byte(i) == ' ' || raw.byte(i) == '\t') { i += 1 }
+            if i < n && (raw.byte(i) == '"' || raw.byte(i) == '\'') {
+                let q = raw.byte(i)
+                i += 1
+                let vs = i
+                while i < n && raw.byte(i) != q { i += 1 }
+                val = PyVal.Str(plist_unescape(raw[vs..i].clone()))
+                if i < n { i += 1 }
+            } else {
+                let vs = i
+                while i < n && raw.byte(i) != ' ' && raw.byte(i) != '\t' && raw.byte(i) != '\n' && raw.byte(i) != '\r' { i += 1 }
+                val = PyVal.Str(plist_unescape(raw[vs..i].clone()))
+            }
+        }
+        out.push(vm_make_tuple(mut vm, [PyVal.Str(key), val]))
+    }
+    vm_make_list(mut vm, out)
+}
+
+fn html_parser_feed(mut vm: Vm, parser: PyVal, data: str) -> Result<(), VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let n = data.len()
+    let i: u64 = 0
+    while i < n {
+        if data.byte(i) == '<' {
+            if data[i..n].starts_with("<!--") {
+                if (try data[i..n].find("-->")) is .Ok(rel) { i = i + rel + 3; continue }
+                break
+            }
+            if data[i..n].starts_with("<!") || data[i..n].starts_with("<?") {
+                if (try data[i..n].find(">")) is .Ok(rel) { i = i + rel + 1; continue }
+                break
+            }
+            let gt = match try data[i..n].find(">") { .Ok(rel) => i + rel, .Err(_) => break }
+            let inside = data[(i + 1)..gt].trim()
+            i = gt + 1
+            if inside.is_empty() { continue }
+            if inside.starts_with("/") {
+                let tag = str_to_lower(inside[1..inside.len()].trim())
+                if vm_getattr(mut vm, parser, "handle_endtag") is .Ok(fnv) {
+                    let _ = vm_call(mut vm, fnv, [PyVal.Str(tag)], [])?
+                }
+            } else {
+                let self_close = inside.ends_with("/")
+                let clean = if self_close { inside[0..(inside.len() - 1)].trim() } else { inside }
+                let sp = 0u64
+                while sp < clean.len() && clean.byte(sp) != ' ' && clean.byte(sp) != '\t' && clean.byte(sp) != '\n' && clean.byte(sp) != '\r' { sp += 1 }
+                let tag = str_to_lower(clean[0..sp].clone())
+                let attr_raw = if sp < clean.len() { clean[sp..clean.len()].clone() } else { "" }
+                let attrs_v = html_parse_attrs(mut vm, attr_raw)
+                if vm_getattr(mut vm, parser, "handle_starttag") is .Ok(fnv) {
+                    let _ = vm_call(mut vm, fnv, [PyVal.Str(tag.clone()), attrs_v], [])?
+                }
+                if self_close {
+                    if vm_getattr(mut vm, parser, "handle_endtag") is .Ok(fnv) {
+                        let _ = vm_call(mut vm, fnv, [PyVal.Str(tag)], [])?
+                    }
+                }
+            }
+        } else {
+            let next_lt = match try data[i..n].find("<") { .Ok(rel) => i + rel, .Err(_) => n }
+            let txt = plist_unescape(data[i..next_lt].clone())
+            i = next_lt
+            if !txt.is_empty() {
+                if vm_getattr(mut vm, parser, "handle_data") is .Ok(fnv) {
+                    let _ = vm_call(mut vm, fnv, [PyVal.Str(txt)], [])?
+                }
+            }
+        }
+    }
+    .Ok(())
+}

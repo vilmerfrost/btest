@@ -309,6 +309,200 @@ fn is_str_prefix_char(b: u8) -> bool {
     b == 'r' || b == 'R' || b == 'b' || b == 'B' || b == 'u' || b == 'U' || b == 'f' || b == 'F'
 }
 
+priv fn lex_string_literal(data: [u8], mut pos: u64, mut line: u64, str_pref_len: u64) -> Result<Token, str> {
+    let n = data.len()
+    let is_raw = false
+    let is_bytes = false
+    let is_fstr = false
+    for pi in 0u64..str_pref_len {
+        let pc = data[pos + pi]
+        if pc == 'r' || pc == 'R' { is_raw = true }
+        else if pc == 'b' || pc == 'B' { is_bytes = true }
+        else if pc == 'f' || pc == 'F' { is_fstr = true }
+    }
+    if is_bytes && is_fstr {
+        return .Err("SyntaxError at line $line: cannot combine bytes and f-string prefixes")
+    }
+    let start_line = line
+    pos += str_pref_len
+    let q = data[pos]
+    let is_triple = pos + 2 < n && data[pos + 1] == q && data[pos + 2] == q
+    pos += if is_triple { 3 } else { 1 }
+
+    let raw_buf = std.bytes.Bytes.new()
+    let closed = false
+    let f_brace_depth: u64 = 0
+    while pos < n {
+        let c = data[pos]
+        if is_fstr {
+            if c == '{' {
+                if pos + 1 < n && data[pos + 1] == '{' && f_brace_depth == 0 {
+                    raw_buf.push_byte('{'); raw_buf.push_byte('{'); pos += 2; continue
+                }
+                f_brace_depth += 1; raw_buf.push_byte(c); pos += 1; continue
+            } else if c == '}' {
+                if f_brace_depth > 0 {
+                    f_brace_depth -= 1; raw_buf.push_byte(c); pos += 1; continue
+                } else if pos + 1 < n && data[pos + 1] == '}' {
+                    raw_buf.push_byte('}'); raw_buf.push_byte('}'); pos += 2; continue
+                }
+            }
+        }
+        if f_brace_depth == 0 {
+            if is_triple {
+                if c == q && pos + 2 < n && data[pos + 1] == q && data[pos + 2] == q {
+                    pos += 3; closed = true; break
+                }
+            } else {
+                if c == q { pos += 1; closed = true; break }
+                if c == '\n' { return .Err("SyntaxError at line $start_line: unterminated string literal") }
+            }
+        }
+        if c == '\\' && pos + 1 < n {
+            if data[pos + 1] == '\n' { line += 1 }
+            raw_buf.push_byte('\\'); raw_buf.push_byte(data[pos + 1]); pos += 2; continue
+        }
+        if c == '\n' { line += 1 }
+        raw_buf.push_byte(c)
+        pos += 1
+    }
+    if !closed { return .Err("SyntaxError at line $start_line: unterminated string literal") }
+
+    let raw_vec = std.bytes.Bytes.into_vec(move raw_buf)
+    if is_fstr {
+        let raw_s = btest.discover.decode_utf8_ascii_fallback(raw_vec.view_of())
+        let tag_s = if is_raw { "R$raw_s" } else { "N$raw_s" }
+        return .Ok(tok_text(TokKind.FStr, tag_s, start_line))
+    }
+    if is_bytes {
+        let bval = if is_raw { raw_vec } else { unescape_py_str(raw_vec.view_of(), true)? }
+        return .Ok(Token { kind: TokKind.Bytes, text: "", int_val: 0, float_val: 0.0, bytes_val: bval, line: start_line })
+    }
+    let svec = if is_raw { raw_vec } else { unescape_py_str(raw_vec.view_of(), false)? }
+    .Ok(tok_text(TokKind.Str, btest.discover.decode_utf8_ascii_fallback(svec.view_of()), start_line))
+}
+
+priv fn lex_number_literal(data: [u8], mut pos: u64, line: u64) -> Result<Token, str> {
+    let n = data.len()
+    let b = data[pos]
+    let is_float = false
+    let base: u64 = 10
+    if b == '0' && pos + 1 < n {
+        let nb = data[pos + 1]
+        if nb == 'x' || nb == 'X' { base = 16; pos += 2 }
+        else if nb == 'o' || nb == 'O' { base = 8; pos += 2 }
+        else if nb == 'b' || nb == 'B' { base = 2; pos += 2 }
+    }
+    if base != 10 {
+        let hi: u64 = 0; let lo: u64 = 0
+        let base_shift: u64 = if base == 16 { 4 } else if base == 8 { 3 } else { 1 }
+        while pos < n {
+            let c = data[pos]
+            if c == '_' { pos += 1; continue }
+            let d_opt: Option<u64> = if base == 16 && is_hex_digit(c) { .Some(hex_val(c)) }
+                else if base == 8 && c >= '0' && c <= '7' { .Some((c - '0').to_u64()) }
+                else if base == 2 && (c == '0' || c == '1') { .Some((c - '0').to_u64()) }
+                else { .None }
+            let .Some(d) = d_opt else { break }
+            let top_mask = 0xffffffffffffffffu64 << (64u64 - base_shift)
+            if (hi & top_mask) != 0u64 {
+                return .Err("UnsupportedFeature: integer literal exceeds 128 bits at line $line")
+            }
+            hi = (hi << base_shift) | (lo >> (64u64 - base_shift))
+            lo = (lo << base_shift) | d
+            pos += 1
+        }
+        if hi == 0u64 && lo <= 0x7fffffffffffffffu64 {
+            return .Ok(Token { kind: TokKind.Int, text: "", int_val: lo.to_i64(), float_val: 0.0, bytes_val: [], line })
+        }
+        return .Ok(Token { kind: TokKind.BigInt, text: "$hi:$lo", int_val: 0, float_val: 0.0, bytes_val: [], line })
+    }
+    let clean = std.bytes.Bytes.new()
+    while pos < n {
+        let c = data[pos]
+        if c == '_' { pos += 1 }
+        else if c >= '0' && c <= '9' { clean.push_byte(c); pos += 1 }
+        else if c == '.' && !is_float { is_float = true; clean.push_byte(c); pos += 1 }
+        else if c == 'e' || c == 'E' {
+            is_float = true; clean.push_byte(c); pos += 1
+            if pos < n && (data[pos] == '+' || data[pos] == '-') { clean.push_byte(data[pos]); pos += 1 }
+        } else { break }
+    }
+    if pos < n && (data[pos] == 'j' || data[pos] == 'J') {
+        return .Err("UnsupportedFeature: complex number literal at line $line")
+    }
+    let num_s = clean.to_str() catch { std.Malformed { .. } => return .Err("invalid number literal at line $line") }
+    if is_float {
+        let fv = std.num.parse_f64(num_s) catch { std.Malformed { .. } => return .Err("invalid float literal '$num_s' at line $line") }
+        return .Ok(Token { kind: TokKind.Float, text: num_s, int_val: 0, float_val: fv, bytes_val: [], line })
+    }
+    let iv = std.num.parse_i64(num_s) catch {
+        std.Malformed { .. } => return .Err("invalid int literal '$num_s' at line $line")
+        std.Overflow { .. } => return .Err("UnsupportedFeature: arbitrary-precision int literal '$num_s' at line $line")
+    }
+    .Ok(Token { kind: TokKind.Int, text: num_s, int_val: iv, float_val: 0.0, bytes_val: [], line })
+}
+
+priv fn lex_operator_token(data: [u8], mut pos: u64, line: u64, mut paren_depth: u64) -> Result<Token, str> {
+    let n = data.len()
+    let b = data[pos]
+    if pos + 2 < n {
+        let b1 = data[pos + 1]; let b2 = data[pos + 2]
+        if b == '.' && b1 == '.' && b2 == '.' { pos += 3; return .Ok(tok_simple(TokKind.Ellipsis, line)) }
+        if b == '*' && b1 == '*' && b2 == '=' { pos += 3; return .Ok(tok_simple(TokKind.StarStarEq, line)) }
+        if b == '/' && b1 == '/' && b2 == '=' { pos += 3; return .Ok(tok_simple(TokKind.SlashSlashEq, line)) }
+        if b == '<' && b1 == '<' && b2 == '=' { pos += 3; return .Ok(tok_simple(TokKind.LShiftEq, line)) }
+        if b == '>' && b1 == '>' && b2 == '=' { pos += 3; return .Ok(tok_simple(TokKind.RShiftEq, line)) }
+    }
+    if pos + 1 < n {
+        let b1 = data[pos + 1]
+        if b == '=' && b1 == '=' { pos += 2; return .Ok(tok_simple(TokKind.EqEq, line)) }
+        if b == '!' && b1 == '=' { pos += 2; return .Ok(tok_simple(TokKind.NotEq, line)) }
+        if b == '<' && b1 == '=' { pos += 2; return .Ok(tok_simple(TokKind.LtEq, line)) }
+        if b == '>' && b1 == '=' { pos += 2; return .Ok(tok_simple(TokKind.GtEq, line)) }
+        if b == '<' && b1 == '<' { pos += 2; return .Ok(tok_simple(TokKind.LShift, line)) }
+        if b == '>' && b1 == '>' { pos += 2; return .Ok(tok_simple(TokKind.RShift, line)) }
+        if b == '*' && b1 == '*' { pos += 2; return .Ok(tok_simple(TokKind.StarStar, line)) }
+        if b == '/' && b1 == '/' { pos += 2; return .Ok(tok_simple(TokKind.SlashSlash, line)) }
+        if b == '-' && b1 == '>' { pos += 2; return .Ok(tok_simple(TokKind.Arrow, line)) }
+        if b == ':' && b1 == '=' { pos += 2; return .Ok(tok_simple(TokKind.ColonEq, line)) }
+        if b == '+' && b1 == '=' { pos += 2; return .Ok(tok_simple(TokKind.PlusEq, line)) }
+        if b == '-' && b1 == '=' { pos += 2; return .Ok(tok_simple(TokKind.MinusEq, line)) }
+        if b == '*' && b1 == '=' { pos += 2; return .Ok(tok_simple(TokKind.StarEq, line)) }
+        if b == '/' && b1 == '=' { pos += 2; return .Ok(tok_simple(TokKind.SlashEq, line)) }
+        if b == '%' && b1 == '=' { pos += 2; return .Ok(tok_simple(TokKind.PercentEq, line)) }
+        if b == '&' && b1 == '=' { pos += 2; return .Ok(tok_simple(TokKind.AmpEq, line)) }
+        if b == '|' && b1 == '=' { pos += 2; return .Ok(tok_simple(TokKind.PipeEq, line)) }
+        if b == '^' && b1 == '=' { pos += 2; return .Ok(tok_simple(TokKind.CaretEq, line)) }
+        if b == '@' && b1 == '=' { pos += 2; return .Ok(tok_simple(TokKind.AtEq, line)) }
+    }
+    pos += 1
+    if b == '(' { paren_depth += 1; return .Ok(tok_simple(TokKind.LParen, line)) }
+    if b == ')' { if paren_depth > 0 { paren_depth -= 1 }; return .Ok(tok_simple(TokKind.RParen, line)) }
+    if b == '[' { paren_depth += 1; return .Ok(tok_simple(TokKind.LBracket, line)) }
+    if b == ']' { if paren_depth > 0 { paren_depth -= 1 }; return .Ok(tok_simple(TokKind.RBracket, line)) }
+    if b == '{' { paren_depth += 1; return .Ok(tok_simple(TokKind.LBrace, line)) }
+    if b == '}' { if paren_depth > 0 { paren_depth -= 1 }; return .Ok(tok_simple(TokKind.RBrace, line)) }
+    if b == ',' { return .Ok(tok_simple(TokKind.Comma, line)) }
+    if b == ':' { return .Ok(tok_simple(TokKind.Colon, line)) }
+    if b == '.' { return .Ok(tok_simple(TokKind.Dot, line)) }
+    if b == ';' { return .Ok(tok_simple(TokKind.Semi, line)) }
+    if b == '@' { return .Ok(tok_simple(TokKind.At, line)) }
+    if b == '+' { return .Ok(tok_simple(TokKind.Plus, line)) }
+    if b == '-' { return .Ok(tok_simple(TokKind.Minus, line)) }
+    if b == '*' { return .Ok(tok_simple(TokKind.Star, line)) }
+    if b == '/' { return .Ok(tok_simple(TokKind.Slash, line)) }
+    if b == '%' { return .Ok(tok_simple(TokKind.Percent, line)) }
+    if b == '~' { return .Ok(tok_simple(TokKind.Tilde, line)) }
+    if b == '&' { return .Ok(tok_simple(TokKind.Amp, line)) }
+    if b == '|' { return .Ok(tok_simple(TokKind.Pipe, line)) }
+    if b == '^' { return .Ok(tok_simple(TokKind.Caret, line)) }
+    if b == '=' { return .Ok(tok_simple(TokKind.Eq, line)) }
+    if b == '<' { return .Ok(tok_simple(TokKind.Lt, line)) }
+    if b == '>' { return .Ok(tok_simple(TokKind.Gt, line)) }
+    .Err("SyntaxError at line $line: unexpected byte $b")
+}
+
 pub fn lex_python(src: str) -> Result<Vec<Token>, str> {
     let data = std.bytes.of_str(src)
     let n = data.len()
@@ -319,48 +513,29 @@ pub fn lex_python(src: str) -> Result<Vec<Token>, str> {
     let at_line_start = true
     let tokens: Vec<Token> = []
 
-    // Strip UTF-8 BOM if present
-    if n >= 3 && data[0] == 0xefu8 && data[1] == 0xbbu8 && data[2] == 0xbfu8 {
-        pos = 3
-    }
+    if n >= 3 && data[0] == 0xefu8 && data[1] == 0xbbu8 && data[2] == 0xbfu8 { pos = 3 }
 
     while pos < n {
         if at_line_start && paren_depth == 0 {
             let col: u64 = 0
             while pos < n {
                 let b = data[pos]
-                if b == ' ' {
-                    col += 1
-                    pos += 1
-                } else if b == '\t' {
-                    col = ((col / 8) + 1) * 8
-                    pos += 1
-                } else if b == 12u8 {
-                    col = 0
-                    pos += 1
-                } else {
-                    break
-                }
+                if b == ' ' { col += 1; pos += 1 }
+                else if b == '\t' { col = ((col / 8) + 1) * 8; pos += 1 }
+                else if b == 12u8 { col = 0; pos += 1 }
+                else { break }
             }
-            if pos >= n {
-                break
-            }
+            if pos >= n { break }
             let ch = data[pos]
             if ch == '#' {
                 while pos < n && data[pos] != '\n' { pos += 1 }
                 if pos < n && data[pos] == '\n' { pos += 1; line += 1 }
                 continue
             }
-            if ch == '\n' {
-                pos += 1
-                line += 1
-                continue
-            }
+            if ch == '\n' { pos += 1; line += 1; continue }
             if ch == '\r' {
-                pos += 1
-                if pos < n && data[pos] == '\n' { pos += 1 }
-                line += 1
-                continue
+                pos += 1; if pos < n && data[pos] == '\n' { pos += 1 }
+                line += 1; continue
             }
             at_line_start = false
             let cur_indent = indents[indents.len() - 1]
@@ -377,41 +552,18 @@ pub fn lex_python(src: str) -> Result<Vec<Token>, str> {
                 }
             }
         }
-
         if pos >= n { break }
         let b = data[pos]
-
-        // Skip horizontal whitespace
-        if b == ' ' || b == '\t' || b == 12u8 {
-            pos += 1
-            continue
-        }
-
-        // Line continuation with backslash
+        if b == ' ' || b == '\t' || b == 12u8 { pos += 1; continue }
         if b == '\\' {
             pos += 1
             if pos < n && data[pos] == '\r' { pos += 1 }
-            if pos < n && data[pos] == '\n' {
-                pos += 1
-                line += 1
-                continue
-            }
+            if pos < n && data[pos] == '\n' { pos += 1; line += 1; continue }
             return .Err("SyntaxError at line $line: unexpected character after line continuation")
         }
-
-        // Comment
-        if b == '#' {
-            while pos < n && data[pos] != '\n' { pos += 1 }
-            continue
-        }
-
-        // Newline
+        if b == '#' { while pos < n && data[pos] != '\n' { pos += 1 }; continue }
         if b == '\n' || b == '\r' {
-            if b == '\r' && pos + 1 < n && data[pos + 1] == '\n' {
-                pos += 2
-            } else {
-                pos += 1
-            }
+            pos += if b == '\r' && pos + 1 < n && data[pos + 1] == '\n' { 2 } else { 1 }
             line += 1
             if paren_depth == 0 {
                 if !tokens.is_empty() {
@@ -424,221 +576,23 @@ pub fn lex_python(src: str) -> Result<Vec<Token>, str> {
             }
             continue
         }
-
-        // Check for prefixed string literals (r"...", b"...", f"...", rf"...", br"...", etc.)
         let str_pref_len: u64 = 0
         if is_str_prefix_char(b) {
-            if pos + 1 < n && (data[pos + 1] == '\'' || data[pos + 1] == '"') {
-                str_pref_len = 1
-            } else if pos + 2 < n && is_str_prefix_char(data[pos + 1]) && (data[pos + 2] == '\'' || data[pos + 2] == '"') {
-                str_pref_len = 2
-            }
+            if pos + 1 < n && (data[pos + 1] == '\'' || data[pos + 1] == '"') { str_pref_len = 1 }
+            else if pos + 2 < n && is_str_prefix_char(data[pos + 1]) && (data[pos + 2] == '\'' || data[pos + 2] == '"') { str_pref_len = 2 }
         }
-
         if b == '\'' || b == '"' || str_pref_len > 0 {
-            let is_raw = false
-            let is_bytes = false
-            let is_fstr = false
-            for pi in 0u64..str_pref_len {
-                let pc = data[pos + pi]
-                if pc == 'r' || pc == 'R' { is_raw = true }
-                else if pc == 'b' || pc == 'B' { is_bytes = true }
-                else if pc == 'f' || pc == 'F' { is_fstr = true }
-            }
-            if is_bytes && is_fstr {
-                return .Err("SyntaxError at line $line: cannot combine bytes and f-string prefixes")
-            }
-            let start_line = line
-            pos += str_pref_len
-            let q = data[pos]
-            let is_triple = pos + 2 < n && data[pos + 1] == q && data[pos + 2] == q
-            pos += if is_triple { 3 } else { 1 }
-
-            let raw_buf = std.bytes.Bytes.new()
-            let closed = false
-            let f_brace_depth: u64 = 0
-            while pos < n {
-                let c = data[pos]
-                if is_fstr {
-                    // Track nested braces inside f-strings (Python 3.12+ allows same quotes inside `{...}`)
-                    if c == '{' {
-                        if pos + 1 < n && data[pos + 1] == '{' && f_brace_depth == 0 {
-                            raw_buf.push_byte('{')
-                            raw_buf.push_byte('{')
-                            pos += 2
-                            continue
-                        }
-                        f_brace_depth += 1
-                        raw_buf.push_byte(c)
-                        pos += 1
-                        continue
-                    } else if c == '}' {
-                        if f_brace_depth > 0 {
-                            f_brace_depth -= 1
-                            raw_buf.push_byte(c)
-                            pos += 1
-                            continue
-                        } else if pos + 1 < n && data[pos + 1] == '}' {
-                            raw_buf.push_byte('}')
-                            raw_buf.push_byte('}')
-                            pos += 2
-                            continue
-                        }
-                    }
-                }
-                if f_brace_depth == 0 {
-                    if is_triple {
-                        if c == q && pos + 2 < n && data[pos + 1] == q && data[pos + 2] == q {
-                            pos += 3
-                            closed = true
-                            break
-                        }
-                    } else {
-                        if c == q {
-                            pos += 1
-                            closed = true
-                            break
-                        }
-                        if c == '\n' {
-                            return .Err("SyntaxError at line $start_line: unterminated string literal")
-                        }
-                    }
-                }
-                if c == '\\' && pos + 1 < n {
-                    if data[pos + 1] == '\n' { line += 1 }
-                    raw_buf.push_byte('\\')
-                    raw_buf.push_byte(data[pos + 1])
-                    pos += 2
-                    continue
-                }
-                if c == '\n' { line += 1 }
-                raw_buf.push_byte(c)
-                pos += 1
-            }
-            if !closed {
-                return .Err("SyntaxError at line $start_line: unterminated string literal")
-            }
-
-            let raw_vec = std.bytes.Bytes.into_vec(move raw_buf)
-            if is_fstr {
-                // Keep raw f-string body (parser handles `{expr}` and unescaping literal segments!)
-                let raw_s = btest.discover.decode_utf8_ascii_fallback(raw_vec.view_of())
-                let tag_s = if is_raw { "R$raw_s" } else { "N$raw_s" }
-                tokens.push(tok_text(TokKind.FStr, tag_s, start_line))
-            } else if is_bytes {
-                let bval = if is_raw { raw_vec } else { unescape_py_str(raw_vec.view_of(), true)? }
-                tokens.push(Token {
-                    kind: TokKind.Bytes,
-                    text: "",
-                    int_val: 0,
-                    float_val: 0.0,
-                    bytes_val: bval,
-                    line: start_line,
-                })
-            } else {
-                let svec = if is_raw { raw_vec } else { unescape_py_str(raw_vec.view_of(), false)? }
-                let s = btest.discover.decode_utf8_ascii_fallback(svec.view_of())
-                tokens.push(tok_text(TokKind.Str, s, start_line))
-            }
+            tokens.push(lex_string_literal(data.view_of(), mut pos, mut line, str_pref_len)?)
             continue
         }
-
-        // Numbers (int / float)
         if (b >= '0' && b <= '9') || (b == '.' && pos + 1 < n && data[pos + 1] >= '0' && data[pos + 1] <= '9') {
-            let num_start = pos
-            let is_float = false
-            let base: u64 = 10
-            if b == '0' && pos + 1 < n {
-                let nb = data[pos + 1]
-                if nb == 'x' || nb == 'X' { base = 16; pos += 2 }
-                else if nb == 'o' || nb == 'O' { base = 8; pos += 2 }
-                else if nb == 'b' || nb == 'B' { base = 2; pos += 2 }
-            }
-            if base != 10 {
-                let hi: u64 = 0
-                let lo: u64 = 0
-                let base_shift: u64 = if base == 16 { 4 } else if base == 8 { 3 } else { 1 }
-                while pos < n {
-                    let c = data[pos]
-                    if c == '_' { pos += 1; continue }
-                    let d_opt: Option<u64> = if base == 16 && is_hex_digit(c) {
-                        .Some(hex_val(c))
-                    } else if base == 8 && c >= '0' && c <= '7' {
-                        .Some((c - '0').to_u64())
-                    } else if base == 2 && (c == '0' || c == '1') {
-                        .Some((c - '0').to_u64())
-                    } else {
-                        .None
-                    }
-                    let .Some(d) = d_opt else { break }
-                    let top_mask = 0xffffffffffffffffu64 << (64u64 - base_shift)
-                    if (hi & top_mask) != 0u64 {
-                        return .Err("UnsupportedFeature: integer literal exceeds 128 bits at line $line")
-                    }
-                    hi = (hi << base_shift) | (lo >> (64u64 - base_shift))
-                    lo = (lo << base_shift) | d
-                    pos += 1
-                }
-                if hi == 0u64 && lo <= 0x7fffffffffffffffu64 {
-                    tokens.push(Token { kind: TokKind.Int, text: "", int_val: lo.to_i64(), float_val: 0.0, bytes_val: [], line })
-                } else {
-                    tokens.push(Token { kind: TokKind.BigInt, text: "$hi:$lo", int_val: 0, float_val: 0.0, bytes_val: [], line })
-                }
-                continue
-            }
-            let clean = std.bytes.Bytes.new()
-            while pos < n {
-                let c = data[pos]
-                if c == '_' {
-                    pos += 1
-                } else if c >= '0' && c <= '9' {
-                    clean.push_byte(c)
-                    pos += 1
-                } else if c == '.' && !is_float {
-                    is_float = true
-                    clean.push_byte(c)
-                    pos += 1
-                } else if (c == 'e' || c == 'E') {
-                    is_float = true
-                    clean.push_byte(c)
-                    pos += 1
-                    if pos < n && (data[pos] == '+' || data[pos] == '-') {
-                        clean.push_byte(data[pos])
-                        pos += 1
-                    }
-                } else {
-                    break
-                }
-            }
-            if pos < n && (data[pos] == 'j' || data[pos] == 'J') {
-                return .Err("UnsupportedFeature: complex number literal at line $line")
-            }
-            let num_s = clean.to_str() catch {
-                std.Malformed { .. } => return .Err("invalid number literal at line $line")
-            }
-            if is_float {
-                let fv = std.num.parse_f64(num_s) catch {
-                    std.Malformed { .. } => return .Err("invalid float literal '$num_s' at line $line")
-                }
-                tokens.push(Token { kind: TokKind.Float, text: num_s, int_val: 0, float_val: fv, bytes_val: [], line })
-            } else {
-                let iv = std.num.parse_i64(num_s) catch {
-                    std.Malformed { .. } => return .Err("invalid int literal '$num_s' at line $line")
-                    std.Overflow { .. } => return .Err("UnsupportedFeature: arbitrary-precision int literal '$num_s' at line $line")
-                }
-                tokens.push(Token { kind: TokKind.Int, text: num_s, int_val: iv, float_val: 0.0, bytes_val: [], line })
-            }
-            let _ = num_start
+            tokens.push(lex_number_literal(data.view_of(), mut pos, line)?)
             continue
         }
-
-        // Identifiers & keywords
         if is_py_ident_start(b) {
             let start = pos
             pos += 1
-            while pos < n && is_py_ident_cont(data[pos]) {
-                pos += 1
-            }
+            while pos < n && is_py_ident_cont(data[pos]) { pos += 1 }
             let ident = btest.discover.decode_utf8_ascii_fallback(data.view_of()[start..pos])
             match keyword_kind(ident) {
                 .Some(kw) => tokens.push(tok_simple(kw, line)),
@@ -646,80 +600,7 @@ pub fn lex_python(src: str) -> Result<Vec<Token>, str> {
             }
             continue
         }
-
-        // 3-char operators
-        if pos + 2 < n {
-            let b1 = data[pos + 1]
-            let b2 = data[pos + 2]
-            if b == '.' && b1 == '.' && b2 == '.' {
-                tokens.push(tok_simple(TokKind.Ellipsis, line)); pos += 3; continue
-            }
-            if b == '*' && b1 == '*' && b2 == '=' {
-                tokens.push(tok_simple(TokKind.StarStarEq, line)); pos += 3; continue
-            }
-            if b == '/' && b1 == '/' && b2 == '=' {
-                tokens.push(tok_simple(TokKind.SlashSlashEq, line)); pos += 3; continue
-            }
-            if b == '<' && b1 == '<' && b2 == '=' {
-                tokens.push(tok_simple(TokKind.LShiftEq, line)); pos += 3; continue
-            }
-            if b == '>' && b1 == '>' && b2 == '=' {
-                tokens.push(tok_simple(TokKind.RShiftEq, line)); pos += 3; continue
-            }
-        }
-
-        // 2-char operators
-        if pos + 1 < n {
-            let b1 = data[pos + 1]
-            if b == '=' && b1 == '=' { tokens.push(tok_simple(TokKind.EqEq, line)); pos += 2; continue }
-            if b == '!' && b1 == '=' { tokens.push(tok_simple(TokKind.NotEq, line)); pos += 2; continue }
-            if b == '<' && b1 == '=' { tokens.push(tok_simple(TokKind.LtEq, line)); pos += 2; continue }
-            if b == '>' && b1 == '=' { tokens.push(tok_simple(TokKind.GtEq, line)); pos += 2; continue }
-            if b == '<' && b1 == '<' { tokens.push(tok_simple(TokKind.LShift, line)); pos += 2; continue }
-            if b == '>' && b1 == '>' { tokens.push(tok_simple(TokKind.RShift, line)); pos += 2; continue }
-            if b == '*' && b1 == '*' { tokens.push(tok_simple(TokKind.StarStar, line)); pos += 2; continue }
-            if b == '/' && b1 == '/' { tokens.push(tok_simple(TokKind.SlashSlash, line)); pos += 2; continue }
-            if b == '-' && b1 == '>' { tokens.push(tok_simple(TokKind.Arrow, line)); pos += 2; continue }
-            if b == ':' && b1 == '=' { tokens.push(tok_simple(TokKind.ColonEq, line)); pos += 2; continue }
-            if b == '+' && b1 == '=' { tokens.push(tok_simple(TokKind.PlusEq, line)); pos += 2; continue }
-            if b == '-' && b1 == '=' { tokens.push(tok_simple(TokKind.MinusEq, line)); pos += 2; continue }
-            if b == '*' && b1 == '=' { tokens.push(tok_simple(TokKind.StarEq, line)); pos += 2; continue }
-            if b == '/' && b1 == '=' { tokens.push(tok_simple(TokKind.SlashEq, line)); pos += 2; continue }
-            if b == '%' && b1 == '=' { tokens.push(tok_simple(TokKind.PercentEq, line)); pos += 2; continue }
-            if b == '&' && b1 == '=' { tokens.push(tok_simple(TokKind.AmpEq, line)); pos += 2; continue }
-            if b == '|' && b1 == '=' { tokens.push(tok_simple(TokKind.PipeEq, line)); pos += 2; continue }
-            if b == '^' && b1 == '=' { tokens.push(tok_simple(TokKind.CaretEq, line)); pos += 2; continue }
-            if b == '@' && b1 == '=' { tokens.push(tok_simple(TokKind.AtEq, line)); pos += 2; continue }
-        }
-
-        // 1-char operators & delimiters
-        pos += 1
-        if b == '(' { paren_depth += 1; tokens.push(tok_simple(TokKind.LParen, line)) }
-        else if b == ')' { if paren_depth > 0 { paren_depth -= 1 }; tokens.push(tok_simple(TokKind.RParen, line)) }
-        else if b == '[' { paren_depth += 1; tokens.push(tok_simple(TokKind.LBracket, line)) }
-        else if b == ']' { if paren_depth > 0 { paren_depth -= 1 }; tokens.push(tok_simple(TokKind.RBracket, line)) }
-        else if b == '{' { paren_depth += 1; tokens.push(tok_simple(TokKind.LBrace, line)) }
-        else if b == '}' { if paren_depth > 0 { paren_depth -= 1 }; tokens.push(tok_simple(TokKind.RBrace, line)) }
-        else if b == ',' { tokens.push(tok_simple(TokKind.Comma, line)) }
-        else if b == ':' { tokens.push(tok_simple(TokKind.Colon, line)) }
-        else if b == '.' { tokens.push(tok_simple(TokKind.Dot, line)) }
-        else if b == ';' { tokens.push(tok_simple(TokKind.Semi, line)) }
-        else if b == '@' { tokens.push(tok_simple(TokKind.At, line)) }
-        else if b == '+' { tokens.push(tok_simple(TokKind.Plus, line)) }
-        else if b == '-' { tokens.push(tok_simple(TokKind.Minus, line)) }
-        else if b == '*' { tokens.push(tok_simple(TokKind.Star, line)) }
-        else if b == '/' { tokens.push(tok_simple(TokKind.Slash, line)) }
-        else if b == '%' { tokens.push(tok_simple(TokKind.Percent, line)) }
-        else if b == '~' { tokens.push(tok_simple(TokKind.Tilde, line)) }
-        else if b == '&' { tokens.push(tok_simple(TokKind.Amp, line)) }
-        else if b == '|' { tokens.push(tok_simple(TokKind.Pipe, line)) }
-        else if b == '^' { tokens.push(tok_simple(TokKind.Caret, line)) }
-        else if b == '=' { tokens.push(tok_simple(TokKind.Eq, line)) }
-        else if b == '<' { tokens.push(tok_simple(TokKind.Lt, line)) }
-        else if b == '>' { tokens.push(tok_simple(TokKind.Gt, line)) }
-        else {
-            return .Err("SyntaxError at line $line: unexpected byte $b")
-        }
+        tokens.push(lex_operator_token(data.view_of(), mut pos, line, mut paren_depth)?)
     }
 
     if !tokens.is_empty() {

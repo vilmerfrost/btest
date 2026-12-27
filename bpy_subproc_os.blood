@@ -304,10 +304,10 @@ fn run_real_os_process(
     let tmp_in_path: Option<str> = .None
     let actual_argv = argv.clone()
     if !stdin_bytes.is_empty() {
-        let td = std.r#test.TempDir.with_prefix("bpy-subin-") catch {
-            std.sys.IoError { .. } => return .Err(vm_exc_err(mut vm, "OSError", "failed to create temp dir for stdin"))
+        let dir = match bpy_make_unique_tempdir("bpy-subin-") {
+            .Ok(d) => d,
+            .Err(msg) => return .Err(vm_exc_err(mut vm, "OSError", "stdin temp dir: $msg")),
         }
-        let dir = std.r#test.TempDir.keep(move td)
         vm.temp_dirs.push(dir.clone())
         let fp = std.path.join(dir, "stdin.bin")
         let _ = std.sys.Fs.write(fp, stdin_bytes) catch {
@@ -434,6 +434,28 @@ fn execute_subprocess_core(
 
     if argv.is_empty() {
         return .Err(vm_exc_err(mut vm, "ValueError", "empty subprocess command"))
+    }
+    if vm.pg_tx_rollback && !vm.pg_worker_db.is_empty() {
+        let arg_touches = for a in argv {
+            if a.contains(vm.pg_worker_db) { break true }
+        } else { false }
+        let env_touches = if arg_touches {
+            true
+        } else if env_exact is .Some(ev_pairs) {
+            for (_, ev) in ev_pairs {
+                if ev.contains(vm.pg_worker_db) { break true }
+            } else { false }
+        } else {
+            for ek in vm.env_overlay.keys_view() {
+                if vm.env_overlay.lookup(ek) is .Some(.Some(ev)) && ev.contains(vm.pg_worker_db) {
+                    break true
+                }
+            } else { false }
+        }
+        if env_touches {
+            vm.pg_tx_fallback_reason = .Some("subprocess_db")
+            return .Err(VmErr.Unsupported("btest_tx_rollback_fallback:subprocess_db"))
+        }
     }
     let exe = argv[0].clone()
     let base = path_basename(exe)
@@ -1077,19 +1099,11 @@ pub fn errno_to_py_exc(mut vm: Vm, err_no: i32, ctx: str) -> VmErr {
     vm_exc_err(mut vm, "OSError", "$ctx: errno=$err_no")
 }
 
-pub fn call_stage5_os_builtin(
-    mut vm: Vm,
+fn call_stage5_os_builtin_part_1(mut vm: Vm,
     id: str,
     bound_self: Option<PyVal>,
     raw_pos_args: Vec<PyVal>,
-    kw_args: Vec<(str, PyVal)>
-) -> Result<PyVal, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
-    let pos_args = if bound_self is .Some(sv) {
-        let p: Vec<PyVal> = [sv.clone()]
-        for a in raw_pos_args { p.push(a.clone()) }
-        p
-    } else { raw_pos_args.clone() }
-    let obj_cls = vm.builtin_classes.lookup("object") ?? 0
+    kw_args: Vec<(str, PyVal)>, pos_args: Vec<PyVal>, obj_cls: u64) -> Result<Option<PyVal>, VmErr> needs { btest.shim.Shim, std.sys.Env } {
 
     // --- POSIX FD ops ---
     if id == "os.open" {
@@ -1099,7 +1113,7 @@ pub fn call_stage5_os_builtin(
         let fd = btest.shim.Shim.fd_open(std.bytes.of_str(p).view_of(), flags, mode)
         if fd < 0 { return .Err(errno_to_py_exc(mut vm, -fd, "os.open('$p')")) }
         vm.open_os_fds.push(fd)
-        return .Ok(PyVal.Int(fd.to_i64()))
+        return .Ok(.Some(PyVal.Int(fd.to_i64())))
     }
     if id == "os.close" {
         let fd = (py_as_i64(pos_args[0]) ?? -1).to_i32()
@@ -1108,13 +1122,15 @@ pub fn call_stage5_os_builtin(
             if idx < vm.io_buffers.len() && vm.io_buffers[idx].os_fd >= 0 {
                 let real = vm.io_buffers[idx].os_fd
                 vm.io_buffers[idx].os_fd = -1
+                vm_untrack_os_fd(mut vm, real)
                 let _ = btest.shim.Shim.fd_close(real)
             }
-            return .Ok(PyVal.NoneVal)
+            return .Ok(.Some(PyVal.NoneVal))
         }
+        vm_untrack_os_fd(mut vm, fd)
         let rc = btest.shim.Shim.fd_close(fd)
         if rc != 0 { return .Err(errno_to_py_exc(mut vm, rc, "os.close($fd)")) }
-        return .Ok(PyVal.NoneVal)
+        return .Ok(.Some(PyVal.NoneVal))
     }
     if id == "os.read" {
         let fd = (py_as_i64(pos_args[0]) ?? -1).to_i32()
@@ -1123,7 +1139,7 @@ pub fn call_stage5_os_builtin(
         let got: u64 = 0
         let rc = btest.shim.Shim.fd_read(fd, mut buf.items.slice_mut(0, buf.len()), mut got)
         if rc != 0 { return .Err(errno_to_py_exc(mut vm, rc, "os.read($fd)")) }
-        return .Ok(PyVal.Bytes(buf.slice(0, got)))
+        return .Ok(.Some(PyVal.Bytes(buf.slice(0, got))))
     }
     if id == "os.write" {
         let fd = (py_as_i64(pos_args[0]) ?? -1).to_i32()
@@ -1131,7 +1147,7 @@ pub fn call_stage5_os_builtin(
         let written: u64 = 0
         let rc = btest.shim.Shim.fd_write(fd, bs.view_of(), mut written)
         if rc != 0 { return .Err(errno_to_py_exc(mut vm, rc, "os.write($fd)")) }
-        return .Ok(PyVal.Int(written.to_i64()))
+        return .Ok(.Some(PyVal.Int(written.to_i64())))
     }
     if id == "os.pipe" {
         let rfd: i32 = -1
@@ -1140,21 +1156,21 @@ pub fn call_stage5_os_builtin(
         if rc != 0 { return .Err(errno_to_py_exc(mut vm, rc, "os.pipe")) }
         vm.open_os_fds.push(rfd)
         vm.open_os_fds.push(wfd)
-        return .Ok(vm_make_tuple(mut vm, [PyVal.Int(rfd.to_i64()), PyVal.Int(wfd.to_i64())]))
+        return .Ok(.Some(vm_make_tuple(mut vm, [PyVal.Int(rfd.to_i64()), PyVal.Int(wfd.to_i64())])))
     }
     if id == "os.dup" {
         let fd = (py_as_i64(pos_args[0]) ?? -1).to_i32()
         let nfd = btest.shim.Shim.fd_dup(fd)
         if nfd < 0 { return .Err(errno_to_py_exc(mut vm, -nfd, "os.dup($fd)")) }
         vm.open_os_fds.push(nfd)
-        return .Ok(PyVal.Int(nfd.to_i64()))
+        return .Ok(.Some(PyVal.Int(nfd.to_i64())))
     }
     if id == "os.dup2" {
         let oldfd = (py_as_i64(pos_args[0]) ?? -1).to_i32()
         let newfd = (py_as_i64(pos_args[1]) ?? -1).to_i32()
         let r = btest.shim.Shim.fd_dup2(oldfd, newfd)
         if r < 0 { return .Err(errno_to_py_exc(mut vm, -r, "os.dup2")) }
-        return .Ok(PyVal.Int(r.to_i64()))
+        return .Ok(.Some(PyVal.Int(r.to_i64())))
     }
     if id == "os.lseek" {
         let fd = (py_as_i64(pos_args[0]) ?? -1).to_i32()
@@ -1163,14 +1179,14 @@ pub fn call_stage5_os_builtin(
         let out_pos: i64 = 0
         let rc = btest.shim.Shim.fd_lseek(fd, off, whence, mut out_pos)
         if rc != 0 { return .Err(errno_to_py_exc(mut vm, rc, "os.lseek")) }
-        return .Ok(PyVal.Int(out_pos))
+        return .Ok(.Some(PyVal.Int(out_pos)))
     }
     if id == "os.ftruncate" {
         let fd = (py_as_i64(pos_args[0]) ?? -1).to_i32()
         let len = py_as_i64(pos_args[1]) ?? 0
         let rc = btest.shim.Shim.fd_ftruncate(fd, len)
         if rc != 0 { return .Err(errno_to_py_exc(mut vm, rc, "os.ftruncate")) }
-        return .Ok(PyVal.NoneVal)
+        return .Ok(.Some(PyVal.NoneVal))
     }
     if id == "os.fstat" {
         let fd = extract_real_os_fd(mut vm, pos_args[0])?
@@ -1179,13 +1195,15 @@ pub fn call_stage5_os_builtin(
         if rc != 0 { return .Err(errno_to_py_exc(mut vm, rc, "os.fstat($fd)")) }
         let cls_id = vm.builtin_classes.lookup("SimpleNamespace") ?? obj_cls
         let mtime_f = mt.to_f64() / 1000000000.0
-        return .Ok(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+        return .Ok(.Some(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
             class_id: cls_id,
             attrs: [
                 ("st_mode", PyVal.Int(mode.to_i64())),
                 ("st_size", PyVal.Int(sz.to_i64())),
                 ("st_mtime", PyVal.Float(mtime_f)),
                 ("st_mtime_ns", PyVal.Int(mt)),
+                ("st_ctime_ns", PyVal.Int(mt)),
+                ("st_atime_ns", PyVal.Int(mt)),
                 ("st_uid", PyVal.Int(uid.to_i64())),
                 ("st_gid", PyVal.Int(20)),
                 ("st_ino", PyVal.Int(1)),
@@ -1194,8 +1212,16 @@ pub fn call_stage5_os_builtin(
             ],
             native_kind: "SimpleNamespace",
             native_idx: 0,
-        })))
+        }))))
     }
+    .Ok(.None)
+}
+
+fn call_stage5_os_builtin_part_2(mut vm: Vm,
+    id: str,
+    bound_self: Option<PyVal>,
+    raw_pos_args: Vec<PyVal>,
+    kw_args: Vec<(str, PyVal)>, pos_args: Vec<PyVal>, obj_cls: u64) -> Result<Option<PyVal>, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
     if id == "os.fdopen" {
         let fd = (py_as_i64(pos_args[0]) ?? -1).to_i32()
         let mode = if pos_args.len() >= 2 { py_str(vm, pos_args[1]) } else {
@@ -1217,6 +1243,8 @@ pub fn call_stage5_os_builtin(
                 text_buf = btest.discover.decode_utf8_ascii_fallback(bytes_buf.view_of())
             }
         }
+        // Transfer FD ownership from open_os_fds to io_buffers so Vm.close() never double-closes
+        vm_untrack_os_fd(mut vm, fd)
         let idx = vm.io_buffers.len()
         vm.io_buffers.push(IoBufferState {
             path: "<fd:$fd>",
@@ -1232,19 +1260,19 @@ pub fn call_stage5_os_builtin(
             fsynced: false,
             os_fd: fd,
         })
-        return .Ok(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+        return .Ok(.Some(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
             class_id: obj_cls,
             attrs: [],
             native_kind: "FileObj",
             native_idx: idx,
-        })))
+        }))))
     }
     if id == "os.kill" {
         let pid = (py_as_i64(pos_args[0]) ?? 0).to_i32()
         let sig = (py_as_i64(pos_args[1]) ?? 0).to_i32()
         let rc = btest.shim.Shim.proc_kill(pid, sig)
         if rc != 0 { return .Err(errno_to_py_exc(mut vm, rc, "os.kill($pid, $sig)")) }
-        return .Ok(PyVal.NoneVal)
+        return .Ok(.Some(PyVal.NoneVal))
     }
 
     // --- fcntl ---
@@ -1257,10 +1285,10 @@ pub fn call_stage5_os_builtin(
             btest.shim.Shim.fd_lockf(fd, op)
         }
         if rc != 0 { return .Err(errno_to_py_exc(mut vm, rc, id)) }
-        return .Ok(PyVal.NoneVal)
+        return .Ok(.Some(PyVal.NoneVal))
     }
     if id == "fcntl.fcntl" {
-        return .Ok(PyVal.Int(0))
+        return .Ok(.Some(PyVal.Int(0)))
     }
 
     // --- tomllib ---
@@ -1270,7 +1298,7 @@ pub fn call_stage5_os_builtin(
             _ => return .Err(vm_exc_err(mut vm, "TypeError", "Expected str object")),
         }
         match parse_toml_to_pyval(mut vm, txt) {
-            .Ok(v) => return .Ok(v),
+            .Ok(v) => return .Ok(.Some(v)),
             .Err(m) => return .Err(vm_exc_err(mut vm, "TOMLDecodeError", m)),
         }
     }
@@ -1283,10 +1311,18 @@ pub fn call_stage5_os_builtin(
             _ => return .Err(vm_exc_err(mut vm, "TypeError", "File must be opened in binary mode")),
         }
         match parse_toml_to_pyval(mut vm, txt) {
-            .Ok(v) => return .Ok(v),
+            .Ok(v) => return .Ok(.Some(v)),
             .Err(m) => return .Err(vm_exc_err(mut vm, "TOMLDecodeError", m)),
         }
     }
+    .Ok(.None)
+}
+
+fn call_stage5_os_builtin_part_3(mut vm: Vm,
+    id: str,
+    bound_self: Option<PyVal>,
+    raw_pos_args: Vec<PyVal>,
+    kw_args: Vec<(str, PyVal)>, pos_args: Vec<PyVal>, obj_cls: u64) -> Result<Option<PyVal>, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
 
     // --- threading ---
     if id == "threading.Thread.__init__" || id == "threading.Timer.__init__" {
@@ -1318,12 +1354,12 @@ pub fn call_stage5_os_builtin(
         let _ = vm_setattr(mut vm, self_v, "_alive", PyVal.Bool(false))
         let _ = vm_setattr(mut vm, self_v, "_cancelled", PyVal.Bool(false))
         let _ = vm_setattr(mut vm, self_v, "ident", PyVal.Int(btest.shim.Shim.proc_getpid().to_i64() + 1))
-        return .Ok(PyVal.NoneVal)
+        return .Ok(.Some(PyVal.NoneVal))
     }
     if id == "threading.Thread.run" {
         let self_v = pos_args[0]
         let target = vm_getattr(mut vm, self_v, "_target")?
-        if target is PyVal.NoneVal { return .Ok(PyVal.NoneVal) }
+        if target is PyVal.NoneVal { return .Ok(.Some(PyVal.NoneVal)) }
         let t_args_v = vm_getattr(mut vm, self_v, "_args")?
         let t_kw_v = vm_getattr(mut vm, self_v, "_kwargs")?
         let call_pos = if t_args_v is PyVal.NoneVal { [] } else { vm_to_vec(mut vm, t_args_v)? }
@@ -1333,14 +1369,14 @@ pub fn call_stage5_os_builtin(
             for (k, v) in cp { call_kw.push((py_str(vm, k), v.clone())) }
         }
         let _ = vm_call(mut vm, target, call_pos, call_kw)?
-        return .Ok(PyVal.NoneVal)
+        return .Ok(.Some(PyVal.NoneVal))
     }
     if id == "threading.Thread.start" {
         let self_v = pos_args[0]
         let _ = vm_setattr(mut vm, self_v, "_started", PyVal.Bool(true))
         let is_canc = match vm_getattr(mut vm, self_v, "_cancelled") { .Ok(v) => py_truthy(vm, v), .Err(_) => false }
         if is_canc {
-            return .Ok(PyVal.NoneVal)
+            return .Ok(.Some(PyVal.NoneVal))
         }
         // If the main thread currently holds an active uncommitted Postgres transaction,
         // defer thread execution until `.join()` so single-threaded VM never deadlocks PG!
@@ -1352,7 +1388,7 @@ pub fn call_stage5_os_builtin(
         if has_open_pg_tx {
             let _ = vm_setattr(mut vm, self_v, "_deferred", PyVal.Bool(true))
             let _ = vm_setattr(mut vm, self_v, "_alive", PyVal.Bool(true))
-            return .Ok(PyVal.NoneVal)
+            return .Ok(.Some(PyVal.NoneVal))
         }
         let _ = vm_setattr(mut vm, self_v, "_alive", PyVal.Bool(true))
         let run_fn = vm_getattr(mut vm, self_v, "run")?
@@ -1367,7 +1403,7 @@ pub fn call_stage5_os_builtin(
             }
         }
         let _ = vm_setattr(mut vm, self_v, "_alive", PyVal.Bool(false))
-        return .Ok(PyVal.NoneVal)
+        return .Ok(.Some(PyVal.NoneVal))
     }
     if id == "threading.Thread.join" {
         let self_v = pos_args[0]
@@ -1387,12 +1423,12 @@ pub fn call_stage5_os_builtin(
             }
             let _ = vm_setattr(mut vm, self_v, "_alive", PyVal.Bool(false))
         }
-        return .Ok(PyVal.NoneVal)
+        return .Ok(.Some(PyVal.NoneVal))
     }
-    if id == "threading.Thread.is_alive" { return vm_getattr(mut vm, pos_args[0], "_alive") }
+    if id == "threading.Thread.is_alive" { return .Ok(.Some(vm_getattr(mut vm, pos_args[0], "_alive")?)) }
     if id == "threading.Timer.cancel" {
         let _ = vm_setattr(mut vm, pos_args[0], "_cancelled", PyVal.Bool(true))
-        return .Ok(PyVal.NoneVal)
+        return .Ok(.Some(PyVal.NoneVal))
     }
     if id == "threading.Barrier.__init__" {
         let self_v = pos_args[0]
@@ -1403,8 +1439,16 @@ pub fn call_stage5_os_builtin(
         let _ = vm_setattr(mut vm, self_v, "_arrived", PyVal.Int(0))
         let _ = vm_setattr(mut vm, self_v, "n_waiting", PyVal.Int(0))
         let _ = vm_setattr(mut vm, self_v, "broken", PyVal.Bool(false))
-        return .Ok(PyVal.NoneVal)
+        return .Ok(.Some(PyVal.NoneVal))
     }
+    .Ok(.None)
+}
+
+fn call_stage5_os_builtin_part_4(mut vm: Vm,
+    id: str,
+    bound_self: Option<PyVal>,
+    raw_pos_args: Vec<PyVal>,
+    kw_args: Vec<(str, PyVal)>, pos_args: Vec<PyVal>, obj_cls: u64) -> Result<Option<PyVal>, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
     if id == "threading.Barrier.wait" {
         let self_v = pos_args[0]
         if py_truthy(vm, vm_getattr(mut vm, self_v, "broken")?) {
@@ -1418,16 +1462,16 @@ pub fn call_stage5_os_builtin(
             let act = vm_getattr(mut vm, self_v, "_action")?
             if !(act is PyVal.NoneVal) { let _ = vm_call(mut vm, act, [], [])? }
         }
-        return .Ok(PyVal.Int(idx))
+        return .Ok(.Some(PyVal.Int(idx)))
     }
     if id == "threading.Barrier.abort" {
         let _ = vm_setattr(mut vm, pos_args[0], "broken", PyVal.Bool(true))
-        return .Ok(PyVal.NoneVal)
+        return .Ok(.Some(PyVal.NoneVal))
     }
     if id == "threading.Barrier.reset" {
         let _ = vm_setattr(mut vm, pos_args[0], "broken", PyVal.Bool(false))
         let _ = vm_setattr(mut vm, pos_args[0], "_arrived", PyVal.Int(0))
-        return .Ok(PyVal.NoneVal)
+        return .Ok(.Some(PyVal.NoneVal))
     }
     if id == "threading.Condition.__init__" {
         let self_v = pos_args[0]
@@ -1435,32 +1479,32 @@ pub fn call_stage5_os_builtin(
             call_misc_stdlib_builtin(mut vm, "threading.Lock", .None, [], [])?
         }
         let _ = vm_setattr(mut vm, self_v, "_lock", lock)
-        return .Ok(PyVal.NoneVal)
+        return .Ok(.Some(PyVal.NoneVal))
     }
     if id == "threading.Condition.wait_for" {
         let pred = pos_args[1]
-        return vm_call(mut vm, pred, [], [])
+        return .Ok(.Some(vm_call(mut vm, pred, [], [])?))
     }
     if id == "threading.Semaphore.__init__" {
         let val = if pos_args.len() >= 2 { py_as_i64(pos_args[1]) ?? 1 } else { 1 }
         let _ = vm_setattr(mut vm, pos_args[0], "_value", PyVal.Int(val))
-        return .Ok(PyVal.NoneVal)
+        return .Ok(.Some(PyVal.NoneVal))
     }
     if id == "threading.Semaphore.acquire" {
         let v = py_as_i64(vm_getattr(mut vm, pos_args[0], "_value")?) ?? 1
         let blocking = if pos_args.len() >= 2 { py_truthy(vm, pos_args[1]) } else { true }
-        if v <= 0 && !blocking { return .Ok(PyVal.Bool(false)) }
+        if v <= 0 && !blocking { return .Ok(.Some(PyVal.Bool(false))) }
         let _ = vm_setattr(mut vm, pos_args[0], "_value", PyVal.Int(std.num.max(v - 1, 0)))
-        return .Ok(PyVal.Bool(true))
+        return .Ok(.Some(PyVal.Bool(true)))
     }
     if id == "threading.Semaphore.release" {
         let v = py_as_i64(vm_getattr(mut vm, pos_args[0], "_value")?) ?? 0
         let _ = vm_setattr(mut vm, pos_args[0], "_value", PyVal.Int(v + 1))
-        return .Ok(PyVal.NoneVal)
+        return .Ok(.Some(PyVal.NoneVal))
     }
 
     // --- concurrent.futures ---
-    if id == "cf.Executor.__init__" { return .Ok(PyVal.NoneVal) }
+    if id == "cf.Executor.__init__" { return .Ok(.Some(PyVal.NoneVal)) }
     if id == "cf.Executor.submit" {
         let fn_v = pos_args[1]
         let fargs: Vec<PyVal> = []
@@ -1471,42 +1515,42 @@ pub fn call_stage5_os_builtin(
             .Err(VmErr.PyExc(ex)) => (PyVal.NoneVal, ex),
             .Err(VmErr.Unsupported(u)) => return .Err(VmErr.Unsupported(u)),
         }
-        return .Ok(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+        return .Ok(.Some(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
             class_id: fcls,
             attrs: [("_result", res_v), ("_exc", exc_v), ("_done", PyVal.Bool(true)), ("_cancelled", PyVal.Bool(false))],
             native_kind: "Future",
             native_idx: 0,
-        })))
+        }))))
     }
     if id == "cf.Executor.map" {
         let fn_v = pos_args[1]
         let xs = vm_to_vec(mut vm, pos_args[2])?
         let out: Vec<PyVal> = []
         for x in xs { out.push(vm_call(mut vm, fn_v, [x.clone()], [])?) }
-        return .Ok(vm_alloc_val(mut vm, move HeapObj.Iter(PyIter { items: out, idx: 0, is_gen: false, gen_id: 0 })))
+        return .Ok(.Some(vm_alloc_val(mut vm, move HeapObj.Iter(PyIter { items: out, idx: 0, is_gen: false, gen_id: 0 }))))
     }
     if id == "cf.Future.result" {
         let ex = vm_getattr(mut vm, pos_args[0], "_exc")?
         if !(ex is PyVal.NoneVal) { return .Err(VmErr.PyExc(ex)) }
-        return vm_getattr(mut vm, pos_args[0], "_result")
+        return .Ok(.Some(vm_getattr(mut vm, pos_args[0], "_result")?))
     }
-    if id == "cf.Future.exception" { return vm_getattr(mut vm, pos_args[0], "_exc") }
-    if id == "cf.Future.done" { return .Ok(PyVal.Bool(true)) }
-    if id == "cf.Future.cancelled" { return .Ok(PyVal.Bool(false)) }
-    if id == "cf.Future.cancel" { return .Ok(PyVal.Bool(false)) }
+    if id == "cf.Future.exception" { return .Ok(.Some(vm_getattr(mut vm, pos_args[0], "_exc")?)) }
+    if id == "cf.Future.done" { return .Ok(.Some(PyVal.Bool(true))) }
+    if id == "cf.Future.cancelled" { return .Ok(.Some(PyVal.Bool(false))) }
+    if id == "cf.Future.cancel" { return .Ok(.Some(PyVal.Bool(false))) }
     if id == "cf.Future.add_done_callback" {
         let _ = vm_call(mut vm, pos_args[1], [pos_args[0].clone()], [])?
-        return .Ok(PyVal.NoneVal)
+        return .Ok(.Some(PyVal.NoneVal))
     }
     if id == "cf.as_completed" {
         let xs = vm_to_vec(mut vm, pos_args[0])?
-        return .Ok(vm_alloc_val(mut vm, move HeapObj.Iter(PyIter { items: xs, idx: 0, is_gen: false, gen_id: 0 })))
+        return .Ok(.Some(vm_alloc_val(mut vm, move HeapObj.Iter(PyIter { items: xs, idx: 0, is_gen: false, gen_id: 0 }))))
     }
     if id == "cf.wait" {
         let xs = vm_to_vec(mut vm, pos_args[0])?
         let done = vm_make_set(mut vm, xs, false)
         let not_done = vm_make_set(mut vm, [], false)
-        return .Ok(vm_make_tuple(mut vm, [done, not_done]))
+        return .Ok(.Some(vm_make_tuple(mut vm, [done, not_done])))
     }
 
     // --- atexit ---
@@ -1515,8 +1559,16 @@ pub fn call_stage5_os_builtin(
         let rest: Vec<PyVal> = []
         for i in 1u64..pos_args.len() { rest.push(pos_args[i].clone()) }
         vm.atexit_hooks.push((fn_v.clone(), rest, kw_args.clone()))
-        return .Ok(fn_v)
+        return .Ok(.Some(fn_v))
     }
+    .Ok(.None)
+}
+
+fn call_stage5_os_builtin_part_5(mut vm: Vm,
+    id: str,
+    bound_self: Option<PyVal>,
+    raw_pos_args: Vec<PyVal>,
+    kw_args: Vec<(str, PyVal)>, pos_args: Vec<PyVal>, obj_cls: u64) -> Result<Option<PyVal>, VmErr> needs { btest.shim.Shim } {
     if id == "atexit.unregister" {
         let target = pos_args[0]
         let kept: Vec<(PyVal, Vec<PyVal>, Vec<(str, PyVal)>)> = []
@@ -1524,7 +1576,7 @@ pub fn call_stage5_os_builtin(
             if !py_is_same(f, target) { kept.push((f.clone(), a.clone(), k.clone())) }
         }
         vm.atexit_hooks = kept
-        return .Ok(PyVal.NoneVal)
+        return .Ok(.Some(PyVal.NoneVal))
     }
 
     // --- inspect ---
@@ -1599,12 +1651,20 @@ pub fn call_stage5_os_builtin(
                 params_pairs.push((PyVal.Str(pname), pobj))
             }
         }
-        return .Ok(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+        return .Ok(.Some(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
             class_id: sig_cls,
             attrs: [("parameters", vm_make_dict(mut vm, params_pairs)), ("return_annotation", PyVal.Obj(empty_sentinel))],
             native_kind: "InspectSignature", native_idx: 0,
-        })))
+        }))))
     }
+    .Ok(.None)
+}
+
+fn call_stage5_os_builtin_part_6(mut vm: Vm,
+    id: str,
+    bound_self: Option<PyVal>,
+    raw_pos_args: Vec<PyVal>,
+    kw_args: Vec<(str, PyVal)>, pos_args: Vec<PyVal>, obj_cls: u64) -> Result<Option<PyVal>, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
     if id == "inspect.getsource" || id == "inspect.getfile" || id == "inspect.getsourcefile" {
         let target = pos_args[0]
         let (fname, sym_name, is_cls): (str, str, bool) = match target {
@@ -1633,14 +1693,14 @@ pub fn call_stage5_os_builtin(
         }
         if id == "inspect.getfile" || id == "inspect.getsourcefile" {
             if fname.is_empty() { return .Err(vm_exc_err(mut vm, "TypeError", "cannot find file for object")) }
-            return .Ok(PyVal.Str(fname))
+            return .Ok(.Some(PyVal.Str(fname)))
         }
         if fname.is_empty() { return .Err(vm_exc_err(mut vm, "OSError", "could not get source code")) }
         let raw = std.sys.Fs.read(fname) catch {
             std.sys.IoError { .. } => return .Err(vm_exc_err(mut vm, "OSError", "could not read '$fname'"))
         }
         let src = btest.discover.decode_utf8_ascii_fallback(raw.view_of())
-        if sym_name.is_empty() { return .Ok(PyVal.Str(src)) }
+        if sym_name.is_empty() { return .Ok(.Some(PyVal.Str(src))) }
         let kw1 = if is_cls { "class $sym_name" } else { "def $sym_name(" }
         let kw2 = if is_cls { "class $sym_name(" } else { "async def $sym_name(" }
         let lines = src.split("\n")
@@ -1672,7 +1732,7 @@ pub fn call_stage5_os_builtin(
             out_lines.push(l.clone())
             k += 1
         }
-        return .Ok(PyVal.Str("${std.text.join(out_lines, "\n")}\n"))
+        return .Ok(.Some(PyVal.Str("${std.text.join(out_lines, "\n")}\n")))
     }
     if id == "inspect.getmembers" {
         let obj = pos_args[0]
@@ -1695,36 +1755,44 @@ pub fn call_stage5_os_builtin(
             }
             if keep { out.push(vm_make_tuple(mut vm, [PyVal.Str(k.clone()), v.clone()])) }
         }
-        return .Ok(vm_make_list(mut vm, out))
+        return .Ok(.Some(vm_make_list(mut vm, out)))
     }
     if id == "inspect.ismethod" {
         let is_m = if pos_args[0] is PyVal.Obj(oid) && oid < vm.heap.len() { vm.heap[oid] is HeapObj.BoundMethod { .. } } else { false }
-        return .Ok(PyVal.Bool(is_m))
+        return .Ok(.Some(PyVal.Bool(is_m)))
     }
     if id == "inspect.ismodule" {
         let is_m = if pos_args[0] is PyVal.Obj(oid) && oid < vm.heap.len() { vm.heap[oid] is HeapObj.Module(_) } else { false }
-        return .Ok(PyVal.Bool(is_m))
+        return .Ok(.Some(PyVal.Bool(is_m)))
     }
     if id == "inspect.iscoroutinefunction" {
         let is_cf = if pos_args[0] is PyVal.Obj(oid) && oid < vm.heap.len() && vm.heap[oid] is HeapObj.Function(f) {
             f.code_unit_id < vm.units.len() && f.code_id.to_u64() < vm.units[f.code_unit_id].codes.len()
                 && vm.units[f.code_unit_id].codes[f.code_id.to_u64()].is_coroutine
         } else { false }
-        return .Ok(PyVal.Bool(is_cf))
+        return .Ok(.Some(PyVal.Bool(is_cf)))
     }
     if id == "inspect.isgeneratorfunction" {
         let is_gf = if pos_args[0] is PyVal.Obj(oid) && oid < vm.heap.len() && vm.heap[oid] is HeapObj.Function(f) {
             f.code_unit_id < vm.units.len() && f.code_id.to_u64() < vm.units[f.code_unit_id].codes.len()
                 && vm.units[f.code_unit_id].codes[f.code_id.to_u64()].is_generator
         } else { false }
-        return .Ok(PyVal.Bool(is_gf))
+        return .Ok(.Some(PyVal.Bool(is_gf)))
     }
+    .Ok(.None)
+}
+
+fn call_stage5_os_builtin_part_7(mut vm: Vm,
+    id: str,
+    bound_self: Option<PyVal>,
+    raw_pos_args: Vec<PyVal>,
+    kw_args: Vec<(str, PyVal)>, pos_args: Vec<PyVal>, obj_cls: u64) -> Result<Option<PyVal>, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
     if id == "inspect.unwrap" {
         let cur = pos_args[0].clone()
         for _ in 0u64..16u64 {
             if vm_getattr(mut vm, cur, "__wrapped__") is .Ok(w) { cur = w } else { break }
         }
-        return .Ok(cur)
+        return .Ok(.Some(cur))
     }
 
     // --- signal ---
@@ -1733,48 +1801,48 @@ pub fn call_stage5_os_builtin(
         let handler = pos_args[1].clone()
         let prev = vm.signal_handlers.lookup(sig) ?? PyVal.Int(0)
         vm.signal_handlers.insert(sig, handler)
-        return .Ok(prev)
+        return .Ok(.Some(prev))
     }
     if id == "signal.getsignal" {
         let sig = py_as_i64(pos_args[0]) ?? 0
-        return .Ok(vm.signal_handlers.lookup(sig) ?? PyVal.Int(0))
+        return .Ok(.Some(vm.signal_handlers.lookup(sig) ?? PyVal.Int(0)))
     }
     if id == "signal.raise_signal" || id == "signal.alarm" {
-        return .Ok(PyVal.Int(0))
+        return .Ok(.Some(PyVal.Int(0)))
     }
 
     // --- ipaddress ---
     if id == "ipaddress.ip_address" {
-        return make_ipaddress_obj(mut vm, py_str(vm, pos_args[0]))
+        return .Ok(.Some(make_ipaddress_obj(mut vm, py_str(vm, pos_args[0]))?))
     }
     if id == "ipaddress.ip_network" {
-        return make_ipnetwork_obj(mut vm, py_str(vm, pos_args[0]))
+        return .Ok(.Some(make_ipnetwork_obj(mut vm, py_str(vm, pos_args[0]))?))
     }
     if id == "ipaddress.Net.__contains__" {
         let net_v = pos_args[0]
         let addr_v = if pos_args[1] is PyVal.Str(s) { make_ipaddress_obj(mut vm, s)? } else { pos_args[1].clone() }
         let net_ver = py_as_i64(vm_getattr(mut vm, net_v, "version")?) ?? 4
         let addr_ver = py_as_i64(vm_getattr(mut vm, addr_v, "version")?) ?? 4
-        if net_ver != addr_ver { return .Ok(PyVal.Bool(false)) }
+        if net_ver != addr_ver { return .Ok(.Some(PyVal.Bool(false))) }
         if net_ver == 4 {
             let n_int = (py_as_i64(vm_getattr(mut vm, net_v, "_net_int")?) ?? 0).to_u64()
             let mask = (py_as_i64(vm_getattr(mut vm, net_v, "_mask")?) ?? 0).to_u64()
             let a_int = (py_as_i64(vm_getattr(mut vm, addr_v, "_int")?) ?? 0).to_u64()
-            return .Ok(PyVal.Bool((a_int & mask) == (n_int & mask)))
+            return .Ok(.Some(PyVal.Bool((a_int & mask) == (n_int & mask))))
         }
         let n_hi = (py_as_i64(vm_getattr(mut vm, net_v, "_net_hi")?) ?? 0).to_u64()
         let n_lo = (py_as_i64(vm_getattr(mut vm, net_v, "_net_lo")?) ?? 0).to_u64()
         let pref = (py_as_i64(vm_getattr(mut vm, net_v, "prefixlen")?) ?? 128).to_u64()
         let a_hi = (py_as_i64(vm_getattr(mut vm, addr_v, "_hi")?) ?? 0).to_u64()
         let a_lo = (py_as_i64(vm_getattr(mut vm, addr_v, "_lo")?) ?? 0).to_u64()
-        if pref == 0 { return .Ok(PyVal.Bool(true)) }
+        if pref == 0 { return .Ok(.Some(PyVal.Bool(true))) }
         if pref <= 64 {
             let mhi: u64 = if pref == 64 { 0xffffffffffffffffu64 } else { ~((1u64 << (64u64 - pref)) - 1u64) }
-            return .Ok(PyVal.Bool((a_hi & mhi) == (n_hi & mhi)))
+            return .Ok(.Some(PyVal.Bool((a_hi & mhi) == (n_hi & mhi))))
         }
         let rem = pref - 64
         let mlo: u64 = if rem == 64 { 0xffffffffffffffffu64 } else { ~((1u64 << (64u64 - rem)) - 1u64) }
-        return .Ok(PyVal.Bool(a_hi == n_hi && (a_lo & mlo) == (n_lo & mlo)))
+        return .Ok(.Some(PyVal.Bool(a_hi == n_hi && (a_lo & mlo) == (n_lo & mlo))))
     }
 
     // --- difflib ---
@@ -1784,12 +1852,12 @@ pub fn call_stage5_os_builtin(
         let b = if pos_args.len() >= 4 { pos_args[3].clone() } else { attrs_get(kw_args.view_of(), "b") ?? PyVal.Str("") }
         let _ = vm_setattr(mut vm, self_v, "a", a)
         let _ = vm_setattr(mut vm, self_v, "b", b)
-        return .Ok(PyVal.NoneVal)
+        return .Ok(.Some(PyVal.NoneVal))
     }
     if id == "difflib.SequenceMatcher.ratio" || id == "difflib.SequenceMatcher.quick_ratio" {
         let a = vm_getattr(mut vm, pos_args[0], "a")?
         let b = vm_getattr(mut vm, pos_args[0], "b")?
-        return .Ok(PyVal.Float(difflib_ratio_vals(mut vm, a, b)?))
+        return .Ok(.Some(PyVal.Float(difflib_ratio_vals(mut vm, a, b)?)))
     }
     if id == "difflib.SequenceMatcher.get_opcodes" {
         let a = vm_to_vec(mut vm, vm_getattr(mut vm, pos_args[0], "a")?)?
@@ -1824,8 +1892,16 @@ pub fn call_stage5_os_builtin(
         if j < b.len() {
             ops.push(vm_make_tuple(mut vm, [PyVal.Str("insert"), PyVal.Int(i.to_i64()), PyVal.Int(i.to_i64()), PyVal.Int(j.to_i64()), PyVal.Int(b.len().to_i64())]))
         }
-        return .Ok(vm_make_list(mut vm, ops))
+        return .Ok(.Some(vm_make_list(mut vm, ops)))
     }
+    .Ok(.None)
+}
+
+fn call_stage5_os_builtin_part_8(mut vm: Vm,
+    id: str,
+    bound_self: Option<PyVal>,
+    raw_pos_args: Vec<PyVal>,
+    kw_args: Vec<(str, PyVal)>, pos_args: Vec<PyVal>, obj_cls: u64) -> Result<Option<PyVal>, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
     if id == "difflib.ndiff" {
         let a = vm_to_vec(mut vm, pos_args[0])?
         let b = vm_to_vec(mut vm, pos_args[1])?
@@ -1838,7 +1914,7 @@ pub fn call_stage5_os_builtin(
         }
         while i < a.len() { out.push(PyVal.Str("- ${py_str(vm, a[i])}")); i += 1 }
         while j < b.len() { out.push(PyVal.Str("+ ${py_str(vm, b[j])}")); j += 1 }
-        return .Ok(vm_alloc_val(mut vm, move HeapObj.Iter(PyIter { items: out, idx: 0, is_gen: false, gen_id: 0 })))
+        return .Ok(.Some(vm_alloc_val(mut vm, move HeapObj.Iter(PyIter { items: out, idx: 0, is_gen: false, gen_id: 0 }))))
     }
     if id == "difflib.get_close_matches" {
         let word = pos_args[0]
@@ -1854,7 +1930,7 @@ pub fn call_stage5_os_builtin(
         let out: Vec<PyVal> = []
         let lim = std.num.min(n, scored.len())
         for i in 0u64..lim { out.push(scored[i].1.clone()) }
-        return .Ok(vm_make_list(mut vm, out))
+        return .Ok(.Some(vm_make_list(mut vm, out)))
     }
 
     // --- importlib.resources.files ---
@@ -1864,11 +1940,35 @@ pub fn call_stage5_os_builtin(
         for sp in vm.sys_path {
             let cand = std.path.join(sp, rel)
             if (std.sys.Fs.exists(cand) catch { std.sys.IoError { .. } => false }) {
-                return .Ok(vm_make_path_obj(mut vm, cand))
+                return .Ok(.Some(vm_make_path_obj(mut vm, cand)))
             }
         }
-        return .Ok(vm_make_path_obj(mut vm, rel))
+        return .Ok(.Some(vm_make_path_obj(mut vm, rel)))
     }
+    .Ok(.None)
+}
+
+pub fn call_stage5_os_builtin(
+    mut vm: Vm,
+    id: str,
+    bound_self: Option<PyVal>,
+    raw_pos_args: Vec<PyVal>,
+    kw_args: Vec<(str, PyVal)>
+) -> Result<PyVal, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let pos_args = if bound_self is .Some(sv) {
+        let p: Vec<PyVal> = [sv.clone()]
+        for a in raw_pos_args { p.push(a.clone()) }
+        p
+    } else { raw_pos_args.clone() }
+    let obj_cls = vm.builtin_classes.lookup("object") ?? 0
+    if call_stage5_os_builtin_part_1(mut vm, id, bound_self, raw_pos_args, kw_args, pos_args, obj_cls)? is .Some(v) { return .Ok(v) }
+    if call_stage5_os_builtin_part_2(mut vm, id, bound_self, raw_pos_args, kw_args, pos_args, obj_cls)? is .Some(v) { return .Ok(v) }
+    if call_stage5_os_builtin_part_3(mut vm, id, bound_self, raw_pos_args, kw_args, pos_args, obj_cls)? is .Some(v) { return .Ok(v) }
+    if call_stage5_os_builtin_part_4(mut vm, id, bound_self, raw_pos_args, kw_args, pos_args, obj_cls)? is .Some(v) { return .Ok(v) }
+    if call_stage5_os_builtin_part_5(mut vm, id, bound_self, raw_pos_args, kw_args, pos_args, obj_cls)? is .Some(v) { return .Ok(v) }
+    if call_stage5_os_builtin_part_6(mut vm, id, bound_self, raw_pos_args, kw_args, pos_args, obj_cls)? is .Some(v) { return .Ok(v) }
+    if call_stage5_os_builtin_part_7(mut vm, id, bound_self, raw_pos_args, kw_args, pos_args, obj_cls)? is .Some(v) { return .Ok(v) }
+    if call_stage5_os_builtin_part_8(mut vm, id, bound_self, raw_pos_args, kw_args, pos_args, obj_cls)? is .Some(v) { return .Ok(v) }
 
     let _ = bound_self
     .Err(vm_unsupported(mut vm, "unsupported stage5 builtin: $id"))

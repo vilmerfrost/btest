@@ -867,6 +867,715 @@ priv fn has_python_tests_dir(repo: str) -> bool needs { std.sys.Fs } {
     false
 }
 
+struct CmdRunExecAcc {
+    executed_map: Map<u64, btest.py_embed.ModuleRunResult>
+    embed_indices: Vec<u64>
+    bpy_executed: u64
+    bpy_fallback_to_embed: u64
+    aot_executed: u64
+    aot_compiled: u64
+    aot_cache_hits: u64
+    aot_fallback: u64
+    chaos_runs_total: u64
+    chaos_violations_total: u64
+    chaos_first_replay: str
+    chaos_first_summary: str
+    chaos_max_virt_ms: u64
+}
+
+priv fn cmd_run_blood_passthrough(
+    blood_target: str,
+    platform: str,
+    filter: str,
+    no_cache: bool,
+    verbose: bool,
+    as_json: bool,
+    ledger_path: str
+) -> u8 needs { btest.shim.Shim, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let t_total0 = btest.shim.Shim.now_ns()
+    let os_fp = btest.shim.get_os_fingerprint()
+    let b_res = btest.blood_runner.run_blood_package(
+        blood_target,
+        btest.blood_runner.BloodRunOpts {
+            filter: filter.clone(),
+            no_cache,
+            verbose,
+            as_json,
+        }
+    )?
+    match b_res {
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("btest: blood package run failed: $msg")
+            1
+        }
+        .Ok((summary, exec_us)) => {
+            let total_us: u64 = ((btest.shim.Shim.now_ns() - t_total0) / 1000).to_u64()
+            let peak_rss = btest.shim.Shim.peak_rss_kb()
+            let ledger = RunLedger {
+                schema: "btest.dod_ledger_detail.v1",
+                repo: blood_target.clone(),
+                platform: platform.clone(),
+                engine: "blood",
+                darwin_only: false,
+                jobs: 1,
+                python_version: summary.blood_version.clone(),
+                os_fingerprint: os_fp,
+                discover_us: 0,
+                graph_us: 0,
+                exec_us,
+                total_us,
+                peak_rss_kb: peak_rss,
+                modules_total: summary.modules_total,
+                modules_cached: summary.modules_cached,
+                modules_executed: summary.modules_executed,
+                bpy_executed: 0,
+                bpy_fallback_to_embed: 0,
+                aot_executed: 0,
+                aot_compiled: 0,
+                aot_cache_hits: 0,
+                aot_fallback: 0,
+                chaos_enabled: false,
+                chaos_runs: 0,
+                chaos_violations: 0,
+                chaos_replay_seed: "",
+                chaos_fault_summary: "",
+                chaos_virtual_elapsed_ms: 0,
+                libpython_loaded: false,
+                tests_passed: summary.tests_passed,
+                tests_failed: summary.tests_failed,
+                tests_errors: summary.tests_errors,
+                tests_skipped: summary.tests_skipped,
+                vexec_inproc: 0,
+                vexec_real: 0,
+                vexec_python_real: 0,
+                vexec_sandbox_pool_hits: 0,
+                results: summary.results,
+            }
+            if !ledger_path.is_empty() {
+                std.sys.write_text(ledger_path, std.json.encode(ledger))?
+            }
+            if as_json {
+                std.sys.Stdio.write_out("${std.json.encode(ledger)}\n")?
+            } else {
+                std.sys.Stdio.write_out(
+                    "btest run (blood-pkg, ${ledger.python_version}, engine=blood) — ${ledger.modules_total} namespaces (executed=${ledger.modules_executed}, cached=${ledger.modules_cached})\n"
+                )?
+                std.sys.Stdio.write_out(
+                    "  tests: pass=${ledger.tests_passed}  fail=${ledger.tests_failed}  error=${ledger.tests_errors}  skip=${ledger.tests_skipped}\n"
+                )?
+                std.sys.Stdio.write_out(
+                    "  time:  exec=${exec_us / 1000}.${(exec_us % 1000) / 10}ms  total=${total_us / 1000}.${(total_us % 1000) / 10}ms  rss=${peak_rss / 1024}MB\n"
+                )?
+            }
+            if summary.ok { 0 } else { 1 }
+        }
+    }
+}
+
+fn cmd_run_chaos_phase(
+    repo: str,
+    units: Vec<WorkUnit>,
+    uncached_indices: Vec<u64>,
+    chaos_runs_raw: u64,
+    chaos_base_seed: u64,
+    chaos_replay_opt: Option<u64>,
+    as_json: bool,
+    mut acc: CmdRunExecAcc
+) needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    for uidx in uncached_indices {
+        let u = units[uidx]
+        let outcome = btest.bpy.run_python_module_bpy_chaos(
+            btest.bpy.BpyRunRequest {
+                repo: repo.clone(),
+                module_name: u.name.clone(),
+                rel_path: u.rel_path.clone(),
+                cache_key: u.cache_key.clone(),
+                invalidated_by: u.invalidated_by.clone(),
+            },
+            btest.bpy.ChaosRunConfig {
+                runs: chaos_runs_raw,
+                base_seed: chaos_base_seed,
+                replay_seed: chaos_replay_opt,
+            }
+        )
+        match move outcome {
+            btest.bpy.ChaosModuleOutcome.Executed(rep) => {
+                acc.bpy_executed += 1
+                acc.chaos_runs_total += rep.runs_executed
+                acc.chaos_violations_total += rep.violations
+                if rep.virtual_elapsed_ms > acc.chaos_max_virt_ms {
+                    acc.chaos_max_virt_ms = rep.virtual_elapsed_ms
+                }
+                if !rep.ok {
+                    if acc.chaos_first_replay.is_empty() {
+                        acc.chaos_first_replay = rep.replay_seed.clone()
+                        acc.chaos_first_summary = rep.fault_summary.clone()
+                    }
+                    if !as_json {
+                        emit_live_failure(rep.result)
+                        std.sys.Stdio.eprintln(
+                            "CHAOS COUNTEREXAMPLE: module=${rep.module} runs=${rep.runs_executed} shrunk_steps=${rep.shrunk_steps} fault=${rep.fault_summary}"
+                        )
+                        std.sys.Stdio.eprintln(
+                            "  replay: btest run --repo $repo --module ${rep.module} --chaos --replay ${rep.replay_seed}"
+                        )
+                    }
+                } else if !as_json {
+                    std.sys.Stdio.write_out(
+                        "  [chaos] PASS ${rep.module}: ${rep.runs_executed}/${rep.runs_executed} futures (0 violations, virtual_sleep=${rep.virtual_elapsed_ms}ms, wall=${rep.wall_elapsed_us / 1000}.${(rep.wall_elapsed_us % 1000) / 10}ms)\n"
+                    )?
+                }
+                acc.executed_map.insert(uidx, move rep.result)
+            }
+            btest.bpy.ChaosModuleOutcome.Fallback(reason) => {
+                acc.bpy_fallback_to_embed += 1
+                let err_res = btest.py_embed.ModuleRunResult {
+                    module: u.name.clone(),
+                    ok: false,
+                    passed: 0,
+                    failed: 0,
+                    errors: 1,
+                    skipped: 0,
+                    duration_us: 0,
+                    path_mutated: false,
+                    sigaction_leaked: false,
+                    vexec_inproc: 0,
+                    vexec_real: 0,
+                    vexec_python_real: 0,
+                    vexec_sandbox_pool_hits: 0,
+                    cached_pass: false,
+                    cache_key: u.cache_key.clone(),
+                    invalidated_by: u.invalidated_by.clone(),
+                    tests: [btest.py_embed.TestCaseOutcome {
+                        id: u.name.clone(),
+                        status: "error",
+                        duration_us: 0,
+                        detail: "chaos mode unsupported for module: $reason",
+                    }],
+                }
+                if !as_json { emit_live_failure(err_res) }
+                acc.executed_map.insert(uidx, move err_res)
+            }
+        }
+    }
+}
+
+priv fn cmd_run_aot_bpy_phase(
+    repo: str,
+    cache_dir: str,
+    units: Vec<WorkUnit>,
+    uncached_indices: Vec<u64>,
+    requested_engine: btest.engine.EngineKind,
+    verbose: bool,
+    as_json: bool,
+    mut acc: CmdRunExecAcc
+) needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let bpy_candidates: Vec<u64> = []
+    if requested_engine == btest.engine.EngineKind.Aot {
+        let aot_idx: u64 = 0
+        for uidx in uncached_indices {
+            let u = units[uidx]
+            if u.kind != "module" {
+                acc.aot_fallback += 1
+                bpy_candidates.push(uidx)
+                continue
+            }
+            let aot_out = btest.engine.aot_run_module(btest.bpy.AotRunRequest {
+                repo: repo.clone(),
+                module_name: u.name.clone(),
+                rel_path: u.rel_path.clone(),
+                cache_dir: cache_dir.clone(),
+                cache_key: u.cache_key.clone(),
+                invalidated_by: u.invalidated_by.clone(),
+            })
+            aot_idx += 1
+            match move aot_out {
+                btest.bpy.AotModuleOutcome.Executed { result, compiled, compile_us, exec_us, .. } => {
+                    acc.aot_executed += 1
+                    if compiled { acc.aot_compiled += 1 } else { acc.aot_cache_hits += 1 }
+                    if !result.ok && !as_json { emit_live_failure(result) }
+                    if !as_json && verbose {
+                        let st_label = if result.ok { "PASS" } else { "FAIL" }
+                        let cache_lbl = if compiled { "compiled=${compile_us / 1000}ms" } else { "cached-bin" }
+                        std.sys.Stdio.write_out(
+                            "  [aot $aot_idx/${uncached_indices.len()}] $st_label ${result.module} (${result.passed}p/${result.failed}f/${result.errors}e, exec=${exec_us / 1000}.${(exec_us % 1000) / 10}ms, $cache_lbl)\n"
+                        )?
+                    }
+                    acc.executed_map.insert(uidx, move result)
+                }
+                btest.bpy.AotModuleOutcome.Fallback(reason) => {
+                    acc.aot_fallback += 1
+                    if !as_json && verbose { std.sys.Stdio.write_out("  [aot->bpy] ${u.name}: $reason\n")? }
+                    bpy_candidates.push(uidx)
+                }
+            }
+        }
+    } else {
+        for uidx in uncached_indices {
+            if units[uidx].kind == "module" {
+                bpy_candidates.push(uidx)
+            } else if requested_engine == btest.engine.EngineKind.Auto {
+                acc.embed_indices.push(uidx)
+                acc.bpy_fallback_to_embed += 1
+            } else {
+                acc.bpy_fallback_to_embed += 1
+                acc.executed_map.insert(uidx, btest.py_embed.ModuleRunResult {
+                    module: units[uidx].name.clone(),
+                    ok: false,
+                    passed: 0,
+                    failed: 0,
+                    errors: 1,
+                    skipped: 0,
+                    duration_us: 0,
+                    path_mutated: false,
+                    sigaction_leaked: false,
+                    vexec_inproc: 0,
+                    vexec_real: 0,
+                    vexec_python_real: 0,
+                    vexec_sandbox_pool_hits: 0,
+                    cached_pass: false,
+                    cache_key: units[uidx].cache_key.clone(),
+                    invalidated_by: units[uidx].invalidated_by.clone(),
+                    tests: [btest.py_embed.TestCaseOutcome {
+                        id: units[uidx].name.clone(),
+                        status: "error",
+                        duration_us: 0,
+                        detail: "selftest script requires --engine auto or --engine embed",
+                    }],
+                })
+            }
+        }
+    }
+
+    let bpy_done_idx: u64 = 0
+    for uidx in bpy_candidates {
+        let u = units[uidx]
+        let outcome = btest.engine.bpy_run_module(btest.bpy.BpyRunRequest {
+            repo: repo.clone(),
+            module_name: u.name.clone(),
+            rel_path: u.rel_path.clone(),
+            cache_key: u.cache_key.clone(),
+            invalidated_by: u.invalidated_by.clone(),
+        })
+        bpy_done_idx += 1
+        match move outcome {
+            btest.bpy.BpyModuleOutcome.Executed(res) => {
+                acc.bpy_executed += 1
+                if !res.ok && !as_json { emit_live_failure(res) }
+                if !as_json && verbose {
+                    let st_label = if res.ok { "PASS" } else { "FAIL" }
+                    std.sys.Stdio.write_out(
+                        "  [bpy $bpy_done_idx/${bpy_candidates.len()}] $st_label ${res.module} (${res.passed}p/${res.failed}f/${res.errors}e, ${res.duration_us / 1000}ms)\n"
+                    )?
+                }
+                acc.executed_map.insert(uidx, move res)
+            }
+            btest.bpy.BpyModuleOutcome.Fallback(reason) => {
+                acc.bpy_fallback_to_embed += 1
+                if requested_engine == btest.engine.EngineKind.Auto {
+                    if !as_json && verbose { std.sys.Stdio.write_out("  [bpy->embed] ${units[uidx].name}: $reason\n")? }
+                    acc.embed_indices.push(uidx)
+                } else {
+                    let err_res = btest.py_embed.ModuleRunResult {
+                        module: u.name.clone(),
+                        ok: false,
+                        passed: 0,
+                        failed: 0,
+                        errors: 1,
+                        skipped: 0,
+                        duration_us: 0,
+                        path_mutated: false,
+                        sigaction_leaked: false,
+                        vexec_inproc: 0,
+                        vexec_real: 0,
+                        vexec_python_real: 0,
+                        vexec_sandbox_pool_hits: 0,
+                        cached_pass: false,
+                        cache_key: u.cache_key.clone(),
+                        invalidated_by: u.invalidated_by.clone(),
+                        tests: [btest.py_embed.TestCaseOutcome {
+                            id: u.name.clone(),
+                            status: "error",
+                            duration_us: 0,
+                            detail: "bpy unsupported (use --engine auto for Stage 1 fallback): $reason",
+                        }],
+                    }
+                    if !as_json { emit_live_failure(err_res) }
+                    acc.executed_map.insert(uidx, move err_res)
+                }
+            }
+        }
+    }
+}
+
+fn cmd_run_embed_phase(
+    repo: str,
+    units: Vec<WorkUnit>,
+    embed_indices: Vec<u64>,
+    requested_jobs: u64,
+    worker_opts: WorkerOpts,
+    bpy_executed: u64,
+    mut host_opt: Option<btest.py_embed.PythonHostInfo>,
+    mut py_ver: str,
+    mut worker_rss_sum: u64,
+    mut executed_map: Map<u64, btest.py_embed.ModuleRunResult>
+) -> bool needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let embed_jobs: u64 = if embed_indices.len() <= 1 { 1 } else { std.num.min(requested_jobs, embed_indices.len()) }
+    if host_opt is .None {
+        host_opt = .Some(btest.py_embed.discover_python_host()?)
+    }
+    let host = match host_opt {
+        .Some(h) => btest.py_embed.PythonHostInfo {
+            lib_path: h.lib_path.clone(),
+            exe_path: h.exe_path.clone(),
+            version: h.version.clone(),
+        },
+        .None => btest.py_embed.discover_python_host()?,
+    }
+    py_ver = if bpy_executed > 0 { "bpy-0.1.0+${host.version}" } else { host.version.clone() }
+
+    if embed_jobs <= 1 {
+        let booted = btest.py_embed.boot_embedded_python(btest.py_embed.EmbedConfig {
+            host: btest.py_embed.PythonHostInfo {
+                lib_path: host.lib_path.clone(),
+                exe_path: host.exe_path.clone(),
+                version: host.version.clone(),
+            },
+            repo: repo.clone(),
+            vexec_enabled: !worker_opts.no_vexec,
+            no_network: worker_opts.no_network,
+        })
+        match booted {
+            .Ok(v) => { if bpy_executed == 0 { py_ver = v } }
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("btest: $msg")
+                return false
+            }
+        }
+        let pool = btest.cow_fixture.FixturePool.create()?
+        defer btest.cow_fixture.FixturePool.close(move pool)
+
+        let si: u64 = 0
+        while si < embed_indices.len() {
+            let uidx = embed_indices[si]
+            let u = units[uidx]
+            let cow_dir = pool.lease_home(u.name)?
+            let home_dir = if worker_opts.isolate_home { cow_dir.clone() } else { "" }
+            let target = btest.py_embed.RunTarget {
+                repo: repo.clone(),
+                module_name: u.name.clone(),
+                script_path: u.full_path.clone(),
+                home_dir,
+                cow_dir,
+                cache_key: u.cache_key.clone(),
+                invalidated_by: u.invalidated_by.clone(),
+            }
+            let res = if u.kind == "selftest" {
+                btest.py_embed.run_selftest_inproc(target)
+            } else {
+                btest.py_embed.run_module_inproc(target)
+            }
+            if !res.ok && !worker_opts.as_json { emit_live_failure(res) }
+            if !worker_opts.as_json && worker_opts.verbose {
+                let st_label = if res.ok { "PASS" } else { "FAIL" }
+                std.sys.Stdio.write_out(
+                    "  [embed ${si + 1}/${embed_indices.len()}] $st_label ${res.module} (${res.passed}p/${res.failed}f/${res.errors}e, ${res.duration_us / 1000}ms, vexec=${res.vexec_inproc}/${res.vexec_real}, sb_pool=${res.vexec_sandbox_pool_hits})\n"
+                )?
+            }
+            executed_map.insert(uidx, res)
+            si += 1
+        }
+        btest.py_embed.shutdown_embedded_python()
+        return true
+    }
+
+    let sorted_order = embed_indices.clone()
+    sorted_order.sort_by(|a, b| {
+        let pa = units[a].priority
+        let pb = units[b].priority
+        if pa > pb { std.Ordering.Less } else if pa < pb { std.Ordering.Greater } else { std.Ordering.Equal }
+    })
+    let self_exe = btest.shim.get_self_exe()
+    let next_slot = std.sync.Atomic.new(0u64)
+    let units_view = units.view_of()
+    let order_view = sorted_order.view_of()
+
+    let worker_outputs: Vec<WorkerCollected> = scope {
+        let handles: Vec<std.tasks.Task<WorkerCollected, std.sys.IoError>> = []
+        let wi: u64 = 0
+        while wi < embed_jobs {
+            let t = fork {
+                run_parallel_worker_task(
+                    self_exe.clone(),
+                    repo.clone(),
+                    worker_opts,
+                    units_view,
+                    order_view,
+                    next_slot
+                )?
+            }
+            handles.push(move t)
+            wi += 1
+        }
+        let all_w: Vec<WorkerCollected> = []
+        let first_err: Option<std.sys.IoError> = .None
+        std.Vec.drain_with(move handles) { move h =>
+            let r = std.tasks.Task.join(move h)
+            match r {
+                .Ok(wc) => all_w.push(wc)
+                .Err(e) => if first_err is .None { first_err = .Some(e) }
+            }
+        }
+        if first_err is .Some(e) { fail e }
+        all_w
+    }
+
+    let crashed_all: Vec<u64> = []
+    std.Vec.drain_with(move worker_outputs) { move wc =>
+        worker_rss_sum += wc.peak_rss_kb
+        for cu in wc.crashed_uidxs { crashed_all.push(cu) }
+        std.Vec.drain_with(move wc.items) { move pair =>
+            let (uidx, res) = move pair
+            executed_map.insert(uidx, move res)
+        }
+    }
+    for uidx in crashed_all {
+        let u = units[uidx]
+        let iso_res = run_single_isolated_fallback(host.exe_path, repo, u)?
+        if !iso_res.ok && !worker_opts.as_json { emit_live_failure(iso_res) }
+        if !worker_opts.as_json && worker_opts.verbose {
+            let st_label = if iso_res.ok { "PASS" } else { "FAIL" }
+            std.sys.Stdio.write_out(
+                "  [isolated] $st_label ${iso_res.module} (${iso_res.passed}p/${iso_res.failed}f/${iso_res.errors}e, ${iso_res.duration_us / 1000}ms)\n"
+            )?
+        }
+        executed_map.insert(uidx, move iso_res)
+    }
+    true
+}
+
+priv fn cmd_run_emit_report_and_parity(
+    repo: str,
+    ledger: RunLedger,
+    ledger_path: str,
+    parity_items: Vec<StockWorkItem>,
+    host_opt: Option<btest.py_embed.PythonHostInfo>,
+    verify_parity: bool,
+    as_json: bool
+) -> bool needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    if !ledger_path.is_empty() {
+        std.sys.write_text(ledger_path, std.json.encode(ledger))?
+    }
+    let parity_failed = false
+    if verify_parity {
+        let parity_exe = match host_opt {
+            .Some(h) => h.exe_path.clone(),
+            .None => {
+                let h = btest.py_embed.discover_python_host()?
+                h.exe_path
+            }
+        }
+        let stock_res = run_stock_python_batch(parity_exe, repo, parity_items)?
+        match stock_res {
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("btest --verify-parity error: $msg")
+                parity_failed = true
+            }
+            .Ok(stock) => {
+                let (compared, fg, fr, diffs) = compare_parity(ledger.results, stock)
+                let stock_ms = stock.elapsed_us / 1000
+                let btest_ms = ledger.exec_us / 1000
+                let sp_x10 = if ledger.exec_us > 0 { (stock.elapsed_us * 10) / ledger.exec_us } else { 0 }
+                if !as_json {
+                    std.sys.Stdio.write_out(
+                        "PARITY: compared=$compared  false_greens=$fg  false_reds=$fr  btest_exec=${btest_ms}ms  stock_exec=${stock_ms}ms  speedup=${sp_x10 / 10}.${sp_x10 % 10}x\n"
+                    )?
+                    for d in diffs { std.sys.Stdio.eprintln("  $d") }
+                }
+                if fg > 0 || fr > 0 { parity_failed = true }
+            }
+        }
+    }
+
+    if as_json {
+        std.sys.Stdio.write_out("${std.json.encode(ledger)}\n")?
+    } else {
+        let mode_lbl = if ledger.darwin_only { "${ledger.platform}/darwin-only" } else { ledger.platform.clone() }
+        std.sys.Stdio.write_out(
+            "btest run ($mode_lbl, engine=${ledger.engine}, py=${ledger.python_version}, jobs=${ledger.jobs}) — ${ledger.modules_total} units (executed=${ledger.modules_executed}, cached=${ledger.modules_cached})\n"
+        )?
+        std.sys.Stdio.write_out(
+            "  tests: pass=${ledger.tests_passed}  fail=${ledger.tests_failed}  error=${ledger.tests_errors}  skip=${ledger.tests_skipped}\n"
+        )?
+        std.sys.Stdio.write_out(
+            "  bpy:   executed=${ledger.bpy_executed}  fallback_to_embed=${ledger.bpy_fallback_to_embed}  libpython_loaded=${ledger.libpython_loaded}\n"
+        )?
+        if ledger.aot_executed > 0 || ledger.aot_fallback > 0 {
+            std.sys.Stdio.write_out(
+                "  aot:   executed=${ledger.aot_executed}  compiled=${ledger.aot_compiled}  cached_bins=${ledger.aot_cache_hits}  fallback_to_bpy=${ledger.aot_fallback}\n"
+            )?
+        }
+        if ledger.chaos_enabled {
+            std.sys.Stdio.write_out(
+                "  chaos: runs=${ledger.chaos_runs}  violations=${ledger.chaos_violations}  virtual_sleep=${ledger.chaos_virtual_elapsed_ms}ms  replay=${ledger.chaos_replay_seed}\n"
+            )?
+        }
+        std.sys.Stdio.write_out(
+            "  vexec: inproc=${ledger.vexec_inproc}  sandbox_pool_hits=${ledger.vexec_sandbox_pool_hits}  real_spawns=${ledger.vexec_real}  python3_spawns=${ledger.vexec_python_real}\n"
+        )?
+        std.sys.Stdio.write_out(
+            "  time:  discover=${ledger.discover_us / 1000}.${(ledger.discover_us % 1000) / 10}ms  graph=${ledger.graph_us / 1000}.${(ledger.graph_us % 1000) / 10}ms  exec=${ledger.exec_us / 1000}.${(ledger.exec_us % 1000) / 10}ms  total=${ledger.total_us / 1000}.${(ledger.total_us % 1000) / 10}ms  rss=${ledger.peak_rss_kb / 1024}MB\n"
+        )?
+    }
+    parity_failed
+}
+
+priv struct CmdRunSelectOpts {
+    repo: str
+    darwin_only: bool
+    include_selftests: bool
+    single_mod: str
+    filter: str
+    shard_opt: Option<(u64, u64)>
+    offset: u64
+    limit: u64
+    use_cache: bool
+    env_contract: str
+    os_fp: str
+}
+
+priv fn cmd_run_select_units(
+    opts: CmdRunSelectOpts,
+    disc: btest.discover.DiscoverReport,
+    graph: btest.graph.DepGraph,
+    mut cache_db: btest.graph.CacheDb
+) -> Vec<WorkUnit> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let units: Vec<WorkUnit> = []
+    let matched_idx: u64 = 0
+    for m in disc.modules {
+        if opts.darwin_only && m.platform_tag != "darwin-only" { continue }
+        if !opts.single_mod.is_empty() && m.name != opts.single_mod { continue }
+        if !opts.filter.is_empty() && !m.name.contains(opts.filter) { continue }
+        let cur_idx = matched_idx
+        matched_idx += 1
+        if opts.shard_opt is .Some((sh_k, sh_m)) {
+            if (cur_idx % sh_m) + 1 != sh_k { continue }
+        }
+        if cur_idx < opts.offset { continue }
+        let (key, deps) = btest.graph.compute_module_deps(graph, m.path, opts.env_contract, opts.os_fp)
+        let proof = if opts.use_cache {
+            cache_db.lookup(m.name, key, deps) catch {
+                e => {
+                    std.sys.Stdio.eprintln("btest: cache lookup warning (${m.name}): ${bsqlite.error_text(e)}")
+                    btest.graph.CacheProof { module: m.name.clone(), cache_key: key.clone(), hit: false, invalidated_by: ["cache_error"], dep_count: deps.len(), deps }
+                }
+            }
+        } else {
+            btest.graph.CacheProof { module: m.name.clone(), cache_key: key.clone(), hit: false, invalidated_by: ["cache_disabled"], dep_count: deps.len(), deps }
+        }
+        let prio: u64 = m.test_count + (if m.touches_kernel { 500 } else { 0 }) + (if m.uses_subprocess { 100 } else { 0 })
+        units.push(WorkUnit {
+            kind: "module", name: m.name.clone(), rel_path: m.path.clone(), full_path: std.path.join(opts.repo, m.path),
+            test_count: m.test_count, priority: prio, cache_key: proof.cache_key, cache_hit: proof.hit,
+            invalidated_by: proof.invalidated_by, deps: proof.deps,
+        })
+        if opts.limit > 0 && units.len() >= opts.limit { break }
+    }
+    if opts.darwin_only && opts.include_selftests && (opts.limit == 0 || units.len() < opts.limit) {
+        let sels = btest.discover.discover_darwin_selftests(opts.repo)?
+        for sf in sels {
+            if !opts.single_mod.is_empty() && sf.name != opts.single_mod { continue }
+            if !opts.filter.is_empty() && !sf.name.contains(opts.filter) { continue }
+            let raw_key = "selftest|${sf.rel_path}|${sf.hash}|${opts.env_contract}|${opts.os_fp}"
+            let key = btest.graph.hex_u64(btest.discover.fnv1a_bytes(std.bytes.of_str(raw_key).view_of()))
+            let deps: Vec<btest.graph.DepEntry> = [btest.graph.DepEntry { path: sf.rel_path.clone(), hash: sf.hash }]
+            let proof = if opts.use_cache {
+                cache_db.lookup(sf.name, key, deps) catch {
+                    e => {
+                        std.sys.Stdio.eprintln("btest: cache lookup warning (${sf.name}): ${bsqlite.error_text(e)}")
+                        btest.graph.CacheProof { module: sf.name.clone(), cache_key: key.clone(), hit: false, invalidated_by: ["cache_error"], dep_count: deps.len(), deps }
+                    }
+                }
+            } else {
+                btest.graph.CacheProof { module: sf.name.clone(), cache_key: key.clone(), hit: false, invalidated_by: ["cache_disabled"], dep_count: deps.len(), deps }
+            }
+            units.push(WorkUnit {
+                kind: "selftest", name: sf.name.clone(), rel_path: sf.rel_path.clone(), full_path: sf.full_path.clone(),
+                test_count: 1, priority: 2000, cache_key: proof.cache_key, cache_hit: proof.hit,
+                invalidated_by: proof.invalidated_by, deps: proof.deps,
+            })
+            if opts.limit > 0 && units.len() >= opts.limit { break }
+        }
+    }
+    units
+}
+
+priv struct MergedRunTotals {
+    results: Vec<btest.py_embed.ModuleRunResult>
+    parity_items: Vec<StockWorkItem>
+    modules_cached: u64
+    modules_executed: u64
+    tests_passed: u64
+    tests_failed: u64
+    tests_errors: u64
+    tests_skipped: u64
+    vexec_inproc: u64
+    vexec_real: u64
+    vexec_python_real: u64
+    vexec_sandbox_pool_hits: u64
+    any_fail: bool
+}
+
+priv fn cmd_run_merge_results(
+    units: Vec<WorkUnit>,
+    mut executed_map: Map<u64, btest.py_embed.ModuleRunResult>,
+    mut cache_db: btest.graph.CacheDb,
+    use_cache: bool
+) -> MergedRunTotals needs { btest.shim.Shim, std.sys.Fs, std.sys.Stdio } {
+    let out = MergedRunTotals {
+        results: [], parity_items: [], modules_cached: 0, modules_executed: 0,
+        tests_passed: 0, tests_failed: 0, tests_errors: 0, tests_skipped: 0,
+        vexec_inproc: 0, vexec_real: 0, vexec_python_real: 0, vexec_sandbox_pool_hits: 0, any_fail: false,
+    }
+    let idx: u64 = 0
+    while idx < units.len() {
+        let u = units[idx]
+        out.parity_items.push(StockWorkItem { kind: u.kind.clone(), name: u.name.clone(), script_path: u.full_path.clone() })
+        if u.cache_hit {
+            out.modules_cached += 1
+            out.tests_passed += u.test_count
+            out.results.push(btest.py_embed.ModuleRunResult {
+                module: u.name.clone(), ok: true, passed: u.test_count, failed: 0, errors: 0, skipped: 0, duration_us: 0,
+                path_mutated: false, sigaction_leaked: false, vexec_inproc: 0, vexec_real: 0, vexec_python_real: 0,
+                vexec_sandbox_pool_hits: 0, cached_pass: true, cache_key: u.cache_key.clone(), invalidated_by: [], tests: [],
+            })
+        } else if executed_map.remove(idx) is .Some(res) {
+            out.modules_executed += 1
+            out.tests_passed += res.passed
+            out.tests_failed += res.failed
+            out.tests_errors += res.errors
+            out.tests_skipped += res.skipped
+            out.vexec_inproc += res.vexec_inproc
+            out.vexec_real += res.vexec_real
+            out.vexec_python_real += res.vexec_python_real
+            out.vexec_sandbox_pool_hits += res.vexec_sandbox_pool_hits
+            if !res.ok {
+                out.any_fail = true
+                cache_db.invalidate(res.module) catch {
+                    e => std.sys.Stdio.eprintln("btest: cache invalidate warning (${res.module}): ${bsqlite.error_text(e)}")
+                }
+            } else if use_cache {
+                cache_db.record_pass(res.module, u.cache_key, u.deps, res.passed + res.skipped, res.duration_us, btest.shim.Shim.now_ns()) catch {
+                    e => std.sys.Stdio.eprintln("btest: cache record warning (${res.module}): ${bsqlite.error_text(e)}")
+                }
+            }
+            out.results.push(res)
+        }
+        idx += 1
+    }
+    out
+}
+
 fn cmd_run(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let repo = find_flag(args, "--repo") ?? "."
     let blood_pkg_flag = find_flag(args, "--blood-pkg") ?? ""
@@ -940,84 +1649,7 @@ fn cmd_run(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys.F
         ""
     }
     if !blood_target.is_empty() {
-        let t_total0 = btest.shim.Shim.now_ns()
-        let os_fp = btest.shim.get_os_fingerprint()
-        let b_res = btest.blood_runner.run_blood_package(
-            blood_target,
-            btest.blood_runner.BloodRunOpts {
-                filter: filter.clone(),
-                no_cache,
-                verbose,
-                as_json,
-            }
-        )?
-        match b_res {
-            .Err(msg) => {
-                std.sys.Stdio.eprintln("btest: blood package run failed: $msg")
-                return 1
-            }
-            .Ok((summary, exec_us)) => {
-                let total_us: u64 = ((btest.shim.Shim.now_ns() - t_total0) / 1000).to_u64()
-                let peak_rss = btest.shim.Shim.peak_rss_kb()
-                let ledger = RunLedger {
-                    schema: "btest.dod_ledger_detail.v1",
-                    repo: blood_target.clone(),
-                    platform: platform.clone(),
-                    engine: "blood",
-                    darwin_only: false,
-                    jobs: 1,
-                    python_version: summary.blood_version.clone(),
-                    os_fingerprint: os_fp,
-                    discover_us: 0,
-                    graph_us: 0,
-                    exec_us,
-                    total_us,
-                    peak_rss_kb: peak_rss,
-                    modules_total: summary.modules_total,
-                    modules_cached: summary.modules_cached,
-                    modules_executed: summary.modules_executed,
-                    bpy_executed: 0,
-                    bpy_fallback_to_embed: 0,
-                    aot_executed: 0,
-                    aot_compiled: 0,
-                    aot_cache_hits: 0,
-                    aot_fallback: 0,
-                    chaos_enabled: false,
-                    chaos_runs: 0,
-                    chaos_violations: 0,
-                    chaos_replay_seed: "",
-                    chaos_fault_summary: "",
-                    chaos_virtual_elapsed_ms: 0,
-                    libpython_loaded: false,
-                    tests_passed: summary.tests_passed,
-                    tests_failed: summary.tests_failed,
-                    tests_errors: summary.tests_errors,
-                    tests_skipped: summary.tests_skipped,
-                    vexec_inproc: 0,
-                    vexec_real: 0,
-                    vexec_python_real: 0,
-                    vexec_sandbox_pool_hits: 0,
-                    results: summary.results,
-                }
-                if !ledger_path.is_empty() {
-                    std.sys.write_text(ledger_path, std.json.encode(ledger))?
-                }
-                if as_json {
-                    std.sys.Stdio.write_out("${std.json.encode(ledger)}\n")?
-                } else {
-                    std.sys.Stdio.write_out(
-                        "btest run (blood-pkg, ${ledger.python_version}, engine=blood) — ${ledger.modules_total} namespaces (executed=${ledger.modules_executed}, cached=${ledger.modules_cached})\n"
-                    )?
-                    std.sys.Stdio.write_out(
-                        "  tests: pass=${ledger.tests_passed}  fail=${ledger.tests_failed}  error=${ledger.tests_errors}  skip=${ledger.tests_skipped}\n"
-                    )?
-                    std.sys.Stdio.write_out(
-                        "  time:  exec=${exec_us / 1000}.${(exec_us % 1000) / 10}ms  total=${total_us / 1000}.${(total_us % 1000) / 10}ms  rss=${peak_rss / 1024}MB\n"
-                    )?
-                }
-                return if summary.ok { 0 } else { 1 }
-            }
-        }
+        return cmd_run_blood_passthrough(blood_target, platform, filter, no_cache, verbose, as_json, ledger_path)?
     }
 
     // Stage 2 (`bpy`) engine dispatch hook
@@ -1129,128 +1761,19 @@ fn cmd_run(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys.F
     defer btest.graph.CacheDb.close(move cache_db)
 
     // Build selected WorkUnit list
-    let units: Vec<WorkUnit> = []
-    let matched_idx: u64 = 0
-    for m in disc.modules {
-        if darwin_only && m.platform_tag != "darwin-only" {
-            continue
-        }
-        if !single_mod.is_empty() && m.name != single_mod {
-            continue
-        }
-        if !filter.is_empty() && !m.name.contains(filter) {
-            continue
-        }
-        let cur_idx = matched_idx
-        matched_idx += 1
-        if shard_opt is .Some((sh_k, sh_m)) {
-            if (cur_idx % sh_m) + 1 != sh_k {
-                continue
-            }
-        }
-        if cur_idx < offset {
-            continue
-        }
-        let (key, deps) = btest.graph.compute_module_deps(graph, m.path, env_contract, os_fp)
-        let proof = if use_cache {
-            cache_db.lookup(m.name, key, deps) catch {
-                e => {
-                    std.sys.Stdio.eprintln("btest: cache lookup warning (${m.name}): ${bsqlite.error_text(e)}")
-                    btest.graph.CacheProof {
-                        module: m.name.clone(),
-                        cache_key: key.clone(),
-                        hit: false,
-                        invalidated_by: ["cache_error"],
-                        dep_count: deps.len(),
-                        deps,
-                    }
-                }
-            }
-        } else {
-            btest.graph.CacheProof {
-                module: m.name.clone(),
-                cache_key: key.clone(),
-                hit: false,
-                invalidated_by: ["cache_disabled"],
-                dep_count: deps.len(),
-                deps,
-            }
-        }
-        let prio: u64 = m.test_count
-            + (if m.touches_kernel { 500 } else { 0 })
-            + (if m.uses_subprocess { 100 } else { 0 })
-        units.push(WorkUnit {
-            kind: "module",
-            name: m.name.clone(),
-            rel_path: m.path.clone(),
-            full_path: std.path.join(repo, m.path),
-            test_count: m.test_count,
-            priority: prio,
-            cache_key: proof.cache_key,
-            cache_hit: proof.hit,
-            invalidated_by: proof.invalidated_by,
-            deps: proof.deps,
-        })
-        if limit > 0 && units.len() >= limit {
-            break
-        }
-    }
-
-    // Optionally include Mac-only Python selftests from ci/darwin-only
-    if darwin_only && include_selftests && (limit == 0 || units.len() < limit) {
-        let sels = btest.discover.discover_darwin_selftests(repo)?
-        for sf in sels {
-            if !single_mod.is_empty() && sf.name != single_mod {
-                continue
-            }
-            if !filter.is_empty() && !sf.name.contains(filter) {
-                continue
-            }
-            // Key selftest by its own bytes + all repo local .py dependency hashes + env/os
-            let raw_key = "selftest|${sf.rel_path}|${sf.hash}|$env_contract|$os_fp"
-            let key = btest.graph.hex_u64(btest.discover.fnv1a_bytes(std.bytes.of_str(raw_key).view_of()))
-            let deps: Vec<btest.graph.DepEntry> = [btest.graph.DepEntry { path: sf.rel_path.clone(), hash: sf.hash }]
-            let proof = if use_cache {
-                cache_db.lookup(sf.name, key, deps) catch {
-                    e => {
-                        std.sys.Stdio.eprintln("btest: cache lookup warning (${sf.name}): ${bsqlite.error_text(e)}")
-                        btest.graph.CacheProof {
-                            module: sf.name.clone(),
-                            cache_key: key.clone(),
-                            hit: false,
-                            invalidated_by: ["cache_error"],
-                            dep_count: deps.len(),
-                            deps,
-                        }
-                    }
-                }
-            } else {
-                btest.graph.CacheProof {
-                    module: sf.name.clone(),
-                    cache_key: key.clone(),
-                    hit: false,
-                    invalidated_by: ["cache_disabled"],
-                    dep_count: deps.len(),
-                    deps,
-                }
-            }
-            units.push(WorkUnit {
-                kind: "selftest",
-                name: sf.name.clone(),
-                rel_path: sf.rel_path.clone(),
-                full_path: sf.full_path.clone(),
-                test_count: 1,
-                priority: 2000,
-                cache_key: proof.cache_key,
-                cache_hit: proof.hit,
-                invalidated_by: proof.invalidated_by,
-                deps: proof.deps,
-            })
-            if limit > 0 && units.len() >= limit {
-                break
-            }
-        }
-    }
+    let units = cmd_run_select_units(CmdRunSelectOpts {
+        repo: repo.clone(),
+        darwin_only,
+        include_selftests,
+        single_mod: single_mod.clone(),
+        filter: filter.clone(),
+        shard_opt,
+        offset,
+        limit,
+        use_cache,
+        env_contract: env_contract.clone(),
+        os_fp: os_fp.clone(),
+    }, disc, graph, mut cache_db)?
 
     // Partition cached vs uncached
     let uncached_indices: Vec<u64> = []
@@ -1268,424 +1791,65 @@ fn cmd_run(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys.F
         std.num.min(requested_jobs, uncached_indices.len())
     }
 
-    // Map unit index -> executed result
-    let executed_map = Map.new<u64, btest.py_embed.ModuleRunResult>()
     let py_ver = match host_opt {
         .Some(h) => h.version.clone(),
         .None => "bpy-0.1.0",
     }
     let worker_rss_sum: u64 = 0
-    let bpy_executed: u64 = 0
-    let bpy_fallback_to_embed: u64 = 0
-    let aot_executed: u64 = 0
-    let aot_compiled: u64 = 0
-    let aot_cache_hits: u64 = 0
-    let aot_fallback: u64 = 0
-    let chaos_runs_total: u64 = 0
-    let chaos_violations_total: u64 = 0
-    let chaos_first_replay = ""
-    let chaos_first_summary = ""
-    let chaos_max_virt_ms: u64 = 0
     let used_embed_stage1 = false
     let t_exec0 = btest.shim.Shim.now_ns()
-
-    let embed_indices: Vec<u64> = []
+    let acc = CmdRunExecAcc {
+        executed_map: Map.new<u64, btest.py_embed.ModuleRunResult>(),
+        embed_indices: [],
+        bpy_executed: 0,
+        bpy_fallback_to_embed: 0,
+        aot_executed: 0,
+        aot_compiled: 0,
+        aot_cache_hits: 0,
+        aot_fallback: 0,
+        chaos_runs_total: 0,
+        chaos_violations_total: 0,
+        chaos_first_replay: "",
+        chaos_first_summary: "",
+        chaos_max_virt_ms: 0,
+    }
     if !uncached_indices.is_empty() && chaos_mode {
-        // Stage 3 Pillar 3B: Deterministic Multiverse Chaos Prover (DetClock + CrashFs + Shrinker)
-        for uidx in uncached_indices {
-            let u = units[uidx]
-            let outcome = btest.bpy.run_python_module_bpy_chaos(
-                btest.bpy.BpyRunRequest {
-                    repo: repo.clone(),
-                    module_name: u.name.clone(),
-                    rel_path: u.rel_path.clone(),
-                    cache_key: u.cache_key.clone(),
-                    invalidated_by: u.invalidated_by.clone(),
-                },
-                btest.bpy.ChaosRunConfig {
-                    runs: chaos_runs_raw,
-                    base_seed: chaos_base_seed,
-                    replay_seed: chaos_replay_opt,
-                }
-            )
-            match move outcome {
-                btest.bpy.ChaosModuleOutcome.Executed(rep) => {
-                    bpy_executed += 1
-                    chaos_runs_total += rep.runs_executed
-                    chaos_violations_total += rep.violations
-                    if rep.virtual_elapsed_ms > chaos_max_virt_ms {
-                        chaos_max_virt_ms = rep.virtual_elapsed_ms
-                    }
-                    if !rep.ok {
-                        if chaos_first_replay.is_empty() {
-                            chaos_first_replay = rep.replay_seed.clone()
-                            chaos_first_summary = rep.fault_summary.clone()
-                        }
-                        if !as_json {
-                            emit_live_failure(rep.result)
-                            std.sys.Stdio.eprintln(
-                                "CHAOS COUNTEREXAMPLE: module=${rep.module} runs=${rep.runs_executed} shrunk_steps=${rep.shrunk_steps} fault=${rep.fault_summary}"
-                            )
-                            std.sys.Stdio.eprintln(
-                                "  replay: btest run --repo $repo --module ${rep.module} --chaos --replay ${rep.replay_seed}"
-                            )
-                        }
-                    } else if !as_json {
-                        std.sys.Stdio.write_out(
-                            "  [chaos] PASS ${rep.module}: ${rep.runs_executed}/${rep.runs_executed} futures (0 violations, virtual_sleep=${rep.virtual_elapsed_ms}ms, wall=${rep.wall_elapsed_us / 1000}.${(rep.wall_elapsed_us % 1000) / 10}ms)\n"
-                        )?
-                    }
-                    executed_map.insert(uidx, move rep.result)
-                }
-                btest.bpy.ChaosModuleOutcome.Fallback(reason) => {
-                    bpy_fallback_to_embed += 1
-                    let err_res = btest.py_embed.ModuleRunResult {
-                        module: u.name.clone(),
-                        ok: false,
-                        passed: 0,
-                        failed: 0,
-                        errors: 1,
-                        skipped: 0,
-                        duration_us: 0,
-                        path_mutated: false,
-                        sigaction_leaked: false,
-                        vexec_inproc: 0,
-                        vexec_real: 0,
-                        vexec_python_real: 0,
-                        vexec_sandbox_pool_hits: 0,
-                        cached_pass: false,
-                        cache_key: u.cache_key.clone(),
-                        invalidated_by: u.invalidated_by.clone(),
-                        tests: [btest.py_embed.TestCaseOutcome {
-                            id: u.name.clone(),
-                            status: "error",
-                            duration_us: 0,
-                            detail: "chaos mode unsupported for module: $reason",
-                        }],
-                    }
-                    if !as_json { emit_live_failure(err_res) }
-                    executed_map.insert(uidx, move err_res)
-                }
-            }
-        }
+        cmd_run_chaos_phase(repo, units, uncached_indices, chaos_runs_raw, chaos_base_seed, chaos_replay_opt, as_json, mut acc)?
     } else if !uncached_indices.is_empty() && (requested_engine == btest.engine.EngineKind.Aot || requested_engine == btest.engine.EngineKind.Bpy || requested_engine == btest.engine.EngineKind.Auto) {
-        let bpy_candidates: Vec<u64> = []
-
-        if requested_engine == btest.engine.EngineKind.Aot {
-            // Stage 3 Pillar 3A: `bpy-aot` Python -> Blood -> Native Machine Code
-            let aot_idx: u64 = 0
-            for uidx in uncached_indices {
-                let u = units[uidx]
-                if u.kind != "module" {
-                    aot_fallback += 1
-                    bpy_candidates.push(uidx)
-                    continue
-                }
-                let aot_out = btest.engine.aot_run_module(btest.bpy.AotRunRequest {
-                    repo: repo.clone(),
-                    module_name: u.name.clone(),
-                    rel_path: u.rel_path.clone(),
-                    cache_dir: cache_dir.clone(),
-                    cache_key: u.cache_key.clone(),
-                    invalidated_by: u.invalidated_by.clone(),
-                })
-                aot_idx += 1
-                match move aot_out {
-                    btest.bpy.AotModuleOutcome.Executed { result, compiled, compile_us, exec_us, .. } => {
-                        aot_executed += 1
-                        if compiled { aot_compiled += 1 } else { aot_cache_hits += 1 }
-                        if !result.ok && !as_json {
-                            emit_live_failure(result)
-                        }
-                        if !as_json && verbose {
-                            let st_label = if result.ok { "PASS" } else { "FAIL" }
-                            let cache_lbl = if compiled { "compiled=${compile_us / 1000}ms" } else { "cached-bin" }
-                            std.sys.Stdio.write_out(
-                                "  [aot $aot_idx/${uncached_indices.len()}] $st_label ${result.module} (${result.passed}p/${result.failed}f/${result.errors}e, exec=${exec_us / 1000}.${(exec_us % 1000) / 10}ms, $cache_lbl)\n"
-                            )?
-                        }
-                        executed_map.insert(uidx, move result)
-                    }
-                    btest.bpy.AotModuleOutcome.Fallback(reason) => {
-                        aot_fallback += 1
-                        if !as_json && verbose {
-                            std.sys.Stdio.write_out(
-                                "  [aot->bpy] ${u.name}: $reason\n"
-                            )?
-                        }
-                        bpy_candidates.push(uidx)
-                    }
-                }
-            }
-        } else {
-            for uidx in uncached_indices {
-                if units[uidx].kind == "module" {
-                    bpy_candidates.push(uidx)
-                } else if requested_engine == btest.engine.EngineKind.Auto {
-                    embed_indices.push(uidx)
-                    bpy_fallback_to_embed += 1
-                } else {
-                    // Explicit --engine bpy on selftest script -> error, never false green or dlopen(libpython)
-                    bpy_fallback_to_embed += 1
-                    executed_map.insert(uidx, btest.py_embed.ModuleRunResult {
-                        module: units[uidx].name.clone(),
-                        ok: false,
-                        passed: 0,
-                        failed: 0,
-                        errors: 1,
-                        skipped: 0,
-                        duration_us: 0,
-                        path_mutated: false,
-                        sigaction_leaked: false,
-                        vexec_inproc: 0,
-                        vexec_real: 0,
-                        vexec_python_real: 0,
-                        vexec_sandbox_pool_hits: 0,
-                        cached_pass: false,
-                        cache_key: units[uidx].cache_key.clone(),
-                        invalidated_by: units[uidx].invalidated_by.clone(),
-                        tests: [btest.py_embed.TestCaseOutcome {
-                            id: units[uidx].name.clone(),
-                            status: "error",
-                            duration_us: 0,
-                            detail: "selftest script requires --engine auto or --engine embed",
-                        }],
-                    })
-                }
-            }
-        }
-
-        // Run pure-Blood bpy modules in-process (zero child processes, zero libpython, minimal RSS!)
-        let bpy_done_idx: u64 = 0
-        for uidx in bpy_candidates {
-            let u = units[uidx]
-            let outcome = btest.engine.bpy_run_module(btest.bpy.BpyRunRequest {
-                repo: repo.clone(),
-                module_name: u.name.clone(),
-                rel_path: u.rel_path.clone(),
-                cache_key: u.cache_key.clone(),
-                invalidated_by: u.invalidated_by.clone(),
-            })
-            bpy_done_idx += 1
-            match move outcome {
-                btest.bpy.BpyModuleOutcome.Executed(res) => {
-                    bpy_executed += 1
-                    if !res.ok && !as_json {
-                        emit_live_failure(res)
-                    }
-                    if !as_json && verbose {
-                        let st_label = if res.ok { "PASS" } else { "FAIL" }
-                        std.sys.Stdio.write_out(
-                            "  [bpy $bpy_done_idx/${bpy_candidates.len()}] $st_label ${res.module} (${res.passed}p/${res.failed}f/${res.errors}e, ${res.duration_us / 1000}ms)\n"
-                        )?
-                    }
-                    executed_map.insert(uidx, move res)
-                }
-                btest.bpy.BpyModuleOutcome.Fallback(reason) => {
-                    bpy_fallback_to_embed += 1
-                    if requested_engine == btest.engine.EngineKind.Auto {
-                        if !as_json && verbose {
-                            std.sys.Stdio.write_out(
-                                "  [bpy->embed] ${units[uidx].name}: $reason\n"
-                            )?
-                        }
-                        embed_indices.push(uidx)
-                    } else {
-                        let u = units[uidx]
-                        let err_res = btest.py_embed.ModuleRunResult {
-                            module: u.name.clone(),
-                            ok: false,
-                            passed: 0,
-                            failed: 0,
-                            errors: 1,
-                            skipped: 0,
-                            duration_us: 0,
-                            path_mutated: false,
-                            sigaction_leaked: false,
-                            vexec_inproc: 0,
-                            vexec_real: 0,
-                            vexec_python_real: 0,
-                            vexec_sandbox_pool_hits: 0,
-                            cached_pass: false,
-                            cache_key: u.cache_key.clone(),
-                            invalidated_by: u.invalidated_by.clone(),
-                            tests: [btest.py_embed.TestCaseOutcome {
-                                id: u.name.clone(),
-                                status: "error",
-                                duration_us: 0,
-                                detail: "bpy unsupported (use --engine auto for Stage 1 fallback): $reason",
-                            }],
-                        }
-                        if !as_json {
-                            emit_live_failure(err_res)
-                        }
-                        executed_map.insert(uidx, move err_res)
-                    }
-                }
-            }
-        }
+        cmd_run_aot_bpy_phase(repo, cache_dir, units, uncached_indices, requested_engine, verbose, as_json, mut acc)?
     } else if requested_engine == btest.engine.EngineKind.Embed {
-        for uidx in uncached_indices { embed_indices.push(uidx) }
+        for uidx in uncached_indices { acc.embed_indices.push(uidx) }
     }
 
-    // Stage 1 (`embed`) execution ONLY for modules that requested `--engine embed` or fell back under `--engine auto`
-    let embed_jobs: u64 = if embed_indices.len() <= 1 {
-        1
-    } else {
-        std.num.min(requested_jobs, embed_indices.len())
-    }
+    let executed_map = acc.executed_map
+    let embed_indices = acc.embed_indices
+    let bpy_executed = acc.bpy_executed
+    let bpy_fallback_to_embed = acc.bpy_fallback_to_embed
+    let aot_executed = acc.aot_executed
+    let aot_compiled = acc.aot_compiled
+    let aot_cache_hits = acc.aot_cache_hits
+    let aot_fallback = acc.aot_fallback
+    let chaos_runs_total = acc.chaos_runs_total
+    let chaos_violations_total = acc.chaos_violations_total
+    let chaos_first_replay = acc.chaos_first_replay
+    let chaos_first_summary = acc.chaos_first_summary
+    let chaos_max_virt_ms = acc.chaos_max_virt_ms
+
     if !embed_indices.is_empty() {
         used_embed_stage1 = true
-        if host_opt is .None {
-            host_opt = .Some(btest.py_embed.discover_python_host()?)
-        }
-        let host = match host_opt {
-            .Some(h) => btest.py_embed.PythonHostInfo {
-                lib_path: h.lib_path.clone(),
-                exe_path: h.exe_path.clone(),
-                version: h.version.clone(),
-            },
-            .None => btest.py_embed.discover_python_host()?,
-        }
-        py_ver = if bpy_executed > 0 { "bpy-0.1.0+${host.version}" } else { host.version.clone() }
-
-        if embed_jobs <= 1 {
-            // Serial in-process execution (single embedded libpython, zero worker processes)
-            let booted = btest.py_embed.boot_embedded_python(btest.py_embed.EmbedConfig {
-                host: btest.py_embed.PythonHostInfo {
-                    lib_path: host.lib_path.clone(),
-                    exe_path: host.exe_path.clone(),
-                    version: host.version.clone(),
-                },
-                repo: repo.clone(),
-                vexec_enabled: !no_vexec,
-                no_network,
-            })
-            match booted {
-                .Ok(v) => {
-                    if bpy_executed == 0 { py_ver = v }
-                }
-                .Err(msg) => {
-                    std.sys.Stdio.eprintln("btest: $msg")
-                    return 1
-                }
-            }
-            let pool = btest.cow_fixture.FixturePool.create()?
-            defer btest.cow_fixture.FixturePool.close(move pool)
-
-            let si: u64 = 0
-            while si < embed_indices.len() {
-                let uidx = embed_indices[si]
-                let u = units[uidx]
-                let cow_dir = pool.lease_home(u.name)?
-                let home_dir = if isolate_home { cow_dir.clone() } else { "" }
-                let target = btest.py_embed.RunTarget {
-                    repo: repo.clone(),
-                    module_name: u.name.clone(),
-                    script_path: u.full_path.clone(),
-                    home_dir,
-                    cow_dir,
-                    cache_key: u.cache_key.clone(),
-                    invalidated_by: u.invalidated_by.clone(),
-                }
-                let res = if u.kind == "selftest" {
-                    btest.py_embed.run_selftest_inproc(target)
-                } else {
-                    btest.py_embed.run_module_inproc(target)
-                }
-                if !res.ok && !as_json {
-                    emit_live_failure(res)
-                }
-                if !as_json && verbose {
-                    let st_label = if res.ok { "PASS" } else { "FAIL" }
-                    std.sys.Stdio.write_out(
-                        "  [embed ${si + 1}/${embed_indices.len()}] $st_label ${res.module} (${res.passed}p/${res.failed}f/${res.errors}e, ${res.duration_us / 1000}ms, vexec=${res.vexec_inproc}/${res.vexec_real}, sb_pool=${res.vexec_sandbox_pool_hits})\n"
-                    )?
-                }
-                executed_map.insert(uidx, res)
-                si += 1
-            }
-            btest.py_embed.shutdown_embedded_python()
-        } else {
-            // Multi-core dynamic work-stealing across persistent btest _worker processes
-            let sorted_order = embed_indices.clone()
-            sorted_order.sort_by(|a, b| {
-                let pa = units[a].priority
-                let pb = units[b].priority
-                if pa > pb { std.Ordering.Less } else if pa < pb { std.Ordering.Greater } else { std.Ordering.Equal }
-            })
-
-            let self_exe = btest.shim.get_self_exe()
-
-            let next_slot = std.sync.Atomic.new(0u64)
-            let units_view = units.view_of()
-            let order_view = sorted_order.view_of()
-
-            let worker_opts = WorkerOpts {
-                no_vexec,
-                no_network,
-                isolate_home,
-                as_json,
-                verbose,
-            }
-            let worker_outputs: Vec<WorkerCollected> = scope {
-                let handles: Vec<std.tasks.Task<WorkerCollected, std.sys.IoError>> = []
-                let wi: u64 = 0
-                while wi < embed_jobs {
-                    let t = fork {
-                        run_parallel_worker_task(
-                            self_exe.clone(),
-                            repo.clone(),
-                            worker_opts,
-                            units_view,
-                            order_view,
-                            next_slot
-                        )?
-                    }
-                    handles.push(move t)
-                    wi += 1
-                }
-                let all_w: Vec<WorkerCollected> = []
-                let first_err: Option<std.sys.IoError> = .None
-                std.Vec.drain_with(move handles) { move h =>
-                    let r = std.tasks.Task.join(move h)
-                    match r {
-                        .Ok(wc) => all_w.push(wc)
-                        .Err(e) => if first_err is .None { first_err = .Some(e) }
-                    }
-                }
-                if first_err is .Some(e) {
-                    fail e
-                }
-                all_w
-            }
-
-            let crashed_all: Vec<u64> = []
-            std.Vec.drain_with(move worker_outputs) { move wc =>
-                worker_rss_sum += wc.peak_rss_kb
-                for cu in wc.crashed_uidxs {
-                    crashed_all.push(cu)
-                }
-                std.Vec.drain_with(move wc.items) { move pair =>
-                    let (uidx, res) = move pair
-                    executed_map.insert(uidx, move res)
-                }
-            }
-            for uidx in crashed_all {
-                let u = units[uidx]
-                let iso_res = run_single_isolated_fallback(host.exe_path, repo, u)?
-                if !iso_res.ok && !as_json {
-                    emit_live_failure(iso_res)
-                }
-                if !as_json && verbose {
-                    let st_label = if iso_res.ok { "PASS" } else { "FAIL" }
-                    std.sys.Stdio.write_out(
-                        "  [isolated] $st_label ${iso_res.module} (${iso_res.passed}p/${iso_res.failed}f/${iso_res.errors}e, ${iso_res.duration_us / 1000}ms)\n"
-                    )?
-                }
-                executed_map.insert(uidx, move iso_res)
-            }
-        }
+        let ok_embed = cmd_run_embed_phase(
+            repo,
+            units,
+            embed_indices,
+            requested_jobs,
+            WorkerOpts { no_vexec, no_network, isolate_home, as_json, verbose },
+            bpy_executed,
+            mut host_opt,
+            mut py_ver,
+            mut worker_rss_sum,
+            mut executed_map
+        )?
+        if !ok_embed { return 1 }
     }
 
     let exec_us: u64 = if uncached_indices.is_empty() {
@@ -1695,82 +1859,20 @@ fn cmd_run(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys.F
     }
 
     // Merge results in deterministic unit order and update cache
-    let results: Vec<btest.py_embed.ModuleRunResult> = []
-    let modules_cached: u64 = 0
-    let modules_executed: u64 = 0
-    let tests_passed: u64 = 0
-    let tests_failed: u64 = 0
-    let tests_errors: u64 = 0
-    let tests_skipped: u64 = 0
-    let vexec_inproc: u64 = 0
-    let vexec_real: u64 = 0
-    let vexec_python_real: u64 = 0
-    let vexec_sandbox_pool_hits: u64 = 0
-    let any_fail = false
-    let parity_items: Vec<StockWorkItem> = []
-
-    let idx: u64 = 0
-    while idx < units.len() {
-        let u = units[idx]
-        parity_items.push(StockWorkItem {
-            kind: u.kind.clone(),
-            name: u.name.clone(),
-            script_path: u.full_path.clone(),
-        })
-        if u.cache_hit {
-            modules_cached += 1
-            tests_passed += u.test_count
-            results.push(btest.py_embed.ModuleRunResult {
-                module: u.name.clone(),
-                ok: true,
-                passed: u.test_count,
-                failed: 0,
-                errors: 0,
-                skipped: 0,
-                duration_us: 0,
-                path_mutated: false,
-                sigaction_leaked: false,
-                vexec_inproc: 0,
-                vexec_real: 0,
-                vexec_python_real: 0,
-                vexec_sandbox_pool_hits: 0,
-                cached_pass: true,
-                cache_key: u.cache_key.clone(),
-                invalidated_by: [],
-                tests: [],
-            })
-        } else if executed_map.remove(idx) is .Some(res) {
-            modules_executed += 1
-            tests_passed += res.passed
-            tests_failed += res.failed
-            tests_errors += res.errors
-            tests_skipped += res.skipped
-            vexec_inproc += res.vexec_inproc
-            vexec_real += res.vexec_real
-            vexec_python_real += res.vexec_python_real
-            vexec_sandbox_pool_hits += res.vexec_sandbox_pool_hits
-
-            if !res.ok {
-                any_fail = true
-                cache_db.invalidate(res.module) catch {
-                    e => std.sys.Stdio.eprintln("btest: cache invalidate warning (${res.module}): ${bsqlite.error_text(e)}")
-                }
-            } else if use_cache {
-                cache_db.record_pass(
-                    res.module,
-                    u.cache_key,
-                    u.deps,
-                    res.passed + res.skipped,
-                    res.duration_us,
-                    btest.shim.Shim.now_ns()
-                ) catch {
-                    e => std.sys.Stdio.eprintln("btest: cache record warning (${res.module}): ${bsqlite.error_text(e)}")
-                }
-            }
-            results.push(res)
-        }
-        idx += 1
-    }
+    let merged = cmd_run_merge_results(units, mut executed_map, mut cache_db, use_cache)
+    let results = merged.results
+    let parity_items = merged.parity_items
+    let modules_cached = merged.modules_cached
+    let modules_executed = merged.modules_executed
+    let tests_passed = merged.tests_passed
+    let tests_failed = merged.tests_failed
+    let tests_errors = merged.tests_errors
+    let tests_skipped = merged.tests_skipped
+    let vexec_inproc = merged.vexec_inproc
+    let vexec_real = merged.vexec_real
+    let vexec_python_real = merged.vexec_python_real
+    let vexec_sandbox_pool_hits = merged.vexec_sandbox_pool_hits
+    let any_fail = merged.any_fail
 
     let total_us: u64 = ((btest.shim.Shim.now_ns() - t_total0) / 1000).to_u64()
     let parent_rss = btest.shim.Shim.peak_rss_kb()
@@ -1833,114 +1935,25 @@ fn cmd_run(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys.F
         results,
     }
 
-    if !ledger_path.is_empty() {
-        std.sys.write_text(ledger_path, std.json.encode(ledger))?
-    }
-
-    // 5. Optional differential parity shadow check against stock python3
-    let parity_failed = false
-    if verify_parity {
-        let parity_exe = match host_opt {
-            .Some(h) => h.exe_path.clone(),
-            .None => {
-                let h = btest.py_embed.discover_python_host()?
-                h.exe_path
-            }
-        }
-        let stock_res = run_stock_python_batch(parity_exe, repo, parity_items)?
-        match stock_res {
-            .Err(msg) => {
-                std.sys.Stdio.eprintln("btest --verify-parity error: $msg")
-                parity_failed = true
-            }
-            .Ok(stock) => {
-                let (compared, fg, fr, diffs) = compare_parity(ledger.results, stock)
-                let stock_ms = stock.elapsed_us / 1000
-                let btest_ms = exec_us / 1000
-                let sp_x10 = if exec_us > 0 { (stock.elapsed_us * 10) / exec_us } else { 0 }
-                if !as_json {
-                    std.sys.Stdio.write_out(
-                        "PARITY: compared=$compared  false_greens=$fg  false_reds=$fr  btest_exec=${btest_ms}ms  stock_exec=${stock_ms}ms  speedup=${sp_x10 / 10}.${sp_x10 % 10}x\n"
-                    )?
-                    for d in diffs {
-                        std.sys.Stdio.eprintln("  $d")
-                    }
-                }
-                if fg > 0 || fr > 0 {
-                    parity_failed = true
-                }
-            }
-        }
-    }
-
-    if as_json {
-        std.sys.Stdio.write_out("${std.json.encode(ledger)}\n")?
-    } else {
-        let mode_lbl = if darwin_only { "$platform/darwin-only" } else { platform.clone() }
-        std.sys.Stdio.write_out(
-            "btest run ($mode_lbl, engine=${ledger.engine}, py=${ledger.python_version}, jobs=${ledger.jobs}) — ${ledger.modules_total} units (executed=${ledger.modules_executed}, cached=${ledger.modules_cached})\n"
-        )?
-        std.sys.Stdio.write_out(
-            "  tests: pass=$tests_passed  fail=$tests_failed  error=$tests_errors  skip=$tests_skipped\n"
-        )?
-        std.sys.Stdio.write_out(
-            "  bpy:   executed=$bpy_executed  fallback_to_embed=$bpy_fallback_to_embed  libpython_loaded=$libpython_loaded\n"
-        )?
-        if aot_executed > 0 || aot_fallback > 0 {
-            std.sys.Stdio.write_out(
-                "  aot:   executed=$aot_executed  compiled=$aot_compiled  cached_bins=$aot_cache_hits  fallback_to_bpy=$aot_fallback\n"
-            )?
-        }
-        if chaos_mode {
-            std.sys.Stdio.write_out(
-                "  chaos: runs=$chaos_runs_total  violations=$chaos_violations_total  virtual_sleep=${chaos_max_virt_ms}ms  replay=${ledger.chaos_replay_seed}\n"
-            )?
-        }
-        std.sys.Stdio.write_out(
-            "  vexec: inproc=$vexec_inproc  sandbox_pool_hits=$vexec_sandbox_pool_hits  real_spawns=$vexec_real  python3_spawns=$vexec_python_real\n"
-        )?
-        std.sys.Stdio.write_out(
-            "  time:  discover=${discover_us / 1000}.${(discover_us % 1000) / 10}ms  graph=${graph_us / 1000}.${(graph_us % 1000) / 10}ms  exec=${exec_us / 1000}.${(exec_us % 1000) / 10}ms  total=${total_us / 1000}.${(total_us % 1000) / 10}ms  rss=${peak_rss / 1024}MB\n"
-        )?
-    }
+    let parity_failed = cmd_run_emit_report_and_parity(
+        repo,
+        ledger,
+        ledger_path,
+        parity_items,
+        host_opt,
+        verify_parity,
+        as_json
+    )?
 
     if any_fail || parity_failed { 1 } else { 0 }
 }
 
-fn cmd_mutate_check() -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
-    let host = btest.py_embed.discover_python_host()?
-    let tmp = std.r#test.TempDir.with_prefix("btest-mutate-")?
-    defer std.r#test.TempDir.close_quiet(move tmp)
-
-    let root = std.path.resolve(tmp.path())?
-    let tests_dir = std.path.join(root, "tests")
-    let bin_dir = std.path.join(root, "bin")
-    let lib_dir = std.path.join(root, "lib")
-    std.sys.Fs.make_dir_all(tests_dir)?
-    std.sys.Fs.make_dir_all(bin_dir)?
-    std.sys.Fs.make_dir_all(lib_dir)?
-
-    // Helper CLI scripts & local module for VExec + fcntl mutation cases
-    std.sys.write_text(
-        std.path.join(bin_dir, "cli_ok.py"),
-        "#!/usr/bin/env python3\nimport sys\nprint('cli:' + ':'.join(sys.argv[1:]))\n"
-    )?
-    std.sys.write_text(
-        std.path.join(bin_dir, "cli_fail.py"),
-        "#!/usr/bin/env python3\nimport sys\nsys.stderr.write('boom' + chr(10))\nsys.exit(3)\n"
-    )?
-    std.sys.write_text(
-        std.path.join(bin_dir, "shebang_fail"),
-        "#!/usr/bin/env python3\nimport sys\nsys.stderr.write('shebang-fail' + chr(10))\nsys.exit(6)\n"
-    )?
-    std.sys.write_text(
-        std.path.join(root, "m_local_ok.py"),
-        "import sys\nprint('mod:' + ':'.join(sys.argv[1:]))\n"
-    )?
-    std.sys.write_text(
-        std.path.join(root, "m_local_fail.py"),
-        "import sys\nsys.stderr.write('mod-fail' + chr(10))\nsys.exit(4)\n"
-    )?
+priv fn mutate_setup_helpers(root: str, bin_dir: str, lib_dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(std.path.join(bin_dir, "cli_ok.py"), "#!/usr/bin/env python3\nimport sys\nprint('cli:' + ':'.join(sys.argv[1:]))\n")?
+    std.sys.write_text(std.path.join(bin_dir, "cli_fail.py"), "#!/usr/bin/env python3\nimport sys\nsys.stderr.write('boom' + chr(10))\nsys.exit(3)\n")?
+    std.sys.write_text(std.path.join(bin_dir, "shebang_fail"), "#!/usr/bin/env python3\nimport sys\nsys.stderr.write('shebang-fail' + chr(10))\nsys.exit(6)\n")?
+    std.sys.write_text(std.path.join(root, "m_local_ok.py"), "import sys\nprint('mod:' + ':'.join(sys.argv[1:]))\n")?
+    std.sys.write_text(std.path.join(root, "m_local_fail.py"), "import sys\nsys.stderr.write('mod-fail' + chr(10))\nsys.exit(4)\n")?
     std.sys.write_text(
         std.path.join(lib_dir, "lock_probe.py"),
         r#"
@@ -1962,7 +1975,9 @@ with open(path, "r+b") as f:
             raise
 "#
     )?
+}
 
+priv fn mutate_seatbelt_and_lock_sources() -> (str, str, str, str, str, str, str, str, str) {
     let sb_loosened_read_src = r#"
 import errno, pathlib, subprocess, sys, tempfile, unittest
 
@@ -1983,24 +1998,16 @@ class T(unittest.TestCase):
             base = pathlib.Path(td).resolve()
             secret = base / "secret.txt"
             secret.write_text("top-secret")
-            # Loosened profile: denies write, but forgot to deny file-read-data on secret.txt
             prof = base / "loosened_read.sb"
-            prof.write_text(
-                '(version 1)\n(allow default)\n'
-                '(deny file-write* (literal (string-append (param "TMP") "/secret.txt")))\n'
-            )
+            prof.write_text('(version 1)\n(allow default)\n(deny file-write* (literal (string-append (param "TMP") "/secret.txt")))\n')
             base_cmd = ["/usr/bin/sandbox-exec", "-f", str(prof), "-D", f"TMP={base}"]
             probe = subprocess.run([*base_cmd, "/usr/bin/true"], capture_output=True, text=True)
             if probe.returncode != 0 and "sandbox_apply: Operation not permitted" in probe.stderr:
                 self.fail("nested sandbox cannot mask loosened .sb mutation")
-            r_r = subprocess.run(
-                [*base_cmd, "/usr/bin/python3", "-I", "-c", py(f"open({str(secret)!r}).read()")],
-                capture_output=True, text=True
-            )
+            r_r = subprocess.run([*base_cmd, "/usr/bin/python3", "-I", "-c", py(f"open({str(secret)!r}).read()")], capture_output=True, text=True)
             self.assertEqual(r_r.returncode, 3)
             self.assertEqual(r_r.stdout.strip(), f"ERRNO {errno.EPERM}")
 "#
-
     let sb_loosened_net_src = r#"
 import errno, pathlib, socket, subprocess, sys, tempfile, unittest
 
@@ -2019,7 +2026,6 @@ class T(unittest.TestCase):
             self.fail("non-darwin mutation sentinel")
         with tempfile.TemporaryDirectory() as td:
             base = pathlib.Path(td).resolve()
-            # Loosened profile: missing (deny network-outbound (remote tcp "localhost:*"))
             prof = base / "loosened_net.sb"
             prof.write_text("(version 1)\n(allow default)\n")
             base_cmd = ["/usr/bin/sandbox-exec", "-f", str(prof), "-D", f"TMP={base}"]
@@ -2031,16 +2037,12 @@ class T(unittest.TestCase):
             srv.listen(1)
             port = srv.getsockname()[1]
             try:
-                r_tcp = subprocess.run(
-                    [*base_cmd, "/usr/bin/python3", "-I", "-c", py(f"s = socket.socket(); s.settimeout(5); s.connect(('127.0.0.1', {port}))")],
-                    capture_output=True, text=True
-                )
+                r_tcp = subprocess.run([*base_cmd, "/usr/bin/python3", "-I", "-c", py(f"s = socket.socket(); s.settimeout(5); s.connect(('127.0.0.1', {port}))")], capture_output=True, text=True)
             finally:
                 srv.close()
             self.assertEqual(r_tcp.returncode, 3)
             self.assertEqual(r_tcp.stdout.strip(), f"ERRNO {errno.EPERM}")
 "#
-
     let sb_loosened_unlink_src = r#"
 import errno, pathlib, subprocess, sys, tempfile, unittest
 
@@ -2061,21 +2063,16 @@ class T(unittest.TestCase):
             base = pathlib.Path(td).resolve()
             victim = base / "victim.txt"
             victim.write_text("precious")
-            # Loosened profile: forgot to deny file-write-unlink!
             prof = base / "loosened_unlink.sb"
             prof.write_text("(version 1)\n(allow default)\n")
             base_cmd = ["/usr/bin/sandbox-exec", "-f", str(prof), "-D", f"TMP={base}"]
             probe = subprocess.run([*base_cmd, "/usr/bin/true"], capture_output=True, text=True)
             if probe.returncode != 0 and "sandbox_apply: Operation not permitted" in probe.stderr:
                 self.fail("nested sandbox cannot mask loosened .sb mutation")
-            r_u = subprocess.run(
-                [*base_cmd, "/usr/bin/python3", "-I", "-c", py(f"os.unlink({str(victim)!r})")],
-                capture_output=True, text=True
-            )
+            r_u = subprocess.run([*base_cmd, "/usr/bin/python3", "-I", "-c", py(f"os.unlink({str(victim)!r})")], capture_output=True, text=True)
             self.assertEqual(r_u.returncode, 3)
             self.assertEqual(r_u.stdout.strip(), f"ERRNO {errno.EPERM}")
 "#
-
     let fcntl_lockf_regress_src = r#"
 import fcntl, os, pathlib, subprocess, sys, tempfile, unittest
 
@@ -2084,7 +2081,6 @@ class T(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             lf = pathlib.Path(td) / "a.lock"
             lf.write_bytes(b"0")
-            # Regression: acquires then releases lock before invoking child, yet asserts child sees LOCKED
             with lf.open("r+b") as f:
                 fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 fcntl.lockf(f, fcntl.LOCK_UN)
@@ -2092,7 +2088,6 @@ class T(unittest.TestCase):
                 r = subprocess.run([sys.executable, probe, "lockf", str(lf)], capture_output=True, text=True, check=True)
                 self.assertEqual(r.stdout.strip(), "LOCKED")
 "#
-
     let fcntl_flock_regress_src = r#"
 import fcntl, os, pathlib, subprocess, sys, tempfile, unittest
 
@@ -2108,7 +2103,6 @@ class T(unittest.TestCase):
                 r = subprocess.run([sys.executable, probe, "flock", str(lf)], capture_output=True, text=True, check=True)
                 self.assertEqual(r.stdout.strip(), "LOCKED")
 "#
-
     let fcntl_lockf_ok_src = r#"
 import fcntl, os, pathlib, subprocess, sys, tempfile, unittest
 
@@ -2124,7 +2118,6 @@ class T(unittest.TestCase):
                 self.assertEqual(r.stdout.strip(), "LOCKED")
                 fcntl.lockf(f, fcntl.LOCK_UN)
 "#
-
     let fcntl_flock_ok_src = r#"
 import fcntl, os, pathlib, subprocess, sys, tempfile, unittest
 
@@ -2140,7 +2133,6 @@ class T(unittest.TestCase):
                 self.assertEqual(r.stdout.strip(), "LOCKED")
                 fcntl.flock(f, fcntl.LOCK_UN)
 "#
-
     let sb_loosened_src = r#"
 import errno, pathlib, subprocess, sys, tempfile, unittest
 
@@ -2163,7 +2155,6 @@ class T(unittest.TestCase):
             prot.mkdir()
             secret = prot / "secret.txt"
             secret.write_text("top-secret")
-            # Deliberately loosened Seatbelt .sb profile (missing deny file-write* & file-read-data!)
             prof = base / "loosened.sb"
             prof.write_text("(version 1)\n(allow default)\n")
             base_cmd = ["/usr/bin/sandbox-exec", "-f", str(prof), "-D", f"TMP={base}"]
@@ -2173,14 +2164,10 @@ class T(unittest.TestCase):
             r_w = subprocess.run([*base_cmd, "/usr/bin/touch", str(prot / "forged")], capture_output=True, text=True)
             self.assertNotEqual(r_w.returncode, 0, "loosened .sb allowed forbidden write!")
             self.assertIn("Operation not permitted", r_w.stderr)
-            r_r = subprocess.run(
-                [*base_cmd, "/usr/bin/python3", "-I", "-c", py(f"open({str(secret)!r}).read()")],
-                capture_output=True, text=True
-            )
+            r_r = subprocess.run([*base_cmd, "/usr/bin/python3", "-I", "-c", py(f"open({str(secret)!r}).read()")], capture_output=True, text=True)
             self.assertEqual(r_r.returncode, 3)
             self.assertEqual(r_r.stdout.strip(), f"ERRNO {errno.EPERM}")
 "#
-
     let sb_strict_src = r#"
 import errno, pathlib, subprocess, sys, tempfile, unittest
 
@@ -2206,11 +2193,7 @@ class T(unittest.TestCase):
             secret = prot / "secret.txt"
             secret.write_text("top-secret")
             prof = base / "strict.sb"
-            prof.write_text(
-                '(version 1)\n(allow default)\n'
-                '(deny file-write* (subpath (string-append (param "TMP") "/protected")))\n'
-                '(deny file-read-data (literal (string-append (param "TMP") "/protected/secret.txt")))\n'
-            )
+            prof.write_text('(version 1)\n(allow default)\n(deny file-write* (subpath (string-append (param "TMP") "/protected")))\n(deny file-read-data (literal (string-append (param "TMP") "/protected/secret.txt")))\n')
             base_cmd = ["/usr/bin/sandbox-exec", "-f", str(prof), "-D", f"TMP={base}"]
             probe = subprocess.run([*base_cmd, "/usr/bin/true"], capture_output=True, text=True)
             if probe.returncode != 0 and "sandbox_apply: Operation not permitted" in probe.stderr:
@@ -2220,16 +2203,30 @@ class T(unittest.TestCase):
             self.assertNotEqual(r_w.returncode, 0)
             self.assertIn("Operation not permitted", r_w.stderr)
             self.assertFalse((prot / "forged").exists())
-            r_r = subprocess.run(
-                [*base_cmd, "/usr/bin/python3", "-I", "-c", py(f"open({str(secret)!r}).read()")],
-                capture_output=True, text=True
-            )
+            r_r = subprocess.run([*base_cmd, "/usr/bin/python3", "-I", "-c", py(f"open({str(secret)!r}).read()")], capture_output=True, text=True)
             self.assertEqual(r_r.returncode, 3)
             self.assertEqual(r_r.stdout.strip(), f"ERRNO {errno.EPERM}")
             r_ok = subprocess.run([*base_cmd, "/usr/bin/touch", str(scratch / "ok")], capture_output=True, text=True)
             self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
             self.assertTrue((scratch / "ok").exists())
 "#
+    (sb_loosened_read_src, sb_loosened_net_src, sb_loosened_unlink_src, fcntl_lockf_regress_src, fcntl_flock_regress_src, fcntl_lockf_ok_src, fcntl_flock_ok_src, sb_loosened_src, sb_strict_src)
+}
+
+fn cmd_mutate_check() -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let host = btest.py_embed.discover_python_host()?
+    let tmp = std.r#test.TempDir.with_prefix("btest-mutate-")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+
+    let root = std.path.resolve(tmp.path())?
+    let tests_dir = std.path.join(root, "tests")
+    let bin_dir = std.path.join(root, "bin")
+    let lib_dir = std.path.join(root, "lib")
+    std.sys.Fs.make_dir_all(tests_dir)?
+    std.sys.Fs.make_dir_all(bin_dir)?
+    std.sys.Fs.make_dir_all(lib_dir)?
+    mutate_setup_helpers(root, bin_dir, lib_dir)?
+    let (sb_loosened_read_src, sb_loosened_net_src, sb_loosened_unlink_src, fcntl_lockf_regress_src, fcntl_flock_regress_src, fcntl_lockf_ok_src, fcntl_flock_ok_src, sb_loosened_src, sb_strict_src) = mutate_seatbelt_and_lock_sources()
 
     // 50 deliberate defects (assertions, imports/syntax, env/config, subprocess exit/stdout/stderr,
     // Seatbelt .sb loosenings, -I isolated mode, and fcntl lock regressions) + 10 clean controls
@@ -2793,11 +2790,248 @@ priv fn run_stock_pytest_single(
 
 struct PytestPgConfig {
     pool_flag: bool
+    tx_rollback: bool
     dsn_raw: str
     migrations_dir: str
     image_digest: str
     template_name: str
     init_sql: str
+}
+
+struct PytestWorkItem {
+    orig_idx: u64
+    label: str
+    rel_path: str
+    cache_key: str
+    invalidated_by: Vec<str>
+    deps: Vec<btest.graph.DepEntry>
+}
+
+struct PytestWorkerResult {
+    orig_idx: u64
+    result: btest.py_embed.ModuleRunResult
+    bpy_ran: bool
+    fallback_ran: bool
+    clone_fallback_ran: bool
+}
+
+struct PytestWorkerCfg {
+    repo: str
+    requested_engine: btest.engine.EngineKind
+    no_conftest: bool
+    pg_pool_flag: bool
+    tx_rollback: bool
+    pg_dsn: str
+}
+
+priv fn pytest_strict_fallback_err(item: PytestWorkItem, why: str) -> btest.py_embed.ModuleRunResult {
+    btest.py_embed.ModuleRunResult {
+        module: item.label.clone(),
+        ok: false,
+        passed: 0,
+        failed: 0,
+        errors: 1,
+        skipped: 0,
+        duration_us: 0,
+        path_mutated: false,
+        sigaction_leaked: false,
+        vexec_inproc: 0,
+        vexec_real: 0,
+        vexec_python_real: 0,
+        vexec_sandbox_pool_hits: 0,
+        cached_pass: false,
+        cache_key: item.cache_key.clone(),
+        invalidated_by: item.invalidated_by.clone(),
+        tests: [btest.py_embed.TestCaseOutcome {
+            id: "${item.label}::bpy_strict",
+            status: "error",
+            duration_us: 0,
+            detail: "strict --engine bpy refused fallback: $why",
+        }],
+    }
+}
+
+priv fn pytest_clone_db_locked(
+    pool_mtx: std.sync.Mutex<Option<btest.pg.PgTemplatePool>>,
+    suffix: str
+) -> Result<(str, str), str> needs { btest.shim.Shim, std.sys.Net } {
+    pool_mtx.with { mut opt =>
+        let snap = opt.clone()
+        match snap {
+            .Some(pl) => {
+                let mut_pl = pl
+                let r = btest.pg.clone_isolated_db(mut mut_pl, suffix)
+                opt = .Some(mut_pl)
+                r
+            }
+            .None => .Err("pg-pool not initialized"),
+        }
+    }
+}
+
+priv fn pytest_drop_db_locked(
+    pool_mtx: std.sync.Mutex<Option<btest.pg.PgTemplatePool>>,
+    db_name: str
+) needs { btest.shim.Shim, std.sys.Net } {
+    if db_name.is_empty() { return () }
+    let pl_opt: Option<btest.pg.PgTemplatePool> = pool_mtx.with { opt => opt.clone() }
+    if pl_opt is .Some(pl) {
+        let _ = btest.pg.drop_isolated_db(pl, db_name)
+    }
+}
+
+priv fn pytest_run_unit_isolated(
+    cfg: PytestWorkerCfg,
+    item: PytestWorkItem,
+    pool_mtx: std.sync.Mutex<Option<btest.pg.PgTemplatePool>>,
+    suffix: str
+) -> (btest.py_embed.ModuleRunResult, bool, bool) needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } fails { std.sys.IoError } {
+    let active_pg_url = cfg.pg_dsn.clone()
+    let cloned_db_name = ""
+    if cfg.pg_pool_flag && !cfg.pg_dsn.is_empty() {
+        match pytest_clone_db_locked(pool_mtx, suffix) {
+            .Ok((dbn, dsn_iso)) => {
+                cloned_db_name = dbn
+                active_pg_url = dsn_iso
+            }
+            .Err(msg) => {
+                return (pytest_strict_fallback_err(item, "pg-pool clone failed: $msg"), false, false)
+            }
+        }
+    }
+    let out_res: (btest.py_embed.ModuleRunResult, bool, bool) = if cfg.requested_engine == btest.engine.EngineKind.Embed {
+        let r = run_stock_pytest_single(StockPytestTarget {
+            repo: cfg.repo.clone(),
+            rel_path: item.rel_path.clone(),
+            module_name: item.label.clone(),
+            pg_url: active_pg_url.clone(),
+            cache_key: item.cache_key.clone(),
+            invalidated_by: item.invalidated_by.clone(),
+        })?
+        (r, false, true)
+    } else {
+        let outcome = btest.engine.bpy_run_pytest_file(btest.bpy.PytestFileRequest {
+            repo: cfg.repo.clone(),
+            module_name: item.label.clone(),
+            rel_path: item.rel_path.clone(),
+            cache_key: item.cache_key.clone(),
+            invalidated_by: item.invalidated_by.clone(),
+            pg_url: active_pg_url.clone(),
+            no_conftest: cfg.no_conftest,
+            worker_tag: "gw_$suffix",
+        })
+        match outcome {
+            btest.bpy.BpyModuleOutcome.Executed(r) => (r, true, false),
+            btest.bpy.BpyModuleOutcome.Fallback(why) => {
+                if cfg.requested_engine == btest.engine.EngineKind.Bpy {
+                    (pytest_strict_fallback_err(item, why), false, false)
+                } else {
+                    let r = run_stock_pytest_single(StockPytestTarget {
+                        repo: cfg.repo.clone(),
+                        rel_path: item.rel_path.clone(),
+                        module_name: item.label.clone(),
+                        pg_url: active_pg_url.clone(),
+                        cache_key: item.cache_key.clone(),
+                        invalidated_by: item.invalidated_by.clone(),
+                    })?
+                    (r, false, true)
+                }
+            }
+        }
+    }
+    pytest_drop_db_locked(pool_mtx, cloned_db_name)
+    out_res
+}
+
+priv fn pytest_worker_loop(
+    worker_idx: u64,
+    worker_dsn: str,
+    cfg: PytestWorkerCfg,
+    items: [PytestWorkItem],
+    next_slot: std.sync.Atomic<u64>,
+    pool_mtx: std.sync.Mutex<Option<btest.pg.PgTemplatePool>>
+) -> Vec<PytestWorkerResult> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } fails { std.sys.IoError } {
+    let pooled_vec: Vec<btest.pg.PgConn> = []
+    defer {
+        std.Vec.drain_with(move pooled_vec) { move c => btest.pg.PgConn.close(move c) }
+    }
+    if cfg.tx_rollback && cfg.pg_pool_flag && !worker_dsn.is_empty() && cfg.requested_engine != btest.engine.EngineKind.Embed {
+        if btest.pg.parse_pg_dsn(worker_dsn) is .Ok(d) {
+            if btest.pg.PgConn.connect(d, false) is .Ok(c) {
+                pooled_vec.push(move c)
+            }
+        }
+    }
+
+    let out: Vec<PytestWorkerResult> = []
+    loop {
+        let slot = next_slot.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        if slot >= items.len() { break }
+        let item = items[slot]
+
+        if cfg.tx_rollback && cfg.pg_pool_flag && !worker_dsn.is_empty() && cfg.requested_engine != btest.engine.EngineKind.Embed {
+            if pooled_vec.is_empty() {
+                if btest.pg.parse_pg_dsn(worker_dsn) is .Ok(d) {
+                    if btest.pg.PgConn.connect(d, false) is .Ok(c) {
+                        pooled_vec.push(move c)
+                    }
+                }
+            }
+            let cur_conn: Option<btest.pg.PgConn> = match try pooled_vec.pop() {
+                .Ok(c) => .Some(move c),
+                .Err(_) => .None,
+            }
+            let (pout, ret_conn) = btest.engine.bpy_run_pytest_file_pooled(
+                btest.bpy.PytestFileRequest {
+                    repo: cfg.repo.clone(),
+                    module_name: item.label.clone(),
+                    rel_path: item.rel_path.clone(),
+                    cache_key: item.cache_key.clone(),
+                    invalidated_by: item.invalidated_by.clone(),
+                    pg_url: worker_dsn.clone(),
+                    no_conftest: cfg.no_conftest,
+                    worker_tag: "gw$worker_idx",
+                },
+                true,
+                move cur_conn
+            )
+            match move ret_conn {
+                .Some(c) => {
+                    if c.closed {
+                        btest.pg.PgConn.close(move c)
+                    } else {
+                        pooled_vec.push(move c)
+                    }
+                }
+                .None => ()
+            }
+            match pout {
+                btest.bpy.PooledPytestOutcome.Executed(r) => {
+                    out.push(PytestWorkerResult { orig_idx: item.orig_idx, result: r, bpy_ran: true, fallback_ran: false, clone_fallback_ran: false })
+                    continue
+                }
+                btest.bpy.PooledPytestOutcome.NeedsCloneFallback(_) => {
+                    let (r, br, fr) = pytest_run_unit_isolated(cfg, item, pool_mtx, "fb_${worker_idx}_$slot")?
+                    out.push(PytestWorkerResult { orig_idx: item.orig_idx, result: r, bpy_ran: br, fallback_ran: fr, clone_fallback_ran: true })
+                    continue
+                }
+                btest.bpy.PooledPytestOutcome.Fallback(why) => {
+                    if cfg.requested_engine == btest.engine.EngineKind.Bpy {
+                        out.push(PytestWorkerResult { orig_idx: item.orig_idx, result: pytest_strict_fallback_err(item, why), bpy_ran: false, fallback_ran: false, clone_fallback_ran: false })
+                    } else {
+                        let (r, br, fr) = pytest_run_unit_isolated(cfg, item, pool_mtx, "auto_${worker_idx}_$slot")?
+                        out.push(PytestWorkerResult { orig_idx: item.orig_idx, result: r, bpy_ran: br, fallback_ran: fr, clone_fallback_ran: false })
+                    }
+                    continue
+                }
+            }
+        }
+
+        let (r, br, fr) = pytest_run_unit_isolated(cfg, item, pool_mtx, "u_${worker_idx}_$slot")?
+        out.push(PytestWorkerResult { orig_idx: item.orig_idx, result: r, bpy_ran: br, fallback_ran: fr, clone_fallback_ran: false })
+    }
+
+    out
 }
 
 priv fn execute_pytest_units(
@@ -2815,15 +3049,9 @@ priv fn execute_pytest_units(
     no_conftest: bool,
     jobs: u64
 ) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
-    let pg_pool_flag = pg.pool_flag
-    let pg_dsn_raw = pg.dsn_raw
-    let migrations_dir = pg.migrations_dir
-    let pg_image_digest = pg.image_digest
-    let pg_template_name = pg.template_name
-    let pg_init_sql = pg.init_sql
     let t_total0 = btest.shim.Shim.now_ns()
     let os_fp = btest.shim.get_os_fingerprint()
-    let mig_hash = btest.graph.compute_migrations_hash(repo, migrations_dir)
+    let mig_hash = btest.graph.compute_migrations_hash(repo, pg.migrations_dir)
     let base_env = btest.live_watch.build_env_contract(btest.live_watch.EnvContractOpts {
         repo: repo.clone(),
         engine: requested_engine,
@@ -2833,7 +3061,7 @@ priv fn execute_pytest_units(
         no_network: false,
         py_tag: "bpy-pytest-0.1.0",
     })
-    let env_contract = "$base_env|mig=$mig_hash|pgimg=$pg_image_digest"
+    let env_contract = "$base_env|mig=$mig_hash|pgimg=${pg.image_digest}"
 
     let t_graph0 = btest.shim.Shim.now_ns()
     let graph = btest.graph.build_dep_graph(repo)?
@@ -2850,217 +3078,185 @@ priv fn execute_pytest_units(
     }
     defer btest.graph.CacheDb.close(move cache_db)
 
-    let pg_dsn = resolve_pg_dsn_arg(pg_dsn_raw)
-    let pg_pool_opt: Option<btest.pg.PgTemplatePool> = .None
-
-    let t_exec0 = btest.shim.Shim.now_ns()
-    let results: Vec<btest.py_embed.ModuleRunResult> = []
-    let modules_cached: u64 = 0
-    let modules_executed: u64 = 0
-    let bpy_executed: u64 = 0
-    let bpy_fallback: u64 = 0
-    let tests_passed: u64 = 0
-    let tests_failed: u64 = 0
-    let tests_errors: u64 = 0
-    let tests_skipped: u64 = 0
-    let any_fail = false
-
+    let cached_map = Map.new<u64, btest.py_embed.ModuleRunResult>()
+    let uncached_items: Vec<PytestWorkItem> = []
+    let uidx: u64 = 0
     for (label, rel_path) in units {
         let (key, deps) = btest.graph.compute_module_deps(graph, rel_path, env_contract, os_fp)
         let proof = if use_cache {
             cache_db.lookup(label, key, deps) catch {
                 e => {
                     std.sys.Stdio.eprintln("btest pytest: cache lookup warning ($label): ${bsqlite.error_text(e)}")
-                    btest.graph.CacheProof {
-                        module: label.clone(),
-                        cache_key: key.clone(),
-                        hit: false,
-                        invalidated_by: ["cache_error"],
-                        dep_count: deps.len(),
-                        deps,
-                    }
+                    btest.graph.CacheProof { module: label.clone(), cache_key: key.clone(), hit: false, invalidated_by: ["cache_error"], dep_count: deps.len(), deps }
                 }
             }
         } else {
-            btest.graph.CacheProof {
-                module: label.clone(),
-                cache_key: key.clone(),
-                hit: false,
-                invalidated_by: ["cache_disabled"],
-                dep_count: deps.len(),
-                deps,
-            }
+            btest.graph.CacheProof { module: label.clone(), cache_key: key.clone(), hit: false, invalidated_by: ["cache_disabled"], dep_count: deps.len(), deps }
         }
-
         if proof.hit {
-            modules_cached += 1
-            results.push(btest.py_embed.ModuleRunResult {
-                module: label.clone(),
-                ok: true,
-                passed: 1,
-                failed: 0,
-                errors: 0,
-                skipped: 0,
-                duration_us: 0,
-                path_mutated: false,
-                sigaction_leaked: false,
-                vexec_inproc: 0,
-                vexec_real: 0,
-                vexec_python_real: 0,
-                vexec_sandbox_pool_hits: 0,
-                cached_pass: true,
-                cache_key: proof.cache_key,
-                invalidated_by: [],
-                tests: [],
+            cached_map.insert(uidx, btest.py_embed.ModuleRunResult {
+                module: label.clone(), ok: true, passed: 1, failed: 0, errors: 0, skipped: 0, duration_us: 0,
+                path_mutated: false, sigaction_leaked: false, vexec_inproc: 0, vexec_real: 0, vexec_python_real: 0,
+                vexec_sandbox_pool_hits: 0, cached_pass: true, cache_key: proof.cache_key, invalidated_by: [], tests: [],
             })
-            tests_passed += 1
-            continue
-        }
-
-        // Lazy-init --pg-pool only when an uncached test actually needs execution
-        let active_pg_url = pg_dsn.clone()
-        let cloned_db_name = ""
-        if pg_pool_flag && !pg_dsn.is_empty() {
-            if pg_pool_opt is .None {
-                match btest.pg.init_pg_template_pool_with_opts(btest.pg.PgPoolOpts {
-                    admin_dsn: pg_dsn.clone(),
-                    repo: repo.clone(),
-                    migrations_dir: migrations_dir.clone(),
-                    template_name: pg_template_name.clone(),
-                    init_sql: pg_init_sql.clone(),
-                }) {
-                    .Ok(pl) => pg_pool_opt = .Some(pl),
-                    .Err(msg) => {
-                        std.sys.Stdio.eprintln("btest pytest --pg-pool: $msg")
-                        return 1
-                    }
-                }
-            }
-            if pg_pool_opt.clone() is .Some(pl) {
-                let mut_pl = pl
-                match btest.pg.clone_isolated_db(mut mut_pl, "u${modules_executed}") {
-                    .Ok((dbn, dsn_iso)) => {
-                        cloned_db_name = dbn
-                        active_pg_url = dsn_iso
-                    }
-                    .Err(msg) => {
-                        std.sys.Stdio.eprintln("btest pytest --pg-pool clone: $msg")
-                        return 1
-                    }
-                }
-                pg_pool_opt = .Some(mut_pl)
-            }
-        }
-
-        let res = if requested_engine == btest.engine.EngineKind.Embed {
-            bpy_fallback += 1
-            run_stock_pytest_single(StockPytestTarget {
-                repo: repo.clone(),
-                rel_path: rel_path.clone(),
-                module_name: label.clone(),
-                pg_url: active_pg_url.clone(),
-                cache_key: proof.cache_key.clone(),
-                invalidated_by: proof.invalidated_by.clone(),
-            })?
         } else {
-            let outcome = btest.engine.bpy_run_pytest_file(btest.bpy.PytestFileRequest {
-                repo: repo.clone(),
-                module_name: label.clone(),
-                rel_path: rel_path.clone(),
-                cache_key: proof.cache_key.clone(),
-                invalidated_by: proof.invalidated_by.clone(),
-                pg_url: active_pg_url.clone(),
-                no_conftest,
+            uncached_items.push(PytestWorkItem {
+                orig_idx: uidx, label: label.clone(), rel_path: rel_path.clone(),
+                cache_key: proof.cache_key, invalidated_by: proof.invalidated_by, deps: proof.deps,
             })
-            match outcome {
-                btest.bpy.BpyModuleOutcome.Executed(r) => {
-                    bpy_executed += 1
-                    r
-                }
-                btest.bpy.BpyModuleOutcome.Fallback(why) => {
-                    if requested_engine == btest.engine.EngineKind.Bpy {
-                        btest.py_embed.ModuleRunResult {
-                            module: label.clone(),
-                            ok: false,
-                            passed: 0,
-                            failed: 0,
-                            errors: 1,
-                            skipped: 0,
-                            duration_us: 0,
-                            path_mutated: false,
-                            sigaction_leaked: false,
-                            vexec_inproc: 0,
-                            vexec_real: 0,
-                            vexec_python_real: 0,
-                            vexec_sandbox_pool_hits: 0,
-                            cached_pass: false,
-                            cache_key: proof.cache_key.clone(),
-                            invalidated_by: proof.invalidated_by.clone(),
-                            tests: [btest.py_embed.TestCaseOutcome {
-                                id: "$label::bpy_strict",
-                                status: "error",
-                                duration_us: 0,
-                                detail: "strict --engine bpy refused fallback: $why",
-                            }],
+        }
+        uidx += 1
+    }
+
+    let pg_dsn = resolve_pg_dsn_arg(pg.dsn_raw)
+    let t_exec0 = btest.shim.Shim.now_ns()
+    let exec_map = Map.new<u64, PytestWorkerResult>()
+    let n_workers: u64 = if uncached_items.is_empty() { 0 } else { std.num.min(if jobs == 0 { 1 } else { jobs }, uncached_items.len()) }
+    let pg_pool_init: Option<btest.pg.PgTemplatePool> = .None
+    let worker_db_names: Vec<str> = []
+    let worker_dsns: Vec<str> = []
+    let template_reused = false
+
+    if !uncached_items.is_empty() {
+        if pg.pool_flag && !pg_dsn.is_empty() {
+            match btest.pg.init_pg_template_pool_with_opts(btest.pg.PgPoolOpts {
+                admin_dsn: pg_dsn.clone(),
+                repo: repo.clone(),
+                migrations_dir: pg.migrations_dir.clone(),
+                template_name: pg.template_name.clone(),
+                init_sql: pg.init_sql.clone(),
+            }) {
+                .Ok(pl) => {
+                    template_reused = pl.template_reused
+                    if pg.tx_rollback {
+                        for wi in 0u64..n_workers {
+                            match btest.pg.clone_worker_db(pl, wi) {
+                                .Ok((dbn, wdsn)) => {
+                                    worker_db_names.push(dbn)
+                                    worker_dsns.push(wdsn)
+                                }
+                                .Err(msg) => {
+                                    for prev in worker_db_names { let _ = btest.pg.drop_isolated_db(pl, prev) }
+                                    std.sys.Stdio.eprintln("btest pytest --pg-pool worker clone: $msg")
+                                    return 1
+                                }
+                            }
                         }
-                    } else {
-                        bpy_fallback += 1
-                        run_stock_pytest_single(StockPytestTarget {
-                            repo: repo.clone(),
-                            rel_path: rel_path.clone(),
-                            module_name: label.clone(),
-                            pg_url: active_pg_url.clone(),
-                            cache_key: proof.cache_key.clone(),
-                            invalidated_by: proof.invalidated_by.clone(),
-                        })?
                     }
+                    pg_pool_init = .Some(pl)
+                }
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln("btest pytest --pg-pool: $msg")
+                    return 1
                 }
             }
         }
 
-        // Guaranteed isolated DB teardown on both pass and fail!
-        if !cloned_db_name.is_empty() {
-            if pg_pool_opt is .Some(pl) {
-                let _ = btest.pg.drop_isolated_db(pl, cloned_db_name)
+        let pool_mtx = std.sync.Mutex.new(pg_pool_init)
+        defer { let _ = std.sync.Mutex.into_inner(move pool_mtx) }
+        let wcfg = PytestWorkerCfg {
+            repo: repo.clone(),
+            requested_engine,
+            no_conftest,
+            pg_pool_flag: pg.pool_flag,
+            tx_rollback: pg.tx_rollback,
+            pg_dsn: pg_dsn.clone(),
+        }
+        let next_slot = std.sync.Atomic.new(0u64)
+        let items_view = uncached_items.view_of()
+
+        let worker_dsns_view = worker_dsns.view_of()
+        if n_workers <= 1 {
+            let wdsn = if !worker_dsns_view.is_empty() { worker_dsns_view[0].clone() } else { "" }
+            let wres = pytest_worker_loop(0, wdsn, wcfg, items_view, next_slot, pool_mtx)?
+            std.Vec.drain_with(move wres) { move wr => exec_map.insert(wr.orig_idx, move wr) }
+        } else {
+            let env_snap = std.sys.Env.snapshot()
+            let all_batches: Vec<Vec<PytestWorkerResult>> = provide { std.sys.Env.Fixed(move env_snap) } {
+                scope {
+                    let handles: Vec<std.tasks.Task<Vec<PytestWorkerResult>, std.sys.IoError>> = []
+                    for wi in 0u64..n_workers {
+                        let t = fork {
+                            let wdsn = if wi < worker_dsns_view.len() { worker_dsns_view[wi].clone() } else { "" }
+                            pytest_worker_loop(wi, wdsn, wcfg, items_view, next_slot, pool_mtx)?
+                        }
+                        handles.push(move t)
+                    }
+                    let batches: Vec<Vec<PytestWorkerResult>> = []
+                    let first_err: Option<std.sys.IoError> = .None
+                    std.Vec.drain_with(move handles) { move h =>
+                        match std.tasks.Task.join(move h) {
+                            .Ok(v) => batches.push(move v),
+                            .Err(e) => if first_err is .None { first_err = .Some(e) },
+                        }
+                    }
+                    if first_err is .Some(e) { fail e }
+                    batches
+                }
+            }
+            std.Vec.drain_with(move all_batches) { move batch =>
+                std.Vec.drain_with(move batch) { move wr => exec_map.insert(wr.orig_idx, move wr) }
             }
         }
 
-        modules_executed += 1
-        tests_passed += res.passed
-        tests_failed += res.failed
-        tests_errors += res.errors
-        tests_skipped += res.skipped
-
-        if !res.ok {
-            any_fail = true
-            if !as_json { emit_live_failure(res) }
-            cache_db.invalidate(res.module) catch {
-                e => std.sys.Stdio.eprintln("btest pytest: cache invalidate warning (${res.module}): ${bsqlite.error_text(e)}")
-            }
-        } else if use_cache {
-            cache_db.record_pass(
-                res.module,
-                proof.cache_key,
-                proof.deps,
-                res.passed + res.skipped,
-                res.duration_us,
-                btest.shim.Shim.now_ns()
-            ) catch {
-                e => std.sys.Stdio.eprintln("btest pytest: cache record warning (${res.module}): ${bsqlite.error_text(e)}")
-            }
+        // Drop persistent worker DBs cleanly after all workers have closed their pooled PgConns
+        for wdb in worker_db_names {
+            pytest_drop_db_locked(pool_mtx, wdb)
         }
-        if !as_json && verbose {
-            let st_lbl = if res.ok { "PASS" } else { "FAIL" }
-            std.sys.Stdio.write_out("  [pytest-bpy] $st_lbl ${res.module} (${res.passed}p/${res.failed}f/${res.errors}e/${res.skipped}s)\n")?
-        }
-        results.push(res)
     }
 
-    let exec_us: u64 = if modules_executed == 0 {
-        0u64
-    } else {
-        ((btest.shim.Shim.now_ns() - t_exec0) / 1000).to_u64()
+    let results: Vec<btest.py_embed.ModuleRunResult> = []
+    let modules_cached: u64 = 0
+    let modules_executed: u64 = 0
+    let bpy_executed: u64 = 0
+    let bpy_fallback: u64 = 0
+    let clone_fallbacks: u64 = 0
+    let tests_passed: u64 = 0
+    let tests_failed: u64 = 0
+    let tests_errors: u64 = 0
+    let tests_skipped: u64 = 0
+    let any_fail = false
+
+    // Index deps by orig_idx for cache recording
+    let deps_map = Map.new<u64, Vec<btest.graph.DepEntry>>()
+    for it in uncached_items { deps_map.insert(it.orig_idx, it.deps.clone()) }
+
+    for i in 0u64..units.len() {
+        if cached_map.remove(i) is .Some(cr) {
+            modules_cached += 1
+            tests_passed += cr.passed
+            results.push(cr)
+        } else if exec_map.remove(i) is .Some(wr) {
+            let res = wr.result
+            modules_executed += 1
+            if wr.bpy_ran { bpy_executed += 1 }
+            if wr.fallback_ran { bpy_fallback += 1 }
+            if wr.clone_fallback_ran { clone_fallbacks += 1 }
+            tests_passed += res.passed
+            tests_failed += res.failed
+            tests_errors += res.errors
+            tests_skipped += res.skipped
+            if !res.ok {
+                any_fail = true
+                if !as_json { emit_live_failure(res) }
+                cache_db.invalidate(res.module) catch {
+                    e => std.sys.Stdio.eprintln("btest pytest: cache invalidate warning (${res.module}): ${bsqlite.error_text(e)}")
+                }
+            } else if use_cache {
+                let d_list = deps_map.lookup(i) ?? []
+                cache_db.record_pass(res.module, res.cache_key, d_list, res.passed + res.skipped, res.duration_us, btest.shim.Shim.now_ns()) catch {
+                    e => std.sys.Stdio.eprintln("btest pytest: cache record warning (${res.module}): ${bsqlite.error_text(e)}")
+                }
+            }
+            if !as_json && verbose {
+                let st_lbl = if res.ok { "PASS" } else { "FAIL" }
+                std.sys.Stdio.write_out("  [pytest-bpy] $st_lbl ${res.module} (${res.passed}p/${res.failed}f/${res.errors}e/${res.skipped}s)\n")?
+            }
+            results.push(res)
+        }
     }
+
+    let exec_us: u64 = if modules_executed == 0 { 0u64 } else { ((btest.shim.Shim.now_ns() - t_exec0) / 1000).to_u64() }
     let total_us: u64 = ((btest.shim.Shim.now_ns() - t_total0) / 1000).to_u64()
     let peak_rss = btest.shim.Shim.peak_rss_kb()
     let libpy_loaded = btest.shim.Shim.py_is_loaded() != 0
@@ -3071,7 +3267,7 @@ priv fn execute_pytest_units(
         platform: platform.clone(),
         engine: if bpy_fallback > 0 { "auto(bpy-pytest+stock)" } else { "bpy-pytest" },
         darwin_only: false,
-        jobs,
+        jobs: if n_workers > 0 { n_workers } else { jobs },
         python_version: "bpy-pytest-0.1.0",
         os_fingerprint: os_fp,
         discover_us: 0,
@@ -3112,8 +3308,15 @@ priv fn execute_pytest_units(
     if as_json {
         std.sys.Stdio.write_out("${std.json.encode(ledger)}\n")?
     } else {
+        let pg_note = if pg.pool_flag {
+            if pg.tx_rollback {
+                ", pg=tx-rollback(tpl_reused=$template_reused, clone_fallbacks=$clone_fallbacks)"
+            } else {
+                ", pg=clone(tpl_reused=$template_reused)"
+            }
+        } else { "" }
         std.sys.Stdio.write_out(
-            "btest pytest (${ledger.engine}, libpython_loaded=${ledger.libpython_loaded}) — ${ledger.modules_total} files (executed=${ledger.modules_executed}, cached=${ledger.modules_cached})\n"
+            "btest pytest (${ledger.engine}, jobs=${ledger.jobs}$pg_note, libpython_loaded=${ledger.libpython_loaded}) — ${ledger.modules_total} files (executed=${ledger.modules_executed}, cached=${ledger.modules_cached})\n"
         )?
         std.sys.Stdio.write_out(
             "  tests: pass=${ledger.tests_passed}  fail=${ledger.tests_failed}  error=${ledger.tests_errors}  skip=${ledger.tests_skipped}\n"
@@ -3254,6 +3457,7 @@ fn cmd_shard(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys
         no_cache,
         PytestPgConfig {
             pool_flag: false,
+            tx_rollback: false,
             dsn_raw: "",
             migrations_dir: "",
             image_digest: "",
@@ -3274,6 +3478,13 @@ fn cmd_pytest(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sy
     let engine_raw = find_flag(args, "--engine") ?? "bpy"
     let platform = find_flag(args, "--platform") ?? "darwin"
     let pg_pool = has_flag(args, "--pg-pool")
+    let pg_tx_rollback = if has_flag(args, "--no-pg-tx-rollback") {
+        false
+    } else if has_flag(args, "--pg-tx-rollback") {
+        true
+    } else {
+        pg_pool
+    }
     let pg_dsn = find_flag(args, "--pg-dsn") ?? ""
     let migrations_dir = find_flag(args, "--migrations-dir") ?? ""
     let pg_image_digest = find_flag(args, "--pg-image-digest") ?? ""
@@ -3385,6 +3596,8 @@ fn cmd_pytest(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sy
     let e2b_res = btest.e2b.detect_e2b_resources()
     let jobs = if find_flag(args, "--jobs") is .Some(js) {
         parse_u64_default(js, e2b_res.recommended_jobs)
+    } else if find_flag(args, "-j") is .Some(js) {
+        parse_u64_default(js, e2b_res.recommended_jobs)
     } else {
         e2b_res.recommended_jobs
     }
@@ -3398,6 +3611,7 @@ fn cmd_pytest(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sy
         no_cache,
         PytestPgConfig {
             pool_flag: pg_pool,
+            tx_rollback: pg_tx_rollback,
             dsn_raw: pg_dsn,
             migrations_dir,
             image_digest: pg_image_digest,

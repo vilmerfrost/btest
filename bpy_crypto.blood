@@ -752,6 +752,608 @@ const ED25519_SPKI_PREFIX: [u8; 12] = [
     0x70u8, 0x03u8, 0x21u8, 0x00u8,
 ]
 
+fn call_crypto_fernet_builtin(
+    mut vm: Vm,
+    id: str,
+    pos_args: Vec<PyVal>,
+    kw_args: Vec<(str, PyVal)>
+) -> Option<Result<PyVal, VmErr>> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    if id == "crypto.Fernet.generate_key" {
+        let raw = crypto_random_bytes(32)
+        return .Some(.Ok(PyVal.Bytes(b64_encode_bytes(raw.view_of(), true))))
+    }
+    if id == "crypto.Fernet.__init__" {
+        let self_v = pos_args[0]
+        let key_in = match extract_py_bytes(mut vm, pos_args[1], "key") { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+        let .Some(raw_key) = strict_urlsafe_b64_decode(key_in.view_of()) else {
+            return .Some(.Err(vm_exc_err(mut vm, "ValueError", "Fernet key must be 32 url-safe base64-encoded bytes.")))
+        }
+        if raw_key.len() != 32 {
+            return .Some(.Err(vm_exc_err(mut vm, "ValueError", "Fernet key must be 32 url-safe base64-encoded bytes.")))
+        }
+        let _ = vm_setattr(mut vm, self_v, "_raw_key", PyVal.Bytes(raw_key))
+        return .Some(.Ok(PyVal.NoneVal))
+    }
+    if id == "crypto.Fernet.encrypt" || id == "crypto.Fernet.encrypt_at_time" {
+        let self_v = pos_args[0]
+        let data = match extract_py_bytes_strict(mut vm, pos_args[1], "data") { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+        let ts: u64 = if id == "crypto.Fernet.encrypt_at_time" {
+            let tv = if pos_args.len() >= 3 { pos_args[2].clone() } else { attrs_get(kw_args.view_of(), "current_time") ?? PyVal.Int(0) }
+            (py_as_i64(tv) ?? 0).to_u64()
+        } else {
+            let now_ns = if vm.chaos.enabled { chaos_det_time_ns(mut vm.chaos, false) } else { btest.shim.Shim.now_ns() }
+            (now_ns / 1000000000i64).to_u64()
+        }
+        let raw_key = get_inst_bytes_attr(vm, self_v, "_raw_key")
+        let iv = crypto_random_bytes(16)
+        let tok = fernet_encrypt_core(raw_key.view_of(), data.view_of(), ts, iv.view_of())
+        return .Some(.Ok(PyVal.Bytes(tok)))
+    }
+    if id == "crypto.Fernet.decrypt" || id == "crypto.Fernet.decrypt_at_time" {
+        let self_v = pos_args[0]
+        let tok = match extract_py_bytes(mut vm, pos_args[1], "token") { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+        let ttl_val = if pos_args.len() >= 3 { pos_args[2].clone() } else { attrs_get(kw_args.view_of(), "ttl") ?? PyVal.NoneVal }
+        let ttl_opt: Option<i64> = if ttl_val is PyVal.NoneVal { .None } else { py_as_i64(ttl_val) }
+        let now_ts: u64 = if id == "crypto.Fernet.decrypt_at_time" {
+            let ct_v = if pos_args.len() >= 4 { pos_args[3].clone() } else { attrs_get(kw_args.view_of(), "current_time") ?? PyVal.Int(0) }
+            (py_as_i64(ct_v) ?? 0).to_u64()
+        } else {
+            let now_ns = if vm.chaos.enabled { chaos_det_time_ns(mut vm.chaos, false) } else { btest.shim.Shim.now_ns() }
+            (now_ns / 1000000000i64).to_u64()
+        }
+        let raw_key = get_inst_bytes_attr(vm, self_v, "_raw_key")
+        return match fernet_decrypt_core(raw_key.view_of(), tok.view_of(), ttl_opt, now_ts) {
+            .Some((pt, _)) => .Some(.Ok(PyVal.Bytes(pt))),
+            .None => .Some(.Err(crypto_raise_exc(mut vm, "InvalidToken", "cryptography.fernet", "Invalid Fernet token"))),
+        }
+    }
+    if id == "crypto.Fernet.extract_timestamp" {
+        let self_v = pos_args[0]
+        let tok = match extract_py_bytes(mut vm, pos_args[1], "token") { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+        let raw_key = get_inst_bytes_attr(vm, self_v, "_raw_key")
+        return match fernet_decrypt_core(raw_key.view_of(), tok.view_of(), .None, 0) {
+            .Some((_, ts)) => .Some(.Ok(PyVal.Int(ts.to_i64()))),
+            .None => .Some(.Err(crypto_raise_exc(mut vm, "InvalidToken", "cryptography.fernet", "Invalid Fernet token"))),
+        }
+    }
+    if id == "crypto.MultiFernet.__init__" {
+        let self_v = pos_args[0]
+        let fs = match vm_to_vec(mut vm, pos_args[1]) { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+        if fs.is_empty() {
+            return .Some(.Err(vm_exc_err(mut vm, "ValueError", "MultiFernet requires at least one Fernet instance")))
+        }
+        let _ = vm_setattr(mut vm, self_v, "_fernets", vm_make_list(mut vm, fs))
+        return .Some(.Ok(PyVal.NoneVal))
+    }
+    if id == "crypto.MultiFernet.encrypt" || id == "crypto.MultiFernet.encrypt_at_time" {
+        let self_v = pos_args[0]
+        let flist = match vm_getattr(mut vm, self_v, "_fernets") { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+        let fs = match vm_to_vec(mut vm, flist) { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+        let sub_m = if id.ends_with("at_time") { "encrypt_at_time" } else { "encrypt" }
+        let mfn = match vm_getattr(mut vm, fs[0], sub_m) { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+        let rest: Vec<PyVal> = []
+        for i in 1u64..pos_args.len() { rest.push(pos_args[i].clone()) }
+        return .Some(vm_call(mut vm, mfn, rest, kw_args))
+    }
+    if id == "crypto.MultiFernet.decrypt" || id == "crypto.MultiFernet.decrypt_at_time" || id == "crypto.MultiFernet.extract_timestamp" {
+        let self_v = pos_args[0]
+        let flist = match vm_getattr(mut vm, self_v, "_fernets") { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+        let fs = match vm_to_vec(mut vm, flist) { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+        let sub_m = if id.ends_with("extract_timestamp") { "extract_timestamp" }
+            else if id.ends_with("at_time") { "decrypt_at_time" } else { "decrypt" }
+        let rest: Vec<PyVal> = []
+        for i in 1u64..pos_args.len() { rest.push(pos_args[i].clone()) }
+        for f in fs {
+            let mfn = match vm_getattr(mut vm, f, sub_m) { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+            match vm_call(mut vm, mfn, rest, kw_args) {
+                .Ok(v) => return .Some(.Ok(v.clone())),
+                .Err(VmErr.PyExc(_)) => continue,
+                .Err(e) => return .Some(.Err(e)),
+            }
+        }
+        return .Some(.Err(crypto_raise_exc(mut vm, "InvalidToken", "cryptography.fernet", "Invalid MultiFernet token")))
+    }
+    if id == "crypto.MultiFernet.rotate" {
+        let self_v = pos_args[0]
+        let tok = pos_args[1].clone()
+        let pt = match call_crypto_builtin(mut vm, "crypto.MultiFernet.decrypt", .None, [self_v.clone(), tok.clone()], []) { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+        let ts = match call_crypto_builtin(mut vm, "crypto.MultiFernet.extract_timestamp", .None, [self_v.clone(), tok], []) { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+        return .Some(call_crypto_builtin(mut vm, "crypto.MultiFernet.encrypt_at_time", .None, [self_v.clone(), pt, ts], []))
+    }
+    .None
+}
+
+fn call_crypto_hash_hmac_builtin(
+    mut vm: Vm,
+    id: str,
+    obj_cls: u64,
+    pos_args: Vec<PyVal>
+) -> Option<Result<PyVal, VmErr>> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    if id.starts_with("crypto.hashes.") {
+        let alg = id[14..id.len()].clone()
+        let low = str_to_lower(alg)
+        let (dsize, bsize): (i64, i64) = if low == "sha256" { (32, 64) }
+            else if low == "sha384" { (48, 128) }
+            else if low == "sha512" { (64, 128) }
+            else if low == "sha1" { (20, 64) }
+            else if low == "md5" { (16, 64) }
+            else { (64, 128) }
+        return .Some(.Ok(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+            class_id: obj_cls,
+            attrs: [("name", PyVal.Str(low)), ("digest_size", PyVal.Int(dsize)), ("block_size", PyVal.Int(bsize))],
+            native_kind: "HashAlg",
+            native_idx: 0,
+        }))))
+    }
+    if id == "crypto.Hash.__init__" {
+        let self_v = pos_args[0]
+        let alg = crypto_alg_name(vm, pos_args[1])
+        let _ = vm_setattr(mut vm, self_v, "_alg", PyVal.Str(alg))
+        let _ = vm_setattr(mut vm, self_v, "_buf", PyVal.Bytes([]))
+        let _ = vm_setattr(mut vm, self_v, "_finalized", PyVal.Bool(false))
+        return .Some(.Ok(PyVal.NoneVal))
+    }
+    if id == "crypto.Hash.update" {
+        let self_v = pos_args[0]
+        let more = match extract_py_bytes_strict(mut vm, pos_args[1], "data") { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+        let cur = get_inst_bytes_attr(vm, self_v, "_buf")
+        for b in more { cur.push(b) }
+        let _ = vm_setattr(mut vm, self_v, "_buf", PyVal.Bytes(cur))
+        return .Some(.Ok(PyVal.NoneVal))
+    }
+    if id == "crypto.Hash.finalize" {
+        let self_v = pos_args[0]
+        let alg_v = match vm_getattr(mut vm, self_v, "_alg") { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+        let alg = py_str(vm, alg_v)
+        let buf = get_inst_bytes_attr(vm, self_v, "_buf")
+        let _ = vm_setattr(mut vm, self_v, "_finalized", PyVal.Bool(true))
+        return match crypto_digest_alg(alg, buf.view_of()) {
+            .Some(d) => .Some(.Ok(PyVal.Bytes(d))),
+            .None => .Some(.Err(crypto_raise_exc(mut vm, "UnsupportedAlgorithm", "cryptography.exceptions", "unsupported hash: $alg"))),
+        }
+    }
+    if id == "crypto.Hash.copy" {
+        let self_v = pos_args[0]
+        let alg_v = match vm_getattr(mut vm, self_v, "_alg") { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+        let alg = py_str(vm, alg_v)
+        let buf = get_inst_bytes_attr(vm, self_v, "_buf")
+        let cls = vm.builtin_classes.lookup("Hash") ?? obj_cls
+        return .Some(.Ok(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+            class_id: cls,
+            attrs: [("_alg", PyVal.Str(alg)), ("_buf", PyVal.Bytes(buf)), ("_finalized", PyVal.Bool(false))],
+            native_kind: "",
+            native_idx: 0,
+        }))))
+    }
+    if id == "crypto.HMAC.__init__" {
+        let self_v = pos_args[0]
+        let key = match extract_py_bytes_strict(mut vm, pos_args[1], "key") { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+        let alg = crypto_alg_name(vm, pos_args[2])
+        let _ = vm_setattr(mut vm, self_v, "_key", PyVal.Bytes(key))
+        let _ = vm_setattr(mut vm, self_v, "_alg", PyVal.Str(alg))
+        let _ = vm_setattr(mut vm, self_v, "_buf", PyVal.Bytes([]))
+        return .Some(.Ok(PyVal.NoneVal))
+    }
+    if id == "crypto.HMAC.update" {
+        let self_v = pos_args[0]
+        let more = match extract_py_bytes_strict(mut vm, pos_args[1], "data") { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+        let cur = get_inst_bytes_attr(vm, self_v, "_buf")
+        for b in more { cur.push(b) }
+        let _ = vm_setattr(mut vm, self_v, "_buf", PyVal.Bytes(cur))
+        return .Some(.Ok(PyVal.NoneVal))
+    }
+    if id == "crypto.HMAC.finalize" {
+        let self_v = pos_args[0]
+        let key = get_inst_bytes_attr(vm, self_v, "_key")
+        let alg_v = match vm_getattr(mut vm, self_v, "_alg") { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+        let alg = py_str(vm, alg_v)
+        let buf = get_inst_bytes_attr(vm, self_v, "_buf")
+        return match crypto_hmac_alg(alg, key.view_of(), buf.view_of()) {
+            .Some(d) => .Some(.Ok(PyVal.Bytes(d))),
+            .None => .Some(.Err(crypto_raise_exc(mut vm, "UnsupportedAlgorithm", "cryptography.exceptions", "unsupported hmac: $alg"))),
+        }
+    }
+    if id == "crypto.HMAC.verify" {
+        let self_v = pos_args[0]
+        let sig = match extract_py_bytes_strict(mut vm, pos_args[1], "signature") { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+        let fin = match call_crypto_builtin(mut vm, "crypto.HMAC.finalize", .None, [self_v.clone()], []) { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+        let PyVal.Bytes(dig) = fin else { return .Some(.Ok(PyVal.NoneVal)) }
+        if !std.crypto.ct_eq(dig.view_of(), sig.view_of()) {
+            return .Some(.Err(crypto_raise_exc(mut vm, "InvalidSignature", "cryptography.exceptions", "Signature did not match digest.")))
+        }
+        return .Some(.Ok(PyVal.NoneVal))
+    }
+    if id == "crypto.HMAC.copy" {
+        let self_v = pos_args[0]
+        let key = get_inst_bytes_attr(vm, self_v, "_key")
+        let alg_v = match vm_getattr(mut vm, self_v, "_alg") { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+        let alg = py_str(vm, alg_v)
+        let buf = get_inst_bytes_attr(vm, self_v, "_buf")
+        let cls = vm.builtin_classes.lookup("HMAC") ?? obj_cls
+        return .Some(.Ok(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+            class_id: cls,
+            attrs: [("_key", PyVal.Bytes(key)), ("_alg", PyVal.Str(alg)), ("_buf", PyVal.Bytes(buf))],
+            native_kind: "",
+            native_idx: 0,
+        }))))
+    }
+    .None
+}
+
+fn call_crypto_kdf_builtin(
+    mut vm: Vm,
+    id: str,
+    pos_args: Vec<PyVal>,
+    kw_args: Vec<(str, PyVal)>
+) -> Option<Result<PyVal, VmErr>> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    if id == "crypto.PBKDF2HMAC.__init__" {
+        let self_v = pos_args[0]
+        let alg_v = if pos_args.len() >= 2 { pos_args[1].clone() } else { attrs_get(kw_args.view_of(), "algorithm") ?? PyVal.Str("sha256") }
+        let len_v = if pos_args.len() >= 3 { pos_args[2].clone() } else { attrs_get(kw_args.view_of(), "length") ?? PyVal.Int(32) }
+        let salt_v = if pos_args.len() >= 4 { pos_args[3].clone() } else { attrs_get(kw_args.view_of(), "salt") ?? PyVal.Bytes([]) }
+        let iter_v = if pos_args.len() >= 5 { pos_args[4].clone() } else { attrs_get(kw_args.view_of(), "iterations") ?? PyVal.Int(100000) }
+        let salt = match extract_py_bytes_strict(mut vm, salt_v, "salt") { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+        let _ = vm_setattr(mut vm, self_v, "_alg", PyVal.Str(crypto_alg_name(vm, alg_v)))
+        let _ = vm_setattr(mut vm, self_v, "_len", PyVal.Int(py_as_i64(len_v) ?? 32))
+        let _ = vm_setattr(mut vm, self_v, "_salt", PyVal.Bytes(salt))
+        let _ = vm_setattr(mut vm, self_v, "_iters", PyVal.Int(py_as_i64(iter_v) ?? 100000))
+        return .Some(.Ok(PyVal.NoneVal))
+    }
+    if id == "crypto.PBKDF2HMAC.derive" || id == "crypto.PBKDF2HMAC.verify" {
+        let self_v = pos_args[0]
+        let km = match extract_py_bytes_strict(mut vm, pos_args[1], "key_material") { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+        let alg_v = match vm_getattr(mut vm, self_v, "_alg") { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+        let len_v = match vm_getattr(mut vm, self_v, "_len") { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+        let iters_v = match vm_getattr(mut vm, self_v, "_iters") { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+        let alg = py_str(vm, alg_v)
+        let out_len = (py_as_i64(len_v) ?? 32).to_u64()
+        let salt = get_inst_bytes_attr(vm, self_v, "_salt")
+        let iters = (py_as_i64(iters_v) ?? 1).to_u32()
+        let derived: Vec<u8> = if alg == "sha256" {
+            std.crypto.pbkdf2_hmac_sha256(km.view_of(), salt.view_of(), iters, out_len) catch {
+                _ => return .Some(.Err(vm_exc_err(mut vm, "ValueError", "PBKDF2HMAC failed")))
+            }
+        } else if alg == "sha512" {
+            std.crypto.pbkdf2_hmac_sha512(km.view_of(), salt.view_of(), iters, out_len) catch {
+                _ => return .Some(.Err(vm_exc_err(mut vm, "ValueError", "PBKDF2HMAC failed")))
+            }
+        } else if alg == "sha1" {
+            std.crypto.pbkdf2_hmac_sha1(km.view_of(), salt.view_of(), iters, out_len) catch {
+                _ => return .Some(.Err(vm_exc_err(mut vm, "ValueError", "PBKDF2HMAC failed")))
+            }
+        } else {
+            return .Some(.Err(crypto_raise_exc(mut vm, "UnsupportedAlgorithm", "cryptography.exceptions", "unsupported PBKDF2 alg: $alg")))
+        }
+        if id == "crypto.PBKDF2HMAC.verify" {
+            let expected = match extract_py_bytes_strict(mut vm, pos_args[2], "expected_key") { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+            if !std.crypto.ct_eq(derived.view_of(), expected.view_of()) {
+                return .Some(.Err(crypto_raise_exc(mut vm, "InvalidKey", "cryptography.exceptions", "Keys do not match.")))
+            }
+            return .Some(.Ok(PyVal.NoneVal))
+        }
+        return .Some(.Ok(PyVal.Bytes(derived)))
+    }
+    if id == "crypto.HKDF.__init__" {
+        let self_v = pos_args[0]
+        let alg_v = if pos_args.len() >= 2 { pos_args[1].clone() } else { attrs_get(kw_args.view_of(), "algorithm") ?? PyVal.Str("sha256") }
+        let len_v = if pos_args.len() >= 3 { pos_args[2].clone() } else { attrs_get(kw_args.view_of(), "length") ?? PyVal.Int(32) }
+        let salt_v = if pos_args.len() >= 4 { pos_args[3].clone() } else { attrs_get(kw_args.view_of(), "salt") ?? PyVal.NoneVal }
+        let info_v = if pos_args.len() >= 5 { pos_args[4].clone() } else { attrs_get(kw_args.view_of(), "info") ?? PyVal.NoneVal }
+        let salt = if salt_v is PyVal.NoneVal { [] } else {
+            match extract_py_bytes_strict(mut vm, salt_v, "salt") { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+        }
+        let info = if info_v is PyVal.NoneVal { [] } else {
+            match extract_py_bytes_strict(mut vm, info_v, "info") { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+        }
+        let _ = vm_setattr(mut vm, self_v, "_alg", PyVal.Str(crypto_alg_name(vm, alg_v)))
+        let _ = vm_setattr(mut vm, self_v, "_len", PyVal.Int(py_as_i64(len_v) ?? 32))
+        let _ = vm_setattr(mut vm, self_v, "_salt", PyVal.Bytes(salt))
+        let _ = vm_setattr(mut vm, self_v, "_info", PyVal.Bytes(info))
+        return .Some(.Ok(PyVal.NoneVal))
+    }
+    if id == "crypto.HKDF.derive" || id == "crypto.HKDF.verify" {
+        let self_v = pos_args[0]
+        let km = match extract_py_bytes_strict(mut vm, pos_args[1], "key_material") { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+        let alg_v = match vm_getattr(mut vm, self_v, "_alg") { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+        let len_v = match vm_getattr(mut vm, self_v, "_len") { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+        let alg = py_str(vm, alg_v)
+        let out_len = (py_as_i64(len_v) ?? 32).to_u64()
+        let salt = get_inst_bytes_attr(vm, self_v, "_salt")
+        let info = get_inst_bytes_attr(vm, self_v, "_info")
+        let derived: Vec<u8> = if alg == "sha384" {
+            let prk = std.crypto.hkdf_sha384_extract(salt.view_of(), km.view_of())
+            std.crypto.hkdf_sha384_expand(prk, info.view_of(), out_len) catch {
+                _ => return .Some(.Err(vm_exc_err(mut vm, "ValueError", "HKDF expand failed")))
+            }
+        } else if alg == "sha512" {
+            let prk = std.crypto.hkdf_sha512_extract(salt.view_of(), km.view_of())
+            std.crypto.hkdf_sha512_expand(prk, info.view_of(), out_len) catch {
+                _ => return .Some(.Err(vm_exc_err(mut vm, "ValueError", "HKDF expand failed")))
+            }
+        } else {
+            let prk = std.crypto.hkdf_sha256_extract(salt.view_of(), km.view_of())
+            std.crypto.hkdf_sha256_expand(prk, info.view_of(), out_len) catch {
+                _ => return .Some(.Err(vm_exc_err(mut vm, "ValueError", "HKDF expand failed")))
+            }
+        }
+        if id == "crypto.HKDF.verify" {
+            let expected = match extract_py_bytes_strict(mut vm, pos_args[2], "expected_key") { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+            if !std.crypto.ct_eq(derived.view_of(), expected.view_of()) {
+                return .Some(.Err(crypto_raise_exc(mut vm, "InvalidKey", "cryptography.exceptions", "Keys do not match.")))
+            }
+            return .Some(.Ok(PyVal.NoneVal))
+        }
+        return .Some(.Ok(PyVal.Bytes(derived)))
+    }
+    .None
+}
+
+fn call_crypto_aead_builtin(
+    mut vm: Vm,
+    id: str,
+    pos_args: Vec<PyVal>,
+    kw_args: Vec<(str, PyVal)>
+) -> Option<Result<PyVal, VmErr>> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    if id == "crypto.AESGCM.generate_key" {
+        let bits = py_as_i64(if !pos_args.is_empty() { pos_args[0].clone() } else { attrs_get(kw_args.view_of(), "bit_length") ?? PyVal.Int(256) }) ?? 256
+        if bits != 128 && bits != 192 && bits != 256 {
+            return .Some(.Err(vm_exc_err(mut vm, "ValueError", "bit_length must be 128, 192, or 256")))
+        }
+        return .Some(.Ok(PyVal.Bytes(crypto_random_bytes((bits / 8).to_u64()))))
+    }
+    if id == "crypto.AESGCM.__init__" {
+        let self_v = pos_args[0]
+        let key = match extract_py_bytes_strict(mut vm, pos_args[1], "key") { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+        if key.len() != 16 && key.len() != 24 && key.len() != 32 {
+            return .Some(.Err(vm_exc_err(mut vm, "ValueError", "AESGCM key must be 128, 192, or 256 bits.")))
+        }
+        let _ = vm_setattr(mut vm, self_v, "_key", PyVal.Bytes(key))
+        return .Some(.Ok(PyVal.NoneVal))
+    }
+    if id == "crypto.AESGCM.encrypt" {
+        let self_v = pos_args[0]
+        let key = get_inst_bytes_attr(vm, self_v, "_key")
+        let nonce = match extract_py_bytes_strict(mut vm, pos_args[1], "nonce") { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+        let plain = match extract_py_bytes_strict(mut vm, pos_args[2], "data") { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+        let aad: Vec<u8> = if pos_args.len() >= 4 && !(pos_args[3] is PyVal.NoneVal) {
+            match extract_py_bytes_strict(mut vm, pos_args[3], "associated_data") { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+        } else { [] }
+        if nonce.len() < 8 || nonce.len() > 128 {
+            return .Some(.Err(vm_exc_err(mut vm, "ValueError", "Nonce must be between 8 and 128 bytes")))
+        }
+        let out = std.bytes.Bytes.with_capacity(plain.len() + 16)
+        std.crypto.aes_gcm_seal(key.view_of(), nonce.view_of(), aad.view_of(), plain.view_of(), mut out) catch {
+            _ => return .Some(.Err(vm_exc_err(mut vm, "ValueError", "AESGCM encrypt failed")))
+        }
+        return .Some(.Ok(PyVal.Bytes(std.bytes.Bytes.into_vec(move out))))
+    }
+    if id == "crypto.AESGCM.decrypt" {
+        let self_v = pos_args[0]
+        let key = get_inst_bytes_attr(vm, self_v, "_key")
+        let nonce = match extract_py_bytes_strict(mut vm, pos_args[1], "nonce") { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+        let sealed = match extract_py_bytes_strict(mut vm, pos_args[2], "data") { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+        let aad: Vec<u8> = if pos_args.len() >= 4 && !(pos_args[3] is PyVal.NoneVal) {
+            match extract_py_bytes_strict(mut vm, pos_args[3], "associated_data") { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+        } else { [] }
+        if sealed.len() < 16 {
+            return .Some(.Err(crypto_raise_exc(mut vm, "InvalidTag", "cryptography.exceptions", "AESGCM ciphertext too short")))
+        }
+        let out = std.bytes.Bytes.with_capacity(sealed.len() - 16)
+        std.crypto.aes_gcm_open(key.view_of(), nonce.view_of(), aad.view_of(), sealed.view_of(), mut out) catch {
+            _ => return .Some(.Err(crypto_raise_exc(mut vm, "InvalidTag", "cryptography.exceptions", "AESGCM authentication failed")))
+        }
+        return .Some(.Ok(PyVal.Bytes(std.bytes.Bytes.into_vec(move out))))
+    }
+    if id == "crypto.ChaCha20Poly1305.generate_key" {
+        return .Some(.Ok(PyVal.Bytes(crypto_random_bytes(32))))
+    }
+    if id == "crypto.ChaCha20Poly1305.__init__" {
+        let self_v = pos_args[0]
+        let key = match extract_py_bytes_strict(mut vm, pos_args[1], "key") { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+        if key.len() != 32 {
+            return .Some(.Err(vm_exc_err(mut vm, "ValueError", "ChaCha20Poly1305 key must be 32 bytes.")))
+        }
+        let _ = vm_setattr(mut vm, self_v, "_key", PyVal.Bytes(key))
+        return .Some(.Ok(PyVal.NoneVal))
+    }
+    if id == "crypto.ChaCha20Poly1305.encrypt" || id == "crypto.ChaCha20Poly1305.decrypt" {
+        let self_v = pos_args[0]
+        let key_v = get_inst_bytes_attr(vm, self_v, "_key")
+        let nonce_v = match extract_py_bytes_strict(mut vm, pos_args[1], "nonce") { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+        let data = match extract_py_bytes_strict(mut vm, pos_args[2], "data") { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+        let aad: Vec<u8> = if pos_args.len() >= 4 && !(pos_args[3] is PyVal.NoneVal) {
+            match extract_py_bytes_strict(mut vm, pos_args[3], "associated_data") { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+        } else { [] }
+        if nonce_v.len() != 12 {
+            return .Some(.Err(vm_exc_err(mut vm, "ValueError", "Nonce must be 12 bytes")))
+        }
+        let key_arr: [u8; 32] = [0u8; 32]
+        for i in 0u64..32u64 { key_arr[i] = key_v[i] }
+        let nonce_arr: [u8; 12] = [0u8; 12]
+        for i in 0u64..12u64 { nonce_arr[i] = nonce_v[i] }
+        if id == "crypto.ChaCha20Poly1305.encrypt" {
+            let out = std.bytes.Bytes.with_capacity(data.len() + 16)
+            std.crypto.chacha20_poly1305_seal(key_arr, nonce_arr, aad.view_of(), data.view_of(), mut out) catch {
+                _ => return .Some(.Err(vm_exc_err(mut vm, "ValueError", "ChaCha20Poly1305 encrypt failed")))
+            }
+            return .Some(.Ok(PyVal.Bytes(std.bytes.Bytes.into_vec(move out))))
+        }
+        if data.len() < 16 {
+            return .Some(.Err(crypto_raise_exc(mut vm, "InvalidTag", "cryptography.exceptions", "ChaCha20Poly1305 ciphertext too short")))
+        }
+        let out = std.bytes.Bytes.with_capacity(data.len() - 16)
+        std.crypto.chacha20_poly1305_open(key_arr, nonce_arr, aad.view_of(), data.view_of(), mut out) catch {
+            _ => return .Some(.Err(crypto_raise_exc(mut vm, "InvalidTag", "cryptography.exceptions", "ChaCha20Poly1305 authentication failed")))
+        }
+        return .Some(.Ok(PyVal.Bytes(std.bytes.Bytes.into_vec(move out))))
+    }
+    .None
+}
+
+fn call_crypto_ed25519_builtin(
+    mut vm: Vm,
+    id: str,
+    pos_args: Vec<PyVal>,
+    kw_args: Vec<(str, PyVal)>
+) -> Option<Result<PyVal, VmErr>> needs { btest.shim.Shim } {
+    if id == "crypto.Ed25519PrivateKey.generate" {
+        let seed = crypto_random_bytes(32)
+        return .Some(.Ok(make_ed25519_priv_obj(mut vm, seed)))
+    }
+    if id == "crypto.Ed25519PrivateKey.from_private_bytes" {
+        let bs = match extract_py_bytes_strict(mut vm, pos_args[0], "data") { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+        if bs.len() != 32 {
+            return .Some(.Err(vm_exc_err(mut vm, "ValueError", "An Ed25519 private key is 32 bytes long")))
+        }
+        return .Some(.Ok(make_ed25519_priv_obj(mut vm, bs)))
+    }
+    if id == "crypto.Ed25519PrivateKey.sign" {
+        let seed_v = get_inst_bytes_attr(vm, pos_args[0], "_seed")
+        let msg = match extract_py_bytes_strict(mut vm, pos_args[1], "data") { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+        let seed_arr: [u8; 32] = [0u8; 32]
+        for i in 0u64..32u64 { seed_arr[i] = seed_v[i] }
+        let sig = std.crypto.ed25519_sign_bytes(seed_arr, msg.view_of())
+        let out: Vec<u8> = Vec.with_capacity<u8>(64)
+        for b in sig { out.push(b) }
+        return .Some(.Ok(PyVal.Bytes(out)))
+    }
+    if id == "crypto.Ed25519PrivateKey.public_key" {
+        let seed_v = get_inst_bytes_attr(vm, pos_args[0], "_seed")
+        let seed_arr: [u8; 32] = [0u8; 32]
+        for i in 0u64..32u64 { seed_arr[i] = seed_v[i] }
+        let pub_arr = std.crypto.ed25519_public(seed_arr)
+        let out: Vec<u8> = Vec.with_capacity<u8>(32)
+        for b in pub_arr { out.push(b) }
+        return .Some(.Ok(make_ed25519_pub_obj(mut vm, out)))
+    }
+    if id == "crypto.Ed25519PrivateKey.private_bytes_raw" {
+        return .Some(.Ok(PyVal.Bytes(get_inst_bytes_attr(vm, pos_args[0], "_seed"))))
+    }
+    if id == "crypto.Ed25519PrivateKey.private_bytes" {
+        let seed_v = get_inst_bytes_attr(vm, pos_args[0], "_seed")
+        let enc = py_str(vm, if pos_args.len() >= 2 { pos_args[1].clone() } else { attrs_get(kw_args.view_of(), "encoding") ?? PyVal.Str("Raw") })
+        if enc == "Raw" { return .Some(.Ok(PyVal.Bytes(seed_v))) }
+        let der = Vec.with_capacity<u8>(48)
+        for b in ED25519_PKCS8_PREFIX { der.push(b) }
+        for b in seed_v { der.push(b) }
+        if enc == "PEM" { return .Some(.Ok(PyVal.Bytes(wrap_pem("PRIVATE KEY", der.view_of())))) }
+        return .Some(.Ok(PyVal.Bytes(der)))
+    }
+    if id == "crypto.Ed25519PublicKey.from_public_bytes" {
+        let bs = match extract_py_bytes_strict(mut vm, pos_args[0], "data") { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+        if bs.len() != 32 {
+            return .Some(.Err(vm_exc_err(mut vm, "ValueError", "An Ed25519 public key is 32 bytes long")))
+        }
+        return .Some(.Ok(make_ed25519_pub_obj(mut vm, bs)))
+    }
+    if id == "crypto.Ed25519PublicKey.verify" {
+        let pub_v = get_inst_bytes_attr(vm, pos_args[0], "_pub")
+        let sig = match extract_py_bytes_strict(mut vm, pos_args[1], "signature") { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+        let msg = match extract_py_bytes_strict(mut vm, pos_args[2], "data") { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+        if sig.len() != 64 {
+            return .Some(.Err(crypto_raise_exc(mut vm, "InvalidSignature", "cryptography.exceptions", "Invalid Ed25519 signature length")))
+        }
+        let pub_arr: [u8; 32] = [0u8; 32]
+        for i in 0u64..32u64 { pub_arr[i] = pub_v[i] }
+        let check = std.crypto.ed25519_verify_bytes(pub_arr, msg.view_of(), sig.view_of())
+        if check != std.crypto.SignatureCheck.Valid {
+            return .Some(.Err(crypto_raise_exc(mut vm, "InvalidSignature", "cryptography.exceptions", "Ed25519 signature verification failed")))
+        }
+        return .Some(.Ok(PyVal.NoneVal))
+    }
+    if id == "crypto.Ed25519PublicKey.public_bytes_raw" {
+        return .Some(.Ok(PyVal.Bytes(get_inst_bytes_attr(vm, pos_args[0], "_pub"))))
+    }
+    if id == "crypto.Ed25519PublicKey.public_bytes" {
+        let pub_v = get_inst_bytes_attr(vm, pos_args[0], "_pub")
+        let enc = py_str(vm, if pos_args.len() >= 2 { pos_args[1].clone() } else { attrs_get(kw_args.view_of(), "encoding") ?? PyVal.Str("Raw") })
+        if enc == "Raw" { return .Some(.Ok(PyVal.Bytes(pub_v))) }
+        let der = Vec.with_capacity<u8>(44)
+        for b in ED25519_SPKI_PREFIX { der.push(b) }
+        for b in pub_v { der.push(b) }
+        if enc == "PEM" { return .Some(.Ok(PyVal.Bytes(wrap_pem("PUBLIC KEY", der.view_of())))) }
+        return .Some(.Ok(PyVal.Bytes(der)))
+    }
+    if id == "crypto.serialization.load_pem_private_key" || id == "crypto.serialization.load_der_private_key" {
+        let raw = match extract_py_bytes_strict(mut vm, pos_args[0], "data") { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+        let der = if id.contains("_pem_") {
+            match unwrap_pem_der(raw.view_of()) {
+                .Some(d) => d,
+                .None => return .Some(.Err(vm_exc_err(mut vm, "ValueError", "Unable to load PEM private key"))),
+            }
+        } else { raw }
+        if der.len() == 48 { return .Some(.Ok(make_ed25519_priv_obj(mut vm, der.slice(16, 48)))) }
+        if der.len() == 32 { return .Some(.Ok(make_ed25519_priv_obj(mut vm, der))) }
+        return .Some(.Err(vm_exc_err(mut vm, "ValueError", "Unsupported private key format")))
+    }
+    if id == "crypto.serialization.load_pem_public_key" || id == "crypto.serialization.load_der_public_key" {
+        let raw = match extract_py_bytes_strict(mut vm, pos_args[0], "data") { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+        let der = if id.contains("_pem_") {
+            match unwrap_pem_der(raw.view_of()) {
+                .Some(d) => d,
+                .None => return .Some(.Err(vm_exc_err(mut vm, "ValueError", "Unable to load PEM public key"))),
+            }
+        } else { raw }
+        if der.len() == 44 { return .Some(.Ok(make_ed25519_pub_obj(mut vm, der.slice(12, 44)))) }
+        if der.len() == 32 { return .Some(.Ok(make_ed25519_pub_obj(mut vm, der))) }
+        return .Some(.Err(vm_exc_err(mut vm, "ValueError", "Unsupported public key format")))
+    }
+    .None
+}
+
+fn call_crypto_compress_builtin(
+    mut vm: Vm,
+    id: str,
+    pos_args: Vec<PyVal>,
+    kw_args: Vec<(str, PyVal)>
+) -> Option<Result<PyVal, VmErr>> {
+    if id == "zlib.compress" {
+        let data = match extract_py_bytes_strict(mut vm, pos_args[0], "data") { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+        let level_i = if pos_args.len() >= 2 { py_as_i64(pos_args[1]) ?? 6 } else {
+            py_as_i64(attrs_get(kw_args.view_of(), "level") ?? PyVal.Int(6)) ?? 6
+        }
+        let lvl: u8 = if level_i < 0 { 6u8 } else if level_i > 9 { 9u8 } else { level_i.to_u8() }
+        return .Some(.Ok(PyVal.Bytes(std.compress.deflate.deflate_zlib_level(data.view_of(), lvl))))
+    }
+    if id == "zlib.decompress" {
+        let data = match extract_py_bytes_strict(mut vm, pos_args[0], "data") { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+        let opts = std.compress.deflate.Options.default()
+        let out = std.compress.deflate.inflate_zlib(data.view_of(), opts) catch {
+            _ => return .Some(.Err(vm_exc_err(mut vm, "error", "zlib decompression failed")))
+        }
+        return .Some(.Ok(PyVal.Bytes(out)))
+    }
+    if id == "zlib.crc32" {
+        let data = match extract_py_bytes_strict(mut vm, pos_args[0], "data") { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+        let init: u32 = if pos_args.len() >= 2 { (py_as_i64(pos_args[1]) ?? 0).to_u32() } else { 0u32 }
+        let crc: u32 = init ^ 0xffffffffu32
+        for b in data {
+            crc = crc ^ b.to_u32()
+            for _ in 0u64..8u64 {
+                if (crc & 1u32) != 0u32 { crc = (crc >> 1u32) ^ 0xedb88320u32 } else { crc = crc >> 1u32 }
+            }
+        }
+        return .Some(.Ok(PyVal.Int((crc ^ 0xffffffffu32).to_i64())))
+    }
+    if id == "zlib.adler32" {
+        let data = match extract_py_bytes_strict(mut vm, pos_args[0], "data") { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+        let init: u32 = if pos_args.len() >= 2 { (py_as_i64(pos_args[1]) ?? 1).to_u32() } else { 1u32 }
+        return .Some(.Ok(PyVal.Int(std.compress.deflate.adler32_from(init, data.view_of()).to_i64())))
+    }
+    if id == "zstd.compress" {
+        let data = match extract_py_bytes_strict(mut vm, pos_args[0], "data") { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+        return .Some(.Ok(PyVal.Bytes(std.compress.zstd.compress(data.view_of()))))
+    }
+    if id == "zstd.decompress" {
+        let data = match extract_py_bytes_strict(mut vm, pos_args[0], "data") { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+        let out = std.compress.zstd.decompress(data.view_of(), 64u64 * 1024u64 * 1024u64) catch {
+            _ => return .Some(.Err(vm_exc_err(mut vm, "ZstdError", "zstd decompression failed")))
+        }
+        return .Some(.Ok(PyVal.Bytes(out)))
+    }
+    .None
+}
+
 pub fn call_crypto_builtin(
     mut vm: Vm,
     id: str,
@@ -767,573 +1369,23 @@ pub fn call_crypto_builtin(
     let obj_cls = vm.builtin_classes.lookup("object") ?? 0
 
     if id == "crypto.default_backend" { return .Ok(PyVal.NoneVal) }
-
-    // --- Fernet ---
-    if id == "crypto.Fernet.generate_key" {
-        let raw = crypto_random_bytes(32)
-        return .Ok(PyVal.Bytes(b64_encode_bytes(raw.view_of(), true)))
+    if id.starts_with("crypto.Fernet.") || id.starts_with("crypto.MultiFernet.") {
+        if call_crypto_fernet_builtin(mut vm, id, pos_args, kw_args) is .Some(res) { return res }
     }
-    if id == "crypto.Fernet.__init__" {
-        let self_v = pos_args[0]
-        let key_in = extract_py_bytes(mut vm, pos_args[1], "key")?
-        let .Some(raw_key) = strict_urlsafe_b64_decode(key_in.view_of()) else {
-            return .Err(vm_exc_err(mut vm, "ValueError", "Fernet key must be 32 url-safe base64-encoded bytes."))
-        }
-        if raw_key.len() != 32 {
-            return .Err(vm_exc_err(mut vm, "ValueError", "Fernet key must be 32 url-safe base64-encoded bytes."))
-        }
-        let _ = vm_setattr(mut vm, self_v, "_raw_key", PyVal.Bytes(raw_key))
-        return .Ok(PyVal.NoneVal)
+    if id.starts_with("crypto.hashes.") || id.starts_with("crypto.Hash.") || id.starts_with("crypto.HMAC.") {
+        if call_crypto_hash_hmac_builtin(mut vm, id, obj_cls, pos_args) is .Some(res) { return res }
     }
-    if id == "crypto.Fernet.encrypt" || id == "crypto.Fernet.encrypt_at_time" {
-        let self_v = pos_args[0]
-        let data = extract_py_bytes_strict(mut vm, pos_args[1], "data")?
-        let ts: u64 = if id == "crypto.Fernet.encrypt_at_time" {
-            let tv = if pos_args.len() >= 3 { pos_args[2].clone() } else { attrs_get(kw_args.view_of(), "current_time") ?? PyVal.Int(0) }
-            (py_as_i64(tv) ?? 0).to_u64()
-        } else {
-            let now_ns = if vm.chaos.enabled { chaos_det_time_ns(mut vm.chaos, false) } else { btest.shim.Shim.now_ns() }
-            (now_ns / 1000000000i64).to_u64()
-        }
-        let raw_key = get_inst_bytes_attr(vm, self_v, "_raw_key")
-        let iv = crypto_random_bytes(16)
-        let tok = fernet_encrypt_core(raw_key.view_of(), data.view_of(), ts, iv.view_of())
-        return .Ok(PyVal.Bytes(tok))
+    if id.starts_with("crypto.PBKDF2HMAC.") || id.starts_with("crypto.HKDF.") {
+        if call_crypto_kdf_builtin(mut vm, id, pos_args, kw_args) is .Some(res) { return res }
     }
-    if id == "crypto.Fernet.decrypt" || id == "crypto.Fernet.decrypt_at_time" {
-        let self_v = pos_args[0]
-        let tok = extract_py_bytes(mut vm, pos_args[1], "token")?
-        let ttl_val = if pos_args.len() >= 3 { pos_args[2].clone() } else { attrs_get(kw_args.view_of(), "ttl") ?? PyVal.NoneVal }
-        let ttl_opt: Option<i64> = if ttl_val is PyVal.NoneVal { .None } else { py_as_i64(ttl_val) }
-        let now_ts: u64 = if id == "crypto.Fernet.decrypt_at_time" {
-            let ct_v = if pos_args.len() >= 4 { pos_args[3].clone() } else { attrs_get(kw_args.view_of(), "current_time") ?? PyVal.Int(0) }
-            (py_as_i64(ct_v) ?? 0).to_u64()
-        } else {
-            let now_ns = if vm.chaos.enabled { chaos_det_time_ns(mut vm.chaos, false) } else { btest.shim.Shim.now_ns() }
-            (now_ns / 1000000000i64).to_u64()
-        }
-        let raw_key = get_inst_bytes_attr(vm, self_v, "_raw_key")
-        match fernet_decrypt_core(raw_key.view_of(), tok.view_of(), ttl_opt, now_ts) {
-            .Some((pt, _)) => return .Ok(PyVal.Bytes(pt)),
-            .None => return .Err(crypto_raise_exc(mut vm, "InvalidToken", "cryptography.fernet", "Invalid Fernet token")),
-        }
+    if id.starts_with("crypto.AESGCM.") || id.starts_with("crypto.ChaCha20Poly1305.") {
+        if call_crypto_aead_builtin(mut vm, id, pos_args, kw_args) is .Some(res) { return res }
     }
-    if id == "crypto.Fernet.extract_timestamp" {
-        let self_v = pos_args[0]
-        let tok = extract_py_bytes(mut vm, pos_args[1], "token")?
-        let raw_key = get_inst_bytes_attr(vm, self_v, "_raw_key")
-        match fernet_decrypt_core(raw_key.view_of(), tok.view_of(), .None, 0) {
-            .Some((_, ts)) => return .Ok(PyVal.Int(ts.to_i64())),
-            .None => return .Err(crypto_raise_exc(mut vm, "InvalidToken", "cryptography.fernet", "Invalid Fernet token")),
-        }
+    if id.starts_with("crypto.Ed25519") || id.starts_with("crypto.serialization.") {
+        if call_crypto_ed25519_builtin(mut vm, id, pos_args, kw_args) is .Some(res) { return res }
     }
-
-    // --- MultiFernet ---
-    if id == "crypto.MultiFernet.__init__" {
-        let self_v = pos_args[0]
-        let fs = vm_to_vec(mut vm, pos_args[1])?
-        if fs.is_empty() {
-            return .Err(vm_exc_err(mut vm, "ValueError", "MultiFernet requires at least one Fernet instance"))
-        }
-        let _ = vm_setattr(mut vm, self_v, "_fernets", vm_make_list(mut vm, fs))
-        return .Ok(PyVal.NoneVal)
+    if id.starts_with("zlib.") || id.starts_with("zstd.") {
+        if call_crypto_compress_builtin(mut vm, id, pos_args, kw_args) is .Some(res) { return res }
     }
-    if id == "crypto.MultiFernet.encrypt" || id == "crypto.MultiFernet.encrypt_at_time" {
-        let self_v = pos_args[0]
-        let flist = vm_getattr(mut vm, self_v, "_fernets")?
-        let fs = vm_to_vec(mut vm, flist)?
-        let sub_m = if id.ends_with("at_time") { "encrypt_at_time" } else { "encrypt" }
-        let mfn = vm_getattr(mut vm, fs[0], sub_m)?
-        let rest: Vec<PyVal> = []
-        for i in 1u64..pos_args.len() { rest.push(pos_args[i].clone()) }
-        return vm_call(mut vm, mfn, rest, kw_args)
-    }
-    if id == "crypto.MultiFernet.decrypt" || id == "crypto.MultiFernet.decrypt_at_time" || id == "crypto.MultiFernet.extract_timestamp" {
-        let self_v = pos_args[0]
-        let flist = vm_getattr(mut vm, self_v, "_fernets")?
-        let fs = vm_to_vec(mut vm, flist)?
-        let sub_m = if id.ends_with("extract_timestamp") { "extract_timestamp" }
-            else if id.ends_with("at_time") { "decrypt_at_time" } else { "decrypt" }
-        let rest: Vec<PyVal> = []
-        for i in 1u64..pos_args.len() { rest.push(pos_args[i].clone()) }
-        for f in fs {
-            let mfn = vm_getattr(mut vm, f, sub_m)?
-            match vm_call(mut vm, mfn, rest, kw_args) {
-                .Ok(v) => return .Ok(v.clone()),
-                .Err(VmErr.PyExc(_)) => continue,
-                .Err(e) => return .Err(e),
-            }
-        }
-        return .Err(crypto_raise_exc(mut vm, "InvalidToken", "cryptography.fernet", "Invalid MultiFernet token"))
-    }
-    if id == "crypto.MultiFernet.rotate" {
-        let self_v = pos_args[0]
-        let tok = pos_args[1].clone()
-        let pt = call_crypto_builtin(mut vm, "crypto.MultiFernet.decrypt", .None, [self_v.clone(), tok.clone()], [])?
-        let ts = call_crypto_builtin(mut vm, "crypto.MultiFernet.extract_timestamp", .None, [self_v.clone(), tok], [])?
-        return call_crypto_builtin(mut vm, "crypto.MultiFernet.encrypt_at_time", .None, [self_v.clone(), pt, ts], [])
-    }
-
-    // --- hashes ---
-    if id.starts_with("crypto.hashes.") {
-        let alg = id[14..id.len()].clone()
-        let low = str_to_lower(alg)
-        let (dsize, bsize): (i64, i64) = if low == "sha256" { (32, 64) }
-            else if low == "sha384" { (48, 128) }
-            else if low == "sha512" { (64, 128) }
-            else if low == "sha1" { (20, 64) }
-            else if low == "md5" { (16, 64) }
-            else { (64, 128) }
-        return .Ok(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
-            class_id: obj_cls,
-            attrs: [("name", PyVal.Str(low)), ("digest_size", PyVal.Int(dsize)), ("block_size", PyVal.Int(bsize))],
-            native_kind: "HashAlg",
-            native_idx: 0,
-        })))
-    }
-    if id == "crypto.Hash.__init__" {
-        let self_v = pos_args[0]
-        let alg = crypto_alg_name(vm, pos_args[1])
-        let _ = vm_setattr(mut vm, self_v, "_alg", PyVal.Str(alg))
-        let _ = vm_setattr(mut vm, self_v, "_buf", PyVal.Bytes([]))
-        let _ = vm_setattr(mut vm, self_v, "_finalized", PyVal.Bool(false))
-        return .Ok(PyVal.NoneVal)
-    }
-    if id == "crypto.Hash.update" {
-        let self_v = pos_args[0]
-        let more = extract_py_bytes_strict(mut vm, pos_args[1], "data")?
-        let cur = get_inst_bytes_attr(vm, self_v, "_buf")
-        for b in more { cur.push(b) }
-        let _ = vm_setattr(mut vm, self_v, "_buf", PyVal.Bytes(cur))
-        return .Ok(PyVal.NoneVal)
-    }
-    if id == "crypto.Hash.finalize" {
-        let self_v = pos_args[0]
-        let alg = py_str(vm, vm_getattr(mut vm, self_v, "_alg")?)
-        let buf = get_inst_bytes_attr(vm, self_v, "_buf")
-        let _ = vm_setattr(mut vm, self_v, "_finalized", PyVal.Bool(true))
-        match crypto_digest_alg(alg, buf.view_of()) {
-            .Some(d) => return .Ok(PyVal.Bytes(d)),
-            .None => return .Err(crypto_raise_exc(mut vm, "UnsupportedAlgorithm", "cryptography.exceptions", "unsupported hash: $alg")),
-        }
-    }
-    if id == "crypto.Hash.copy" {
-        let self_v = pos_args[0]
-        let alg = py_str(vm, vm_getattr(mut vm, self_v, "_alg")?)
-        let buf = get_inst_bytes_attr(vm, self_v, "_buf")
-        let cls = vm.builtin_classes.lookup("Hash") ?? obj_cls
-        return .Ok(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
-            class_id: cls,
-            attrs: [("_alg", PyVal.Str(alg)), ("_buf", PyVal.Bytes(buf)), ("_finalized", PyVal.Bool(false))],
-            native_kind: "",
-            native_idx: 0,
-        })))
-    }
-
-    // --- HMAC ---
-    if id == "crypto.HMAC.__init__" {
-        let self_v = pos_args[0]
-        let key = extract_py_bytes_strict(mut vm, pos_args[1], "key")?
-        let alg = crypto_alg_name(vm, pos_args[2])
-        let _ = vm_setattr(mut vm, self_v, "_key", PyVal.Bytes(key))
-        let _ = vm_setattr(mut vm, self_v, "_alg", PyVal.Str(alg))
-        let _ = vm_setattr(mut vm, self_v, "_buf", PyVal.Bytes([]))
-        return .Ok(PyVal.NoneVal)
-    }
-    if id == "crypto.HMAC.update" {
-        let self_v = pos_args[0]
-        let more = extract_py_bytes_strict(mut vm, pos_args[1], "data")?
-        let cur = get_inst_bytes_attr(vm, self_v, "_buf")
-        for b in more { cur.push(b) }
-        let _ = vm_setattr(mut vm, self_v, "_buf", PyVal.Bytes(cur))
-        return .Ok(PyVal.NoneVal)
-    }
-    if id == "crypto.HMAC.finalize" {
-        let self_v = pos_args[0]
-        let key = get_inst_bytes_attr(vm, self_v, "_key")
-        let alg = py_str(vm, vm_getattr(mut vm, self_v, "_alg")?)
-        let buf = get_inst_bytes_attr(vm, self_v, "_buf")
-        match crypto_hmac_alg(alg, key.view_of(), buf.view_of()) {
-            .Some(d) => return .Ok(PyVal.Bytes(d)),
-            .None => return .Err(crypto_raise_exc(mut vm, "UnsupportedAlgorithm", "cryptography.exceptions", "unsupported hmac: $alg")),
-        }
-    }
-    if id == "crypto.HMAC.verify" {
-        let self_v = pos_args[0]
-        let sig = extract_py_bytes_strict(mut vm, pos_args[1], "signature")?
-        let fin = call_crypto_builtin(mut vm, "crypto.HMAC.finalize", .None, [self_v.clone()], [])?
-        let PyVal.Bytes(dig) = fin else { return .Ok(PyVal.NoneVal) }
-        if !std.crypto.ct_eq(dig.view_of(), sig.view_of()) {
-            return .Err(crypto_raise_exc(mut vm, "InvalidSignature", "cryptography.exceptions", "Signature did not match digest."))
-        }
-        return .Ok(PyVal.NoneVal)
-    }
-    if id == "crypto.HMAC.copy" {
-        let self_v = pos_args[0]
-        let key = get_inst_bytes_attr(vm, self_v, "_key")
-        let alg = py_str(vm, vm_getattr(mut vm, self_v, "_alg")?)
-        let buf = get_inst_bytes_attr(vm, self_v, "_buf")
-        let cls = vm.builtin_classes.lookup("HMAC") ?? obj_cls
-        return .Ok(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
-            class_id: cls,
-            attrs: [("_key", PyVal.Bytes(key)), ("_alg", PyVal.Str(alg)), ("_buf", PyVal.Bytes(buf))],
-            native_kind: "",
-            native_idx: 0,
-        })))
-    }
-
-    // --- PBKDF2HMAC ---
-    if id == "crypto.PBKDF2HMAC.__init__" {
-        let self_v = pos_args[0]
-        let alg_v = if pos_args.len() >= 2 { pos_args[1].clone() } else { attrs_get(kw_args.view_of(), "algorithm") ?? PyVal.Str("sha256") }
-        let len_v = if pos_args.len() >= 3 { pos_args[2].clone() } else { attrs_get(kw_args.view_of(), "length") ?? PyVal.Int(32) }
-        let salt_v = if pos_args.len() >= 4 { pos_args[3].clone() } else { attrs_get(kw_args.view_of(), "salt") ?? PyVal.Bytes([]) }
-        let iter_v = if pos_args.len() >= 5 { pos_args[4].clone() } else { attrs_get(kw_args.view_of(), "iterations") ?? PyVal.Int(100000) }
-        let salt = extract_py_bytes_strict(mut vm, salt_v, "salt")?
-        let _ = vm_setattr(mut vm, self_v, "_alg", PyVal.Str(crypto_alg_name(vm, alg_v)))
-        let _ = vm_setattr(mut vm, self_v, "_len", PyVal.Int(py_as_i64(len_v) ?? 32))
-        let _ = vm_setattr(mut vm, self_v, "_salt", PyVal.Bytes(salt))
-        let _ = vm_setattr(mut vm, self_v, "_iters", PyVal.Int(py_as_i64(iter_v) ?? 100000))
-        return .Ok(PyVal.NoneVal)
-    }
-    if id == "crypto.PBKDF2HMAC.derive" || id == "crypto.PBKDF2HMAC.verify" {
-        let self_v = pos_args[0]
-        let km = extract_py_bytes_strict(mut vm, pos_args[1], "key_material")?
-        let alg = py_str(vm, vm_getattr(mut vm, self_v, "_alg")?)
-        let out_len = (py_as_i64(vm_getattr(mut vm, self_v, "_len")?) ?? 32).to_u64()
-        let salt = get_inst_bytes_attr(vm, self_v, "_salt")
-        let iters = (py_as_i64(vm_getattr(mut vm, self_v, "_iters")?) ?? 1).to_u32()
-        let derived: Vec<u8> = if alg == "sha256" {
-            std.crypto.pbkdf2_hmac_sha256(km.view_of(), salt.view_of(), iters, out_len) catch {
-                _ => return .Err(vm_exc_err(mut vm, "ValueError", "PBKDF2HMAC failed"))
-            }
-        } else if alg == "sha512" {
-            std.crypto.pbkdf2_hmac_sha512(km.view_of(), salt.view_of(), iters, out_len) catch {
-                _ => return .Err(vm_exc_err(mut vm, "ValueError", "PBKDF2HMAC failed"))
-            }
-        } else if alg == "sha1" {
-            std.crypto.pbkdf2_hmac_sha1(km.view_of(), salt.view_of(), iters, out_len) catch {
-                _ => return .Err(vm_exc_err(mut vm, "ValueError", "PBKDF2HMAC failed"))
-            }
-        } else {
-            return .Err(crypto_raise_exc(mut vm, "UnsupportedAlgorithm", "cryptography.exceptions", "unsupported PBKDF2 alg: $alg"))
-        }
-        if id == "crypto.PBKDF2HMAC.verify" {
-            let expected = extract_py_bytes_strict(mut vm, pos_args[2], "expected_key")?
-            if !std.crypto.ct_eq(derived.view_of(), expected.view_of()) {
-                return .Err(crypto_raise_exc(mut vm, "InvalidKey", "cryptography.exceptions", "Keys do not match."))
-            }
-            return .Ok(PyVal.NoneVal)
-        }
-        return .Ok(PyVal.Bytes(derived))
-    }
-
-    // --- HKDF ---
-    if id == "crypto.HKDF.__init__" {
-        let self_v = pos_args[0]
-        let alg_v = if pos_args.len() >= 2 { pos_args[1].clone() } else { attrs_get(kw_args.view_of(), "algorithm") ?? PyVal.Str("sha256") }
-        let len_v = if pos_args.len() >= 3 { pos_args[2].clone() } else { attrs_get(kw_args.view_of(), "length") ?? PyVal.Int(32) }
-        let salt_v = if pos_args.len() >= 4 { pos_args[3].clone() } else { attrs_get(kw_args.view_of(), "salt") ?? PyVal.NoneVal }
-        let info_v = if pos_args.len() >= 5 { pos_args[4].clone() } else { attrs_get(kw_args.view_of(), "info") ?? PyVal.NoneVal }
-        let salt = if salt_v is PyVal.NoneVal { [] } else { extract_py_bytes_strict(mut vm, salt_v, "salt")? }
-        let info = if info_v is PyVal.NoneVal { [] } else { extract_py_bytes_strict(mut vm, info_v, "info")? }
-        let _ = vm_setattr(mut vm, self_v, "_alg", PyVal.Str(crypto_alg_name(vm, alg_v)))
-        let _ = vm_setattr(mut vm, self_v, "_len", PyVal.Int(py_as_i64(len_v) ?? 32))
-        let _ = vm_setattr(mut vm, self_v, "_salt", PyVal.Bytes(salt))
-        let _ = vm_setattr(mut vm, self_v, "_info", PyVal.Bytes(info))
-        return .Ok(PyVal.NoneVal)
-    }
-    if id == "crypto.HKDF.derive" || id == "crypto.HKDF.verify" {
-        let self_v = pos_args[0]
-        let km = extract_py_bytes_strict(mut vm, pos_args[1], "key_material")?
-        let alg = py_str(vm, vm_getattr(mut vm, self_v, "_alg")?)
-        let out_len = (py_as_i64(vm_getattr(mut vm, self_v, "_len")?) ?? 32).to_u64()
-        let salt = get_inst_bytes_attr(vm, self_v, "_salt")
-        let info = get_inst_bytes_attr(vm, self_v, "_info")
-        let derived: Vec<u8> = if alg == "sha384" {
-            let prk = std.crypto.hkdf_sha384_extract(salt.view_of(), km.view_of())
-            std.crypto.hkdf_sha384_expand(prk, info.view_of(), out_len) catch {
-                _ => return .Err(vm_exc_err(mut vm, "ValueError", "HKDF expand failed"))
-            }
-        } else if alg == "sha512" {
-            let prk = std.crypto.hkdf_sha512_extract(salt.view_of(), km.view_of())
-            std.crypto.hkdf_sha512_expand(prk, info.view_of(), out_len) catch {
-                _ => return .Err(vm_exc_err(mut vm, "ValueError", "HKDF expand failed"))
-            }
-        } else {
-            let prk = std.crypto.hkdf_sha256_extract(salt.view_of(), km.view_of())
-            std.crypto.hkdf_sha256_expand(prk, info.view_of(), out_len) catch {
-                _ => return .Err(vm_exc_err(mut vm, "ValueError", "HKDF expand failed"))
-            }
-        }
-        if id == "crypto.HKDF.verify" {
-            let expected = extract_py_bytes_strict(mut vm, pos_args[2], "expected_key")?
-            if !std.crypto.ct_eq(derived.view_of(), expected.view_of()) {
-                return .Err(crypto_raise_exc(mut vm, "InvalidKey", "cryptography.exceptions", "Keys do not match."))
-            }
-            return .Ok(PyVal.NoneVal)
-        }
-        return .Ok(PyVal.Bytes(derived))
-    }
-
-    // --- AESGCM ---
-    if id == "crypto.AESGCM.generate_key" {
-        let bits = py_as_i64(if !pos_args.is_empty() { pos_args[0].clone() } else { attrs_get(kw_args.view_of(), "bit_length") ?? PyVal.Int(256) }) ?? 256
-        if bits != 128 && bits != 192 && bits != 256 {
-            return .Err(vm_exc_err(mut vm, "ValueError", "bit_length must be 128, 192, or 256"))
-        }
-        return .Ok(PyVal.Bytes(crypto_random_bytes((bits / 8).to_u64())))
-    }
-    if id == "crypto.AESGCM.__init__" {
-        let self_v = pos_args[0]
-        let key = extract_py_bytes_strict(mut vm, pos_args[1], "key")?
-        if key.len() != 16 && key.len() != 24 && key.len() != 32 {
-            return .Err(vm_exc_err(mut vm, "ValueError", "AESGCM key must be 128, 192, or 256 bits."))
-        }
-        let _ = vm_setattr(mut vm, self_v, "_key", PyVal.Bytes(key))
-        return .Ok(PyVal.NoneVal)
-    }
-    if id == "crypto.AESGCM.encrypt" {
-        let self_v = pos_args[0]
-        let key = get_inst_bytes_attr(vm, self_v, "_key")
-        let nonce = extract_py_bytes_strict(mut vm, pos_args[1], "nonce")?
-        let plain = extract_py_bytes_strict(mut vm, pos_args[2], "data")?
-        let aad: Vec<u8> = if pos_args.len() >= 4 && !(pos_args[3] is PyVal.NoneVal) {
-            extract_py_bytes_strict(mut vm, pos_args[3], "associated_data")?
-        } else { [] }
-        if nonce.len() < 8 || nonce.len() > 128 {
-            return .Err(vm_exc_err(mut vm, "ValueError", "Nonce must be between 8 and 128 bytes"))
-        }
-        let out = std.bytes.Bytes.with_capacity(plain.len() + 16)
-        std.crypto.aes_gcm_seal(key.view_of(), nonce.view_of(), aad.view_of(), plain.view_of(), mut out) catch {
-            _ => return .Err(vm_exc_err(mut vm, "ValueError", "AESGCM encrypt failed"))
-        }
-        return .Ok(PyVal.Bytes(std.bytes.Bytes.into_vec(move out)))
-    }
-    if id == "crypto.AESGCM.decrypt" {
-        let self_v = pos_args[0]
-        let key = get_inst_bytes_attr(vm, self_v, "_key")
-        let nonce = extract_py_bytes_strict(mut vm, pos_args[1], "nonce")?
-        let sealed = extract_py_bytes_strict(mut vm, pos_args[2], "data")?
-        let aad: Vec<u8> = if pos_args.len() >= 4 && !(pos_args[3] is PyVal.NoneVal) {
-            extract_py_bytes_strict(mut vm, pos_args[3], "associated_data")?
-        } else { [] }
-        if sealed.len() < 16 {
-            return .Err(crypto_raise_exc(mut vm, "InvalidTag", "cryptography.exceptions", "AESGCM ciphertext too short"))
-        }
-        let out = std.bytes.Bytes.with_capacity(sealed.len() - 16)
-        std.crypto.aes_gcm_open(key.view_of(), nonce.view_of(), aad.view_of(), sealed.view_of(), mut out) catch {
-            _ => return .Err(crypto_raise_exc(mut vm, "InvalidTag", "cryptography.exceptions", "AESGCM authentication failed"))
-        }
-        return .Ok(PyVal.Bytes(std.bytes.Bytes.into_vec(move out)))
-    }
-
-    // --- ChaCha20Poly1305 ---
-    if id == "crypto.ChaCha20Poly1305.generate_key" {
-        return .Ok(PyVal.Bytes(crypto_random_bytes(32)))
-    }
-    if id == "crypto.ChaCha20Poly1305.__init__" {
-        let self_v = pos_args[0]
-        let key = extract_py_bytes_strict(mut vm, pos_args[1], "key")?
-        if key.len() != 32 {
-            return .Err(vm_exc_err(mut vm, "ValueError", "ChaCha20Poly1305 key must be 32 bytes."))
-        }
-        let _ = vm_setattr(mut vm, self_v, "_key", PyVal.Bytes(key))
-        return .Ok(PyVal.NoneVal)
-    }
-    if id == "crypto.ChaCha20Poly1305.encrypt" || id == "crypto.ChaCha20Poly1305.decrypt" {
-        let self_v = pos_args[0]
-        let key_v = get_inst_bytes_attr(vm, self_v, "_key")
-        let nonce_v = extract_py_bytes_strict(mut vm, pos_args[1], "nonce")?
-        let data = extract_py_bytes_strict(mut vm, pos_args[2], "data")?
-        let aad: Vec<u8> = if pos_args.len() >= 4 && !(pos_args[3] is PyVal.NoneVal) {
-            extract_py_bytes_strict(mut vm, pos_args[3], "associated_data")?
-        } else { [] }
-        if nonce_v.len() != 12 {
-            return .Err(vm_exc_err(mut vm, "ValueError", "Nonce must be 12 bytes"))
-        }
-        let key_arr: [u8; 32] = [0u8; 32]
-        for i in 0u64..32u64 { key_arr[i] = key_v[i] }
-        let nonce_arr: [u8; 12] = [0u8; 12]
-        for i in 0u64..12u64 { nonce_arr[i] = nonce_v[i] }
-        if id == "crypto.ChaCha20Poly1305.encrypt" {
-            let out = std.bytes.Bytes.with_capacity(data.len() + 16)
-            std.crypto.chacha20_poly1305_seal(key_arr, nonce_arr, aad.view_of(), data.view_of(), mut out) catch {
-                _ => return .Err(vm_exc_err(mut vm, "ValueError", "ChaCha20Poly1305 encrypt failed"))
-            }
-            return .Ok(PyVal.Bytes(std.bytes.Bytes.into_vec(move out)))
-        }
-        if data.len() < 16 {
-            return .Err(crypto_raise_exc(mut vm, "InvalidTag", "cryptography.exceptions", "ChaCha20Poly1305 ciphertext too short"))
-        }
-        let out = std.bytes.Bytes.with_capacity(data.len() - 16)
-        std.crypto.chacha20_poly1305_open(key_arr, nonce_arr, aad.view_of(), data.view_of(), mut out) catch {
-            _ => return .Err(crypto_raise_exc(mut vm, "InvalidTag", "cryptography.exceptions", "ChaCha20Poly1305 authentication failed"))
-        }
-        return .Ok(PyVal.Bytes(std.bytes.Bytes.into_vec(move out)))
-    }
-
-    // --- Ed25519 ---
-    if id == "crypto.Ed25519PrivateKey.generate" {
-        let seed = crypto_random_bytes(32)
-        return .Ok(make_ed25519_priv_obj(mut vm, seed))
-    }
-    if id == "crypto.Ed25519PrivateKey.from_private_bytes" {
-        let bs = extract_py_bytes_strict(mut vm, pos_args[0], "data")?
-        if bs.len() != 32 {
-            return .Err(vm_exc_err(mut vm, "ValueError", "An Ed25519 private key is 32 bytes long"))
-        }
-        return .Ok(make_ed25519_priv_obj(mut vm, bs))
-    }
-    if id == "crypto.Ed25519PrivateKey.sign" {
-        let seed_v = get_inst_bytes_attr(vm, pos_args[0], "_seed")
-        let msg = extract_py_bytes_strict(mut vm, pos_args[1], "data")?
-        let seed_arr: [u8; 32] = [0u8; 32]
-        for i in 0u64..32u64 { seed_arr[i] = seed_v[i] }
-        let sig = std.crypto.ed25519_sign_bytes(seed_arr, msg.view_of())
-        let out: Vec<u8> = Vec.with_capacity<u8>(64)
-        for b in sig { out.push(b) }
-        return .Ok(PyVal.Bytes(out))
-    }
-    if id == "crypto.Ed25519PrivateKey.public_key" {
-        let seed_v = get_inst_bytes_attr(vm, pos_args[0], "_seed")
-        let seed_arr: [u8; 32] = [0u8; 32]
-        for i in 0u64..32u64 { seed_arr[i] = seed_v[i] }
-        let pub_arr = std.crypto.ed25519_public(seed_arr)
-        let out: Vec<u8> = Vec.with_capacity<u8>(32)
-        for b in pub_arr { out.push(b) }
-        return .Ok(make_ed25519_pub_obj(mut vm, out))
-    }
-    if id == "crypto.Ed25519PrivateKey.private_bytes_raw" {
-        return .Ok(PyVal.Bytes(get_inst_bytes_attr(vm, pos_args[0], "_seed")))
-    }
-    if id == "crypto.Ed25519PrivateKey.private_bytes" {
-        let seed_v = get_inst_bytes_attr(vm, pos_args[0], "_seed")
-        let enc = py_str(vm, if pos_args.len() >= 2 { pos_args[1].clone() } else { attrs_get(kw_args.view_of(), "encoding") ?? PyVal.Str("Raw") })
-        if enc == "Raw" { return .Ok(PyVal.Bytes(seed_v)) }
-        let der = Vec.with_capacity<u8>(48)
-        for b in ED25519_PKCS8_PREFIX { der.push(b) }
-        for b in seed_v { der.push(b) }
-        if enc == "PEM" { return .Ok(PyVal.Bytes(wrap_pem("PRIVATE KEY", der.view_of()))) }
-        return .Ok(PyVal.Bytes(der))
-    }
-    if id == "crypto.Ed25519PublicKey.from_public_bytes" {
-        let bs = extract_py_bytes_strict(mut vm, pos_args[0], "data")?
-        if bs.len() != 32 {
-            return .Err(vm_exc_err(mut vm, "ValueError", "An Ed25519 public key is 32 bytes long"))
-        }
-        return .Ok(make_ed25519_pub_obj(mut vm, bs))
-    }
-    if id == "crypto.Ed25519PublicKey.verify" {
-        let pub_v = get_inst_bytes_attr(vm, pos_args[0], "_pub")
-        let sig = extract_py_bytes_strict(mut vm, pos_args[1], "signature")?
-        let msg = extract_py_bytes_strict(mut vm, pos_args[2], "data")?
-        if sig.len() != 64 {
-            return .Err(crypto_raise_exc(mut vm, "InvalidSignature", "cryptography.exceptions", "Invalid Ed25519 signature length"))
-        }
-        let pub_arr: [u8; 32] = [0u8; 32]
-        for i in 0u64..32u64 { pub_arr[i] = pub_v[i] }
-        let check = std.crypto.ed25519_verify_bytes(pub_arr, msg.view_of(), sig.view_of())
-        if check != std.crypto.SignatureCheck.Valid {
-            return .Err(crypto_raise_exc(mut vm, "InvalidSignature", "cryptography.exceptions", "Ed25519 signature verification failed"))
-        }
-        return .Ok(PyVal.NoneVal)
-    }
-    if id == "crypto.Ed25519PublicKey.public_bytes_raw" {
-        return .Ok(PyVal.Bytes(get_inst_bytes_attr(vm, pos_args[0], "_pub")))
-    }
-    if id == "crypto.Ed25519PublicKey.public_bytes" {
-        let pub_v = get_inst_bytes_attr(vm, pos_args[0], "_pub")
-        let enc = py_str(vm, if pos_args.len() >= 2 { pos_args[1].clone() } else { attrs_get(kw_args.view_of(), "encoding") ?? PyVal.Str("Raw") })
-        if enc == "Raw" { return .Ok(PyVal.Bytes(pub_v)) }
-        let der = Vec.with_capacity<u8>(44)
-        for b in ED25519_SPKI_PREFIX { der.push(b) }
-        for b in pub_v { der.push(b) }
-        if enc == "PEM" { return .Ok(PyVal.Bytes(wrap_pem("PUBLIC KEY", der.view_of()))) }
-        return .Ok(PyVal.Bytes(der))
-    }
-
-    // --- Serialization ---
-    if id == "crypto.serialization.load_pem_private_key" || id == "crypto.serialization.load_der_private_key" {
-        let raw = extract_py_bytes_strict(mut vm, pos_args[0], "data")?
-        let der = if id.contains("_pem_") {
-            match unwrap_pem_der(raw.view_of()) {
-                .Some(d) => d,
-                .None => return .Err(vm_exc_err(mut vm, "ValueError", "Unable to load PEM private key")),
-            }
-        } else { raw }
-        if der.len() == 48 {
-            return .Ok(make_ed25519_priv_obj(mut vm, der.slice(16, 48)))
-        }
-        if der.len() == 32 {
-            return .Ok(make_ed25519_priv_obj(mut vm, der))
-        }
-        return .Err(vm_exc_err(mut vm, "ValueError", "Unsupported private key format"))
-    }
-    if id == "crypto.serialization.load_pem_public_key" || id == "crypto.serialization.load_der_public_key" {
-        let raw = extract_py_bytes_strict(mut vm, pos_args[0], "data")?
-        let der = if id.contains("_pem_") {
-            match unwrap_pem_der(raw.view_of()) {
-                .Some(d) => d,
-                .None => return .Err(vm_exc_err(mut vm, "ValueError", "Unable to load PEM public key")),
-            }
-        } else { raw }
-        if der.len() == 44 {
-            return .Ok(make_ed25519_pub_obj(mut vm, der.slice(12, 44)))
-        }
-        if der.len() == 32 {
-            return .Ok(make_ed25519_pub_obj(mut vm, der))
-        }
-        return .Err(vm_exc_err(mut vm, "ValueError", "Unsupported public key format"))
-    }
-
-    // --- Pure-Blood zlib & compression.zstd ---
-    if id == "zlib.compress" {
-        let data = extract_py_bytes_strict(mut vm, pos_args[0], "data")?
-        let level_i = if pos_args.len() >= 2 { py_as_i64(pos_args[1]) ?? 6 } else {
-            py_as_i64(attrs_get(kw_args.view_of(), "level") ?? PyVal.Int(6)) ?? 6
-        }
-        let lvl: u8 = if level_i < 0 { 6u8 } else if level_i > 9 { 9u8 } else { level_i.to_u8() }
-        let out = std.compress.deflate.deflate_zlib_level(data.view_of(), lvl)
-        return .Ok(PyVal.Bytes(out))
-    }
-    if id == "zlib.decompress" {
-        let data = extract_py_bytes_strict(mut vm, pos_args[0], "data")?
-        let opts = std.compress.deflate.Options.default()
-        let out = std.compress.deflate.inflate_zlib(data.view_of(), opts) catch {
-            _ => return .Err(vm_exc_err(mut vm, "error", "zlib decompression failed"))
-        }
-        return .Ok(PyVal.Bytes(out))
-    }
-    if id == "zlib.crc32" {
-        let data = extract_py_bytes_strict(mut vm, pos_args[0], "data")?
-        let init: u32 = if pos_args.len() >= 2 { (py_as_i64(pos_args[1]) ?? 0).to_u32() } else { 0u32 }
-        let crc: u32 = init ^ 0xffffffffu32
-        for b in data {
-            crc = crc ^ b.to_u32()
-            for _ in 0u64..8u64 {
-                if (crc & 1u32) != 0u32 { crc = (crc >> 1u32) ^ 0xedb88320u32 } else { crc = crc >> 1u32 }
-            }
-        }
-        return .Ok(PyVal.Int((crc ^ 0xffffffffu32).to_i64()))
-    }
-    if id == "zlib.adler32" {
-        let data = extract_py_bytes_strict(mut vm, pos_args[0], "data")?
-        let init: u32 = if pos_args.len() >= 2 { (py_as_i64(pos_args[1]) ?? 1).to_u32() } else { 1u32 }
-        let res = std.compress.deflate.adler32_from(init, data.view_of())
-        return .Ok(PyVal.Int(res.to_i64()))
-    }
-    if id == "zstd.compress" {
-        let data = extract_py_bytes_strict(mut vm, pos_args[0], "data")?
-        return .Ok(PyVal.Bytes(std.compress.zstd.compress(data.view_of())))
-    }
-    if id == "zstd.decompress" {
-        let data = extract_py_bytes_strict(mut vm, pos_args[0], "data")?
-        let out = std.compress.zstd.decompress(data.view_of(), 64u64 * 1024u64 * 1024u64) catch {
-            _ => return .Err(vm_exc_err(mut vm, "ZstdError", "zstd decompression failed"))
-        }
-        return .Ok(PyVal.Bytes(out))
-    }
-
     .Err(vm_unsupported(mut vm, "unsupported crypto builtin: $id"))
 }

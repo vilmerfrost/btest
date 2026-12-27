@@ -47,6 +47,9 @@ pub struct PgError {
     pub message: str
     pub detail: str
     pub exc_class: str
+    pub constraint_name: str
+    pub table_name: str
+    pub column_name: str
 }
 
 pub struct PgQueryResult {
@@ -63,6 +66,10 @@ pub linear struct PgConn {
     pub tx_status: u8
     pub dsn: PgDsn
     pub rx_buf: std.bytes.Bytes
+    pub tx_rollback_mode: bool
+    pub tx_outer_open: bool
+    pub tx_sp_counter: u64
+    pub tx_fallback_reason: str
 }
 
 pub fn sqlstate_to_psycopg_exc(code: str) -> str {
@@ -102,6 +109,7 @@ pub fn sqlstate_to_psycopg_exc(code: str) -> str {
     if code == "57P01" { return "AdminShutdown" }
     // Class 25 — Invalid Transaction State
     if code == "25001" { return "ActiveSqlTransaction" }
+    if code == "25006" { return "ReadOnlySqlTransaction" }
     if code == "25P02" { return "InFailedSqlTransaction" }
     // Class 2B — Dependent Privilege Descriptors Still Exist
     if code == "2BP01" { return "DependentObjectsStillExist" }
@@ -131,6 +139,9 @@ fn pg_err(sqlstate: str, message: str) -> PgError {
         message: message.clone(),
         detail: "",
         exc_class: sqlstate_to_psycopg_exc(sqlstate),
+        constraint_name: "",
+        table_name: "",
+        column_name: "",
     }
 }
 
@@ -388,6 +399,9 @@ fn parse_error_response(payload: [u8]) -> PgError {
     let sqlstate = "XX000"
     let message = "postgres error"
     let detail = ""
+    let constraint_name = ""
+    let table_name = ""
+    let column_name = ""
     let i: u64 = 0
     while i < payload.len() {
         let code = payload[i]
@@ -403,6 +417,12 @@ fn parse_error_response(payload: [u8]) -> PgError {
             message = val
         } else if code == 'D' {
             detail = val
+        } else if code == 'n' {
+            constraint_name = val
+        } else if code == 't' {
+            table_name = val
+        } else if code == 'c' {
+            column_name = val
         }
     }
     PgError {
@@ -411,6 +431,9 @@ fn parse_error_response(payload: [u8]) -> PgError {
         message,
         detail,
         exc_class: sqlstate_to_psycopg_exc(sqlstate),
+        constraint_name,
+        table_name,
+        column_name,
     }
 }
 
@@ -748,6 +771,10 @@ pub fn PgConn.connect(
         tx_status,
         dsn: dsn.clone(),
         rx_buf: rx,
+        tx_rollback_mode: false,
+        tx_outer_open: false,
+        tx_sp_counter: 0,
+        tx_fallback_reason: "",
     })
 }
 
@@ -762,7 +789,18 @@ pub fn PgConn.terminate(mut c: PgConn) needs { std.sys.Net } {
 }
 
 pub fn PgConn.close(move c: PgConn) needs { std.sys.Net } {
-    let PgConn { fd, closed, autocommit: _, tx_status: _, dsn: _, rx_buf: _ } = move c
+    let PgConn {
+        fd,
+        closed,
+        autocommit: _,
+        tx_status: _,
+        dsn: _,
+        rx_buf: _,
+        tx_rollback_mode: _,
+        tx_outer_open: _,
+        tx_sp_counter: _,
+        tx_fallback_reason: _,
+    } = move c
     if !closed {
         let _ = send_tagged_msg(fd, 'X', [])
     }
@@ -890,7 +928,13 @@ fn collect_until_ready(
     let first_err: Option<PgError> = .None
 
     loop {
-        let (tag, payload) = read_backend_msg(c.fd, mut c.rx_buf)?
+        let (tag, payload) = match read_backend_msg(c.fd, mut c.rx_buf) {
+            .Ok(pair) => pair,
+            .Err(pe) => {
+                c.closed = true
+                return .Err(pe)
+            }
+        }
         if tag == 'T' {
             // RowDescription
             cols.clear()
@@ -970,8 +1014,97 @@ pub fn PgConn.simple_query(mut c: PgConn, sql: str) -> Result<PgQueryResult, PgE
     let body = std.bytes.Bytes.new()
     body.push_str(sql)
     body.push_byte(0u8)
-    send_tagged_msg(c.fd, 'Q', body.view_of())?
+    if send_tagged_msg(c.fd, 'Q', body.view_of()) is .Err(pe) { c.closed = true; return .Err(pe) }
     collect_until_ready(mut c)
+}
+
+pub fn pg_sql_tx_rollback_incompat(raw_sql: str) -> Option<str> {
+    let s = raw_sql.trim()
+    // Strip leading single-line `-- ...` comments
+    while s.starts_with("--") {
+        if (try s.find("\n")) is .Ok(nl) {
+            s = s[(nl + 1)..s.len()].trim()
+        } else {
+            return .None
+        }
+    }
+    if s.is_empty() { return .None }
+    let head = if s.len() > 80 { s[0..80].clone() } else { s.clone() }
+    let u = btest.bpy.str_to_upper(head)
+    if u.starts_with("CREATE DATABASE") || u.starts_with("DROP DATABASE") || u.starts_with("ALTER DATABASE") {
+        return .Some("database_ddl")
+    }
+    if u.starts_with("VACUUM") || u.starts_with("ALTER SYSTEM") || u.starts_with("CLUSTER") || u.starts_with("REINDEX DATABASE") {
+        return .Some("non_transactional_admin")
+    }
+    if u.starts_with("LISTEN ") || u.starts_with("UNLISTEN ") || u.starts_with("NOTIFY ") {
+        return .Some("listen_notify")
+    }
+    if u.contains("CONCURRENTLY") && (u.starts_with("CREATE ") || u.starts_with("DROP ") || u.starts_with("REINDEX ")) {
+        return .Some("concurrently_ddl")
+    }
+    if u.starts_with("PREPARE TRANSACTION") || u.starts_with("COMMIT PREPARED") || u.starts_with("ROLLBACK PREPARED") || u.starts_with("DISCARD ") {
+        return .Some("prepared_or_discard")
+    }
+    if u == "BEGIN" || u.starts_with("BEGIN ") || u.starts_with("BEGIN;") || u.starts_with("START TRANSACTION") {
+        return .Some("explicit_begin_sql")
+    }
+    if u == "COMMIT" || u.starts_with("COMMIT;") || u == "END" || u.starts_with("END;") {
+        return .Some("explicit_commit_sql")
+    }
+    if (u == "ROLLBACK" || u.starts_with("ROLLBACK;")) && !u.starts_with("ROLLBACK TO ") {
+        return .Some("explicit_rollback_sql")
+    }
+    .None
+}
+
+pub fn PgConn.begin_tx_rollback(mut c: PgConn) -> Result<(), PgError> needs { std.sys.Net } {
+    c.tx_rollback_mode = true
+    c.tx_fallback_reason = ""
+    if !c.tx_outer_open {
+        let _ = c.simple_query("BEGIN")?
+        c.tx_sp_counter = 1
+        let _ = c.simple_query("SAVEPOINT btest_sp_1")?
+        c.tx_outer_open = true
+    }
+    .Ok(())
+}
+
+pub fn PgConn.reset_tx_rollback(mut c: PgConn) -> Result<(), PgError> needs { std.sys.Net } {
+    let was_open = c.tx_outer_open || c.tx_status == 'T' || c.tx_status == 'E'
+    c.tx_outer_open = false
+    c.tx_sp_counter = 0
+    c.tx_rollback_mode = false
+    c.tx_fallback_reason = ""
+    if !c.closed {
+        if was_open {
+            let _ = c.simple_query("ROLLBACK")?
+        }
+        let _ = c.simple_query("RESET ALL")
+    }
+    .Ok(())
+}
+
+pub fn PgConn.push_test_savepoint(mut c: PgConn, sp_name: str) -> Result<(), PgError> needs { std.sys.Net } {
+    if !c.tx_outer_open {
+        c.begin_tx_rollback()?
+    }
+    let _ = c.simple_query("SAVEPOINT \"$sp_name\"")?
+    c.tx_sp_counter += 1
+    let sp = "btest_sp_${c.tx_sp_counter}"
+    let _ = c.simple_query("SAVEPOINT $sp")?
+    .Ok(())
+}
+
+pub fn PgConn.pop_test_savepoint(mut c: PgConn, sp_name: str) -> Result<(), PgError> needs { std.sys.Net } {
+    if !c.closed && c.tx_outer_open {
+        let _ = c.simple_query("ROLLBACK TO SAVEPOINT \"$sp_name\"")?
+        let _ = c.simple_query("RELEASE SAVEPOINT \"$sp_name\"")?
+        c.tx_sp_counter += 1
+        let sp = "btest_sp_${c.tx_sp_counter}"
+        let _ = c.simple_query("SAVEPOINT $sp")?
+    }
+    .Ok(())
 }
 
 pub fn PgConn.execute(
@@ -983,6 +1116,12 @@ pub fn PgConn.execute(
         return .Err(pg_err("08003", "connection is closed"))
     }
     let trimmed = sql.trim()
+    if c.tx_rollback_mode && c.tx_outer_open {
+        if pg_sql_tx_rollback_incompat(trimmed) is .Some(why) {
+            c.tx_fallback_reason = why.clone()
+            return .Err(pg_err("0A000", "btest_tx_rollback_fallback:$why"))
+        }
+    }
     let upper = btest.bpy.str_to_upper(trimmed)
     let is_tx_stmt = upper == "BEGIN" || upper.starts_with("BEGIN ") || upper == "COMMIT" || upper == "ROLLBACK"
     if !c.autocommit && c.tx_status == 'I' && !is_tx_stmt {
@@ -990,6 +1129,10 @@ pub fn PgConn.execute(
     }
 
     if params.is_empty() {
+        let up = btest.bpy.str_to_upper(trimmed)
+        if up.starts_with("CREATE DATABASE") && up.contains("TEMPLATE") {
+            return pg_query_template_retry(mut c, trimmed)
+        }
         return c.simple_query(trimmed)
     }
 
@@ -1002,7 +1145,7 @@ pub fn PgConn.execute(
     p_body.push_str(pg_sql)
     p_body.push_byte(0u8)
     p_body.push_u16_be(0u16)
-    send_tagged_msg(c.fd, 'P', p_body.view_of())?
+    if send_tagged_msg(c.fd, 'P', p_body.view_of()) is .Err(pe) { c.closed = true; return .Err(pe) }
 
     // 2. Bind ('B'): unnamed portal "", unnamed stmt "", 0 param format codes (all text), N params, 0 result format codes (all text)
     let b_body = std.bytes.Bytes.new()
@@ -1021,27 +1164,39 @@ pub fn PgConn.execute(
         }
     }
     b_body.push_u16_be(0u16)
-    send_tagged_msg(c.fd, 'B', b_body.view_of())?
+    if send_tagged_msg(c.fd, 'B', b_body.view_of()) is .Err(pe) { c.closed = true; return .Err(pe) }
 
     // 3. Describe ('D'): portal 'P', unnamed ""
     let d_body = std.bytes.Bytes.new()
     d_body.push_byte('P')
     d_body.push_byte(0u8)
-    send_tagged_msg(c.fd, 'D', d_body.view_of())?
+    if send_tagged_msg(c.fd, 'D', d_body.view_of()) is .Err(pe) { c.closed = true; return .Err(pe) }
 
     // 4. Execute ('E'): unnamed portal "", max rows 0 (unlimited)
     let e_body = std.bytes.Bytes.new()
     e_body.push_byte(0u8)
     e_body.push_u32_be(0u32)
-    send_tagged_msg(c.fd, 'E', e_body.view_of())?
+    if send_tagged_msg(c.fd, 'E', e_body.view_of()) is .Err(pe) { c.closed = true; return .Err(pe) }
 
     // 5. Sync ('S')
-    send_tagged_msg(c.fd, 'S', [])?
+    if send_tagged_msg(c.fd, 'S', []) is .Err(pe) { c.closed = true; return .Err(pe) }
 
     collect_until_ready(mut c)
 }
 
 pub fn PgConn.commit(mut c: PgConn) -> Result<(), PgError> needs { std.sys.Net } {
+    if c.tx_rollback_mode && c.tx_outer_open {
+        let cur_sp = "btest_sp_${c.tx_sp_counter}"
+        let next_n = c.tx_sp_counter + 1
+        let next_sp = "btest_sp_$next_n"
+        if c.tx_status == 'E' {
+            let _ = c.simple_query("ROLLBACK TO SAVEPOINT $cur_sp")?
+        }
+        let _ = c.simple_query("RELEASE SAVEPOINT $cur_sp")?
+        let _ = c.simple_query("SAVEPOINT $next_sp")?
+        c.tx_sp_counter = next_n
+        return .Ok(())
+    }
     if c.tx_status == 'T' || c.tx_status == 'E' {
         let _ = c.simple_query("COMMIT")?
     }
@@ -1049,6 +1204,11 @@ pub fn PgConn.commit(mut c: PgConn) -> Result<(), PgError> needs { std.sys.Net }
 }
 
 pub fn PgConn.rollback(mut c: PgConn) -> Result<(), PgError> needs { std.sys.Net } {
+    if c.tx_rollback_mode && c.tx_outer_open {
+        let cur_sp = "btest_sp_${c.tx_sp_counter}"
+        let _ = c.simple_query("ROLLBACK TO SAVEPOINT $cur_sp")?
+        return .Ok(())
+    }
     if c.tx_status == 'T' || c.tx_status == 'E' {
         let _ = c.simple_query("ROLLBACK")?
     }
@@ -1062,6 +1222,7 @@ pub struct PgTemplatePool {
     pub template_db: str
     pub migrations_hash: str
     pub cloned_count: u64
+    pub template_reused: bool
 }
 
 fn collect_sorted_sql_files(dir: str) -> Vec<str> needs { std.sys.Fs } {
@@ -1109,7 +1270,12 @@ pub fn init_pg_template_pool_with_opts(
     let migrations_dir = opts.migrations_dir
     let template_name_override = opts.template_name
     let init_sql = opts.init_sql
-    let mig_hash = btest.graph.compute_migrations_hash(repo, migrations_dir)
+    let mig_hash_base = btest.graph.compute_migrations_hash(repo, migrations_dir)
+    let mig_hash = if init_sql.trim().is_empty() {
+        mig_hash_base
+    } else {
+        btest.graph.sha256_hex_str("$mig_hash_base|init=${init_sql.trim()}")
+    }
     let short_hash = if mig_hash.len() >= 12 { mig_hash[0..12].clone() } else { mig_hash.clone() }
     let tpl_db = if !template_name_override.trim().is_empty() {
         template_name_override.trim()
@@ -1118,6 +1284,7 @@ pub fn init_pg_template_pool_with_opts(
     }
 
     let need_migrate = false
+    let template_reused = false
     {
         let conn_res = PgConn.connect(admin_dsn, true)
         let conn = match move conn_res {
@@ -1126,7 +1293,8 @@ pub fn init_pg_template_pool_with_opts(
         }
         defer PgConn.close(move conn)
 
-        // Check if template DB already exists
+        // Check if template DB already exists and whether its migration hash matches
+        let expected_tag = "btest_mig:$short_hash"
         let check_res = match conn.execute("SELECT 1 FROM pg_database WHERE datname = %s", [.Some(tpl_db.clone())]) {
             .Ok(r) => r,
             .Err(e) => return .Err("pg-pool template probe failed: ${e.message}"),
@@ -1137,6 +1305,31 @@ pub fn init_pg_template_pool_with_opts(
             }
             let _ = conn.simple_query("ALTER DATABASE $tpl_db WITH IS_TEMPLATE true")
             need_migrate = true
+        } else if !template_name_override.trim().is_empty() {
+            // Custom template name: check COMMENT ON DATABASE to detect 1-byte migration edits
+            let tag_matches = match conn.execute(
+                "SELECT shobj_description(oid, 'pg_database') FROM pg_database WHERE datname = %s",
+                [.Some(tpl_db.clone())]
+            ) {
+                .Ok(tr) => !tr.rows.is_empty() && !tr.rows[0].is_empty() && match tr.rows[0][0] {
+                    PgVal.Text(s) => s == expected_tag,
+                    _ => false,
+                },
+                .Err(_) => true, // loopback test server may not have shobj_description
+            }
+            if tag_matches {
+                template_reused = true
+            } else {
+                let _ = conn.simple_query("ALTER DATABASE $tpl_db WITH IS_TEMPLATE false")
+                let _ = conn.simple_query("DROP DATABASE IF EXISTS $tpl_db WITH (FORCE)")
+                if conn.simple_query("CREATE DATABASE $tpl_db") is .Err(e) {
+                    return .Err("pg-pool recreate CREATE DATABASE $tpl_db failed: ${e.message}")
+                }
+                let _ = conn.simple_query("ALTER DATABASE $tpl_db WITH IS_TEMPLATE true")
+                need_migrate = true
+            }
+        } else {
+            template_reused = true
         }
     }
 
@@ -1182,6 +1375,8 @@ pub fn init_pg_template_pool_with_opts(
                     return .Err("pg-pool --pg-init-sql failed: ${e.message}")
                 }
             }
+            // Stamp migration hash onto the template database comment on the same connection
+            let _ = tpl_conn.simple_query("COMMENT ON DATABASE $tpl_db IS 'btest_mig:$short_hash'")
         }
     }
 
@@ -1190,7 +1385,46 @@ pub fn init_pg_template_pool_with_opts(
         template_db: tpl_db,
         migrations_hash: mig_hash,
         cloned_count: 0,
+        template_reused,
     })
+}
+
+fn pg_query_template_retry(mut c: PgConn, sql: str) -> Result<PgQueryResult, PgError> needs { std.sys.Net } {
+    let attempt: u64 = 0
+    loop {
+        match c.simple_query(sql) {
+            .Ok(r) => return .Ok(r),
+            .Err(e) => {
+                if attempt < 40 && (e.sqlstate == "55006" || e.message.contains("being accessed by other users")) {
+                    attempt += 1
+                    let _ = c.simple_query("SELECT pg_sleep(0.05)")
+                    continue
+                }
+                return .Err(e)
+            }
+        }
+    }
+}
+
+pub fn clone_worker_db(
+    pool: PgTemplatePool,
+    worker_idx: u64
+) -> Result<(str, str), str> needs { btest.shim.Shim, std.sys.Net } {
+    let pid = btest.shim.Shim.proc_getpid()
+    let db_name = "btest_w_${pid}_$worker_idx"
+    let conn_res = PgConn.connect(pool.admin_dsn, true)
+    let conn = match move conn_res {
+        .Ok(c) => move c,
+        .Err(e) => return .Err("pg-pool worker clone connect failed: ${e.message}"),
+    }
+    defer PgConn.close(move conn)
+
+    let _ = conn.simple_query("DROP DATABASE IF EXISTS $db_name WITH (FORCE)")
+    if pg_query_template_retry(mut conn, "CREATE DATABASE $db_name TEMPLATE ${pool.template_db}") is .Err(e) {
+        return .Err("pg-pool CREATE DATABASE $db_name TEMPLATE ${pool.template_db} failed: ${e.message}")
+    }
+    let worker_dsn = format_pg_dsn(dsn_with_database(pool.admin_dsn, db_name))
+    .Ok((db_name, worker_dsn))
 }
 
 pub fn clone_isolated_db(
@@ -1207,7 +1441,7 @@ pub fn clone_isolated_db(
     }
     defer PgConn.close(move conn)
 
-    if conn.simple_query("CREATE DATABASE $db_name TEMPLATE ${pool.template_db}") is .Err(e) {
+    if pg_query_template_retry(mut conn, "CREATE DATABASE $db_name TEMPLATE ${pool.template_db}") is .Err(e) {
         return .Err("pg-pool CREATE DATABASE $db_name TEMPLATE ${pool.template_db} failed: ${e.message}")
     }
     let iso_dsn = format_pg_dsn(dsn_with_database(pool.admin_dsn, db_name))
@@ -1345,6 +1579,10 @@ fn srv_db_file(data_dir: str, db_name: str) -> str {
     std.path.join(data_dir, "$db_name.sqlite")
 }
 
+fn srv_db_comment_file(data_dir: str, db_name: str) -> str {
+    std.path.join(data_dir, "$db_name.comment")
+}
+
 fn srv_bsqlite_err_sqlstate(db: bsqlite.Database, msg: str) -> str {
     if db.last_constraint_kind() is .Some(ck) {
         match ck {
@@ -1391,6 +1629,39 @@ fn srv_exec_sql(
         return srv_send_msg(fd, 'I', [])
     }
     let upper = btest.bpy.str_to_upper(sql)
+
+    // Handle `SELECT shobj_description(oid, 'pg_database') FROM pg_database WHERE datname = ...`
+    if upper.contains("SHOBJ_DESCRIPTION") && upper.contains("FROM PG_DATABASE") {
+        let target_db = if !params.is_empty() {
+            params[0].clone() ?? ""
+        } else if (try sql.find("'")) is .Ok(q1) {
+            let rest = sql[(q1 + 1)..sql.len()].clone()
+            if (try rest.find("'")) is .Ok(q2) { rest[0..q2].clone() } else { "" }
+        } else { "" }
+        let cpath = srv_db_comment_file(data_dir, target_db)
+        let ctxt_opt: Option<str> = try std.sys.Fs.read_text(cpath)
+        let rows: Vec<Vec<Option<str>>> = match ctxt_opt {
+            .Some(ctxt) => if !ctxt.is_empty() { [[.Some(ctxt)]] } else { [[.None]] },
+            .None => [[.None]],
+        }
+        return srv_send_rows(fd, [("shobj_description", 25)], rows, "SELECT 1")
+    }
+
+    // Handle `COMMENT ON DATABASE <name> IS '<val>'`
+    if upper.starts_with("COMMENT ON DATABASE ") {
+        let rest = sql[20..sql.len()].trim()
+        if (try btest.bpy.str_to_upper(rest).find(" IS ")) is .Ok(is_pos) {
+            let db_n = rest[0..is_pos].trim().replace("\"", "")
+            let val_raw = rest[(is_pos + 4)..rest.len()].trim()
+            let val = if val_raw.len() >= 2 && val_raw.starts_with("'") && val_raw.ends_with("'") {
+                val_raw[1..(val_raw.len() - 1)].clone()
+            } else { val_raw }
+            if (try std.sys.write_text(srv_db_comment_file(data_dir, db_n), val)) is .Err(_) {
+                return srv_send_error(fd, "58030", "failed to persist database comment")
+            }
+        }
+        return srv_send_cmd_complete(fd, "COMMENT")
+    }
 
     // Handle `SELECT 1 FROM pg_database WHERE datname = ...`
     if upper.contains("FROM PG_DATABASE") && upper.contains("DATNAME") {
@@ -1455,13 +1726,19 @@ fn srv_exec_sql(
             if (try std.sys.Fs.remove(p)) is .Err(_) {
                 // Missing DB file is ignored for DROP DATABASE IF EXISTS
             }
+            if (try std.sys.Fs.remove(srv_db_comment_file(data_dir, target))) is .Err(_) {
+                // Missing comment sidecar is ignored for DROP DATABASE IF EXISTS
+            }
         }
         return srv_send_cmd_complete(fd, "DROP DATABASE")
     }
 
-    // Handle `ALTER DATABASE ...` cleanly on loopback server
+    // Handle `ALTER DATABASE ...` and `RESET ALL` cleanly on loopback server
     if upper.starts_with("ALTER DATABASE ") {
         return srv_send_cmd_complete(fd, "ALTER DATABASE")
+    }
+    if upper == "RESET ALL" || upper.starts_with("RESET ") {
+        return srv_send_cmd_complete(fd, "RESET")
     }
 
     // Transaction & savepoint commands
@@ -1815,6 +2092,46 @@ pub fn serve_loopback_pg(
         srv_handle_client(move cfd, cfg)
         handled += 1
     }
+}
+
+pub fn serve_loopback_pg_concurrent(
+    listener: std.os.Fd,
+    cfg: LoopbackPgConfig,
+    workers: u64
+) needs { std.sys.Fs, std.sys.Net, std.tasks.Tasks } {
+    let n_workers = if workers == 0 { 4 } else { workers }
+    let ch = std.sync.Channel.new<std.os.Fd>(n_workers * 4)
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.sys.IoError>> = []
+        for _ in 0u64..n_workers {
+            let t = fork {
+                loop {
+                    match try ch.recv() {
+                        .Ok(cfd) => srv_handle_client(move cfd, cfg),
+                        .Err(_) => break,
+                    }
+                }
+                if false { fail std.sys.IoError { kind: .Other { code: 0 }, path: "" } }
+            }
+            tasks.push(move t)
+        }
+        let handled: u64 = 0
+        while cfg.max_connections == 0 || handled < cfg.max_connections {
+            let client_res = try std.sys.Net.accept(listener)
+            let .Ok(cfd) = client_res else { break }
+            match ch.send(move cfd) {
+                .Ok(()) => (),
+                .Err(.Closed { item }) => std.sys.Net.close_quiet(move item),
+                .Err(.Full { item }) => std.sys.Net.close_quiet(move item),
+            }
+            handled += 1
+        }
+        std.sync.Channel.close(ch)
+        std.Vec.drain_with(move tasks) { move t =>
+            let _ = std.tasks.Task.join(move t)
+        }
+    }
+    std.sync.Channel.close_drain(move ch) { move fd => std.sys.Net.close_quiet(move fd) }
 }
 
 test "pure-Blood Postgres Wire v3 client + SCRAM-SHA-256 + Extended Query + pg-pool over real TCP loopback" {
