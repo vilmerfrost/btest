@@ -1,0 +1,587 @@
+namespace btest.bpython_worker
+
+// Stage 7B Pillar 1 & 2: Persistent `bpython --btest-worker` Multi-Core Pool.
+//
+// Spawns `N` warm `bpython --btest-worker` children ONCE per batch (0 ms startup
+// per file, `libpython_loaded=false`, 0 `python3` spawns!) and streams test modules
+// over stdin/stdout JSONL with optional per-worker pure-Blood `bpy_pg` Unix-socket
+// bridge (`BTEST_PG_BRIDGE`) in `BEGIN`/`SAVEPOINT`/`ROLLBACK` Turbo mode.
+
+@derive(std.Json)
+pub struct WorkerTestItem {
+    pub id: str
+    pub status: str
+    pub duration_us: u64
+    pub detail: str
+}
+
+@derive(std.Json)
+pub struct WorkerJsonResp {
+    pub id: u64
+    pub ok: bool
+    pub passed: u64
+    pub failed: u64
+    pub errors: u64
+    pub skipped: u64
+    pub duration_us: u64
+    pub needs_clone_fallback: bool
+    pub fallback_reason: str
+    pub tests: Vec<WorkerTestItem>
+}
+
+@derive(std.Json)
+struct WorkerJsonReq {
+    id: u64
+    runner: str
+    runner_path: str
+    mode: str
+    file: str
+    repo: str
+    sys_path: Vec<str>
+    pg_url: str
+    no_conftest: bool
+    tx_rollback: bool
+    sys_executable: str
+}
+
+@derive(std.Json)
+struct QuitCmd {
+    cmd: str
+}
+
+pub struct BpythonWorkItem {
+    pub orig_idx: u64
+    pub label: str
+    pub rel_path: str
+    pub full_path: str
+    pub mode: str
+    pub cache_key: str
+    pub invalidated_by: Vec<str>
+}
+
+pub struct BpythonItemOutcome {
+    pub orig_idx: u64
+    pub result: btest.py_embed.ModuleRunResult
+    pub fallback_reason: str
+    pub clone_fallback_ran: bool
+}
+
+pub struct BpythonPoolConfig {
+    pub bpython_bin: str
+    pub repo: str
+    pub cache_dir: str
+    pub jobs: u64
+    pub no_conftest: bool
+    pub pg_pool_flag: bool
+    pub tx_rollback: bool
+    pub pg_dsn: str
+    pub worker_dsns: Vec<str>
+}
+
+fn find_nl(buf: std.bytes.Bytes) -> Option<u64> {
+    let i: u64 = 0
+    while i < buf.len() {
+        if buf.byte(i) == '\n' { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+fn take_line(mut buf: std.bytes.Bytes) -> Option<str> {
+    let .Some(pos) = find_nl(buf) else { return .None }
+    let s = btest.discover.decode_utf8_ascii_fallback(buf.view_of()[0..pos])
+    buf.consume(pos + 1)
+    .Some(s)
+}
+
+fn read_worker_line(
+    mut child: std.sys.IoChild,
+    mut buf: std.bytes.Bytes
+) -> Option<str> fails { std.sys.IoError } {
+    loop {
+        if take_line(mut buf) is .Some(line) {
+            return .Some(line)
+        }
+        let n = child.read_stdout_some(mut buf)?
+        if n == 0 {
+            if buf.is_empty() { return .None }
+            let txt = btest.discover.decode_utf8_ascii_fallback(buf.view_of())
+            buf.clear()
+            return .Some(txt)
+        }
+    }
+}
+
+pub fn discover_repo_pythonpaths(repo: str) -> Vec<str> needs { btest.shim.Shim, std.sys.Fs, std.sys.Env } {
+    let abs_repo = btest.shim.get_realpath(repo)
+    let out: Vec<str> = []
+    let src_dir = std.path.join(abs_repo, "src")
+    if (std.sys.Fs.exists(src_dir) catch { std.sys.IoError { .. } => false }) {
+        out.push(src_dir)
+    }
+    let lib_dir = std.path.join(abs_repo, "lib")
+    if (std.sys.Fs.exists(lib_dir) catch { std.sys.IoError { .. } => false }) {
+        out.push(lib_dir)
+    }
+    let tests_dir = std.path.join(abs_repo, "tests")
+    if (std.sys.Fs.exists(tests_dir) catch { std.sys.IoError { .. } => false }) {
+        out.push(tests_dir)
+    }
+    out.push(abs_repo)
+    if std.sys.Env.var("PYTHONPATH") is .Some(pyp) {
+        for seg in pyp.split(":") {
+            let s = seg.trim()
+            if !s.is_empty() && !out.contains(s) {
+                out.push(s)
+            }
+        }
+    }
+    out
+}
+
+fn spawn_bpython_child(
+    bpython_bin: str,
+    layout: btest.bpython_shims.ShimLayout,
+    extra_paths: Vec<str>,
+    sock_path: str
+) -> Result<std.sys.IoChild, str> needs { std.sys.Process } {
+    let pypath_parts: Vec<str> = [layout.shim_dir.clone()]
+    for ep in extra_paths {
+        if !ep.is_empty() && !pypath_parts.contains(ep) {
+            pypath_parts.push(ep.clone())
+        }
+    }
+    let argv: Vec<str> = [
+        "env",
+        "PYTHONPATH=${std.text.join(pypath_parts, ":")}",
+        "BTEST_WORKER_DEDICATED_FD=1",
+    ]
+    if !sock_path.is_empty() {
+        argv.push("BTEST_PG_BRIDGE=$sock_path")
+    }
+    argv.push(bpython_bin.clone())
+    argv.push("--btest-worker")
+    let cmd = std.sys.argv_command(argv)
+    let ch = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        e => return .Err("failed spawning bpython --btest-worker ($bpython_bin): ${e.kind.message()}")
+    }
+    .Ok(move ch)
+}
+
+fn send_bridge_ctrl(sock_path: str, op: str, flag: bool) -> bool needs { std.sys.Net } {
+    if sock_path.is_empty() { return false }
+    let conn_res: Result<std.os.Fd, std.sys.IoError> = provide { std.sys.Unix.Live } {
+        try { Result.Ok(std.sys.Unix.connect(sock_path)?) } catch { e => Result.Err(e) }
+    }
+    match move conn_res {
+        .Ok(fd) => {
+            let req = btest.pg_bridge.RpcReq {
+                op: op.clone(), handle: 0, dsn: "", autocommit: flag, sql: "",
+                params: [], batch: [], sp_name: "", copy_data: "", options: "",
+            }
+            let line = "${std.json.encode(req)}\n"
+            let sent = try {
+                std.sys.Net.send(fd, std.bytes.of_str(line).view_of())?
+                true
+            } catch { std.sys.IoError { .. } => false }
+            let rx = std.bytes.Bytes.new()
+            let _ = std.sys.Net.recv(fd, mut rx) catch { std.sys.IoError { .. } => 0u64 }
+            std.sys.Net.close_quiet(move fd)
+            sent
+        }
+        .Err(_) => false,
+    }
+}
+
+fn clone_db_locked(
+    pool_mtx: std.sync.Mutex<Option<btest.pg.PgTemplatePool>>,
+    suffix: str
+) -> Result<(str, str), str> needs { btest.shim.Shim, std.sys.Net } {
+    pool_mtx.with { mut opt =>
+        let snap = opt.clone()
+        match snap {
+            .Some(pl) => {
+                let mut_pl = pl
+                let r = btest.pg.clone_isolated_db(mut mut_pl, suffix)
+                opt = .Some(mut_pl)
+                r
+            }
+            .None => .Err("pg template pool not initialized"),
+        }
+    }
+}
+
+fn drop_db_locked(
+    pool_mtx: std.sync.Mutex<Option<btest.pg.PgTemplatePool>>,
+    db_name: str
+) needs { btest.shim.Shim, std.sys.Net } {
+    if db_name.is_empty() { return () }
+    let pl_opt: Option<btest.pg.PgTemplatePool> = pool_mtx.with { opt => opt.clone() }
+    if pl_opt is .Some(pl) {
+        let _ = btest.pg.drop_isolated_db(pl, db_name)
+    }
+}
+
+fn resp_to_module_result(item: BpythonWorkItem, resp: WorkerJsonResp) -> btest.py_embed.ModuleRunResult {
+    let tcs: Vec<btest.py_embed.TestCaseOutcome> = Vec.with_capacity<btest.py_embed.TestCaseOutcome>(resp.tests.len())
+    for ti in resp.tests {
+        tcs.push(btest.py_embed.TestCaseOutcome {
+            id: ti.id.clone(),
+            status: ti.status.clone(),
+            duration_us: ti.duration_us,
+            detail: ti.detail.clone(),
+        })
+    }
+    btest.py_embed.ModuleRunResult {
+        module: item.label.clone(),
+        ok: resp.ok,
+        passed: resp.passed,
+        failed: resp.failed,
+        errors: resp.errors,
+        skipped: resp.skipped,
+        duration_us: resp.duration_us,
+        path_mutated: false,
+        sigaction_leaked: false,
+        vexec_inproc: 0,
+        vexec_real: 0,
+        vexec_python_real: 0,
+        vexec_sandbox_pool_hits: 0,
+        cached_pass: false,
+        cache_key: item.cache_key.clone(),
+        invalidated_by: item.invalidated_by.clone(),
+        tests: tcs,
+    }
+}
+
+fn make_crash_result(item: BpythonWorkItem, msg: str) -> btest.py_embed.ModuleRunResult {
+    btest.py_embed.ModuleRunResult {
+        module: item.label.clone(),
+        ok: false,
+        passed: 0,
+        failed: 0,
+        errors: 1,
+        skipped: 0,
+        duration_us: 0,
+        path_mutated: false,
+        sigaction_leaked: false,
+        vexec_inproc: 0,
+        vexec_real: 0,
+        vexec_python_real: 0,
+        vexec_sandbox_pool_hits: 0,
+        cached_pass: false,
+        cache_key: item.cache_key.clone(),
+        invalidated_by: item.invalidated_by.clone(),
+        tests: [btest.py_embed.TestCaseOutcome {
+            id: item.label.clone(),
+            status: "error",
+            duration_us: 0,
+            detail: msg.clone(),
+        }],
+    }
+}
+
+fn send_one_module(
+    mut child: std.sys.IoChild,
+    mut out_buf: std.bytes.Bytes,
+    req: WorkerJsonReq
+) -> Result<WorkerJsonResp, str> {
+    let line = "${std.json.encode(req)}\n"
+    let wr = try child.write_all(std.bytes.of_str(line).view_of())
+    if wr is .Err(e) {
+        return .Err("bpython worker stdin write error: ${e.kind.message()}")
+    }
+    let rl = try read_worker_line(mut child, mut out_buf)
+    let .Ok(opt_line) = rl else {
+        return .Err("bpython worker stdout read error")
+    }
+    let .Some(resp_line) = opt_line else {
+        return .Err("bpython worker exited unexpectedly before responding")
+    }
+    let decoded = std.json.decode<WorkerJsonResp>(resp_line.trim()) catch {
+        std.json.Bad { .. } => return .Err("bad JSON from bpython worker: ${resp_line.trim()}")
+    }
+    .Ok(decoded)
+}
+
+fn run_single_worker(
+    worker_idx: u64,
+    worker_dsn: str,
+    cfg: BpythonPoolConfig,
+    layout: btest.bpython_shims.ShimLayout,
+    extra_paths: Vec<str>,
+    items: [BpythonWorkItem],
+    next_slot: std.sync.Atomic<u64>,
+    pool_mtx: std.sync.Mutex<Option<btest.pg.PgTemplatePool>>
+) -> Vec<BpythonItemOutcome> needs { btest.shim.Shim, std.sys.Net, std.sys.Process, std.tasks.Tasks } {
+    let abs_repo = btest.shim.get_realpath(cfg.repo)
+    let use_bridge = cfg.pg_pool_flag || !cfg.pg_dsn.is_empty() || !worker_dsn.is_empty()
+    let pid = btest.shim.Shim.proc_getpid()
+    let sock_path = if use_bridge {
+        "/tmp/bpg_${pid}_${worker_idx}.sock"
+    } else {
+        ""
+    }
+    let eff_worker_dsn = if !worker_dsn.is_empty() { worker_dsn.clone() } else { cfg.pg_dsn.clone() }
+    let init_tx_rb = cfg.tx_rollback && cfg.pg_pool_flag && !worker_dsn.is_empty()
+
+    let results: Vec<BpythonItemOutcome> = []
+    if use_bridge {
+        let bcfg = btest.pg_bridge.BridgeConfig {
+            sock_path: sock_path.clone(),
+            worker_dsn: eff_worker_dsn.clone(),
+            tx_rollback: init_tx_rb,
+        }
+        results = scope {
+            let bridge_task = fork {
+                let _ = btest.pg_bridge.serve_pg_bridge(bcfg)
+            }
+            let _ = btest.pg_bridge.wait_pg_bridge_ready(sock_path)
+            let w_out = worker_exec_loop(
+                worker_idx, eff_worker_dsn, init_tx_rb, sock_path, abs_repo, cfg, layout, extra_paths, items, next_slot, pool_mtx
+            )
+            btest.pg_bridge.stop_pg_bridge(sock_path)
+            std.tasks.Task.join_ok(move bridge_task)
+            w_out
+        }
+    } else {
+        results = worker_exec_loop(
+            worker_idx, "", false, "", abs_repo, cfg, layout, extra_paths, items, next_slot, pool_mtx
+        )
+    }
+    results
+}
+
+fn worker_exec_loop(
+    worker_idx: u64,
+    worker_dsn: str,
+    tx_rollback: bool,
+    sock_path: str,
+    abs_repo: str,
+    cfg: BpythonPoolConfig,
+    layout: btest.bpython_shims.ShimLayout,
+    extra_paths: Vec<str>,
+    items: [BpythonWorkItem],
+    next_slot: std.sync.Atomic<u64>,
+    pool_mtx: std.sync.Mutex<Option<btest.pg.PgTemplatePool>>
+) -> Vec<BpythonItemOutcome> needs { btest.shim.Shim, std.sys.Net, std.sys.Process } {
+    let child_opt: Vec<std.sys.IoChild> = []
+    defer {
+        std.Vec.drain_with(move child_opt) { move ch =>
+            let q = "${std.json.encode(QuitCmd { cmd: "quit" })}\n"
+            let _ = try ch.write_all(std.bytes.of_str(q).view_of())
+            let _ = try ch.close()
+        }
+    }
+    let out_buf = std.bytes.Bytes.new()
+    let out: Vec<BpythonItemOutcome> = []
+    let req_seq: u64 = 0
+
+    loop {
+        let slot = next_slot.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        if slot >= items.len() { break }
+        let item = items[slot]
+
+        if child_opt.is_empty() {
+            match spawn_bpython_child(cfg.bpython_bin, layout, extra_paths, sock_path) {
+                .Ok(ch) => child_opt.push(move ch),
+                .Err(msg) => {
+                    out.push(BpythonItemOutcome {
+                        orig_idx: item.orig_idx,
+                        result: make_crash_result(item, msg),
+                        fallback_reason: "",
+                        clone_fallback_ran: false,
+                    })
+                    continue
+                }
+            }
+            out_buf.clear()
+        }
+
+        // If PG pool is active without tx_rollback, clone an isolated DB per module
+        let isolated_db_name = ""
+        let active_pg_url = worker_dsn.clone()
+        if cfg.pg_pool_flag && !tx_rollback {
+            match clone_db_locked(pool_mtx, "bp_${worker_idx}_$slot") {
+                .Ok((dbn, dsn)) => {
+                    isolated_db_name = dbn
+                    active_pg_url = dsn
+                }
+                .Err(msg) => {
+                    out.push(BpythonItemOutcome {
+                        orig_idx: item.orig_idx,
+                        result: make_crash_result(item, "pg-pool clone failed: $msg"),
+                        fallback_reason: "",
+                        clone_fallback_ran: false,
+                    })
+                    continue
+                }
+            }
+        }
+
+        req_seq += 1
+        let req = WorkerJsonReq {
+            id: req_seq,
+            runner: "_btest_harness",
+            runner_path: layout.shim_dir.clone(),
+            mode: item.mode.clone(),
+            file: item.full_path.clone(),
+            repo: abs_repo.clone(),
+            sys_path: extra_paths.clone(),
+            pg_url: active_pg_url.clone(),
+            no_conftest: cfg.no_conftest,
+            tx_rollback,
+            sys_executable: layout.bpython_wrapper.clone(),
+        }
+
+        let resp_res: Result<WorkerJsonResp, str> = match try child_opt.pop() {
+            .Ok(ch) => {
+                let r = send_one_module(mut ch, mut out_buf, req)
+                if r.is_ok() {
+                    child_opt.push(move ch)
+                } else {
+                    ch.abort()
+                }
+                r
+            }
+            .Err(_) => .Err("worker handle missing"),
+        }
+
+        if !isolated_db_name.is_empty() {
+            let _ = send_bridge_ctrl(sock_path, "tx_reset_module", false)
+            drop_db_locked(pool_mtx, isolated_db_name)
+        }
+
+        match resp_res {
+            .Err(emsg) => {
+                out.push(BpythonItemOutcome {
+                    orig_idx: item.orig_idx,
+                    result: make_crash_result(item, emsg),
+                    fallback_reason: "",
+                    clone_fallback_ran: false,
+                })
+            }
+            .Ok(resp) => {
+                if resp.needs_clone_fallback && cfg.pg_pool_flag && tx_rollback {
+                    // Transparently re-run this module on an isolated DB clone inside the SAME warm bpython worker!
+                    match clone_db_locked(pool_mtx, "fb_${worker_idx}_$slot") {
+                        .Err(cmsg) => {
+                            out.push(BpythonItemOutcome {
+                                orig_idx: item.orig_idx,
+                                result: make_crash_result(item, "clone fallback failed: $cmsg"),
+                                fallback_reason: "",
+                                clone_fallback_ran: true,
+                            })
+                        }
+                        .Ok((fb_db, fb_dsn)) => {
+                            let _ = send_bridge_ctrl(sock_path, "set_mode", false)
+                            req_seq += 1
+                            let fb_req = WorkerJsonReq {
+                                id: req_seq,
+                                runner: "_btest_harness",
+                                runner_path: layout.shim_dir.clone(),
+                                mode: item.mode.clone(),
+                                file: item.full_path.clone(),
+                                repo: abs_repo.clone(),
+                                sys_path: extra_paths.clone(),
+                                pg_url: fb_dsn.clone(),
+                                no_conftest: cfg.no_conftest,
+                                tx_rollback: false,
+                                sys_executable: layout.bpython_wrapper.clone(),
+                            }
+                            let fb_res: Result<WorkerJsonResp, str> = match try child_opt.pop() {
+                                .Ok(ch) => {
+                                    let r = send_one_module(mut ch, mut out_buf, fb_req)
+                                    if r.is_ok() {
+                                        child_opt.push(move ch)
+                                    } else {
+                                        ch.abort()
+                                    }
+                                    r
+                                }
+                                .Err(_) => .Err("worker missing during clone fallback"),
+                            }
+                            let _ = send_bridge_ctrl(sock_path, "tx_reset_module", true)
+                            let _ = send_bridge_ctrl(sock_path, "set_mode", true)
+                            drop_db_locked(pool_mtx, fb_db)
+                            match fb_res {
+                                .Ok(fr) => {
+                                    out.push(BpythonItemOutcome {
+                                        orig_idx: item.orig_idx,
+                                        result: resp_to_module_result(item, fr),
+                                        fallback_reason: fr.fallback_reason,
+                                        clone_fallback_ran: true,
+                                    })
+                                }
+                                .Err(fe) => {
+                                    out.push(BpythonItemOutcome {
+                                        orig_idx: item.orig_idx,
+                                        result: make_crash_result(item, fe),
+                                        fallback_reason: "",
+                                        clone_fallback_ran: true,
+                                    })
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let fb_why = resp.fallback_reason.clone()
+                    out.push(BpythonItemOutcome {
+                        orig_idx: item.orig_idx,
+                        result: resp_to_module_result(item, resp),
+                        fallback_reason: fb_why,
+                        clone_fallback_ran: false,
+                    })
+                }
+            }
+        }
+    }
+
+    out
+}
+
+/// Runs a batch of modules across `N` persistent warm `bpython --btest-worker` processes!
+pub fn run_bpython_pool(
+    cfg: BpythonPoolConfig,
+    items: Vec<BpythonWorkItem>,
+    pool_mtx: std.sync.Mutex<Option<btest.pg.PgTemplatePool>>
+) -> Result<Vec<BpythonItemOutcome>, str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.tasks.Tasks } {
+    if items.is_empty() {
+        return .Ok([])
+    }
+    let extra_paths = discover_repo_pythonpaths(cfg.repo)
+    let layout = btest.bpython_shims.materialize_bpython_shims(cfg.cache_dir, cfg.bpython_bin, cfg.repo, extra_paths)?
+    let n_workers: u64 = std.num.min(if cfg.jobs == 0 { 1 } else { cfg.jobs }, items.len())
+    let next_slot = std.sync.Atomic.new(0u64)
+    let items_view = items.view_of()
+    let dsns_view = cfg.worker_dsns.view_of()
+
+    if n_workers <= 1 {
+        let wdsn = if !dsns_view.is_empty() { dsns_view[0].clone() } else { "" }
+        let res = run_single_worker(0, wdsn, cfg, layout, extra_paths, items_view, next_slot, pool_mtx)
+        return .Ok(res)
+    }
+
+    let env_snap = std.sys.Env.snapshot()
+    let all_batches: Vec<Vec<BpythonItemOutcome>> = provide { std.sys.Env.Fixed(move env_snap) } {
+        scope {
+            let handles: Vec<std.tasks.Task<Vec<BpythonItemOutcome>, std.tasks.NoError>> = []
+            for wi in 0u64..n_workers {
+                let t = fork {
+                    let wdsn = if wi < dsns_view.len() { dsns_view[wi].clone() } else { "" }
+                    run_single_worker(wi, wdsn, cfg, layout, extra_paths, items_view, next_slot, pool_mtx)
+                }
+                handles.push(move t)
+            }
+            let batches: Vec<Vec<BpythonItemOutcome>> = []
+            std.Vec.drain_with(move handles) { move h =>
+                batches.push(std.tasks.Task.join_ok(move h))
+            }
+            batches
+        }
+    }
+    let flat: Vec<BpythonItemOutcome> = []
+    std.Vec.drain_with(move all_batches) { move b =>
+        std.Vec.drain_with(move b) { move item => flat.push(move item) }
+    }
+    .Ok(flat)
+}

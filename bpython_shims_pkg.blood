@@ -1,0 +1,2608 @@
+namespace btest.bpython_shims
+
+// Stage 7B Pillar 2: Pure-Python Shim Packages for `bpython --btest-worker`.
+//
+// Materialized into a versioned cache directory (ZERO writes to target repos!):
+//   - `psycopg` + `psycopg_pool`: forwards all SQL/TX/SAVEPOINT/COPY RPCs over
+//     `BTEST_PG_BRIDGE` AF_UNIX socket directly to `btest`'s pure-Blood `bpy_pg`!
+//   - `cryptography`: 100% pure-Python RFC-identical Fernet + MultiFernet + AESGCM +
+//     PBKDF2HMAC + HMAC (ZERO socket/ssl imports for strict no-network tests!)
+//   - `dotenv`, `pydantic`, `httpx2`, `typesafe_sdk`, `typing_extensions`
+
+pub const SHIM_VERSION: str = "stage7b-v1"
+
+pub const SHIM_CTYPES_INIT: str = r#"
+class _CtypesUnavailableError(OSError):
+    pass
+
+
+class _CDataMeta(type):
+    def __mul__(cls, n):
+        return cls
+    def __rmul__(cls, n):
+        return cls
+
+
+class _SimpleCData(metaclass=_CDataMeta):
+    def __init__(self, value=0):
+        self.value = value
+
+
+class c_int(_SimpleCData): pass
+class c_uint(_SimpleCData): pass
+class c_int8(_SimpleCData): pass
+class c_uint8(_SimpleCData): pass
+class c_int16(_SimpleCData): pass
+class c_uint16(_SimpleCData): pass
+class c_int32(_SimpleCData): pass
+class c_uint32(_SimpleCData): pass
+class c_int64(_SimpleCData): pass
+class c_uint64(_SimpleCData): pass
+class c_long(_SimpleCData): pass
+class c_ulong(_SimpleCData): pass
+class c_longlong(_SimpleCData): pass
+class c_ulonglong(_SimpleCData): pass
+class c_short(_SimpleCData): pass
+class c_ushort(_SimpleCData): pass
+class c_byte(_SimpleCData): pass
+class c_ubyte(_SimpleCData): pass
+class c_char(_SimpleCData): pass
+class c_bool(_SimpleCData): pass
+class c_float(_SimpleCData): pass
+class c_double(_SimpleCData): pass
+class c_size_t(_SimpleCData): pass
+class c_ssize_t(_SimpleCData): pass
+class c_void_p(_SimpleCData): pass
+class c_char_p(_SimpleCData): pass
+class c_wchar_p(_SimpleCData): pass
+
+
+class Structure: pass
+class Union: pass
+class Array: pass
+
+
+def POINTER(tp):
+    return tp
+
+
+def byref(obj, offset=0):
+    return obj
+
+
+def sizeof(obj):
+    return 8
+
+
+def create_string_buffer(init, size=None):
+    n = init if isinstance(init, int) else (size if size is not None else len(init) + 1)
+    buf = bytearray(n)
+    if isinstance(init, (bytes, bytearray)):
+        buf[:len(init)] = init
+    class _Buf:
+        def __init__(self, b):
+            self._b = b
+        @property
+        def raw(self):
+            return bytes(self._b)
+        @property
+        def value(self):
+            return bytes(self._b).split(b"\x00", 1)[0]
+    return _Buf(buf)
+
+
+class CDLL:
+    def __init__(self, name, *args, **kwargs):
+        raise _CtypesUnavailableError(f"ctypes CDLL({name!r}) unavailable in pure-Blood bpython")
+
+
+PyDLL = CDLL
+
+
+class _LibraryLoader:
+    def __init__(self, dlltype):
+        self._dlltype = dlltype
+    def LoadLibrary(self, name):
+        return self._dlltype(name)
+    def __getattr__(self, name):
+        return self._dlltype(name)
+
+
+cdll = _LibraryLoader(CDLL)
+"#
+
+pub const SHIM_CTYPES_UTIL: str = r#"
+def find_library(name):
+    return None
+"#
+
+pub const SHIM_TYPING_EXTENSIONS: str = r#"
+import typing
+from typing import *
+
+if not hasattr(typing, "override"):
+    def override(method):
+        try:
+            method.__override__ = True
+        except Exception:
+            pass
+        return method
+else:
+    override = typing.override
+
+if not hasattr(typing, "Self"):
+    Self = typing.Any
+if not hasattr(typing, "TypeAlias"):
+    TypeAlias = typing.Any
+if not hasattr(typing, "Never"):
+    Never = typing.NoReturn
+if not hasattr(typing, "LiteralString"):
+    LiteralString = str
+if not hasattr(typing, "NotRequired"):
+    class _Meta:
+        def __class_getitem__(cls, item): return item
+    NotRequired = _Meta
+    Required = _Meta
+if not hasattr(typing, "Unpack"):
+    class _Unpack:
+        def __class_getitem__(cls, item): return item
+    Unpack = _Unpack
+"#
+
+pub const SHIM_DOTENV_INIT: str = r##"
+import os
+from pathlib import Path
+
+
+def _parse_dotenv_text(text):
+    out = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if not key:
+            continue
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            q = val[0]
+            val = val[1:-1]
+            if q == '"':
+                val = val.replace("\\n", "\n").replace("\\r", "\r").replace("\\t", "\t").replace('\\"', '"')
+        else:
+            if " #" in val:
+                val = val.split(" #", 1)[0].rstrip()
+        out[key] = val
+    return out
+
+
+def find_dotenv(filename=".env", raise_error_if_not_found=False, usecwd=False):
+    cur = Path(os.getcwd())
+    for parent in [cur, *cur.parents]:
+        cand = parent / filename
+        if cand.is_file():
+            return str(cand)
+    if raise_error_if_not_found:
+        raise IOError(f"File not found: {filename}")
+    return ""
+
+
+def dotenv_values(dotenv_path=None, stream=None, verbose=False, interpolate=True, encoding="utf-8"):
+    if stream is not None:
+        return _parse_dotenv_text(stream.read())
+    if dotenv_path is None:
+        dotenv_path = find_dotenv()
+    if not dotenv_path:
+        return {}
+    p = Path(dotenv_path)
+    if not p.is_file():
+        return {}
+    return _parse_dotenv_text(p.read_text(encoding=encoding or "utf-8"))
+
+
+def load_dotenv(dotenv_path=None, stream=None, verbose=False, override=False, interpolate=True, encoding="utf-8"):
+    vals = dotenv_values(dotenv_path=dotenv_path, stream=stream, verbose=verbose, interpolate=interpolate, encoding=encoding)
+    if not vals:
+        return False
+    for k, v in vals.items():
+        if override or k not in os.environ:
+            os.environ[k] = v
+    return True
+"##
+
+pub const SHIM_CRYPTO_INIT: str = r#"
+__version__ = "44.0.0"
+"#
+
+pub const SHIM_CRYPTO_EXCEPTIONS: str = r#"
+class InvalidSignature(Exception):
+    pass
+
+
+class InvalidTag(Exception):
+    pass
+
+
+class UnsupportedAlgorithm(Exception):
+    pass
+
+
+class AlreadyFinalized(Exception):
+    pass
+
+
+class InvalidKey(Exception):
+    pass
+"#
+
+pub const SHIM_CRYPTO_AES_CORE: str = r#"
+# 100% pure-Python AES-128/192/256 + CBC/PKCS7 + GCM (zero socket/ssl imports!)
+
+_SBOX = (
+    0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
+    0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
+    0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
+    0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
+    0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,
+    0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
+    0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,
+    0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
+    0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
+    0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
+    0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,
+    0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
+    0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,
+    0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
+    0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
+    0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16,
+)
+_INV_SBOX = [0] * 256
+for _i, _v in enumerate(_SBOX):
+    _INV_SBOX[_v] = _i
+_INV_SBOX = tuple(_INV_SBOX)
+
+_RCON = (0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36)
+
+def _xtime(a):
+    return ((a << 1) ^ 0x1b) & 0xff if (a & 0x80) else (a << 1)
+
+_XT = tuple(_xtime(i) for i in range(256))
+_G9 = tuple((((_XT[_XT[_XT[i]]] ^ i)) & 0xff) for i in range(256))
+_GB = tuple((((_XT[_XT[_XT[i]]] ^ _XT[i] ^ i)) & 0xff) for i in range(256))
+_GD = tuple((((_XT[_XT[_XT[i]]] ^ _XT[_XT[i]] ^ i)) & 0xff) for i in range(256))
+_GE = tuple((((_XT[_XT[_XT[i]]] ^ _XT[_XT[i]] ^ _XT[i])) & 0xff) for i in range(256))
+
+
+def expand_key(key):
+    kl = len(key)
+    if kl not in (16, 24, 32):
+        raise ValueError("AES key must be 128, 192, or 256 bits")
+    nk = kl // 4
+    nr = nk + 6
+    w = [list(key[i:i+4]) for i in range(0, kl, 4)]
+    for i in range(nk, 4 * (nr + 1)):
+        tmp = list(w[i - 1])
+        if i % nk == 0:
+            tmp = [_SBOX[tmp[1]] ^ _RCON[i // nk], _SBOX[tmp[2]], _SBOX[tmp[3]], _SBOX[tmp[0]]]
+        elif nk > 6 and i % nk == 4:
+            tmp = [_SBOX[b] for b in tmp]
+        prev = w[i - nk]
+        w.append([prev[0] ^ tmp[0], prev[1] ^ tmp[1], prev[2] ^ tmp[2], prev[3] ^ tmp[3]])
+    rk = []
+    for r in range(nr + 1):
+        base = r * 4
+        rk.append(bytes(w[base] + w[base+1] + w[base+2] + w[base+3]))
+    return rk
+
+
+def aes_encrypt_block(rk, block):
+    s0,s1,s2,s3,s4,s5,s6,s7,s8,s9,s10,s11,s12,s13,s14,s15 = block
+    k = rk[0]
+    s0^=k[0]; s1^=k[1]; s2^=k[2]; s3^=k[3]; s4^=k[4]; s5^=k[5]; s6^=k[6]; s7^=k[7]
+    s8^=k[8]; s9^=k[9]; s10^=k[10]; s11^=k[11]; s12^=k[12]; s13^=k[13]; s14^=k[14]; s15^=k[15]
+    sb = _SBOX
+    xt = _XT
+    nr = len(rk) - 1
+    for r in range(1, nr):
+        # SubBytes + ShiftRows
+        t0,t1,t2,t3 = sb[s0], sb[s5], sb[s10], sb[s15]
+        t4,t5,t6,t7 = sb[s4], sb[s9], sb[s14], sb[s3]
+        t8,t9,t10,t11 = sb[s8], sb[s13], sb[s2], sb[s7]
+        t12,t13,t14,t15 = sb[s12], sb[s1], sb[s6], sb[s11]
+        # MixColumns + AddRoundKey
+        k = rk[r]
+        u = t0^t1^t2^t3
+        s0 = t0 ^ u ^ xt[t0^t1] ^ k[0]
+        s1 = t1 ^ u ^ xt[t1^t2] ^ k[1]
+        s2 = t2 ^ u ^ xt[t2^t3] ^ k[2]
+        s3 = t3 ^ u ^ xt[t3^t0] ^ k[3]
+        u = t4^t5^t6^t7
+        s4 = t4 ^ u ^ xt[t4^t5] ^ k[4]
+        s5 = t5 ^ u ^ xt[t5^t6] ^ k[5]
+        s6 = t6 ^ u ^ xt[t6^t7] ^ k[6]
+        s7 = t7 ^ u ^ xt[t7^t4] ^ k[7]
+        u = t8^t9^t10^t11
+        s8 = t8 ^ u ^ xt[t8^t9] ^ k[8]
+        s9 = t9 ^ u ^ xt[t9^t10] ^ k[9]
+        s10 = t10 ^ u ^ xt[t10^t11] ^ k[10]
+        s11 = t11 ^ u ^ xt[t11^t8] ^ k[11]
+        u = t12^t13^t14^t15
+        s12 = t12 ^ u ^ xt[t12^t13] ^ k[12]
+        s13 = t13 ^ u ^ xt[t13^t14] ^ k[13]
+        s14 = t14 ^ u ^ xt[t14^t15] ^ k[14]
+        s15 = t15 ^ u ^ xt[t15^t12] ^ k[15]
+    k = rk[nr]
+    return bytes((
+        sb[s0]^k[0], sb[s5]^k[1], sb[s10]^k[2], sb[s15]^k[3],
+        sb[s4]^k[4], sb[s9]^k[5], sb[s14]^k[6], sb[s3]^k[7],
+        sb[s8]^k[8], sb[s13]^k[9], sb[s2]^k[10], sb[s7]^k[11],
+        sb[s12]^k[12], sb[s1]^k[13], sb[s6]^k[14], sb[s11]^k[15],
+    ))
+
+
+def aes_decrypt_block(rk, block):
+    nr = len(rk) - 1
+    k = rk[nr]
+    s0,s1,s2,s3,s4,s5,s6,s7,s8,s9,s10,s11,s12,s13,s14,s15 = (
+        block[i] ^ k[i] for i in range(16)
+    )
+    isb = _INV_SBOX
+    g9, gb, gd, ge = _G9, _GB, _GD, _GE
+    for r in range(nr - 1, 0, -1):
+        # InvShiftRows + InvSubBytes
+        t0,t1,t2,t3 = isb[s0], isb[s13], isb[s10], isb[s7]
+        t4,t5,t6,t7 = isb[s4], isb[s1], isb[s14], isb[s11]
+        t8,t9,t10,t11 = isb[s8], isb[s5], isb[s2], isb[s15]
+        t12,t13,t14,t15 = isb[s12], isb[s9], isb[s6], isb[s3]
+        k = rk[r]
+        t0^=k[0]; t1^=k[1]; t2^=k[2]; t3^=k[3]; t4^=k[4]; t5^=k[5]; t6^=k[6]; t7^=k[7]
+        t8^=k[8]; t9^=k[9]; t10^=k[10]; t11^=k[11]; t12^=k[12]; t13^=k[13]; t14^=k[14]; t15^=k[15]
+        # InvMixColumns
+        s0 = ge[t0]^gb[t1]^gd[t2]^g9[t3]
+        s1 = g9[t0]^ge[t1]^gb[t2]^gd[t3]
+        s2 = gd[t0]^g9[t1]^ge[t2]^gb[t3]
+        s3 = gb[t0]^gd[t1]^g9[t2]^ge[t3]
+        s4 = ge[t4]^gb[t5]^gd[t6]^g9[t7]
+        s5 = g9[t4]^ge[t5]^gb[t6]^gd[t7]
+        s6 = gd[t4]^g9[t5]^ge[t6]^gb[t7]
+        s7 = gb[t4]^gd[t5]^g9[t6]^ge[t7]
+        s8 = ge[t8]^gb[t9]^gd[t10]^g9[t11]
+        s9 = g9[t8]^ge[t9]^gb[t10]^gd[t11]
+        s10 = gd[t8]^g9[t9]^ge[t10]^gb[t11]
+        s11 = gb[t8]^gd[t9]^g9[t10]^ge[t11]
+        s12 = ge[t12]^gb[t13]^gd[t14]^g9[t15]
+        s13 = g9[t12]^ge[t13]^gb[t14]^gd[t15]
+        s14 = gd[t12]^g9[t13]^ge[t14]^gb[t15]
+        s15 = gb[t12]^gd[t13]^g9[t14]^ge[t15]
+    k = rk[0]
+    return bytes((
+        isb[s0]^k[0], isb[s13]^k[1], isb[s10]^k[2], isb[s7]^k[3],
+        isb[s4]^k[4], isb[s1]^k[5], isb[s14]^k[6], isb[s11]^k[7],
+        isb[s8]^k[8], isb[s5]^k[9], isb[s2]^k[10], isb[s15]^k[11],
+        isb[s12]^k[12], isb[s9]^k[13], isb[s6]^k[14], isb[s3]^k[15],
+    ))
+
+
+def aes_cbc_pkcs7_encrypt(key, iv, data):
+    rk = expand_key(key)
+    pad_len = 16 - (len(data) % 16)
+    padded = data + bytes([pad_len]) * pad_len
+    out = bytearray()
+    prev = iv
+    for off in range(0, len(padded), 16):
+        blk = bytes(padded[off + j] ^ prev[j] for j in range(16))
+        enc = aes_encrypt_block(rk, blk)
+        out.extend(enc)
+        prev = enc
+    return bytes(out)
+
+
+def aes_cbc_pkcs7_decrypt(key, iv, cipher):
+    if len(cipher) == 0 or (len(cipher) % 16) != 0:
+        return None
+    rk = expand_key(key)
+    out = bytearray()
+    prev = iv
+    for off in range(0, len(cipher), 16):
+        cblk = cipher[off:off+16]
+        dec = aes_decrypt_block(rk, cblk)
+        out.extend(dec[j] ^ prev[j] for j in range(16))
+        prev = cblk
+    pad_len = out[-1]
+    if pad_len < 1 or pad_len > 16 or pad_len > len(out):
+        return None
+    for b in out[-pad_len:]:
+        if b != pad_len:
+            return None
+    return bytes(out[:-pad_len])
+
+
+_GCM_R = 0xe1000000000000000000000000000000
+
+
+def _gf_mul(x, y):
+    z = 0
+    v = y
+    for i in range(128):
+        if (x >> (127 - i)) & 1:
+            z ^= v
+        if v & 1:
+            v = (v >> 1) ^ _GCM_R
+        else:
+            v >>= 1
+    return z
+
+
+def _ghash(h_int, aad, ct):
+    y = 0
+    for data in (aad, ct):
+        n = len(data)
+        for off in range(0, n, 16):
+            chunk = data[off:off+16]
+            if len(chunk) < 16:
+                chunk = chunk + b"\x00" * (16 - len(chunk))
+            y = _gf_mul(y ^ int.from_bytes(chunk, "big"), h_int)
+    len_blk = ((len(aad) * 8) << 64) | (len(ct) * 8)
+    y = _gf_mul(y ^ len_blk, h_int)
+    return y.to_bytes(16, "big")
+
+
+def _inc32(ctr):
+    prefix = ctr[:12]
+    val = (int.from_bytes(ctr[12:], "big") + 1) & 0xffffffff
+    return prefix + val.to_bytes(4, "big")
+
+
+def _gcm_j0(h_int, nonce):
+    if len(nonce) == 12:
+        return nonce + b"\x00\x00\x00\x01"
+    return _ghash(h_int, b"", nonce)
+
+
+def _gctr(rk, icb, data):
+    if not data:
+        return b""
+    out = bytearray(len(data))
+    cb = icb
+    n = len(data)
+    for off in range(0, n, 16):
+        ks = aes_encrypt_block(rk, cb)
+        end = min(off + 16, n)
+        for j in range(end - off):
+            out[off + j] = data[off + j] ^ ks[j]
+        cb = _inc32(cb)
+    return bytes(out)
+
+
+def aes_gcm_encrypt(key, nonce, plaintext, aad):
+    rk = expand_key(key)
+    h_int = int.from_bytes(aes_encrypt_block(rk, b"\x00" * 16), "big")
+    j0 = _gcm_j0(h_int, nonce)
+    ct = _gctr(rk, _inc32(j0), plaintext)
+    s = _ghash(h_int, aad, ct)
+    t_mask = aes_encrypt_block(rk, j0)
+    tag = bytes(s[i] ^ t_mask[i] for i in range(16))
+    return ct + tag
+
+
+def aes_gcm_decrypt(key, nonce, ct_and_tag, aad):
+    if len(ct_and_tag) < 16:
+        return None
+    ct = ct_and_tag[:-16]
+    tag = ct_and_tag[-16:]
+    rk = expand_key(key)
+    h_int = int.from_bytes(aes_encrypt_block(rk, b"\x00" * 16), "big")
+    j0 = _gcm_j0(h_int, nonce)
+    s = _ghash(h_int, aad, ct)
+    t_mask = aes_encrypt_block(rk, j0)
+    expected = bytes(s[i] ^ t_mask[i] for i in range(16))
+    import hmac as _hmac
+    if not _hmac.compare_digest(expected, tag):
+        return None
+    return _gctr(rk, _inc32(j0), ct)
+"#
+
+pub const SHIM_CRYPTO_FERNET: str = r#"
+import base64
+import hashlib
+import hmac
+import os
+import struct
+import time
+
+from cryptography._aes_core import aes_cbc_pkcs7_decrypt, aes_cbc_pkcs7_encrypt
+
+_MAX_CLOCK_SKEW = 60
+
+
+class InvalidToken(Exception):
+    pass
+
+
+class Fernet:
+    def __init__(self, key, backend=None):
+        if isinstance(key, str):
+            key = key.encode("ascii")
+        try:
+            raw = base64.urlsafe_b64decode(key)
+        except Exception as exc:
+            raise ValueError("Fernet key must be 32 url-safe base64-encoded bytes.") from exc
+        if len(raw) != 32:
+            raise ValueError("Fernet key must be 32 url-safe base64-encoded bytes.")
+        self._signing_key = raw[:16]
+        self._encryption_key = raw[16:]
+
+    @classmethod
+    def generate_key(cls):
+        return base64.urlsafe_b64encode(os.urandom(32))
+
+    def encrypt(self, data):
+        return self.encrypt_at_time(data, int(time.time()))
+
+    def encrypt_at_time(self, data, current_time):
+        iv = os.urandom(16)
+        return self._encrypt_from_parts(data, current_time, iv)
+
+    def _encrypt_from_parts(self, data, current_time, iv):
+        if not isinstance(data, bytes):
+            raise TypeError("data must be bytes.")
+        ct = aes_cbc_pkcs7_encrypt(self._encryption_key, iv, data)
+        basic = b"\x80" + struct.pack(">Q", int(current_time)) + iv + ct
+        sig = hmac.new(self._signing_key, basic, hashlib.sha256).digest()
+        return base64.urlsafe_b64encode(basic + sig)
+
+    def decrypt(self, token, ttl=None):
+        return self.decrypt_at_time(token, ttl, int(time.time()))
+
+    def decrypt_at_time(self, token, ttl, current_time):
+        if isinstance(token, str):
+            token = token.encode("ascii")
+        if not isinstance(token, bytes):
+            raise TypeError("token must be bytes or str.")
+        try:
+            raw = base64.urlsafe_b64decode(token)
+        except Exception as exc:
+            raise InvalidToken from exc
+        if len(raw) < 1 + 8 + 16 + 16 + 32 or raw[0] != 0x80:
+            raise InvalidToken
+        ts = struct.unpack(">Q", raw[1:9])[0]
+        if ttl is not None:
+            if ts + ttl < current_time:
+                raise InvalidToken
+            if current_time + _MAX_CLOCK_SKEW < ts:
+                raise InvalidToken
+        basic = raw[:-32]
+        sig = raw[-32:]
+        expected = hmac.new(self._signing_key, basic, hashlib.sha256).digest()
+        if not hmac.compare_digest(expected, sig):
+            raise InvalidToken
+        iv = raw[9:25]
+        ct = raw[25:-32]
+        plain = aes_cbc_pkcs7_decrypt(self._encryption_key, iv, ct)
+        if plain is None:
+            raise InvalidToken
+        return plain
+
+    def extract_timestamp(self, token):
+        if isinstance(token, str):
+            token = token.encode("ascii")
+        try:
+            raw = base64.urlsafe_b64decode(token)
+        except Exception as exc:
+            raise InvalidToken from exc
+        if len(raw) < 1 + 8 + 16 + 16 + 32 or raw[0] != 0x80:
+            raise InvalidToken
+        basic = raw[:-32]
+        sig = raw[-32:]
+        expected = hmac.new(self._signing_key, basic, hashlib.sha256).digest()
+        if not hmac.compare_digest(expected, sig):
+            raise InvalidToken
+        return struct.unpack(">Q", raw[1:9])[0]
+
+
+class MultiFernet:
+    def __init__(self, fernets):
+        fernets = list(fernets)
+        if not fernets:
+            raise ValueError("MultiFernet requires at least one Fernet instance")
+        self._fernets = fernets
+
+    def encrypt(self, msg):
+        return self._fernets[0].encrypt(msg)
+
+    def encrypt_at_time(self, msg, current_time):
+        return self._fernets[0].encrypt_at_time(msg, current_time)
+
+    def decrypt(self, msg, ttl=None):
+        for f in self._fernets:
+            try:
+                return f.decrypt(msg, ttl=ttl)
+            except InvalidToken:
+                pass
+        raise InvalidToken
+
+    def decrypt_at_time(self, msg, ttl, current_time):
+        for f in self._fernets:
+            try:
+                return f.decrypt_at_time(msg, ttl, current_time)
+            except InvalidToken:
+                pass
+        raise InvalidToken
+
+    def rotate(self, msg):
+        for f in self._fernets:
+            try:
+                ts = f.extract_timestamp(msg)
+                p = f.decrypt(msg)
+                return self._fernets[0].encrypt_at_time(p, ts)
+            except InvalidToken:
+                pass
+        raise InvalidToken
+"#
+
+pub const SHIM_CRYPTO_AEAD: str = r#"
+import os
+from cryptography.exceptions import InvalidTag
+from cryptography._aes_core import aes_gcm_decrypt, aes_gcm_encrypt
+
+
+class AESGCM:
+    def __init__(self, key):
+        if not isinstance(key, (bytes, bytearray, memoryview)):
+            raise TypeError("key must be bytes-like")
+        key = bytes(key)
+        if len(key) not in (16, 24, 32):
+            raise ValueError("AESGCM key must be 128, 192, or 256 bits.")
+        self._key = key
+
+    @classmethod
+    def generate_key(cls, bit_length):
+        if bit_length not in (128, 192, 256):
+            raise ValueError("bit_length must be 128, 192, or 256")
+        return os.urandom(bit_length // 8)
+
+    def encrypt(self, nonce, data, associated_data):
+        if not isinstance(nonce, (bytes, bytearray, memoryview)) or len(nonce) == 0:
+            raise ValueError("Nonce must be at least 1 byte")
+        aad = b"" if associated_data is None else bytes(associated_data)
+        return aes_gcm_encrypt(self._key, bytes(nonce), bytes(data), aad)
+
+    def decrypt(self, nonce, data, associated_data):
+        if not isinstance(nonce, (bytes, bytearray, memoryview)) or len(nonce) == 0:
+            raise ValueError("Nonce must be at least 1 byte")
+        aad = b"" if associated_data is None else bytes(associated_data)
+        plain = aes_gcm_decrypt(self._key, bytes(nonce), bytes(data), aad)
+        if plain is None:
+            raise InvalidTag()
+        return plain
+"#
+
+pub const SHIM_CRYPTO_HASHES: str = r#"
+class HashAlgorithm:
+    name = ""
+    digest_size = 0
+
+class SHA256(HashAlgorithm):
+    name = "sha256"
+    digest_size = 32
+
+class SHA384(HashAlgorithm):
+    name = "sha384"
+    digest_size = 48
+
+class SHA512(HashAlgorithm):
+    name = "sha512"
+    digest_size = 64
+
+class SHA1(HashAlgorithm):
+    name = "sha1"
+    digest_size = 20
+"#
+
+pub const SHIM_CRYPTO_PBKDF2: str = r#"
+import hashlib
+import hmac as _hmac
+from cryptography.exceptions import InvalidKey
+
+
+class PBKDF2HMAC:
+    def __init__(self, algorithm, length, salt, iterations, backend=None):
+        self._alg = algorithm.name
+        self._length = length
+        self._salt = bytes(salt)
+        self._iterations = int(iterations)
+
+    def derive(self, key_material):
+        return hashlib.pbkdf2_hmac(self._alg, bytes(key_material), self._salt, self._iterations, self._length)
+
+    def verify(self, key_material, expected_key):
+        if not _hmac.compare_digest(self.derive(key_material), bytes(expected_key)):
+            raise InvalidKey("Keys do not match.")
+"#
+
+pub const SHIM_HTTPX2_INIT: str = r#"
+from collections.abc import Mapping
+
+
+class Headers(Mapping):
+    def __init__(self, headers=None):
+        self._store = {}
+        if isinstance(headers, Mapping):
+            for k, v in headers.items():
+                self._store[str(k).lower()] = (str(k), str(v))
+        elif headers:
+            for k, v in headers:
+                self._store[str(k).lower()] = (str(k), str(v))
+
+    def __getitem__(self, key):
+        return self._store[str(key).lower()][1]
+
+    def get(self, key, default=None):
+        item = self._store.get(str(key).lower())
+        return item[1] if item is not None else default
+
+    def __iter__(self):
+        return (v[0] for v in self._store.values())
+
+    def __len__(self):
+        return len(self._store)
+
+    def items(self):
+        return [(v[0], v[1]) for v in self._store.values()]
+
+    def __repr__(self):
+        return f"Headers({dict(self.items())!r})"
+
+
+class Timeout:
+    def __init__(self, timeout=None, *, connect=None, read=None, write=None, pool=None):
+        self.connect = connect if connect is not None else timeout
+        self.read = read if read is not None else timeout
+        self.write = write if write is not None else timeout
+        self.pool = pool if pool is not None else timeout
+
+    def __repr__(self):
+        return f"Timeout(connect={self.connect}, read={self.read}, write={self.write}, pool={self.pool})"
+
+
+class Response:
+    def __init__(self, status_code=200, *, content=b"", text=None, headers=None, json=None):
+        import json as _json
+        self.status_code = int(status_code)
+        self.headers = Headers(headers or {})
+        if json is not None:
+            self.content = _json.dumps(json).encode("utf-8")
+        elif text is not None:
+            self.content = text.encode("utf-8")
+        else:
+            self.content = content if isinstance(content, bytes) else bytes(content)
+
+    @property
+    def text(self):
+        return self.content.decode("utf-8", errors="replace")
+
+    def json(self):
+        import json as _json
+        return _json.loads(self.content.decode("utf-8"))
+
+
+class HTTPError(Exception):
+    pass
+
+class RequestError(HTTPError):
+    pass
+
+class ConnectError(RequestError):
+    pass
+
+class TimeoutException(RequestError):
+    pass
+
+class HTTPStatusError(HTTPError):
+    def __init__(self, message, *, request=None, response=None):
+        super().__init__(message)
+        self.request = request
+        self.response = response
+
+
+class Client:
+    def __init__(self, *args, **kwargs):
+        self._closed = False
+    def __enter__(self): return self
+    def __exit__(self, *a): self._closed = True
+    def close(self): self._closed = True
+
+
+class AsyncClient(Client):
+    async def __aenter__(self): return self
+    async def __aexit__(self, *a): self._closed = True
+    async def aclose(self): self._closed = True
+"#
+
+pub const SHIM_PYDANTIC_INIT: str = r#"
+import copy
+import json
+import types
+import typing
+from typing import Any, get_args, get_origin
+
+_MISSING = object()
+
+
+class ValidationError(ValueError):
+    def __init__(self, title, errors):
+        self._title = title
+        self._errors = list(errors)
+        parts = [f"{'.'.join(str(x) for x in e.get('loc', ()))}: {e.get('msg', 'invalid')}" for e in self._errors]
+        super().__init__(f"{len(self._errors)} validation error(s) for {title}: " + "; ".join(parts))
+
+    def errors(self, *, include_url=True, include_context=True, include_input=True):
+        return [dict(e) for e in self._errors]
+
+    def error_count(self):
+        return len(self._errors)
+
+
+def ConfigDict(**kwargs):
+    return dict(kwargs)
+
+
+class FieldInfo:
+    def __init__(self, default=_MISSING, *, default_factory=None, alias=None, description=None,
+                 discriminator=None, min_length=None, max_length=None, ge=None, le=None, gt=None, lt=None, **kw):
+        self.default = default
+        self.default_factory = default_factory
+        self.alias = alias
+        self.description = description
+        self.discriminator = discriminator
+        self.min_length = min_length
+        self.max_length = max_length
+        self.ge = ge
+        self.le = le
+        self.gt = gt
+        self.lt = lt
+        self.extra = kw
+
+
+def Field(default=_MISSING, **kwargs):
+    if default is ...:
+        default = _MISSING
+    return FieldInfo(default=default, **kwargs)
+
+
+def PrivateAttr(default=_MISSING, *, default_factory=None):
+    return FieldInfo(default=default, default_factory=default_factory)
+
+
+def field_validator(*fields, mode="after", **kwargs):
+    def deco(fn):
+        fn._pydantic_field_validator = (fields, mode)
+        return fn
+    return deco
+
+
+def model_validator(*, mode="after"):
+    def deco(fn):
+        fn._pydantic_model_validator = mode
+        return fn
+    return deco
+
+
+def computed_field(fn=None, **kwargs):
+    if fn is not None:
+        return property(fn)
+    return property
+
+
+def _is_annotated(tp):
+    return get_origin(tp) is typing.Annotated
+
+
+def _unwrap_annotated(tp):
+    meta = []
+    while _is_annotated(tp):
+        args = get_args(tp)
+        tp = args[0]
+        meta.extend(args[1:])
+    return tp, meta
+
+
+def _coerce_value(tp, val, strict=False, loc=()):
+    tp, meta = _unwrap_annotated(tp)
+    if tp is Any or tp is object:
+        return val
+    origin = get_origin(tp)
+    args = get_args(tp)
+    if origin is typing.Literal:
+        if val in args:
+            return val
+        raise ValidationError("Literal", [{"loc": loc, "msg": f"Input should be one of {args!r}", "type": "literal_error", "input": val}])
+    if origin is typing.Union or origin is types.UnionType or isinstance(tp, types.UnionType):
+        # Discriminator fast path
+        disc = None
+        for m in meta:
+            if isinstance(m, FieldInfo) and m.discriminator:
+                disc = m.discriminator
+        if disc and isinstance(val, dict) and disc in val:
+            dv = val[disc]
+            for opt in args:
+                if isinstance(opt, type) and issubclass(opt, BaseModel):
+                    f_ann = opt._all_annotations().get(disc)
+                    if f_ann is not None:
+                        u_ann, _ = _unwrap_annotated(f_ann)
+                        if get_origin(u_ann) is typing.Literal and dv in get_args(u_ann):
+                            return opt.model_validate(val)
+        last_err = None
+        for opt in args:
+            if opt is type(None):
+                if val is None:
+                    return None
+                continue
+            try:
+                return _coerce_value(opt, val, strict=strict, loc=loc)
+            except ValidationError as e:
+                last_err = e
+        if val is None and type(None) in args:
+            return None
+        if last_err is not None:
+            raise last_err
+        raise ValidationError("Union", [{"loc": loc, "msg": "Input does not match union", "type": "union_error", "input": val}])
+    if tp is bool:
+        if isinstance(val, bool):
+            return val
+        raise ValidationError("bool", [{"loc": loc, "msg": "Input should be a valid boolean", "type": "bool_type", "input": val}])
+    if tp is int:
+        if isinstance(val, bool):
+            raise ValidationError("int", [{"loc": loc, "msg": "Input should be a valid integer", "type": "int_type", "input": val}])
+        if isinstance(val, int):
+            return val
+        if not strict and isinstance(val, str):
+            try:
+                return int(val)
+            except ValueError:
+                pass
+        raise ValidationError("int", [{"loc": loc, "msg": "Input should be a valid integer", "type": "int_type", "input": val}])
+    if tp is float:
+        if isinstance(val, bool):
+            raise ValidationError("float", [{"loc": loc, "msg": "Input should be a valid number", "type": "float_type", "input": val}])
+        if isinstance(val, (int, float)):
+            return float(val)
+        if not strict and isinstance(val, str):
+            try:
+                return float(val)
+            except ValueError:
+                pass
+        raise ValidationError("float", [{"loc": loc, "msg": "Input should be a valid number", "type": "float_type", "input": val}])
+    if tp is str:
+        if isinstance(val, str):
+            return val
+        raise ValidationError("str", [{"loc": loc, "msg": "Input should be a valid string", "type": "string_type", "input": val}])
+    if origin is dict:
+        if not isinstance(val, dict):
+            raise ValidationError("dict", [{"loc": loc, "msg": "Input should be a valid dictionary", "type": "dict_type", "input": val}])
+        kt = args[0] if len(args) >= 1 else Any
+        vt = args[1] if len(args) >= 2 else Any
+        out = {}
+        for k, v in val.items():
+            ck = _coerce_value(kt, k, strict=False, loc=(*loc, k))
+            cv = _coerce_value(vt, v, strict=strict, loc=(*loc, ck))
+            out[ck] = cv
+        return out
+    if origin is list:
+        if not isinstance(val, list):
+            raise ValidationError("list", [{"loc": loc, "msg": "Input should be a valid list", "type": "list_type", "input": val}])
+        et = args[0] if args else Any
+        return [_coerce_value(et, item, strict=strict, loc=(*loc, i)) for i, item in enumerate(val)]
+    if origin is tuple:
+        if not isinstance(val, (list, tuple)):
+            raise ValidationError("tuple", [{"loc": loc, "msg": "Input should be a valid tuple", "type": "tuple_type", "input": val}])
+        if len(args) == 2 and args[1] is Ellipsis:
+            return tuple(_coerce_value(args[0], item, strict=strict, loc=(*loc, i)) for i, item in enumerate(val))
+        return tuple(val)
+    if isinstance(tp, type) and issubclass(tp, BaseModel):
+        if isinstance(val, tp):
+            return val
+        if isinstance(val, dict):
+            return tp.model_validate(val)
+        raise ValidationError(tp.__name__, [{"loc": loc, "msg": f"Input should be a valid {tp.__name__}", "type": "model_type", "input": val}])
+    return val
+
+
+class BaseModel:
+    model_config = {}
+    model_fields = {}
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        fields = {}
+        for base in reversed(cls.__mro__):
+            anns = base.__dict__.get("__annotations__", {})
+            for name, ann in anns.items():
+                if name.startswith("_") or name in ("model_config", "model_fields"):
+                    continue
+                default = base.__dict__.get(name, _MISSING)
+                if isinstance(default, FieldInfo):
+                    fields[name] = (ann, default)
+                else:
+                    fields[name] = (ann, FieldInfo(default=default))
+        cls.model_fields = fields
+
+    @classmethod
+    def _all_annotations(cls):
+        return {k: v[0] for k, v in cls.model_fields.items()}
+
+    def __init__(self, **data):
+        cfg = getattr(self, "model_config", {}) or {}
+        strict = bool(cfg.get("strict", False))
+        extra_mode = cfg.get("extra", "ignore")
+        vals = {}
+        errors = []
+        for name, (ann, finfo) in self.model_fields.items():
+            if name in data:
+                raw = data[name]
+            elif finfo.alias and finfo.alias in data:
+                raw = data[finfo.alias]
+            elif finfo.default is not _MISSING:
+                raw = copy.deepcopy(finfo.default)
+            elif finfo.default_factory is not None:
+                raw = finfo.default_factory()
+            else:
+                errors.append({"loc": (name,), "msg": "Field required", "type": "missing", "input": data})
+                continue
+            try:
+                coerced = _coerce_value(ann, raw, strict=strict, loc=(name,))
+                if finfo.min_length is not None and hasattr(coerced, "__len__") and len(coerced) < finfo.min_length:
+                    raise ValidationError(type(self).__name__, [{"loc": (name,), "msg": f"min_length={finfo.min_length}", "type": "too_short", "input": raw}])
+                vals[name] = coerced
+            except ValidationError as ve:
+                errors.extend(ve.errors())
+        if errors:
+            raise ValidationError(type(self).__name__, errors)
+        if extra_mode == "allow":
+            for k, v in data.items():
+                if k not in vals:
+                    vals[k] = v
+        for k, v in vals.items():
+            object.__setattr__(self, k, v)
+
+    @classmethod
+    def model_validate(cls, obj):
+        if isinstance(obj, cls):
+            return obj
+        if isinstance(obj, dict):
+            return cls(**obj)
+        raise ValidationError(cls.__name__, [{"loc": (), "msg": "Input should be a valid dict", "type": "model_type", "input": obj}])
+
+    @classmethod
+    def model_validate_json(cls, json_data):
+        if isinstance(json_data, (bytes, bytearray)):
+            json_data = json_data.decode("utf-8")
+        try:
+            parsed = json.loads(json_data)
+        except Exception as exc:
+            raise ValidationError(cls.__name__, [{"loc": (), "msg": f"Invalid JSON: {exc}", "type": "json_invalid", "input": json_data}]) from exc
+        return cls.model_validate(parsed)
+
+    def model_dump(self, *, exclude_none=False):
+        out = {}
+        for name in self.model_fields:
+            v = getattr(self, name)
+            if exclude_none and v is None:
+                continue
+            if isinstance(v, BaseModel):
+                v = v.model_dump(exclude_none=exclude_none)
+            elif isinstance(v, dict):
+                v = {dk: (dv.model_dump(exclude_none=exclude_none) if isinstance(dv, BaseModel) else dv) for dk, dv in v.items()}
+            elif isinstance(v, list):
+                v = [(iv.model_dump(exclude_none=exclude_none) if isinstance(iv, BaseModel) else iv) for iv in v]
+            out[name] = v
+        return out
+
+    def model_dump_json(self, *, exclude_none=False):
+        return json.dumps(self.model_dump(exclude_none=exclude_none))
+
+    def __eq__(self, other):
+        return type(self) is type(other) and self.model_dump() == other.model_dump()
+
+    def __repr__(self):
+        parts = ", ".join(f"{k}={getattr(self, k)!r}" for k in self.model_fields)
+        return f"{type(self).__name__}({parts})"
+
+
+class RootModel(BaseModel):
+    def __class_getitem__(cls, item):
+        return cls
+
+
+class TypeAdapter:
+    def __init__(self, tp):
+        self._tp = tp
+
+    def validate_python(self, value):
+        return _coerce_value(self._tp, value, strict=False, loc=())
+
+    def validate_json(self, json_data):
+        if isinstance(json_data, (bytes, bytearray)):
+            json_data = json_data.decode("utf-8")
+        try:
+            parsed = json.loads(json_data)
+        except Exception as exc:
+            raise ValidationError("TypeAdapter", [{"loc": (), "msg": f"Invalid JSON: {exc}", "type": "json_invalid", "input": json_data}]) from exc
+        return self.validate_python(parsed)
+"#
+
+pub const SHIM_TYPESAFE_SDK_INIT: str = r#"
+import json
+import math
+import time
+from email.utils import parsedate_to_datetime
+from functools import cached_property
+from typing import Annotated, Any, Literal
+
+import httpx2
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+__version__ = "0.7.4"
+
+_MAX_ERR_BODY = 500
+_REQ_ID_HDR = "x-typesafe-request-id"
+_RETRY_HDR = "retry-after"
+_RETRY_MS_HDR = "retry-after-ms"
+
+
+def _parse_retry_after(headers):
+    for name, mult in ((_RETRY_MS_HDR, 1), (_RETRY_HDR, 1000)):
+        raw = headers.get(name) if hasattr(headers, "get") else None
+        if raw is None:
+            continue
+        try:
+            v = float(str(raw).strip() or "0")
+        except ValueError:
+            if name == _RETRY_HDR:
+                try:
+                    return max(0.0, (parsedate_to_datetime(raw).timestamp() - time.time()) * 1000)
+                except Exception:
+                    pass
+        else:
+            if math.isfinite(v):
+                if v >= 0:
+                    d = v * mult
+                    if math.isfinite(d):
+                        return d
+                elif name == _RETRY_HDR:
+                    return None
+    return None
+
+
+def _extract_message(body):
+    if isinstance(body, str):
+        return body or None
+    if not isinstance(body, dict):
+        return None
+    for k in ("error", "message", "detail"):
+        val = body.get(k)
+        if isinstance(val, str):
+            return val
+        if isinstance(val, dict) and isinstance(val.get("message"), str):
+            return val["message"]
+        if k == "detail" and isinstance(val, list):
+            parts = []
+            for e in val:
+                if isinstance(e, dict) and isinstance(e.get("msg"), str):
+                    loc = e.get("loc")
+                    path = ".".join(str(x) for x in loc if x != "body") if isinstance(loc, list) else ""
+                    parts.append(f"{path}: {e['msg']}" if path else e["msg"])
+            return "; ".join(parts) or None
+    return None
+
+
+class TypeSafeError(Exception):
+    pass
+
+
+class TypeSafeAPIError(TypeSafeError):
+    def __init__(self, status, body, headers, message=None, endpoint=None):
+        super().__init__(status, body, headers, message, endpoint)
+        self.status = status
+        self.body = body
+        self.headers = headers
+        self.endpoint = endpoint
+        if message is None:
+            detail = _extract_message(body)
+            if detail:
+                message = detail
+            elif body is None:
+                message = "status code (no body)"
+            else:
+                raw = body if isinstance(body, str) else json.dumps(body)
+                message = raw[:_MAX_ERR_BODY] + "…" if len(raw) > _MAX_ERR_BODY else raw
+        self._message = message
+
+    def __str__(self):
+        msg = f"{self.status} {self._message}" if self._message else str(self.status)
+        if self.endpoint is not None:
+            msg = f"{self.endpoint}: {msg}"
+        if self.request_id is not None:
+            msg += f" (request_id={self.request_id})"
+        return msg
+
+    def __repr__(self):
+        return f"{type(self).__name__}({str(self)!r})"
+
+    @property
+    def request_id(self):
+        return self.headers.get(_REQ_ID_HDR) if hasattr(self.headers, "get") else None
+
+
+class TypeSafeBadRequestError(TypeSafeAPIError): pass
+class TypeSafeAuthenticationError(TypeSafeAPIError): pass
+class TypeSafePermissionDeniedError(TypeSafeAPIError): pass
+class TypeSafeNotFoundError(TypeSafeAPIError): pass
+class TypeSafeUnprocessableEntityError(TypeSafeAPIError): pass
+class TypeSafeInternalServerError(TypeSafeAPIError): pass
+
+
+class TypeSafeRateLimitError(TypeSafeAPIError):
+    def __init__(self, status, body, headers, message=None, endpoint=None):
+        super().__init__(status, body, headers, message, endpoint)
+        self.retry_after_ms = _parse_retry_after(headers)
+
+
+class TypeSafeAPIConnectionError(TypeSafeError, ConnectionError):
+    pass
+
+
+class TypeSafeAPITimeoutError(TypeSafeAPIConnectionError, TimeoutError):
+    def __init__(self, timeout):
+        super().__init__(timeout)
+        self.timeout = timeout
+
+    def __str__(self):
+        return f"Request timed out (timeout={self.timeout})."
+
+    def __repr__(self):
+        return f"{type(self).__name__}({str(self)!r})"
+
+
+class TypeSafeAPIResponseValidationError(TypeSafeAPIError):
+    def __init__(self, status, body, headers, field_path, endpoint=None):
+        self.field_path = field_path
+        msg = f"Invalid response payload at {field_path}" if field_path else "Invalid response payload"
+        super().__init__(status, body, headers, message=msg, endpoint=endpoint)
+
+
+class Choice(BaseModel):
+    type: Literal["choice"] = "choice"
+    instructions: Any = None
+    criteria: dict[str, Any]
+
+
+class Score(BaseModel):
+    type: Literal["score"] = "score"
+    instructions: Any = None
+    criteria: list[Any] = Field(..., min_length=1)
+
+
+class Noul(BaseModel):
+    type: Literal["noul"] = "noul"
+    instructions: Any = None
+    criteria: Any = None
+
+
+ChoiceModel = Choice
+ScoreModel = Score
+NoulModel = Noul
+NoulCriteria = dict
+Question = Any
+QuestionModel = Any
+Questions = dict
+
+
+class NoulAnswer(BaseModel):
+    model_config = ConfigDict(extra="ignore", frozen=True, strict=True)
+    type: Literal["noul"] = "noul"
+    noul: float
+
+
+class ChoiceAnswer(BaseModel):
+    model_config = ConfigDict(extra="ignore", frozen=True, strict=True)
+    type: Literal["choice"] = "choice"
+    choice: str
+    confidence: float
+    probabilities: dict[str, float]
+
+
+class ScoreAnswer(BaseModel):
+    model_config = ConfigDict(extra="ignore", frozen=True, strict=True)
+    type: Literal["score"] = "score"
+    score: float
+    confidence: float
+    legend: dict[int, Any]
+    probabilities: dict[int, float]
+
+
+Answer = Annotated[NoulAnswer | ChoiceAnswer | ScoreAnswer, Field(discriminator="type")]
+
+
+class Usage(BaseModel):
+    model_config = ConfigDict(extra="ignore", frozen=True, strict=True)
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+
+
+class SystemOneResponse(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    model: str
+    usage: Usage
+    answers: dict[str, Answer] = Field(default_factory=dict)
+
+    @cached_property
+    def nouls(self):
+        return {k: v for k, v in self.answers.items() if isinstance(v, NoulAnswer)}
+
+    @cached_property
+    def choices(self):
+        return {k: v for k, v in self.answers.items() if isinstance(v, ChoiceAnswer)}
+
+    @cached_property
+    def scores(self):
+        return {k: v for k, v in self.answers.items() if isinstance(v, ScoreAnswer)}
+
+
+class ModelMetadata(BaseModel):
+    name: str
+    description: str
+    release_date: str
+
+
+class ListModelsResponse(BaseModel):
+    models: tuple[ModelMetadata, ...]
+
+
+class RetryPolicy:
+    def __init__(self, **kwargs):
+        for k, v in kwargs.items():
+            setattr(self, k, v)
+
+
+class TypeSafeClient:
+    def __init__(self, *args, **kwargs):
+        raise RuntimeError("TypeSafeClient live calls are disabled in pure-Blood offline shim")
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+
+
+class AsyncTypeSafeClient(TypeSafeClient):
+    async def __aenter__(self): return self
+    async def __aexit__(self, *a): return False
+"#
+
+pub const SHIM_PSYCOPG_ERRORS: str = r#"
+class Diagnostic:
+    def __init__(self, err_dict=None):
+        d = err_dict or {}
+        self.sqlstate = d.get("sqlstate", "")
+        self.severity = d.get("severity", "ERROR")
+        self.message_primary = d.get("message", "")
+        self.message_detail = d.get("detail", "")
+        self.constraint_name = d.get("constraint_name", "") or None
+        self.table_name = d.get("table_name", "") or None
+        self.column_name = d.get("column_name", "") or None
+
+
+class Error(Exception):
+    def __init__(self, *args, sqlstate=None, diag=None):
+        super().__init__(*args)
+        self.sqlstate = sqlstate
+        self.diag = diag if diag is not None else Diagnostic({"sqlstate": sqlstate or "", "message": str(args[0]) if args else ""})
+
+
+class Warning(Exception): pass
+class InterfaceError(Error): pass
+class DatabaseError(Error): pass
+class DataError(DatabaseError): pass
+class OperationalError(DatabaseError): pass
+class IntegrityError(DatabaseError): pass
+class InternalError(DatabaseError): pass
+class ProgrammingError(DatabaseError): pass
+class NotSupportedError(DatabaseError): pass
+
+class RestrictViolation(IntegrityError): pass
+class NotNullViolation(IntegrityError): pass
+class ForeignKeyViolation(IntegrityError): pass
+class UniqueViolation(IntegrityError): pass
+class CheckViolation(IntegrityError): pass
+class ExclusionViolation(IntegrityError): pass
+
+class StringDataRightTruncation(DataError): pass
+class NumericValueOutOfRange(DataError): pass
+class InvalidDatetimeFormat(DataError): pass
+class InvalidParameterValue(DataError): pass
+class InvalidTextRepresentation(DataError): pass
+
+class InsufficientPrivilege(ProgrammingError): pass
+class SyntaxError(ProgrammingError): pass
+class UndefinedColumn(ProgrammingError): pass
+class UndefinedObject(ProgrammingError): pass
+class DuplicateObject(ProgrammingError): pass
+class UndefinedFunction(ProgrammingError): pass
+class UndefinedTable(ProgrammingError): pass
+class DuplicateDatabase(ProgrammingError): pass
+class DuplicateTable(ProgrammingError): pass
+class InvalidColumnReference(ProgrammingError): pass
+class ActiveSqlTransaction(ProgrammingError): pass
+class ReadOnlySqlTransaction(ProgrammingError): pass
+class InFailedSqlTransaction(ProgrammingError): pass
+class DependentObjectsStillExist(ProgrammingError): pass
+class InvalidSchemaName(ProgrammingError): pass
+class FeatureNotSupported(NotSupportedError): pass
+
+class SerializationFailure(OperationalError): pass
+class DeadlockDetected(OperationalError): pass
+class LockNotAvailable(OperationalError): pass
+class QueryCanceled(OperationalError): pass
+class AdminShutdown(OperationalError): pass
+
+class RaiseException(DatabaseError): pass
+class NoDataFound(DatabaseError): pass
+
+_BY_NAME = {k: v for k, v in list(globals().items()) if isinstance(v, type) and issubclass(v, Error)}
+_BY_CODE = {
+    "23001": RestrictViolation, "23502": NotNullViolation, "23503": ForeignKeyViolation,
+    "23505": UniqueViolation, "23514": CheckViolation, "23P01": ExclusionViolation,
+    "22001": StringDataRightTruncation, "22003": NumericValueOutOfRange,
+    "22007": InvalidDatetimeFormat, "22023": InvalidParameterValue, "22P02": InvalidTextRepresentation,
+    "42501": InsufficientPrivilege, "42601": SyntaxError, "42703": UndefinedColumn,
+    "42704": UndefinedObject, "42710": DuplicateObject, "42883": UndefinedFunction,
+    "42P01": UndefinedTable, "42P04": DuplicateDatabase, "42P07": DuplicateTable,
+    "42P10": InvalidColumnReference, "40001": SerializationFailure, "40P01": DeadlockDetected,
+    "55P03": LockNotAvailable, "57014": QueryCanceled, "57P01": AdminShutdown,
+    "25001": ActiveSqlTransaction, "25006": ReadOnlySqlTransaction, "25P02": InFailedSqlTransaction,
+    "2BP01": DependentObjectsStillExist, "P0001": RaiseException, "P0002": NoDataFound,
+    "3F000": InvalidSchemaName, "0A000": FeatureNotSupported,
+}
+
+
+for _code, _cls in _BY_CODE.items():
+    _cls.sqlstate = _code
+
+
+def lookup(sqlstate):
+    if sqlstate in _BY_CODE:
+        return _BY_CODE[sqlstate]
+    if isinstance(sqlstate, str):
+        if sqlstate.startswith("23"): return IntegrityError
+        if sqlstate.startswith("22"): return DataError
+        if sqlstate.startswith("42") or sqlstate.startswith("25"): return ProgrammingError
+        if sqlstate.startswith(("08", "28", "40", "53", "55", "57")): return OperationalError
+    return Error
+
+
+def make_error(err_dict):
+    cls = _BY_NAME.get(err_dict.get("exc_class", "")) or lookup(err_dict.get("sqlstate", ""))
+    msg = err_dict.get("message", "postgres error")
+    detail = err_dict.get("detail", "")
+    full = f"{msg}\nDETAIL:  {detail}" if detail else msg
+    return cls(full, sqlstate=err_dict.get("sqlstate", ""), diag=Diagnostic(err_dict))
+"#
+
+pub const SHIM_PSYCOPG_ROWS: str = r#"
+from collections import namedtuple
+
+
+def tuple_row(cursor):
+    def make_row(values):
+        return tuple(values)
+    return make_row
+
+
+def dict_row(cursor):
+    desc = cursor.description or []
+    names = [c.name for c in desc]
+    def make_row(values):
+        return dict(zip(names, values))
+    return make_row
+
+
+def namedtuple_row(cursor):
+    desc = cursor.description or []
+    names = [c.name for c in desc]
+    Row = namedtuple("Row", names, rename=True)
+    def make_row(values):
+        return Row(*values)
+    return make_row
+
+
+def scalar_row(cursor):
+    def make_row(values):
+        return values[0] if values else None
+    return make_row
+
+
+def class_row(cls):
+    def factory(cursor):
+        desc = cursor.description or []
+        names = [c.name for c in desc]
+        def make_row(values):
+            return cls(**dict(zip(names, values)))
+        return make_row
+    return factory
+
+
+def kwargs_row(func):
+    def factory(cursor):
+        desc = cursor.description or []
+        names = [c.name for c in desc]
+        def make_row(values):
+            return func(**dict(zip(names, values)))
+        return make_row
+    return factory
+
+
+def args_row(func):
+    def factory(cursor):
+        def make_row(values):
+            return func(*values)
+        return make_row
+    return factory
+"#
+
+pub const SHIM_PSYCOPG_SQL: str = r#"
+import datetime
+import decimal
+import json
+import re
+import uuid
+
+
+def _quote_ident(name):
+    return '"' + str(name).replace('"', '""') + '"'
+
+
+def _quote_literal(val):
+    if val is None:
+        return "NULL"
+    if type(val).__name__ in ("Jsonb", "Json") and callable(getattr(val, "dumps", None)):
+        return "'" + str(val.dumps()).replace("'", "''") + "'"
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, (int, float, decimal.Decimal)):
+        return str(val)
+    if isinstance(val, (bytes, bytearray, memoryview)):
+        return "'\\x" + bytes(val).hex() + "'::bytea"
+    if isinstance(val, (datetime.datetime, datetime.date, uuid.UUID)):
+        return "'" + str(val).replace("'", "''") + "'"
+    if isinstance(val, list):
+        return "ARRAY[" + ", ".join(_quote_literal(x) for x in val) + "]"
+    return "'" + str(val).replace("'", "''") + "'"
+
+
+class Composable:
+    def as_string(self, context=None):
+        raise NotImplementedError
+
+    def __add__(self, other):
+        if isinstance(other, Composable):
+            return Composed([self, other])
+        return NotImplemented
+
+    def __mul__(self, n):
+        return Composed([self] * int(n))
+
+
+class Composed(Composable):
+    def __init__(self, seq):
+        self._seq = list(seq)
+
+    def __iter__(self):
+        return iter(self._seq)
+
+    def __len__(self):
+        return len(self._seq)
+
+    def as_string(self, context=None):
+        parts = []
+        for item in self._seq:
+            if isinstance(item, Composable):
+                parts.append(item.as_string(context))
+            else:
+                parts.append(str(item))
+        return "".join(parts)
+
+    def join(self, joiner):
+        if isinstance(joiner, str):
+            joiner = SQL(joiner)
+        out = []
+        for i, item in enumerate(self._seq):
+            if i > 0:
+                out.append(joiner)
+            out.append(item)
+        return Composed(out)
+
+    def __repr__(self):
+        return f"Composed({self._seq!r})"
+
+
+_FMT_RE = re.compile(r"(\{\{|\}\}|\{[^}]*\})")
+
+
+class SQL(Composable):
+    def __init__(self, string):
+        if not isinstance(string, str):
+            raise TypeError("SQL requires a str")
+        self._str = string
+
+    def as_string(self, context=None):
+        return self._str
+
+    def format(self, *args, **kwargs):
+        parts = []
+        pos = 0
+        auto_idx = 0
+        for m in _FMT_RE.finditer(self._str):
+            if m.start() > pos:
+                parts.append(SQL(self._str[pos:m.start()]))
+            tok = m.group(0)
+            if tok == "{{":
+                parts.append(SQL("{"))
+            elif tok == "}}":
+                parts.append(SQL("}"))
+            else:
+                key = tok[1:-1]
+                if key == "":
+                    val = args[auto_idx]
+                    auto_idx += 1
+                elif key.isdigit():
+                    val = args[int(key)]
+                else:
+                    val = kwargs[key]
+                if not isinstance(val, Composable):
+                    raise TypeError("SQL.format arguments must be Composable")
+                parts.append(val)
+            pos = m.end()
+        if pos < len(self._str):
+            parts.append(SQL(self._str[pos:]))
+        return Composed(parts)
+
+    def join(self, seq):
+        out = []
+        for i, item in enumerate(seq):
+            if i > 0:
+                out.append(self)
+            out.append(item if isinstance(item, Composable) else SQL(str(item)))
+        return Composed(out)
+
+    def __repr__(self):
+        return f"SQL({self._str!r})"
+
+
+class Identifier(Composable):
+    def __init__(self, *strings):
+        if not strings:
+            raise TypeError("Identifier requires at least one string")
+        self._strings = tuple(str(s) for s in strings)
+
+    def as_string(self, context=None):
+        return ".".join(_quote_ident(s) for s in self._strings)
+
+    def __repr__(self):
+        return f"Identifier({', '.join(repr(s) for s in self._strings)})"
+
+
+class Literal(Composable):
+    def __init__(self, wrapped):
+        self._wrapped = wrapped
+
+    def as_string(self, context=None):
+        return _quote_literal(self._wrapped)
+
+    def __repr__(self):
+        return f"Literal({self._wrapped!r})"
+
+
+class Placeholder(Composable):
+    def __init__(self, name=None, format="s"):
+        self._name = name
+        self._format = format
+
+    def as_string(self, context=None):
+        if self._name:
+            return f"%({self._name}){self._format}"
+        return f"%{self._format}"
+
+
+DEFAULT = SQL("DEFAULT")
+NULL = SQL("NULL")
+"#
+
+pub const SHIM_PSYCOPG_TYPES_JSON: str = r#"
+import json
+
+
+class Json:
+    def __init__(self, obj, dumps=None):
+        self.obj = obj
+        self._dumps = dumps or json.dumps
+
+    def dumps(self):
+        return self._dumps(self.obj)
+
+
+class Jsonb(Json):
+    pass
+"#
+
+pub const SHIM_PSYCOPG_TYPES_BINARY: str = r#"
+class Binary:
+    def __init__(self, obj):
+        self.obj = bytes(obj) if obj is not None else b""
+"#
+
+pub const SHIM_PSYCOPG_CONNINFO: str = r#"
+from urllib.parse import unquote, urlsplit, parse_qsl, quote
+
+
+def conninfo_to_dict(conninfo="", **kwargs):
+    out = {}
+    s = (conninfo or "").strip()
+    if s.startswith(("postgresql://", "postgres://")):
+        u = urlsplit(s)
+        if u.username is not None:
+            out["user"] = unquote(u.username)
+        if u.password is not None:
+            out["password"] = unquote(u.password)
+        if u.hostname is not None:
+            out["host"] = u.hostname
+        if u.port is not None:
+            out["port"] = str(u.port)
+        db = u.path.lstrip("/")
+        if db:
+            out["dbname"] = unquote(db)
+        for k, v in parse_qsl(u.query, keep_blank_values=True):
+            out[k] = v
+    elif s:
+        i = 0
+        n = len(s)
+        while i < n:
+            while i < n and s[i].isspace():
+                i += 1
+            if i >= n:
+                break
+            k_start = i
+            while i < n and s[i] != "=" and not s[i].isspace():
+                i += 1
+            key = s[k_start:i]
+            while i < n and (s[i].isspace() or s[i] == "="):
+                i += 1
+            if i < n and s[i] == "'":
+                i += 1
+                buf = []
+                while i < n:
+                    if s[i] == "\\" and i + 1 < n:
+                        buf.append(s[i + 1])
+                        i += 2
+                    elif s[i] == "'":
+                        i += 1
+                        break
+                    else:
+                        buf.append(s[i])
+                        i += 1
+                val = "".join(buf)
+            else:
+                v_start = i
+                while i < n and not s[i].isspace():
+                    i += 1
+                val = s[v_start:i]
+            if key:
+                out[key] = val
+    for k, v in kwargs.items():
+        if v is not None:
+            out[k] = str(v)
+    return out
+
+
+def make_conninfo(conninfo="", **kwargs):
+    d = conninfo_to_dict(conninfo, **kwargs)
+    parts = []
+    for k, v in d.items():
+        vs = str(v)
+        if not vs or any(c.isspace() or c in ("'", "\\") for c in vs):
+            esc = vs.replace("\\", "\\\\").replace("'", "\\'")
+            parts.append(f"{k}='{esc}'")
+        else:
+            parts.append(f"{k}={vs}")
+    return " ".join(parts)
+"#
+
+pub const SHIM_PSYCOPG_ADAPT: str = r#"
+from psycopg.sql import _quote_literal
+
+
+class Transformer:
+    def __init__(self, context=None):
+        self.context = context
+
+    @classmethod
+    def from_context(cls, context=None):
+        return cls(context)
+
+    def as_literal(self, obj):
+        return _quote_literal(obj).encode("utf-8")
+"#
+
+pub const SHIM_PSYCOPG_PQ: str = r#"
+from enum import IntEnum
+
+
+class TransactionStatus(IntEnum):
+    IDLE = 0
+    ACTIVE = 1
+    INTRANS = 2
+    INERROR = 3
+    UNKNOWN = 4
+
+
+class PipelineStatus(IntEnum):
+    OFF = 0
+    ON = 1
+    ABORTED = 2
+"#
+
+pub const SHIM_PSYCOPG_INIT: str = r#"
+import datetime
+import decimal
+import json
+import os
+import re
+import socket
+import uuid
+from collections import namedtuple
+from contextlib import contextmanager
+
+from psycopg import adapt, conninfo, errors, pq, rows, sql
+from psycopg.errors import (
+    DatabaseError, DataError, Error, IntegrityError, InterfaceError,
+    InternalError, NotSupportedError, OperationalError, ProgrammingError, Warning,
+)
+from psycopg.rows import dict_row, namedtuple_row, tuple_row
+from psycopg.types.binary import Binary
+from psycopg.types.json import Json, Jsonb
+
+__version__ = "3.2.0"
+
+Column = namedtuple("Column", ["name", "type_code", "display_size", "internal_size", "precision", "scale", "null_ok"])
+
+
+class _CloneFallbackNeeded(BaseException):
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _make_rpc_req_bytes(payload):
+    req = {
+        "op": payload.get("op", ""),
+        "handle": int(payload.get("handle", 0)),
+        "dsn": str(payload.get("dsn", "")),
+        "autocommit": bool(payload.get("autocommit", False)),
+        "sql": str(payload.get("sql", "")),
+        "params": payload.get("params", []),
+        "batch": payload.get("batch", []),
+        "sp_name": str(payload.get("sp_name", "")),
+        "copy_data": str(payload.get("copy_data", "")),
+        "options": str(payload.get("options", "")),
+    }
+    return (json.dumps(req, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+def _read_sock_line(sock, buf_holder):
+    buf = buf_holder[0]
+    while b"\n" not in buf:
+        chunk = sock.recv(65536)
+        if not chunk:
+            break
+        buf += chunk
+    if b"\n" in buf:
+        line_b, rest = buf.split(b"\n", 1)
+        buf_holder[0] = rest
+        return line_b.decode("utf-8", errors="replace").strip()
+    buf_holder[0] = b""
+    return buf.decode("utf-8", errors="replace").strip()
+
+
+def _parse_rpc_resp(line):
+    if not line:
+        raise OperationalError("empty response from pg_bridge", sqlstate="08006")
+    resp = json.loads(line)
+    if resp.get("needs_clone_fallback"):
+        raise _CloneFallbackNeeded(resp.get("fallback_reason", "tx_rollback_incompat"))
+    if not resp.get("ok", False):
+        err = resp.get("error") or {"sqlstate": "XX000", "message": "unknown postgres error", "exc_class": "DatabaseError"}
+        raise errors.make_error(err)
+    return resp
+
+
+def _bridge_rpc(payload):
+    sock_path = os.environ.get("BTEST_PG_BRIDGE", "")
+    if not sock_path:
+        raise OperationalError("BTEST_PG_BRIDGE is not set (run with --pg-pool or --pg-dsn)", sqlstate="08001")
+    raw = _make_rpc_req_bytes(payload)
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s.connect(sock_path)
+        s.sendall(raw)
+        line = _read_sock_line(s, [b""])
+    except OSError as exc:
+        raise OperationalError(f"pg_bridge socket error: {exc}", sqlstate="08006") from exc
+    finally:
+        s.close()
+    return _parse_rpc_resp(line)
+
+
+def _is_json_wrapper(v):
+    return isinstance(v, (Jsonb, Json)) or (type(v).__name__ in ("Jsonb", "Json") and callable(getattr(v, "dumps", None)))
+
+
+def _encode_pg_array_elem(v):
+    if v is None:
+        return "NULL"
+    if _is_json_wrapper(v):
+        s = v.dumps()
+        return '"' + s.replace('\\', '\\\\').replace('"', '\\"') + '"'
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (int, float, decimal.Decimal)):
+        return str(v)
+    if isinstance(v, (list, tuple)):
+        return "{" + ",".join(_encode_pg_array_elem(x) for x in v) + "}"
+    s = str(v)
+    if s == "" or s.upper() == "NULL" or any(c in s for c in (',', '"', '\\', '{', '}', ' ', '\t', '\n', '\r')):
+        return '"' + s.replace('\\', '\\\\').replace('"', '\\"') + '"'
+    return s
+
+
+def _format_timedelta_pg(td):
+    return f"{td.days} days {td.seconds} seconds {td.microseconds} microseconds"
+
+
+def _encode_param(v):
+    if v is None:
+        return {"is_null": True, "val": ""}
+    if isinstance(v, bool):
+        return {"is_null": False, "val": "true" if v else "false"}
+    if _is_json_wrapper(v):
+        return {"is_null": False, "val": v.dumps()}
+    if isinstance(v, Binary) or (type(v).__name__ == "Binary" and hasattr(v, "obj")):
+        return {"is_null": False, "val": "\\x" + bytes(v.obj).hex()}
+    if isinstance(v, (bytes, bytearray, memoryview)):
+        return {"is_null": False, "val": "\\x" + bytes(v).hex()}
+    if isinstance(v, datetime.timedelta):
+        return {"is_null": False, "val": _format_timedelta_pg(v)}
+    if isinstance(v, datetime.datetime):
+        return {"is_null": False, "val": v.isoformat()}
+    if isinstance(v, datetime.date):
+        return {"is_null": False, "val": v.isoformat()}
+    if isinstance(v, uuid.UUID):
+        return {"is_null": False, "val": str(v)}
+    if isinstance(v, list):
+        return {"is_null": False, "val": "{" + ",".join(_encode_pg_array_elem(x) for x in v) + "}"}
+    return {"is_null": False, "val": str(v)}
+
+
+_INTERVAL_RE = re.compile(
+    r"^(?:(?P<days>-?\d+)\s+days?\s*)?(?:(?P<sign>-?)(?P<h>\d+):(?P<m>\d+):(?P<s>\d+(?:\.\d+)?))?$"
+)
+
+
+def _parse_pg_interval(s):
+    if not isinstance(s, str):
+        return s
+    m = _INTERVAL_RE.match(s.strip())
+    if not m or (m.group("days") is None and m.group("h") is None):
+        return s
+    days = int(m.group("days") or 0)
+    secs = 0.0
+    if m.group("h") is not None:
+        sign = -1.0 if m.group("sign") == "-" else 1.0
+        secs = sign * (int(m.group("h")) * 3600 + int(m.group("m")) * 60 + float(m.group("s")))
+    return datetime.timedelta(days=days, seconds=secs)
+
+
+def _parse_pg_timestamp(s):
+    s = s.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    elif len(s) >= 3 and s[-3] in ("+", "-") and s[-2:].isdigit():
+        s = s + ":00"
+    elif len(s) >= 5 and s[-5] in ("+", "-") and s[-4:].isdigit() and ":" not in s[-5:]:
+        s = s[:-2] + ":" + s[-2:]
+    try:
+        return datetime.datetime.fromisoformat(s)
+    except ValueError:
+        return s
+
+
+def _decode_cell(v, col_oid=0):
+    if isinstance(v, dict) and "__bpg__" in v:
+        tag = v["__bpg__"]
+        raw = v["v"]
+        if tag == "j":
+            return json.loads(raw)
+        if tag == "x":
+            return bytes.fromhex(raw)
+        if tag == "u":
+            return uuid.UUID(raw)
+        if tag == "d":
+            return datetime.date.fromisoformat(raw)
+        if tag == "ts":
+            return _parse_pg_timestamp(raw)
+        if tag == "f":
+            return float(raw)
+        if tag == "a":
+            return [_decode_cell(x) for x in raw]
+    if col_oid == 1186 and isinstance(v, str):
+        return _parse_pg_interval(v)
+    return v
+
+
+def _rewrite_typed_placeholders(qstr, raw_params):
+    # Annotate timedelta parameters with `::interval` so expressions like `now() - %s` resolve cleanly.
+    if not any(isinstance(p, datetime.timedelta) for p in raw_params):
+        return qstr
+    out = []
+    i = 0
+    n = len(qstr)
+    pidx = 0
+    in_sq = False
+    in_dq = False
+    while i < n:
+        ch = qstr[i]
+        if in_sq:
+            out.append(ch)
+            if ch == "'":
+                if i + 1 < n and qstr[i + 1] == "'":
+                    out.append("'"); i += 2; continue
+                in_sq = False
+            i += 1; continue
+        if in_dq:
+            out.append(ch)
+            if ch == '"':
+                if i + 1 < n and qstr[i + 1] == '"':
+                    out.append('"'); i += 2; continue
+                in_dq = False
+            i += 1; continue
+        if ch == "'": in_sq = True; out.append(ch); i += 1; continue
+        if ch == '"': in_dq = True; out.append(ch); i += 1; continue
+        if ch == "%" and i + 1 < n:
+            nxt = qstr[i + 1]
+            if nxt == "%":
+                out.append("%%"); i += 2; continue
+            if nxt == "s":
+                if pidx < len(raw_params) and isinstance(raw_params[pidx], datetime.timedelta):
+                    out.append("(%s)::interval")
+                else:
+                    out.append("%s")
+                pidx += 1
+                i += 2
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _prepare_sql_and_params(query, params, conn):
+    if isinstance(query, sql.Composable):
+        qstr = query.as_string(conn)
+    elif isinstance(query, (bytes, bytearray)):
+        qstr = query.decode("utf-8")
+    else:
+        qstr = str(query)
+    if params is None:
+        return qstr, []
+    if isinstance(params, dict):
+        out_sql = []
+        out_params = []
+        i = 0
+        n = len(qstr)
+        in_sq = False
+        in_dq = False
+        while i < n:
+            ch = qstr[i]
+            if in_sq:
+                out_sql.append(ch)
+                if ch == "'":
+                    if i + 1 < n and qstr[i + 1] == "'":
+                        out_sql.append("'")
+                        i += 2
+                        continue
+                    in_sq = False
+                i += 1
+                continue
+            if in_dq:
+                out_sql.append(ch)
+                if ch == '"':
+                    if i + 1 < n and qstr[i + 1] == '"':
+                        out_sql.append('"')
+                        i += 2
+                        continue
+                    in_dq = False
+                i += 1
+                continue
+            if ch == "'":
+                in_sq = True
+                out_sql.append(ch)
+                i += 1
+                continue
+            if ch == '"':
+                in_dq = True
+                out_sql.append(ch)
+                i += 1
+                continue
+            if ch == "%" and i + 1 < n:
+                nxt = qstr[i + 1]
+                if nxt == "%":
+                    out_sql.append("%%")
+                    i += 2
+                    continue
+                if nxt == "(":
+                    end = qstr.find(")", i + 2)
+                    if end != -1 and end + 1 < n and qstr[end + 1] in ("s", "b", "t"):
+                        key = qstr[i + 2:end]
+                        if key not in params:
+                            raise KeyError(key)
+                        pv = params[key]
+                        out_sql.append("(%s)::interval" if isinstance(pv, datetime.timedelta) else "%s")
+                        out_params.append(_encode_param(pv))
+                        i = end + 2
+                        continue
+            out_sql.append(ch)
+            i += 1
+        return "".join(out_sql), out_params
+    raw_list = list(params)
+    return _rewrite_typed_placeholders(qstr, raw_list), [_encode_param(p) for p in raw_list]
+
+
+class _CopyCtx:
+    def __init__(self, cursor, sql_str):
+        self._cur = cursor
+        self._sql = sql_str
+        self._buf = []
+        self._out_lines = None
+        self._out_idx = 0
+
+    def __enter__(self):
+        if "TO STDOUT" in self._sql.upper():
+            resp = self._cur._conn._rpc({"op": "copy", "sql": self._sql, "copy_data": ""})
+            self._out_lines = resp.get("copy_out", "").splitlines(keepends=True)
+        return self
+
+    def write(self, data):
+        if isinstance(data, (bytes, bytearray)):
+            self._buf.append(data.decode("utf-8"))
+        else:
+            self._buf.append(str(data))
+
+    def write_row(self, row):
+        vals = ["\\N" if v is None else str(v).replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n") for v in row]
+        self._buf.append("\t".join(vals) + "\n")
+
+    def read(self):
+        if self._out_lines is None or self._out_idx >= len(self._out_lines):
+            return b""
+        line = self._out_lines[self._out_idx]
+        self._out_idx += 1
+        return line.encode("utf-8")
+
+    def __iter__(self):
+        while True:
+            chunk = self.read()
+            if not chunk:
+                break
+            yield chunk
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if exc_type is None and "FROM STDIN" in self._sql.upper():
+            self._cur._conn._rpc({"op": "copy", "sql": self._sql, "copy_data": "".join(self._buf)})
+        return False
+
+
+class Cursor:
+    def __init__(self, conn, row_factory=None):
+        self._conn = conn
+        self.row_factory = row_factory or conn.row_factory or tuple_row
+        self.description = None
+        self.rowcount = -1
+        self.statusmessage = None
+        self._rows = []
+        self._pos = 0
+        self.closed = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+        return False
+
+    def close(self):
+        self.closed = True
+
+    def execute(self, query, params=None, *, prepare=None, binary=False):
+        qstr, enc_params = _prepare_sql_and_params(query, params, self._conn)
+        resp = self._conn._rpc({"op": "execute", "sql": qstr, "params": enc_params})
+        self._conn._update_tx(resp.get("tx_status", "I"))
+        cols = resp.get("columns") or []
+        if cols:
+            self.description = [Column(c["name"], c.get("oid", 25), None, None, None, None, None) for c in cols]
+        else:
+            self.description = None
+        self.rowcount = int(resp.get("rowcount", -1))
+        self.statusmessage = resp.get("command_tag") or None
+        col_oids = [int(c.get("oid", 0)) for c in cols]
+        raw_rows = json.loads(resp.get("rows_json", "[]"))
+        make_row = self.row_factory(self)
+        self._rows = [make_row([_decode_cell(c, col_oids[i] if i < len(col_oids) else 0) for i, c in enumerate(r)]) for r in raw_rows]
+        self._pos = 0
+        return self
+
+    def executemany(self, query, params_seq, *, returning=False):
+        qstr = query.as_string(self._conn) if isinstance(query, sql.Composable) else str(query)
+        batch = []
+        eff_sql = qstr
+        for p in params_seq:
+            s_i, ep = _prepare_sql_and_params(qstr, p, self._conn)
+            eff_sql = s_i
+            batch.append(ep)
+        if not batch:
+            self.rowcount = 0
+            return self
+        resp = self._conn._rpc({"op": "executemany", "sql": eff_sql, "batch": batch})
+        self._conn._update_tx(resp.get("tx_status", "I"))
+        self.rowcount = int(resp.get("rowcount", len(batch)))
+        self.description = None
+        self._rows = []
+        self._pos = 0
+        return self
+
+    def copy(self, statement, params=None):
+        qstr, _ = _prepare_sql_and_params(statement, params, self._conn)
+        return _CopyCtx(self, qstr)
+
+    def fetchone(self):
+        if self._pos >= len(self._rows):
+            return None
+        r = self._rows[self._pos]
+        self._pos += 1
+        return r
+
+    def fetchmany(self, size=1):
+        end = min(self._pos + int(size), len(self._rows))
+        out = self._rows[self._pos:end]
+        self._pos = end
+        return out
+
+    def fetchall(self):
+        out = self._rows[self._pos:]
+        self._pos = len(self._rows)
+        return out
+
+    def __iter__(self):
+        while self._pos < len(self._rows):
+            r = self._rows[self._pos]
+            self._pos += 1
+            yield r
+
+
+class _ConnInfo:
+    def __init__(self, conn, dsn_dict, backend_pid=0):
+        self._conn = conn
+        self._d = dsn_dict
+        self.dsn = conn._dsn
+        self.encoding = "utf-8"
+        self.server_version = 170000
+        self._backend_pid = int(backend_pid) if backend_pid else 0
+        self.pipeline_status = pq.PipelineStatus.OFF
+
+    @property
+    def backend_pid(self):
+        return self._backend_pid
+
+    @property
+    def transaction_status(self):
+        st = self._conn._tx_status
+        if st == "T": return pq.TransactionStatus.INTRANS
+        if st == "E": return pq.TransactionStatus.INERROR
+        return pq.TransactionStatus.IDLE
+
+    @property
+    def dbname(self): return self._d.get("dbname", "postgres")
+    @property
+    def user(self): return self._d.get("user", "postgres")
+    @property
+    def host(self): return self._d.get("host", "127.0.0.1")
+    @property
+    def port(self): return int(self._d.get("port", 5432))
+
+
+class Connection:
+    def __init__(self, dsn, *, autocommit=False, row_factory=None):
+        self._dsn = dsn
+        self._autocommit = bool(autocommit)
+        self.row_factory = row_factory or tuple_row
+        self.closed = False
+        self._tx_status = "I"
+        self._sp_seq = 0
+        self._stream_sock = None
+        self._stream_buf = [b""]
+        sock_path = os.environ.get("BTEST_PG_BRIDGE", "")
+        if not sock_path:
+            raise OperationalError("BTEST_PG_BRIDGE is not set (run with --pg-pool or --pg-dsn)", sqlstate="08001")
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            s.connect(sock_path)
+            s.sendall(_make_rpc_req_bytes({"op": "connect", "dsn": dsn, "autocommit": self._autocommit}))
+            line = _read_sock_line(s, self._stream_buf)
+            resp = _parse_rpc_resp(line)
+        except BaseException:
+            s.close()
+            raise
+        if resp.get("command_tag") == "STREAM":
+            self._stream_sock = s
+            self._handle = 0
+        else:
+            s.close()
+            self._handle = int(resp["handle"])
+        self._tx_status = resp.get("tx_status", "I")
+        self._read_only = None
+        self._broken = False
+        self._notice_handlers = []
+        bpid = int(resp.get("rowcount", 0))
+        if bpid < 0:
+            bpid = 0
+        self.info = _ConnInfo(self, conninfo.conninfo_to_dict(dsn), backend_pid=bpid)
+
+    @property
+    def broken(self):
+        return self._broken
+
+    def fileno(self):
+        if self._stream_sock is not None:
+            return self._stream_sock.fileno()
+        return -1
+
+    def add_notice_handler(self, callback):
+        self._notice_handlers.append(callback)
+
+    def remove_notice_handler(self, callback):
+        if callback in self._notice_handlers:
+            self._notice_handlers.remove(callback)
+
+    def notifies(self, *, timeout=None, stop_after=None):
+        if False:
+            yield None
+
+    @contextmanager
+    def pipeline(self):
+        prev = self.info.pipeline_status
+        self.info.pipeline_status = pq.PipelineStatus.ON
+        try:
+            yield self
+        finally:
+            self.info.pipeline_status = prev
+
+    @property
+    def read_only(self):
+        return self._read_only
+
+    @read_only.setter
+    def read_only(self, val):
+        self._read_only = val
+        was_idle = (self._tx_status == "I")
+        if val is True:
+            self.execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")
+            if was_idle and not self._autocommit:
+                self.commit()
+        elif val is False:
+            self.execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE")
+            if was_idle and not self._autocommit:
+                self.commit()
+
+    def _rpc(self, payload):
+        if self.closed:
+            raise OperationalError("the connection is closed", sqlstate="08003")
+        if self._stream_sock is not None:
+            raw = _make_rpc_req_bytes(payload)
+            try:
+                self._stream_sock.sendall(raw)
+                line = _read_sock_line(self._stream_sock, self._stream_buf)
+            except OSError as exc:
+                raise OperationalError(f"pg_bridge stream socket error: {exc}", sqlstate="08006") from exc
+            return _parse_rpc_resp(line)
+        p = dict(payload)
+        p["handle"] = self._handle
+        return _bridge_rpc(p)
+
+    def _update_tx(self, st):
+        if st:
+            self._tx_status = st
+
+    @property
+    def autocommit(self):
+        return self._autocommit
+
+    @autocommit.setter
+    def autocommit(self, val):
+        self._autocommit = bool(val)
+
+    def cursor(self, name="", *, binary=False, row_factory=None):
+        return Cursor(self, row_factory=row_factory or self.row_factory)
+
+    def execute(self, query, params=None, *, prepare=None, binary=False):
+        cur = self.cursor()
+        return cur.execute(query, params, prepare=prepare, binary=binary)
+
+    def commit(self):
+        if not self.closed:
+            resp = self._rpc({"op": "commit"})
+            self._update_tx(resp.get("tx_status", "I"))
+
+    def rollback(self):
+        if not self.closed:
+            resp = self._rpc({"op": "rollback"})
+            self._update_tx(resp.get("tx_status", "I"))
+
+    @contextmanager
+    def transaction(self, savepoint_name=None, force_rollback=False):
+        self._sp_seq += 1
+        sp = savepoint_name or f"_btest_tx_{self._sp_seq}"
+        in_tx = (self._tx_status == "T")
+        if in_tx:
+            self._rpc({"op": "savepoint", "sp_name": sp})
+        else:
+            resp = self._rpc({"op": "execute", "sql": "BEGIN", "params": []})
+            self._update_tx(resp.get("tx_status", "T"))
+        try:
+            yield self
+        except BaseException:
+            if in_tx:
+                self._rpc({"op": "rollback_to_savepoint", "sp_name": sp})
+            else:
+                self.rollback()
+            raise
+        else:
+            if force_rollback:
+                if in_tx:
+                    self._rpc({"op": "rollback_to_savepoint", "sp_name": sp})
+                else:
+                    self.rollback()
+            elif in_tx:
+                self._rpc({"op": "release", "sp_name": sp})
+            else:
+                self.commit()
+
+    def close(self):
+        if not self.closed:
+            self.closed = True
+            try:
+                if self._stream_sock is not None:
+                    try:
+                        self._stream_sock.sendall(_make_rpc_req_bytes({"op": "close"}))
+                        _read_sock_line(self._stream_sock, self._stream_buf)
+                    except Exception:
+                        pass
+                    self._stream_sock.close()
+                    self._stream_sock = None
+                else:
+                    _bridge_rpc({"op": "close", "handle": self._handle})
+            except Exception:
+                pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        try:
+            if not self.closed:
+                if exc_type is not None:
+                    self.rollback()
+                elif not self._autocommit:
+                    self.commit()
+        finally:
+            self.close()
+        return False
+
+
+def _parse_pg_options_str(options):
+    pairs = []
+    if not options or not isinstance(options, str):
+        return pairs
+    # Parse `-c key=value` or `--key=value` tokens cleanly
+    import shlex
+    try:
+        toks = shlex.split(options)
+    except ValueError:
+        toks = options.split()
+    i = 0
+    while i < len(toks):
+        tok = toks[i]
+        if tok == "-c" and i + 1 < len(toks):
+            kv = toks[i + 1]
+            if "=" in kv:
+                k, v = kv.split("=", 1)
+                pairs.append((k.strip(), v.strip()))
+            i += 2
+            continue
+        if tok.startswith("-c") and "=" in tok[2:]:
+            k, v = tok[2:].split("=", 1)
+            pairs.append((k.strip(), v.strip()))
+        elif tok.startswith("--") and "=" in tok[2:]:
+            k, v = tok[2:].split("=", 1)
+            pairs.append((k.strip(), v.strip()))
+        i += 1
+    return pairs
+
+
+def connect(conninfo_str="", *, autocommit=False, row_factory=None, context=None, **kwargs):
+    if not conninfo_str and "conninfo" in kwargs:
+        conninfo_str = kwargs.pop("conninfo")
+    app_name = kwargs.pop("application_name", None)
+    options = kwargs.pop("options", None)
+    kwargs.pop("connect_timeout", None)
+    kwargs.pop("prepare_threshold", None)
+    dsn_dict = conninfo.conninfo_to_dict(conninfo_str)
+    if options is None and "options" in dsn_dict:
+        options = dsn_dict.get("options")
+    if app_name is None and "application_name" in dsn_dict:
+        app_name = dsn_dict.get("application_name")
+    if kwargs:
+        for k, v in kwargs.items():
+            if v is not None:
+                dsn_dict[k] = str(v)
+        dsn = conninfo.make_conninfo(**dsn_dict)
+    else:
+        dsn = str(conninfo_str or "")
+    conn = Connection(dsn, autocommit=autocommit, row_factory=row_factory)
+    gucs = []
+    if app_name:
+        gucs.append(("application_name", str(app_name)))
+    gucs.extend(_parse_pg_options_str(options))
+    if gucs:
+        was_idle = (conn._tx_status == "I")
+        for k, v in gucs:
+            conn.execute("SELECT set_config(%s, %s, false)", (k, v))
+        if was_idle and not autocommit:
+            conn.commit()
+    return conn
+"#
+
+pub const SHIM_PSYCOPG_POOL_INIT: str = r#"
+from contextlib import contextmanager
+import psycopg
+
+
+class ConnectionPool:
+    def __init__(self, conninfo="", *, min_size=1, max_size=4, kwargs=None, open=True, **extra):
+        self._conninfo = conninfo
+        self._kwargs = dict(kwargs or {})
+        self.closed = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        self.close()
+        return False
+
+    def close(self):
+        self.closed = True
+
+    @contextmanager
+    def connection(self, timeout=None):
+        with psycopg.connect(self._conninfo, **self._kwargs) as conn:
+            yield conn
+"#

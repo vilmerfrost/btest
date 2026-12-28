@@ -1,0 +1,426 @@
+namespace btest.fn_hash
+
+// Stage 7B Pillar 3: Sound Function-Level Cache Invalidation (`fn_hash`).
+//
+// Parses top-level `def` / `async def` / `class` definitions (including attached
+// decorators) vs `<module_body>` statements in Python `.py` files, hashing each
+// symbol body independently with SHA-256.
+//
+// Soundness guarantees (ZERO false hits):
+//   1. Any change to module-level statements (`<module_body>`) invalidates all
+//      importers of the module.
+//   2. Any symbol referenced inside `<module_body>` (e.g. `REGISTRY = [fn_a, fn_b]`)
+//      transitively contributes its hash to `<module_body>` so dispatch tables stay sound.
+//   3. Within a module, symbol `fn_a` transitively pulls in the SHA-256 of any sibling
+//      symbol it mentions by identifier (conservative lexical scan).
+//   4. Wildcard imports (`from m import *`), dynamic imports (`importlib`, `__import__`),
+//      or reflective access (`getattr(m, ...)`, `vars(m)`, `m.__dict__`) fall back to
+//      hashing the entire file SHA-256!
+
+pub struct PyModuleSymbols {
+    pub file_sha256: str
+    pub module_body_sha256: str
+    pub symbol_hashes: Map<str, str>
+    pub symbol_refs: Map<str, Vec<str>>
+    pub body_refs: Vec<str>
+    pub from_imports: Vec<(str, Vec<str>)>
+    pub wildcard_modules: Vec<str>
+    pub has_dynamic_access: bool
+    pub all_idents: Set<str>
+}
+
+fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+fn extract_ident_after(s: str, prefix_len: u64) -> str {
+    let i = prefix_len
+    let n = s.len()
+    while i < n && (s.byte(i) == ' ' || s.byte(i) == '\t') {
+        i += 1
+    }
+    let start = i
+    while i < n && is_ident_cont(s.byte(i)) {
+        i += 1
+    }
+    if i > start { s[start..i].clone() } else { "" }
+}
+
+fn scan_identifiers(text: str) -> Set<str> {
+    let out = Set.new<str>()
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if is_ident_start(b) {
+            let start = i
+            i += 1
+            while i < n && is_ident_cont(text.byte(i)) {
+                i += 1
+            }
+            let id = text[start..i].clone()
+            let _ = out.insert(id)
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+fn count_triple_quotes_outside_comments(line: str, active_delim: u8) -> u8 {
+    let cur = active_delim
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        let b = line.byte(i)
+        if cur == 0u8 {
+            if b == '#' { break }
+            if (b == '"' || b == '\'') && i + 2 < n && line.byte(i + 1) == b && line.byte(i + 2) == b {
+                cur = b
+                i += 3
+                continue
+            }
+            if b == '"' || b == '\'' {
+                let q = b
+                i += 1
+                while i < n {
+                    let c = line.byte(i)
+                    if c == '\\' && i + 1 < n { i += 2; continue }
+                    if c == q { i += 1; break }
+                    i += 1
+                }
+                continue
+            }
+            i += 1
+        } else {
+            if b == '\\' && i + 1 < n {
+                i += 2
+                continue
+            }
+            if b == cur && i + 2 < n && line.byte(i + 1) == cur && line.byte(i + 2) == cur {
+                cur = 0u8
+                i += 3
+                continue
+            }
+            i += 1
+        }
+    }
+    cur
+}
+
+fn parse_from_import_line(line: str, mut from_imports: Vec<(str, Vec<str>)>, mut wildcards: Vec<str>) {
+    let t = line.trim()
+    if !t.starts_with("from ") { return () }
+    let imp_pos = match try t.find(" import ") {
+        .Ok(v) => v,
+        .Err(_) => return (),
+    }
+    let mod_name = t[5..imp_pos].trim()
+    if mod_name.is_empty() { return () }
+    let rhs = t[(imp_pos + 8)..t.len()].trim()
+    // Strip inline comment
+    let rhs_clean = match try rhs.find("#") {
+        .Ok(cp) => rhs[0..cp].trim(),
+        .Err(_) => rhs.clone(),
+    }
+    let rhs_noparen = rhs_clean.replace("(", "").replace(")", "")
+    if rhs_noparen.trim() == "*" {
+        if !wildcards.contains(mod_name) { wildcards.push(mod_name) }
+        return ()
+    }
+    let syms: Vec<str> = []
+    for part in rhs_noparen.split(",") {
+        let item = part.trim()
+        if item.is_empty() { continue }
+        if item == "*" {
+            if !wildcards.contains(mod_name) { wildcards.push(mod_name.clone()) }
+            continue
+        }
+        let orig = match try item.find(" as ") {
+            .Ok(ap) => item[0..ap].trim(),
+            .Err(_) => item.clone(),
+        }
+        if !orig.is_empty() && !syms.contains(orig) {
+            syms.push(orig)
+        }
+    }
+    if !syms.is_empty() {
+        from_imports.push((mod_name, syms))
+    }
+}
+
+pub fn parse_python_symbols(text: str, file_sha256: str) -> PyModuleSymbols {
+    let lines = text.split("\n")
+    let n = lines.len()
+
+    let body_buf = std.bytes.Bytes.new()
+    let sym_bodies = Map.new<str, std.bytes.Bytes>()
+    let pending_decs = std.bytes.Bytes.new()
+    let cur_sym = ""
+    let triple_delim: u8 = 0u8
+
+    let from_imports: Vec<(str, Vec<str>)> = []
+    let wildcard_modules: Vec<str> = []
+    let has_dynamic = false
+
+    let i: u64 = 0
+    while i < n {
+        let line = lines[i]
+        let t = line.trim()
+
+        if triple_delim == 0u8 {
+            if t.contains("importlib") || t.contains("__import__") || t.contains("getattr(")
+                || t.contains("vars(") || t.contains(".__dict__") || t.contains("exec(") || t.contains("eval(") {
+                has_dynamic = true
+            }
+            if t.starts_with("from ") {
+                // Collect multi-line parenthesized from-imports
+                let joined = t.clone()
+                if joined.contains("(") && !joined.contains(")") {
+                    let k = i + 1
+                    while k < n {
+                        joined.push(" ")
+                        joined.push(lines[k].trim())
+                        if lines[k].contains(")") { break }
+                        k += 1
+                    }
+                }
+                parse_from_import_line(joined, mut from_imports, mut wildcard_modules)
+            }
+        }
+
+        let is_col0 = !line.is_empty() && line.byte(0) != ' ' && line.byte(0) != '\t'
+        if triple_delim == 0u8 && is_col0 {
+            if line.starts_with("@") {
+                if !cur_sym.is_empty() {
+                    cur_sym = ""
+                }
+                pending_decs.push_str(line)
+                pending_decs.push_byte('\n')
+                triple_delim = count_triple_quotes_outside_comments(line, triple_delim)
+                i += 1
+                continue
+            }
+            let new_sym = if line.starts_with("def ") {
+                extract_ident_after(line, 4)
+            } else if line.starts_with("async def ") {
+                extract_ident_after(line, 10)
+            } else if line.starts_with("class ") {
+                extract_ident_after(line, 6)
+            } else {
+                ""
+            }
+            if !new_sym.is_empty() {
+                cur_sym = new_sym.clone()
+                let b = match sym_bodies.remove(cur_sym) {
+                    .Some(existing) => existing,
+                    .None => std.bytes.Bytes.new(),
+                }
+                if !pending_decs.is_empty() {
+                    b.push_bytes(pending_decs.view_of())
+                    pending_decs.clear()
+                }
+                b.push_str(line)
+                b.push_byte('\n')
+                sym_bodies.insert(cur_sym.clone(), b)
+                triple_delim = count_triple_quotes_outside_comments(line, triple_delim)
+                i += 1
+                continue
+            }
+            if !line.starts_with("#") {
+                cur_sym = ""
+                if !pending_decs.is_empty() {
+                    body_buf.push_bytes(pending_decs.view_of())
+                    pending_decs.clear()
+                }
+            }
+        }
+
+        if !cur_sym.is_empty() {
+            if sym_bodies.remove(cur_sym) is .Some(b) {
+                b.push_str(line)
+                b.push_byte('\n')
+                sym_bodies.insert(cur_sym.clone(), b)
+            }
+        } else {
+            if !pending_decs.is_empty() && !t.is_empty() && !t.starts_with("#") {
+                body_buf.push_bytes(pending_decs.view_of())
+                pending_decs.clear()
+            }
+            body_buf.push_str(line)
+            body_buf.push_byte('\n')
+        }
+
+        triple_delim = count_triple_quotes_outside_comments(line, triple_delim)
+        i += 1
+    }
+
+    if !pending_decs.is_empty() {
+        body_buf.push_bytes(pending_decs.view_of())
+    }
+
+    let sym_names: Vec<str> = []
+    for k in sym_bodies.keys_view() {
+        sym_names.push(k.clone())
+    }
+    sym_names.sort()
+    let sym_name_set = Set.new<str>()
+    for sn in sym_names { let _ = sym_name_set.insert(sn.clone()) }
+
+    let symbol_hashes = Map.new<str, str>()
+    let symbol_refs = Map.new<str, Vec<str>>()
+    for sn in sym_names {
+        if sym_bodies.get_view(sn) is .Some(b) {
+            let h = btest.graph.sha256_hex_bytes(b.view_of())
+            symbol_hashes.insert(sn.clone(), h)
+            let s_txt = btest.discover.decode_utf8_ascii_fallback(b.view_of())
+            let ids = scan_identifiers(s_txt)
+            let refs: Vec<str> = []
+            for id in ids.items_view() {
+                if id != sn && sym_name_set.contains(id) {
+                    refs.push(id.clone())
+                }
+            }
+            refs.sort()
+            symbol_refs.insert(sn.clone(), refs)
+        }
+    }
+
+    let body_txt = btest.discover.decode_utf8_ascii_fallback(body_buf.view_of())
+    let body_ids = scan_identifiers(body_txt)
+    let body_refs: Vec<str> = []
+    for id in body_ids.items_view() {
+        if sym_name_set.contains(id) {
+            body_refs.push(id.clone())
+        }
+    }
+    body_refs.sort()
+
+    // Compute transitive module_body hash including any symbol referenced at module level
+    let body_hasher = std.crypto.Sha256.new()
+    body_hasher.update(std.bytes.of_str("body\0").view_of())
+    body_hasher.update(body_buf.view_of())
+    let body_closure = expand_symbol_closure(body_refs, symbol_refs)
+    for bs in body_closure {
+        let sh = symbol_hashes.lookup(bs) ?? ""
+        body_hasher.update(std.bytes.of_str("\0bref:$bs=$sh").view_of())
+    }
+    let module_body_sha256 = std.enc.hex_32(body_hasher.finish())
+
+    let all_idents = scan_identifiers(text)
+
+    PyModuleSymbols {
+        file_sha256: file_sha256.clone(),
+        module_body_sha256,
+        symbol_hashes,
+        symbol_refs,
+        body_refs,
+        from_imports,
+        wildcard_modules,
+        has_dynamic_access: has_dynamic,
+        all_idents,
+    }
+}
+
+pub fn expand_symbol_closure(
+    seeds: Vec<str>,
+    symbol_refs: Map<str, Vec<str>>
+) -> Vec<str> {
+    let seen = Set.new<str>()
+    let queue: Vec<str> = []
+    for s in seeds {
+        if seen.insert(s.clone()) {
+            queue.push(s.clone())
+        }
+    }
+    let qi: u64 = 0
+    while qi < queue.len() {
+        let cur = queue[qi].clone()
+        qi += 1
+        if symbol_refs.get_view(cur) is .Some(refs) {
+            for r in refs.view_of() {
+                if seen.insert(r.clone()) {
+                    queue.push(r.clone())
+                }
+            }
+        }
+    }
+    let out: Vec<str> = []
+    for s in seen.items_view() { out.push(s.clone()) }
+    out.sort()
+    out
+}
+
+/// Computes the effective content hash of dependency file `dep_syms` as viewed
+/// by importers that collectively referenced `used_symbols` (or full-file if
+/// `need_full` is true).
+pub fn compute_effective_dep_hash(
+    dep_syms: PyModuleSymbols,
+    used_symbols: Vec<str>,
+    need_full: bool
+) -> (str, u64) {
+    if need_full || dep_syms.has_dynamic_access || used_symbols.is_empty() {
+        let h64 = btest.discover.fnv1a_bytes(std.bytes.of_str(dep_syms.file_sha256).view_of())
+        return (dep_syms.file_sha256.clone(), h64)
+    }
+
+    // Check every requested symbol actually exists as a known top-level symbol;
+    // if an imported name is a module-level constant or re-export, module_body_sha256
+    // already covers constants, and for safety if a requested name isn't in symbol_hashes
+    // AND isn't purely a constant, include module_body_sha256 (always included!).
+    let valid_seeds: Vec<str> = []
+    for u in used_symbols {
+        if dep_syms.symbol_hashes.contains(u) {
+            valid_seeds.push(u.clone())
+        }
+    }
+    let closure = expand_symbol_closure(valid_seeds, dep_syms.symbol_refs)
+
+    let hasher = std.crypto.Sha256.new()
+    hasher.update(std.bytes.of_str("fn-hash-v1\0body=${dep_syms.module_body_sha256}").view_of())
+    for sym in closure {
+        let sh = dep_syms.symbol_hashes.lookup(sym) ?? ""
+        hasher.update(std.bytes.of_str("\0sym:$sym=$sh").view_of())
+    }
+    let digest = std.enc.hex_32(hasher.finish())
+    let h64 = btest.discover.fnv1a_bytes(std.bytes.of_str(digest).view_of())
+    (digest, h64)
+}
+
+test "fn_hash isolates independent symbols and invalidates on transitive call or module-level edit" {
+    let mod_v1 = "SCALE = 10\n\ndef fn_a(x):\n    return x * SCALE\n\ndef fn_b(x):\n    return x + 1\n\ndef fn_c(x):\n    return fn_b(x) * 2\n"
+    let mod_v2 = "SCALE = 10\n\ndef fn_a(x):\n    return x * SCALE\n\ndef fn_b(x):\n    return x + 999\n\ndef fn_c(x):\n    return fn_b(x) * 2\n"
+    let mod_v3 = "SCALE = 20\n\ndef fn_a(x):\n    return x * SCALE\n\ndef fn_b(x):\n    return x + 999\n\ndef fn_c(x):\n    return fn_b(x) * 2\n"
+
+    let s1 = parse_python_symbols(mod_v1, btest.graph.sha256_hex_str(mod_v1))
+    let s2 = parse_python_symbols(mod_v2, btest.graph.sha256_hex_str(mod_v2))
+    let s3 = parse_python_symbols(mod_v3, btest.graph.sha256_hex_str(mod_v3))
+
+    // Editing fn_b does NOT change fn_a effective hash!
+    let (ha1, _) = compute_effective_dep_hash(s1, ["fn_a"], false)
+    let (ha2, _) = compute_effective_dep_hash(s2, ["fn_a"], false)
+    assert ha1 == ha2
+
+    // Editing fn_b DOES change fn_b AND fn_c (transitive caller of fn_b)!
+    let (hb1, _) = compute_effective_dep_hash(s1, ["fn_b"], false)
+    let (hb2, _) = compute_effective_dep_hash(s2, ["fn_b"], false)
+    assert hb1 != hb2
+    let (hc1, _) = compute_effective_dep_hash(s1, ["fn_c"], false)
+    let (hc2, _) = compute_effective_dep_hash(s2, ["fn_c"], false)
+    assert hc1 != hc2
+
+    // Editing module-level SCALE invalidates BOTH fn_a and fn_b!
+    let (ha3, _) = compute_effective_dep_hash(s3, ["fn_a"], false)
+    let (hb3, _) = compute_effective_dep_hash(s3, ["fn_b"], false)
+    assert ha2 != ha3
+    assert hb2 != hb3
+
+    // Wildcard/full-file request invalidates on any edit
+    let (hf1, _) = compute_effective_dep_hash(s1, ["fn_a"], true)
+    let (hf2, _) = compute_effective_dep_hash(s2, ["fn_a"], true)
+    assert hf1 != hf2
+}

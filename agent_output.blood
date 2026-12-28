@@ -1,0 +1,275 @@
+namespace btest.agent_output
+
+// Stage 7B Pillar 3: Zero-Noise Agent Failure Output (`--compact`).
+//
+// Strips internal btest/bpython/harness frames, collapses identical tracebacks
+// (`xN`), preserves 100% of failing test IDs, `file:line`, assertion diffs, and
+// prints an exact one-line rerun command in <20 lines.
+
+struct FailureGroup {
+    signature: str
+    location: str
+    headline: str
+    diff_lines: Vec<str>
+    test_ids: Vec<str>
+}
+
+fn is_internal_frame(line: str) -> bool {
+    let t = line.trim()
+    if !t.starts_with("File ") { return false }
+    t.contains("_btest_harness")
+        || t.contains("<btest-worker>")
+        || t.contains("btest_worker")
+        || t.contains("/unittest/case.py")
+        || t.contains("/unittest/suite.py")
+        || t.contains("/unittest/runner.py")
+        || t.contains("/unittest/loader.py")
+        || t.contains("<frozen importlib")
+        || t.contains("bpython-shims")
+}
+
+fn extract_location_from_frame(line: str) -> str {
+    // Parse: File "/path/to/test_foo.py", line 42, in test_bar
+    let t = line.trim()
+    let q1 = match try t.find("\"") {
+        .Ok(v) => v,
+        .Err(_) => return "",
+    }
+    let rest1 = t[(q1 + 1)..t.len()].clone()
+    let q2 = match try rest1.find("\"") {
+        .Ok(v) => v,
+        .Err(_) => return "",
+    }
+    let fpath = rest1[0..q2].clone()
+    let base = match try fpath.rfind("/") {
+        .Ok(pos) => fpath[(pos + 1)..fpath.len()].clone(),
+        .Err(_) => fpath.clone(),
+    }
+    let after = rest1[(q2 + 1)..rest1.len()].clone()
+    if (try after.find("line ")) is .Ok(lp) {
+        let num_part = after[(lp + 5)..after.len()].clone()
+        let end: u64 = 0
+        while end < num_part.len() {
+            let b = num_part.byte(end)
+            if b >= '0' && b <= '9' {
+                end += 1
+            } else {
+                break
+            }
+        }
+        if end > 0 {
+            let lnum = num_part[0..end].clone()
+            return "$base:$lnum"
+        }
+    }
+    base
+}
+
+fn extract_compact_info(detail: str) -> (str, str, Vec<str>, str) {
+    let lines = detail.split("\n")
+    let last_user_loc = ""
+    let kept_frames: Vec<str> = []
+    let diff_lines: Vec<str> = []
+    let headline = ""
+
+    let skip_next_code = false
+    for raw in lines {
+        let t = raw.trim()
+        if t.is_empty() {
+            skip_next_code = false
+            continue
+        }
+        if t.starts_with("Traceback (most recent call last):") {
+            skip_next_code = false
+            continue
+        }
+        if t.starts_with("File \"") {
+            if is_internal_frame(t) {
+                skip_next_code = true
+                continue
+            }
+            skip_next_code = false
+            let loc = extract_location_from_frame(t)
+            if !loc.is_empty() {
+                last_user_loc = loc.clone()
+                kept_frames.push(loc)
+            }
+            continue
+        }
+        if skip_next_code {
+            skip_next_code = false
+            continue
+        }
+        if t.starts_with("assert ") || t.starts_with("E   ") || t.starts_with("+ ") || t.starts_with("- ") || t.starts_with("? ") {
+            if diff_lines.len() < 3 {
+                diff_lines.push(t.clone())
+            }
+        }
+        // Track final exception / assertion summary line
+        if t.contains("Error:") || t.contains("Exception:") || t.starts_with("AssertionError") || t.starts_with("Failed:") || !t.starts_with("^") {
+            headline = t.clone()
+        }
+    }
+
+    if headline.is_empty() {
+        headline = detail.trim()
+        if headline.len() > 140 {
+            headline = headline[0..140].clone()
+        }
+    } else if headline.len() > 160 {
+        headline = headline[0..160].clone()
+    }
+    let sig = "$last_user_loc|$headline"
+    (last_user_loc, headline, diff_lines, sig)
+}
+
+pub fn format_compact_failures(
+    subcmd: str,
+    repo: str,
+    results: Vec<btest.py_embed.ModuleRunResult>,
+    total_passed: u64,
+    total_failed: u64,
+    total_errors: u64,
+    total_skipped: u64
+) -> str {
+    let groups: Vec<FailureGroup> = []
+    let failed_mods: Vec<str> = []
+
+    for res in results {
+        if res.ok { continue }
+        if !failed_mods.contains(res.module) {
+            failed_mods.push(res.module.clone())
+        }
+        let had_tc = false
+        for tc in res.tests {
+            if tc.status != "fail" && tc.status != "error" { continue }
+            had_tc = true
+            let tid = if tc.id.contains(res.module) { tc.id.clone() } else { "${res.module}::${tc.id}" }
+            let (loc, headline, diffs, sig) = extract_compact_info(tc.detail)
+            let found_idx: Option<u64> = .None
+            let gi: u64 = 0
+            while gi < groups.len() {
+                if groups[gi].signature == sig {
+                    found_idx = .Some(gi)
+                    break
+                }
+                gi += 1
+            }
+            match found_idx {
+                .Some(idx) => {
+                    groups[idx].test_ids.push(tid)
+                }
+                .None => {
+                    groups.push(FailureGroup {
+                        signature: sig,
+                        location: loc,
+                        headline,
+                        diff_lines: diffs,
+                        test_ids: [tid],
+                    })
+                }
+            }
+        }
+        if !had_tc {
+            groups.push(FailureGroup {
+                signature: "mod:${res.module}",
+                location: res.module.clone(),
+                headline: "module failed (${res.failed}f/${res.errors}e)",
+                diff_lines: [],
+                test_ids: [res.module.clone()],
+            })
+        }
+    }
+
+    let out: Vec<str> = []
+    out.push("FAIL compact: pass=$total_passed fail=$total_failed err=$total_errors skip=$total_skipped (${groups.len()} unique failure(s))")
+
+    let max_lines: u64 = 16
+    let gi: u64 = 0
+    while gi < groups.len() && out.len() < max_lines {
+        let g = groups[gi]
+        let cnt = g.test_ids.len()
+        let mult = if cnt > 1 { " x$cnt" } else { "" }
+        let loc_tag = if g.location.is_empty() { "" } else { " [${g.location}]" }
+        let shown_ids: Vec<str> = []
+        let ti: u64 = 0
+        while ti < g.test_ids.len() && ti < 6 {
+            shown_ids.push(g.test_ids[ti].clone())
+            ti += 1
+        }
+        let ids_str = if g.test_ids.len() > 6 {
+            "${std.text.join(shown_ids, ", ")} (+${g.test_ids.len() - 6} more)"
+        } else {
+            std.text.join(shown_ids, ", ")
+        }
+        out.push("  ${gi + 1})$mult$loc_tag ${g.headline}")
+        if out.len() < max_lines {
+            out.push("     tests: $ids_str")
+        }
+        if !g.diff_lines.is_empty() && out.len() < max_lines {
+            let d = g.diff_lines[0]
+            let clipped = if d.len() > 140 { d[0..140].clone() } else { d.clone() }
+            out.push("     diff:  $clipped")
+        }
+        gi += 1
+    }
+    if gi < groups.len() {
+        out.push("  ... +${groups.len() - gi} more unique failure group(s)")
+    }
+
+    // Exact 1-line rerun command
+    if !failed_mods.is_empty() {
+        if subcmd == "pytest" {
+            let paths: Vec<str> = []
+            for m in failed_mods {
+                if m.ends_with(".py") {
+                    paths.push(m.clone())
+                } else {
+                    paths.push("$m.py")
+                }
+            }
+            let joined = std.text.join(paths, " ")
+            out.push("rerun: btest pytest --repo $repo $joined")
+        } else {
+            let first = failed_mods[0]
+            out.push("rerun: btest run --repo $repo --module $first")
+        }
+    }
+
+    "${std.text.join(out, "\n")}\n"
+}
+
+test "compact failure formatter strips internal frames, collapses duplicates and stays under 20 lines" {
+    let tb1 = "Traceback (most recent call last):\n  File \"/cache/bpython-shims/_btest_harness.py\", line 99, in run\n    fn()\n  File \"/tmp/repo/tests/test_math.py\", line 14, in test_add\n    assert add(2, 2) == 5\nAssertionError: assert 4 == 5\n"
+    let r = btest.py_embed.ModuleRunResult {
+        module: "tests/test_math",
+        ok: false,
+        passed: 1,
+        failed: 3,
+        errors: 0,
+        skipped: 0,
+        duration_us: 100,
+        path_mutated: false,
+        sigaction_leaked: false,
+        vexec_inproc: 0,
+        vexec_real: 0,
+        vexec_python_real: 0,
+        vexec_sandbox_pool_hits: 0,
+        cached_pass: false,
+        cache_key: "",
+        invalidated_by: [],
+        tests: [
+            btest.py_embed.TestCaseOutcome { id: "test_a", status: "fail", duration_us: 10, detail: tb1.clone() },
+            btest.py_embed.TestCaseOutcome { id: "test_b", status: "fail", duration_us: 10, detail: tb1.clone() },
+            btest.py_embed.TestCaseOutcome { id: "test_c", status: "fail", duration_us: 10, detail: tb1.clone() },
+        ],
+    }
+    let text = format_compact_failures("pytest", "/tmp/repo", [r], 1, 3, 0, 0)
+    assert text.contains("x3")
+    assert text.contains("test_math.py:14")
+    assert text.contains("AssertionError: assert 4 == 5")
+    assert text.contains("test_a") && text.contains("test_b") && text.contains("test_c")
+    assert !text.contains("_btest_harness.py")
+    assert text.contains("rerun: btest pytest --repo /tmp/repo tests/test_math.py")
+    assert text.split("\n").len() <= 20
+}

@@ -1,0 +1,956 @@
+namespace btest.pg_bridge
+
+// Stage 7B Pillar 2: Pure-Blood `bpy_pg` Unix-Domain Socket RPC Bridge.
+//
+// Exposes a per-worker local AF_UNIX socket (`BTEST_PG_BRIDGE`, mode 0600)
+// backed directly by `btest`'s live, pre-authenticated `btest.pg.PgConn`.
+//
+// Supports:
+//   - `BEGIN` / `SAVEPOINT` / `ROLLBACK` Turbo mode (`tx_rollback=true`) on a
+//     pre-authenticated worker DB connection (0 TCP connects, 0 SCRAM auths/test)
+//   - Automatic `needs_clone_fallback` signal when a test executes non-transactional
+//     DDL (`CREATE DATABASE`, `VACUUM`, etc.), `autocommit=True`, or multi-conn /
+//     alternate-role (`amem_app`, `postgres`) access while in outer-TX mode
+//   - Full live multi-connection mode (`tx_rollback=false`) on isolated cloned DBs:
+//     multiple simultaneous `PgConn` handles, `autocommit=True`, `CREATE DATABASE`,
+//     role switches, `SAVEPOINT`s, `executemany`, and `COPY` — all 100% pure Blood!
+
+@derive(std.Json)
+pub struct RpcParam {
+    pub is_null: bool
+    pub val: str
+}
+
+@derive(std.Json)
+pub struct RpcReq {
+    pub op: str
+    pub handle: u64
+    pub dsn: str
+    pub autocommit: bool
+    pub sql: str
+    pub params: Vec<RpcParam>
+    pub batch: Vec<Vec<RpcParam>>
+    pub sp_name: str
+    pub copy_data: str
+    pub options: str
+}
+
+@derive(std.Json)
+pub struct RpcCol {
+    pub name: str
+    pub oid: u32
+}
+
+@derive(std.Json)
+pub struct RpcError {
+    pub sqlstate: str
+    pub exc_class: str
+    pub message: str
+    pub detail: str
+    pub severity: str
+    pub constraint_name: str
+    pub table_name: str
+    pub column_name: str
+}
+
+@derive(std.Json)
+pub struct RpcResp {
+    pub ok: bool
+    pub handle: u64
+    pub columns: Vec<RpcCol>
+    pub rows_json: str
+    pub command_tag: str
+    pub rowcount: i64
+    pub tx_status: str
+    pub copy_out: str
+    pub needs_clone_fallback: bool
+    pub fallback_reason: str
+    pub error: Option<RpcError>
+}
+
+pub struct BridgeConfig {
+    pub sock_path: str
+    pub worker_dsn: str
+    pub tx_rollback: bool
+}
+
+pub struct BridgeSummary {
+    pub queries_served: u64
+    pub needs_clone_fallback: bool
+    pub fallback_reason: str
+}
+
+@derive(Copy)
+struct HandleEntry {
+    id: u64
+    uses_pooled: bool
+    conn_idx: u64
+    closed: bool
+}
+
+fn ok_resp(handle: u64) -> RpcResp {
+    RpcResp {
+        ok: true,
+        handle,
+        columns: [],
+        rows_json: "[]",
+        command_tag: "",
+        rowcount: -1,
+        tx_status: "I",
+        copy_out: "",
+        needs_clone_fallback: false,
+        fallback_reason: "",
+        error: .None,
+    }
+}
+
+fn err_resp(pe: btest.pg.PgError) -> RpcResp {
+    RpcResp {
+        ok: false,
+        handle: 0,
+        columns: [],
+        rows_json: "[]",
+        command_tag: "",
+        rowcount: -1,
+        tx_status: "E",
+        copy_out: "",
+        needs_clone_fallback: false,
+        fallback_reason: "",
+        error: .Some(RpcError {
+            sqlstate: pe.sqlstate.clone(),
+            exc_class: pe.exc_class.clone(),
+            message: pe.message.clone(),
+            detail: pe.detail.clone(),
+            severity: pe.severity.clone(),
+            constraint_name: pe.constraint_name.clone(),
+            table_name: pe.table_name.clone(),
+            column_name: pe.column_name.clone(),
+        }),
+    }
+}
+
+fn fallback_resp(reason: str) -> RpcResp {
+    RpcResp {
+        ok: false,
+        handle: 0,
+        columns: [],
+        rows_json: "[]",
+        command_tag: "",
+        rowcount: -1,
+        tx_status: "I",
+        copy_out: "",
+        needs_clone_fallback: true,
+        fallback_reason: reason.clone(),
+        error: .None,
+    }
+}
+
+fn tx_byte_to_str(b: u8) -> str {
+    if b == 'T' { return "T" }
+    if b == 'E' { return "E" }
+    "I"
+}
+
+fn encode_pg_val_into(v: btest.pg.PgVal, mut out: std.bytes.Bytes) {
+    match v {
+        btest.pg.PgVal.Null => out.push_str("null"),
+        btest.pg.PgVal.Bool(b) => out.push_str(if b { "true" } else { "false" }),
+        btest.pg.PgVal.Int(i) => out.push_i64(i),
+        btest.pg.PgVal.Float(f) => {
+            let fs = std.text.show(f)
+            if fs == "NaN" || fs == "inf" || fs == "-inf" || fs == "Infinity" || fs == "-Infinity" {
+                out.push_str("{\"__bpg__\":\"f\",\"v\":")
+                out.push_str(std.json.encode(fs))
+                out.push_byte('}')
+            } else {
+                out.push_str(fs)
+            }
+        }
+        btest.pg.PgVal.Text(s) => out.push_str(std.json.encode(s)),
+        btest.pg.PgVal.JsonText(s) => {
+            out.push_str("{\"__bpg__\":\"j\",\"v\":")
+            out.push_str(std.json.encode(s))
+            out.push_byte('}')
+        }
+        btest.pg.PgVal.Bytea(bs) => {
+            let hx = std.enc.hex_str(bs.view_of())
+            out.push_str("{\"__bpg__\":\"x\",\"v\":")
+            out.push_str(std.json.encode(hx))
+            out.push_byte('}')
+        }
+        btest.pg.PgVal.Uuid(s) => {
+            out.push_str("{\"__bpg__\":\"u\",\"v\":")
+            out.push_str(std.json.encode(s))
+            out.push_byte('}')
+        }
+        btest.pg.PgVal.Date(s) => {
+            out.push_str("{\"__bpg__\":\"d\",\"v\":")
+            out.push_str(std.json.encode(s))
+            out.push_byte('}')
+        }
+        btest.pg.PgVal.Timestamp(s) => {
+            out.push_str("{\"__bpg__\":\"ts\",\"v\":")
+            out.push_str(std.json.encode(s))
+            out.push_byte('}')
+        }
+        btest.pg.PgVal.Array(items) => {
+            out.push_str("{\"__bpg__\":\"a\",\"v\":[")
+            let i: u64 = 0
+            while i < items.len() {
+                if i > 0 { out.push_byte(',') }
+                encode_pg_val_into(items[i], mut out)
+                i += 1
+            }
+            out.push_str("]}")
+        }
+    }
+}
+
+fn encode_rows_json(rows: Vec<Vec<btest.pg.PgVal>>) -> str {
+    let buf = std.bytes.Bytes.with_capacity(64 + rows.len() * 32)
+    buf.push_byte('[')
+    let ri: u64 = 0
+    while ri < rows.len() {
+        if ri > 0 { buf.push_byte(',') }
+        buf.push_byte('[')
+        let row = rows[ri]
+        let ci: u64 = 0
+        while ci < row.len() {
+            if ci > 0 { buf.push_byte(',') }
+            encode_pg_val_into(row[ci], mut buf)
+            ci += 1
+        }
+        buf.push_byte(']')
+        ri += 1
+    }
+    buf.push_byte(']')
+    btest.discover.decode_utf8_ascii_fallback(buf.view_of())
+}
+
+fn rpc_params_to_opt(params: Vec<RpcParam>) -> Vec<Option<str>> {
+    let out: Vec<Option<str>> = Vec.with_capacity<Option<str>>(params.len())
+    for p in params {
+        if p.is_null {
+            out.push(.None)
+        } else {
+            out.push(.Some(p.val.clone()))
+        }
+    }
+    out
+}
+
+fn query_result_to_resp(handle: u64, qr: btest.pg.PgQueryResult, tx_status: u8) -> RpcResp {
+    let cols: Vec<RpcCol> = Vec.with_capacity<RpcCol>(qr.columns.len())
+    for c in qr.columns {
+        cols.push(RpcCol { name: c.name.clone(), oid: c.oid })
+    }
+    RpcResp {
+        ok: true,
+        handle,
+        columns: cols,
+        rows_json: encode_rows_json(qr.rows),
+        command_tag: qr.command_tag.clone(),
+        rowcount: qr.rowcount,
+        tx_status: tx_byte_to_str(tx_status),
+        copy_out: "",
+        needs_clone_fallback: false,
+        fallback_reason: "",
+        error: .None,
+    }
+}
+
+fn dsn_matches_worker(a: btest.pg.PgDsn, b: btest.pg.PgDsn) -> bool {
+    a.host == b.host && a.port == b.port && a.user == b.user && a.database == b.database
+}
+
+fn take_line_from_bytes(mut buf: std.bytes.Bytes) -> Option<str> {
+    let i: u64 = 0
+    while i < buf.len() {
+        if buf.byte(i) == '\n' {
+            let s = btest.discover.decode_utf8_ascii_fallback(buf.view_of()[0..i])
+            buf.consume(i + 1)
+            return .Some(s)
+        }
+        i += 1
+    }
+    .None
+}
+
+fn read_next_line_fd(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> Option<str> needs { std.sys.Net } {
+    loop {
+        if take_line_from_bytes(mut buf) is .Some(s) {
+            return .Some(s)
+        }
+        let n = std.sys.Net.recv(fd, mut buf) catch {
+            std.sys.IoError { .. } => return .None
+        }
+        if n == 0 {
+            if buf.is_empty() { return .None }
+            let s = btest.discover.decode_utf8_ascii_fallback(buf.view_of())
+            buf.clear()
+            return .Some(s)
+        }
+    }
+}
+
+fn read_line_from_fd(fd: std.os.Fd) -> Option<str> needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(512)
+    read_next_line_fd(fd, mut buf)
+}
+
+fn serve_stream_conn(
+    raw_cfd: i32,
+    seq: u64,
+    autocommit: bool,
+    pending_dsns: std.sync.Mutex<Map<u64, str>>
+) needs { btest.shim.Shim, std.sys.Net } {
+    let cfd = std.os.from_raw(raw_cfd)
+    defer std.sys.Net.close_quiet(move cfd)
+
+    let dsn_raw = pending_dsns.with { mut m => m.remove(seq) ?? "" }
+    let dsn = match btest.pg.parse_pg_dsn(dsn_raw) {
+        .Ok(d) => d,
+        .Err(msg) => {
+            let er = err_resp(btest.pg.PgError {
+                sqlstate: "08001", severity: "ERROR", message: msg, detail: "",
+                exc_class: "OperationalError", constraint_name: "", table_name: "", column_name: "",
+            })
+            let _ = write_all_fd(cfd, std.bytes.of_str("${std.json.encode(er)}\n").view_of())
+            return ()
+        }
+    }
+
+    let conn = match btest.pg.PgConn.connect(dsn, autocommit) {
+        .Ok(c) => move c,
+        .Err(pe) => {
+            let er = err_resp(pe)
+            let _ = write_all_fd(cfd, std.bytes.of_str("${std.json.encode(er)}\n").view_of())
+            return ()
+        }
+    }
+    defer btest.pg.PgConn.close(move conn)
+
+    let init_r = ok_resp(0)
+    init_r.command_tag = "STREAM"
+    init_r.tx_status = tx_byte_to_str(conn.tx_status)
+    init_r.rowcount = conn.backend_pid.to_i64()
+    if !write_all_fd(cfd, std.bytes.of_str("${std.json.encode(init_r)}\n").view_of()) {
+        return ()
+    }
+
+    let rx_buf = std.bytes.Bytes.with_capacity(1024)
+    let dummy_fb = false
+    let dummy_fbr = ""
+    loop {
+        let line_opt = read_next_line_fd(cfd, mut rx_buf)
+        let .Some(line) = line_opt else { break }
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        let req = std.json.decode<RpcReq>(trimmed) catch {
+            std.json.Bad { .. } => {
+                let bad = err_resp(btest.pg.PgError {
+                    sqlstate: "08P01", severity: "ERROR", message: "invalid stream RPC JSON",
+                    detail: "", exc_class: "OperationalError", constraint_name: "", table_name: "", column_name: "",
+                })
+                let _ = write_all_fd(cfd, std.bytes.of_str("${std.json.encode(bad)}\n").view_of())
+                break
+            }
+        }
+        if req.op == "close" {
+            let r = ok_resp(0)
+            let _ = write_all_fd(cfd, std.bytes.of_str("${std.json.encode(r)}\n").view_of())
+            break
+        }
+        let resp = dispatch_on_conn(mut conn, req, mut dummy_fb, mut dummy_fbr)
+        if !write_all_fd(cfd, std.bytes.of_str("${std.json.encode(resp)}\n").view_of()) {
+            break
+        }
+    }
+}
+
+fn write_all_fd(fd: std.os.Fd, data: [u8]) -> bool needs { std.sys.Net } {
+    try {
+        std.sys.Net.send(fd, data)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+fn send_pg_wire_msg(fd: std.os.Fd, tag: u8, body: [u8]) -> Result<(), str> needs { std.sys.Net } {
+    let frame = std.bytes.Bytes.with_capacity(5 + body.len())
+    frame.push_byte(tag)
+    frame.push_u32_be((body.len() + 4).to_u32())
+    frame.push_bytes(body)
+    std.sys.Net.send(fd, frame.view_of()) catch {
+        e => return .Err("pg socket send error: ${std.text.show(e)}")
+    }
+    .Ok(())
+}
+
+fn recv_pg_wire_exact(fd: std.os.Fd, mut rx: std.bytes.Bytes, n: u64) -> Result<Vec<u8>, str> needs { std.sys.Net } {
+    while rx.len() < n {
+        let got = std.sys.Net.recv(fd, mut rx) catch {
+            e => return .Err("pg socket read error: ${std.text.show(e)}")
+        }
+        if got == 0 { return .Err("unexpected EOF during COPY") }
+    }
+    let slice = rx.view_of()[0..n]
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for b in slice { out.push(b) }
+    rx.consume(n)
+    .Ok(out)
+}
+
+fn exec_pg_copy(mut c: btest.pg.PgConn, sql: str, copy_data: str) -> RpcResp needs { std.sys.Net } {
+    if c.closed {
+        return err_resp(btest.pg.PgError {
+            sqlstate: "08003", severity: "ERROR", message: "connection is closed",
+            detail: "", exc_class: "OperationalError", constraint_name: "", table_name: "", column_name: "",
+        })
+    }
+    if !c.autocommit && c.tx_status == 'I' {
+        let _ = c.simple_query("BEGIN")
+    }
+    let qbody = std.bytes.Bytes.new()
+    qbody.push_str(sql)
+    qbody.push_byte(0u8)
+    if send_pg_wire_msg(c.fd, 'Q', qbody.view_of()) is .Err(m) {
+        c.closed = true
+        return err_resp(btest.pg.PgError {
+            sqlstate: "08006", severity: "ERROR", message: m, detail: "", exc_class: "OperationalError",
+            constraint_name: "", table_name: "", column_name: "",
+        })
+    }
+    let out_buf = std.bytes.Bytes.new()
+    let cmd_tag = ""
+    let err_msg = ""
+    loop {
+        let hdr = match recv_pg_wire_exact(c.fd, mut c.rx_buf, 5) {
+            .Ok(h) => h,
+            .Err(m) => {
+                c.closed = true
+                return err_resp(btest.pg.PgError {
+                    sqlstate: "08006", severity: "ERROR", message: m, detail: "", exc_class: "OperationalError",
+                    constraint_name: "", table_name: "", column_name: "",
+                })
+            }
+        }
+        let tag = hdr[0]
+        let len_u32 = ((hdr[1].to_u32()) << 24) | ((hdr[2].to_u32()) << 16) | ((hdr[3].to_u32()) << 8) | (hdr[4].to_u32())
+        let plen: u64 = if len_u32 >= 4 { (len_u32 - 4).to_u64() } else { 0 }
+        let payload = if plen == 0 { [] } else {
+            match recv_pg_wire_exact(c.fd, mut c.rx_buf, plen) {
+                .Ok(p) => p,
+                .Err(m) => {
+                    c.closed = true
+                    return err_resp(btest.pg.PgError {
+                        sqlstate: "08006", severity: "ERROR", message: m, detail: "", exc_class: "OperationalError",
+                        constraint_name: "", table_name: "", column_name: "",
+                    })
+                }
+            }
+        }
+        if tag == 'G' {
+            // CopyInResponse: stream copy_data in 'd' CopyData then 'c' CopyDone
+            if !copy_data.is_empty() {
+                let _ = send_pg_wire_msg(c.fd, 'd', std.bytes.of_str(copy_data).view_of())
+            }
+            let _ = send_pg_wire_msg(c.fd, 'c', [])
+        } else if tag == 'd' {
+            out_buf.push_bytes(payload.view_of())
+        } else if tag == 'C' {
+            let end: u64 = 0
+            while end < payload.len() && payload[end] != 0u8 { end += 1 }
+            cmd_tag = btest.discover.decode_utf8_ascii_fallback(payload.view_of()[0..end])
+        } else if tag == 'E' {
+            err_msg = btest.discover.decode_utf8_ascii_fallback(payload.view_of())
+        } else if tag == 'Z' {
+            if !payload.is_empty() { c.tx_status = payload[0] }
+            break
+        }
+    }
+    if !err_msg.is_empty() {
+        return err_resp(btest.pg.PgError {
+            sqlstate: "42000", severity: "ERROR", message: err_msg, detail: "", exc_class: "DatabaseError",
+            constraint_name: "", table_name: "", column_name: "",
+        })
+    }
+    let resp = ok_resp(0)
+    resp.command_tag = cmd_tag
+    resp.copy_out = btest.discover.decode_utf8_ascii_fallback(out_buf.view_of())
+    resp.tx_status = tx_byte_to_str(c.tx_status)
+    resp
+}
+
+fn dispatch_on_conn(
+    mut c: btest.pg.PgConn,
+    req: RpcReq,
+    mut needs_fb: bool,
+    mut fb_reason: str
+) -> RpcResp needs { std.sys.Net } {
+    if req.op == "execute" {
+        let opts = rpc_params_to_opt(req.params)
+        match c.execute(req.sql, opts) {
+            .Ok(qr) => return query_result_to_resp(req.handle, qr, c.tx_status),
+            .Err(pe) => {
+                if pe.message.starts_with("btest_tx_rollback_fallback:") {
+                    let why = pe.message[27..pe.message.len()].clone()
+                    needs_fb = true
+                    fb_reason = why.clone()
+                    return fallback_resp(why)
+                }
+                return err_resp(pe)
+            }
+        }
+    }
+    if req.op == "executemany" {
+        let total_rc: i64 = 0
+        for row_params in req.batch {
+            let opts = rpc_params_to_opt(row_params)
+            match c.execute(req.sql, opts) {
+                .Ok(qr) => {
+                    if qr.rowcount >= 0 { total_rc += qr.rowcount }
+                }
+                .Err(pe) => {
+                    if pe.message.starts_with("btest_tx_rollback_fallback:") {
+                        let why = pe.message[27..pe.message.len()].clone()
+                        needs_fb = true
+                        fb_reason = why.clone()
+                        return fallback_resp(why)
+                    }
+                    return err_resp(pe)
+                }
+            }
+        }
+        let r = ok_resp(req.handle)
+        r.rowcount = total_rc
+        r.tx_status = tx_byte_to_str(c.tx_status)
+        return r
+    }
+    if req.op == "commit" {
+        match c.commit() {
+            .Ok(()) => {
+                let r = ok_resp(req.handle)
+                r.tx_status = tx_byte_to_str(c.tx_status)
+                return r
+            }
+            .Err(pe) => return err_resp(pe),
+        }
+    }
+    if req.op == "rollback" {
+        match c.rollback() {
+            .Ok(()) => {
+                let r = ok_resp(req.handle)
+                r.tx_status = tx_byte_to_str(c.tx_status)
+                return r
+            }
+            .Err(pe) => return err_resp(pe),
+        }
+    }
+    if req.op == "savepoint" {
+        let sp = req.sp_name
+        match c.simple_query("SAVEPOINT \"$sp\"") {
+            .Ok(_) => {
+                let r = ok_resp(req.handle)
+                r.tx_status = tx_byte_to_str(c.tx_status)
+                return r
+            }
+            .Err(pe) => return err_resp(pe),
+        }
+    }
+    if req.op == "release" {
+        let sp = req.sp_name
+        match c.simple_query("RELEASE SAVEPOINT \"$sp\"") {
+            .Ok(_) => {
+                let r = ok_resp(req.handle)
+                r.tx_status = tx_byte_to_str(c.tx_status)
+                return r
+            }
+            .Err(pe) => return err_resp(pe),
+        }
+    }
+    if req.op == "rollback_to_savepoint" {
+        let sp = req.sp_name
+        match c.simple_query("ROLLBACK TO SAVEPOINT \"$sp\"") {
+            .Ok(_) => {
+                let r = ok_resp(req.handle)
+                r.tx_status = tx_byte_to_str(c.tx_status)
+                return r
+            }
+            .Err(pe) => return err_resp(pe),
+        }
+    }
+    if req.op == "copy" {
+        return exec_pg_copy(mut c, req.sql, req.copy_data)
+    }
+    err_resp(btest.pg.PgError {
+        sqlstate: "0A000", severity: "ERROR", message: "unknown pg_bridge op '${req.op}'",
+        detail: "", exc_class: "ProgrammingError", constraint_name: "", table_name: "", column_name: "",
+    })
+}
+
+fn find_handle_idx(handles: Vec<HandleEntry>, id: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < handles.len() {
+        if handles[i].id == id && !handles[i].closed {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Runs the Unix-domain socket PG RPC server loop until a `shutdown` RPC arrives.
+/// Owns `pooled_conn` directly (zero mutex overhead on linear `PgConn`) and returns
+/// `(BridgeSummary, Option<PgConn>)` so the caller can keep the pre-authenticated
+/// `PgConn` alive across modules!
+pub fn serve_pg_bridge(
+    cfg: BridgeConfig
+) -> BridgeSummary needs { btest.shim.Shim, std.sys.Net, std.tasks.Tasks } {
+    let _ = btest.shim.Shim.fs_unlink(std.bytes.of_str(cfg.sock_path).view_of())
+    let listen_res: Result<std.os.Fd, std.sys.IoError> = provide { std.sys.Unix.Live } {
+        try { Result.Ok(std.sys.Unix.listen_with_mode(cfg.sock_path, 64i32, 0o600u32)?) } catch { e => Result.Err(e) }
+    }
+    let listener = match move listen_res {
+        .Ok(fd) => move fd,
+        .Err(e) => {
+            return BridgeSummary {
+                queries_served: 0,
+                needs_clone_fallback: false,
+                fallback_reason: "unix listen failed: ${e.kind.message()}",
+            }
+        }
+    }
+    defer {
+        std.sys.Net.close_quiet(move listener)
+        let _ = btest.shim.Shim.fs_unlink(std.bytes.of_str(cfg.sock_path).view_of())
+    }
+
+    let worker_dsn_parsed: Option<btest.pg.PgDsn> = if cfg.worker_dsn.is_empty() {
+        .None
+    } else {
+        match btest.pg.parse_pg_dsn(cfg.worker_dsn) {
+            .Ok(d) => .Some(d),
+            .Err(_) => .None,
+        }
+    }
+
+    let pooled_box: Vec<btest.pg.PgConn> = []
+    defer {
+        std.Vec.drain_with(move pooled_box) { move c =>
+            if c.tx_outer_open {
+                let _ = c.reset_tx_rollback()
+            }
+            btest.pg.PgConn.close(move c)
+        }
+    }
+    if cfg.tx_rollback {
+        if worker_dsn_parsed is .Some(wd) {
+            if btest.pg.PgConn.connect(wd, false) is .Ok(c) {
+                pooled_box.push(move c)
+            }
+        }
+    }
+    let extra_conns: Vec<btest.pg.PgConn> = []
+    defer {
+        std.Vec.drain_with(move extra_conns) { move c => btest.pg.PgConn.close(move c) }
+    }
+
+    let handles: Vec<HandleEntry> = []
+    let next_handle: u64 = 1
+    let pooled_checked_out = false
+    let queries_served: u64 = 0
+    let needs_fb = false
+    let fb_reason = ""
+    let active_tx_rollback = cfg.tx_rollback
+
+    if active_tx_rollback && !pooled_box.is_empty() {
+        if (try pooled_box.pop()) is .Ok(c) {
+            let _ = c.begin_tx_rollback()
+            pooled_box.push(move c)
+        }
+    }
+
+    let pending_dsns = std.sync.Mutex.new(Map.new<u64, str>())
+    defer { let _ = std.sync.Mutex.into_inner(move pending_dsns) }
+    let stream_seq: u64 = 0
+
+    scope {
+        let stream_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        loop {
+            let acc_res: Result<std.os.Fd, std.sys.IoError> = provide { std.sys.Unix.Live } {
+                try { Result.Ok(std.sys.Unix.accept(listener)?) } catch { e => Result.Err(e) }
+            }
+            let cfd = match move acc_res {
+                .Ok(fd) => move fd,
+                .Err(_) => break,
+            }
+            let line_opt = read_line_from_fd(cfd)
+            let Some(line) = line_opt else {
+                std.sys.Net.close_quiet(move cfd)
+                continue
+            }
+            let req = std.json.decode<RpcReq>(line.trim()) catch {
+                std.json.Bad { .. } => {
+                    let bad = err_resp(btest.pg.PgError {
+                        sqlstate: "08P01", severity: "ERROR", message: "invalid RPC JSON",
+                        detail: "", exc_class: "OperationalError", constraint_name: "", table_name: "", column_name: "",
+                    })
+                    let out_s = "${std.json.encode(bad)}\n"
+                    let _ = write_all_fd(cfd, std.bytes.of_str(out_s).view_of())
+                    std.sys.Net.close_quiet(move cfd)
+                    continue
+                }
+            }
+
+            if req.op == "shutdown" {
+                let r = ok_resp(0)
+                let _ = write_all_fd(cfd, std.bytes.of_str("${std.json.encode(r)}\n").view_of())
+                std.sys.Net.close_quiet(move cfd)
+                break
+            }
+
+            // Concurrent persistent stream connection when NOT in outer tx_rollback mode:
+            // eliminates deadlocks on multi-connection row/advisory lock tests!
+            if req.op == "connect" && !active_tx_rollback {
+                let raw_cfd = std.os.into_raw(move cfd)
+                let ac = req.autocommit
+                stream_seq += 1
+                let my_seq = stream_seq
+                pending_dsns.with { mut m => m.insert(my_seq, req.dsn.clone()) }
+                let st = fork {
+                    serve_stream_conn(raw_cfd, my_seq, ac, pending_dsns)
+                }
+                stream_tasks.push(move st)
+                continue
+            }
+
+            let resp = if req.op == "ping" {
+                ok_resp(0)
+            } else if req.op == "tx_begin_test" {
+                if active_tx_rollback && !pooled_box.is_empty() {
+                    let r_out = ok_resp(0)
+                    if (try pooled_box.pop()) is .Ok(c) {
+                        let sp = if req.sp_name.is_empty() { "btest_t" } else { req.sp_name }
+                        let _ = c.push_test_savepoint(sp)
+                        pooled_box.push(move c)
+                    }
+                    r_out
+                } else {
+                    ok_resp(0)
+                }
+            } else if req.op == "tx_end_test" {
+                pooled_checked_out = false
+                if active_tx_rollback && !pooled_box.is_empty() {
+                    if (try pooled_box.pop()) is .Ok(c) {
+                        let sp = if req.sp_name.is_empty() { "btest_t" } else { req.sp_name }
+                        let _ = c.pop_test_savepoint(sp)
+                        pooled_box.push(move c)
+                    }
+                }
+                ok_resp(0)
+            } else if req.op == "tx_reset_module" {
+                pooled_checked_out = false
+                needs_fb = false
+                fb_reason = ""
+                let hi: u64 = 0
+                while hi < handles.len() {
+                    if !handles[hi].closed {
+                        handles[hi].closed = true
+                        if !handles[hi].uses_pooled {
+                            let cidx = handles[hi].conn_idx
+                            if cidx < extra_conns.len() {
+                                extra_conns[cidx].terminate()
+                            }
+                        }
+                    }
+                    hi += 1
+                }
+                if active_tx_rollback && !pooled_box.is_empty() {
+                    if (try pooled_box.pop()) is .Ok(c) {
+                        let _ = c.reset_tx_rollback()
+                        let _ = c.begin_tx_rollback()
+                        pooled_box.push(move c)
+                    }
+                }
+                ok_resp(0)
+            } else if req.op == "set_mode" {
+                active_tx_rollback = req.autocommit
+                needs_fb = false
+                fb_reason = ""
+                pooled_checked_out = false
+                ok_resp(0)
+            } else if req.op == "connect" {
+                let parsed = match btest.pg.parse_pg_dsn(req.dsn) {
+                    .Ok(d) => d,
+                    .Err(msg) => {
+                        let r = err_resp(btest.pg.PgError {
+                            sqlstate: "08001", severity: "ERROR", message: msg, detail: "",
+                            exc_class: "OperationalError", constraint_name: "", table_name: "", column_name: "",
+                        })
+                        let _ = write_all_fd(cfd, std.bytes.of_str("${std.json.encode(r)}\n").view_of())
+                        std.sys.Net.close_quiet(move cfd)
+                        continue
+                    }
+                }
+                let same_server = match worker_dsn_parsed {
+                    .Some(wd) => parsed.host == wd.host && parsed.port == wd.port,
+                    .None => false,
+                }
+                if !same_server {
+                    // Different host/port (e.g. unreachable port test or custom fake PG server):
+                    // never touches worker DB, so connect directly without triggering clone fallback!
+                    let raw_cfd = std.os.into_raw(move cfd)
+                    let ac = req.autocommit
+                    stream_seq += 1
+                    let my_seq = stream_seq
+                    pending_dsns.with { mut m => m.insert(my_seq, req.dsn.clone()) }
+                    let st = fork {
+                        serve_stream_conn(raw_cfd, my_seq, ac, pending_dsns)
+                    }
+                    stream_tasks.push(move st)
+                    continue
+                }
+                let matches_worker = match worker_dsn_parsed {
+                    .Some(wd) => dsn_matches_worker(parsed, wd),
+                    .None => false,
+                }
+                if matches_worker && !req.autocommit && !pooled_checked_out && !pooled_box.is_empty() {
+                    let hid = next_handle
+                    next_handle += 1
+                    pooled_checked_out = true
+                    handles.push(HandleEntry { id: hid, uses_pooled: true, conn_idx: 0, closed: false })
+                    let r = ok_resp(hid)
+                    r.tx_status = "T"
+                    if (try pooled_box.pop()) is .Ok(pc) {
+                        r.rowcount = pc.backend_pid.to_i64()
+                        pooled_box.push(move pc)
+                    }
+                    r
+                } else {
+                    let why = if req.autocommit {
+                        "autocommit_connect"
+                    } else if !matches_worker {
+                        "alternate_dsn_or_role"
+                    } else {
+                        "multi_connection"
+                    }
+                    needs_fb = true
+                    fb_reason = why.clone()
+                    fallback_resp(why)
+                }
+            } else if req.op == "close" {
+                if find_handle_idx(handles, req.handle) is .Some(hidx) {
+                    handles[hidx].closed = true
+                    if handles[hidx].uses_pooled {
+                        pooled_checked_out = false
+                    } else {
+                        let cidx = handles[hidx].conn_idx
+                        if cidx < extra_conns.len() {
+                            extra_conns[cidx].terminate()
+                        }
+                    }
+                }
+                ok_resp(req.handle)
+            } else {
+                queries_served += 1
+                match find_handle_idx(handles, req.handle) {
+                    .None => err_resp(btest.pg.PgError {
+                        sqlstate: "08003", severity: "ERROR", message: "invalid or closed connection handle ${req.handle}",
+                        detail: "", exc_class: "InterfaceError", constraint_name: "", table_name: "", column_name: "",
+                    }),
+                    .Some(hidx) => {
+                        if handles[hidx].uses_pooled {
+                            if (try pooled_box.pop()) is .Ok(c) {
+                                let r = dispatch_on_conn(mut c, req, mut needs_fb, mut fb_reason)
+                                pooled_box.push(move c)
+                                r
+                            } else {
+                                err_resp(btest.pg.PgError {
+                                    sqlstate: "08003", severity: "ERROR", message: "pooled connection unavailable",
+                                    detail: "", exc_class: "OperationalError", constraint_name: "", table_name: "", column_name: "",
+                                })
+                            }
+                        } else {
+                            let cidx = handles[hidx].conn_idx
+                            if cidx < extra_conns.len() {
+                                dispatch_on_conn(mut extra_conns[cidx], req, mut needs_fb, mut fb_reason)
+                            } else {
+                                err_resp(btest.pg.PgError {
+                                    sqlstate: "08003", severity: "ERROR", message: "connection slot out of range",
+                                    detail: "", exc_class: "OperationalError", constraint_name: "", table_name: "", column_name: "",
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+
+            let out_line = "${std.json.encode(resp)}\n"
+            let _ = write_all_fd(cfd, std.bytes.of_str(out_line).view_of())
+            std.sys.Net.close_quiet(move cfd)
+        }
+        std.Vec.drain_with(move stream_tasks) { move st =>
+            std.tasks.Task.join_ok(move st)
+        }
+    }
+
+    BridgeSummary {
+        queries_served,
+        needs_clone_fallback: needs_fb,
+        fallback_reason: fb_reason,
+    }
+}
+
+/// Sends a clean `shutdown` RPC to a running `serve_pg_bridge` Unix socket.
+pub fn stop_pg_bridge(sock_path: str) needs { std.sys.Net } {
+    let conn_res: Result<std.os.Fd, std.sys.IoError> = provide { std.sys.Unix.Live } {
+        try { Result.Ok(std.sys.Unix.connect(sock_path)?) } catch { e => Result.Err(e) }
+    }
+    match move conn_res {
+        .Ok(fd) => {
+            let req = RpcReq {
+                op: "shutdown",
+                handle: 0,
+                dsn: "",
+                autocommit: false,
+                sql: "",
+                params: [],
+                batch: [],
+                sp_name: "",
+                copy_data: "",
+                options: "",
+            }
+            let line = "${std.json.encode(req)}\n"
+            let _ = write_all_fd(fd, std.bytes.of_str(line).view_of())
+            let _ = read_line_from_fd(fd)
+            std.sys.Net.close_quiet(move fd)
+        }
+        .Err(_) => ()
+    }
+}
+
+/// Waits briefly until the Unix socket file is ready to accept connections.
+pub fn wait_pg_bridge_ready(sock_path: str) -> bool needs { btest.shim.Shim, std.sys.Net } {
+    let deadline = btest.shim.Shim.now_ns() + 3_000_000_000i64
+    loop {
+        let conn_res: Result<std.os.Fd, std.sys.IoError> = provide { std.sys.Unix.Live } {
+            try { Result.Ok(std.sys.Unix.connect(sock_path)?) } catch { e => Result.Err(e) }
+        }
+        match move conn_res {
+            .Ok(fd) => {
+                let req = RpcReq {
+                    op: "ping", handle: 0, dsn: "", autocommit: false, sql: "",
+                    params: [], batch: [], sp_name: "", copy_data: "", options: "",
+                }
+                let _ = write_all_fd(fd, std.bytes.of_str("${std.json.encode(req)}\n").view_of())
+                let resp = read_line_from_fd(fd)
+                std.sys.Net.close_quiet(move fd)
+                if resp.is_some() { return true }
+            }
+            .Err(_) => ()
+        }
+        if btest.shim.Shim.now_ns() >= deadline {
+            return false
+        }
+    }
+}

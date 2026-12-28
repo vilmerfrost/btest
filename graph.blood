@@ -21,6 +21,7 @@ pub struct LocalPyFile {
     pub hash: u64
     pub sha256: str
     pub imports: Vec<str>
+    pub symbols: btest.fn_hash.PyModuleSymbols
 }
 
 pub struct DepGraph {
@@ -164,7 +165,8 @@ fn scan_py_range(repo: str, rels: [str], start: u64, end: u64) -> Vec<LocalPyFil
         let s256 = sha256_hex_bytes(bytes.view_of())
         let text = btest.discover.decode_utf8_ascii_fallback(bytes.view_of())
         let imports = btest.discover.extract_python_imports(text)
-        out.push(LocalPyFile { rel_path: rel.clone(), hash, sha256: s256, imports })
+        let symbols = btest.fn_hash.parse_python_symbols(text, s256)
+        out.push(LocalPyFile { rel_path: rel.clone(), hash, sha256: s256, imports, symbols })
         i += 1
     }
     out
@@ -260,14 +262,9 @@ pub fn build_dep_graph(repo: str) -> DepGraph needs { std.sys.Fs, std.tasks.Task
             }
             out
         }
-        for p in parts {
-            for f in p {
-                scanned.push(LocalPyFile {
-                    rel_path: f.rel_path.clone(),
-                    hash: f.hash,
-                    sha256: f.sha256.clone(),
-                    imports: f.imports.clone(),
-                })
+        std.Vec.drain_with(move parts) { move p =>
+            std.Vec.drain_with(move p) { move f =>
+                scanned.push(move f)
             }
         }
     }
@@ -386,9 +383,12 @@ pub fn compute_module_deps(
 ) -> (str, Vec<DepEntry>) {
     let visited = Set.new<str>()
     let queue: Vec<str> = []
+    let used_syms = Map.new<str, Vec<str>>()
+    let force_full = Set.new<str>()
 
     if graph.files.contains(entry_rel_path) {
         let _ = visited.insert(entry_rel_path.clone())
+        let _ = force_full.insert(entry_rel_path.clone())
         queue.push(entry_rel_path.clone())
     }
 
@@ -398,8 +398,35 @@ pub fn compute_module_deps(
         q_idx += 1
 
         if graph.files.get_view(cur_path) is .Some(file_info) {
+            let cur_is_dynamic = file_info.symbols.has_dynamic_access
+
+            // 1. Record explicit `from mod import sym1, sym2` references
+            for (imp_mod, syms) in file_info.symbols.from_imports.view_of() {
+                if graph.by_module.get_view(imp_mod) is .Some(paths) {
+                    for dep_path in paths.view_of() {
+                        if dep_path == cur_path { continue }
+                        if cur_is_dynamic {
+                            let _ = force_full.insert(dep_path.clone())
+                        } else {
+                            let existing = used_syms.lookup(dep_path) ?? []
+                            for s in syms.view_of() {
+                                if !existing.contains(s) { existing.push(s.clone()) }
+                            }
+                            used_syms.insert(dep_path.clone(), existing)
+                        }
+                    }
+                }
+            }
+            for wmod in file_info.symbols.wildcard_modules.view_of() {
+                if graph.by_module.get_view(wmod) is .Some(paths) {
+                    for dep_path in paths.view_of() {
+                        let _ = force_full.insert(dep_path.clone())
+                    }
+                }
+            }
+
+            // 2. Traverse all imports (both `import mod` and `from mod import ...`)
             for imp in file_info.imports.view_of() {
-                // Check full dotted import and its root prefix (e.g. `foo.bar` -> `foo.bar` and `foo`)
                 let candidates: Vec<str> = [imp.clone()]
                 if (try imp.find(".")) is .Ok(dot) {
                     candidates.push(imp[0..dot].clone())
@@ -409,6 +436,22 @@ pub fn compute_module_deps(
                         for dep_path in paths.view_of() {
                             if visited.insert(dep_path.clone()) {
                                 queue.push(dep_path.clone())
+                            }
+                            if dep_path == cur_path { continue }
+                            if cur_is_dynamic {
+                                let _ = force_full.insert(dep_path.clone())
+                            } else if !force_full.contains(dep_path) {
+                                // For plain `import mod`, check which top-level symbols of dep_path
+                                // appear as identifiers in cur_path (conservative lexical scan!)
+                                if graph.files.get_view(dep_path) is .Some(dep_fi) {
+                                    let existing = used_syms.lookup(dep_path) ?? []
+                                    for sym_k in dep_fi.symbols.symbol_hashes.keys_view() {
+                                        if file_info.symbols.all_idents.contains(sym_k) && !existing.contains(sym_k) {
+                                            existing.push(sym_k.clone())
+                                        }
+                                    }
+                                    used_syms.insert(dep_path.clone(), existing)
+                                }
                             }
                         }
                     }
@@ -425,14 +468,27 @@ pub fn compute_module_deps(
 
     let deps: Vec<DepEntry> = Vec.with_capacity<DepEntry>(dep_paths.len())
     let hasher = std.crypto.Sha256.new()
-    hasher.update(std.bytes.of_str("btest-cache-v3-sha256\0$env_contract\0$os_kernel\0${graph.runtime_inputs_sha256}\0").view_of())
+    hasher.update(std.bytes.of_str("btest-cache-v4-fnhash\0$env_contract\0$os_kernel\0${graph.runtime_inputs_sha256}\0").view_of())
 
     for p in dep_paths {
         let fh: u64 = 0
         let fsha = ""
         if graph.files.get_view(p) is .Some(fi) {
-            fh = fi.hash
-            fsha = fi.sha256.clone()
+            if p == entry_rel_path || force_full.contains(p) {
+                fh = fi.hash
+                fsha = fi.sha256.clone()
+            } else {
+                let syms = used_syms.lookup(p) ?? []
+                if syms.is_empty() {
+                    // Only module-level body / constants used (no def/class symbol referenced)
+                    fsha = fi.symbols.module_body_sha256.clone()
+                    fh = btest.discover.fnv1a_bytes(std.bytes.of_str(fsha).view_of())
+                } else {
+                    let (eff_sha, eff_h64) = btest.fn_hash.compute_effective_dep_hash(fi.symbols, syms, false)
+                    fsha = eff_sha
+                    fh = eff_h64
+                }
+            }
         }
         hasher.update(std.bytes.of_str("$p\0$fsha\n").view_of())
         deps.push(DepEntry { path: p.clone(), hash: fh })

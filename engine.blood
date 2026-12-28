@@ -1,16 +1,19 @@
 namespace btest.engine
 
-// Stage 2 (`bpy`) & Stage 3 (`bpy-aot`) Engine Seam.
+// Stage 7B: 5-Tier Engine Ladder Seam.
 //
-// Stage 1 executes Python suites via embedded `libpython` (`EngineKind.Embed`).
-// Stage 2 (`bpy`) executes pure-Python bytecode natively in Blood with zero CPython.
-// Stage 3 (`bpy-aot`) lowers eligible Python ASTs directly to native Blood binaries.
+// Tier 0: `bsqlite` warm cache (0 ms, function-level SHA-256 invalidation)
+// Tier 1: `bpy-aot` (Python AST -> Blood -> cached native binary)
+// Tier 2: `bpython --btest-worker` persistent pool (full Python 3.12 VM in Blood, 0 python3 spawns)
+// Tier 3: `bpy` (in-process mini-VM — primary for `--chaos` crash-replay & fallback when bpython absent)
+// Tier 4: `embed` (embedded `libpython` safety net ONLY for unshimmed C/Rust `.so` wheels unless `--no-fallback`)
 
 @derive(Copy, Eq)
 pub enum EngineKind {
     Auto,
     Embed,
     Bpy,
+    Bpython,
     Aot,
 }
 
@@ -36,10 +39,13 @@ pub fn parse_engine(raw: str) -> Result<EngineKind, str> {
     if raw == "bpy" {
         return .Ok(EngineKind.Bpy)
     }
+    if raw == "bpython" {
+        return .Ok(EngineKind.Bpython)
+    }
     if raw == "aot" {
         return .Ok(EngineKind.Aot)
     }
-    .Err("invalid --engine '$raw' (expected auto, embed, bpy, or aot)")
+    .Err("invalid --engine '$raw' (expected auto, bpython, bpy, aot, or embed)")
 }
 
 pub fn engine_name(kind: EngineKind) -> str {
@@ -47,26 +53,91 @@ pub fn engine_name(kind: EngineKind) -> str {
         EngineKind.Auto => "auto",
         EngineKind.Embed => "embed",
         EngineKind.Bpy => "bpy",
+        EngineKind.Bpython => "bpython",
         EngineKind.Aot => "aot",
     }
 }
 
 pub fn bpy_available() -> bool {
-    // Stage 2: pure-Blood Python bytecode compiler + VM is linked in (`btest.bpy`).
     true
 }
 
 pub fn aot_available() -> bool {
-    // Stage 3: Python -> Blood -> native machine code AOT lowerer is linked in (`btest.bpy`).
     true
 }
 
-pub fn resolve_engine(requested: EngineKind) -> EngineKind {
+fn is_executable_file(path: str) -> bool needs { btest.shim.Shim, std.sys.Fs } {
+    if path.is_empty() { return false }
+    if !(std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }) {
+        return false
+    }
+    let mode: u64 = 0
+    let size: u64 = 0
+    let mtime: i64 = 0
+    let rc = btest.shim.Shim.fs_stat_info(std.bytes.of_str(path).view_of(), 1, mut mode, mut size, mut mtime)
+    if rc != 0 { return false }
+    // Regular file (S_IFREG = 0100000) with any execute bit (0111)
+    let is_reg = (mode & 0o170000u64) == 0o100000u64
+    let has_exec = (mode & 0o111u64) != 0u64
+    is_reg && has_exec
+}
+
+/// Auto-discovers the `bpython` binary:
+///   1. Explicit `--bpython-bin <path>` flag
+///   2. `BTEST_BPYTHON_BIN` environment variable
+///   3. Sibling binary next to `btest` (`<self_dir>/bpython` or `<self_dir>/../bpython/bpython`)
+///   4. `$HOME/.local/bin/bpython`
+///   5. `bpython` on `PATH`
+pub fn discover_bpython_bin(flag_path: str) -> Option<str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+    let trimmed_flag = flag_path.trim()
+    if !trimmed_flag.is_empty() {
+        if is_executable_file(trimmed_flag) {
+            return .Some(btest.shim.get_realpath(trimmed_flag))
+        }
+        return .None
+    }
+    if std.sys.Env.var("BTEST_BPYTHON_BIN") is .Some(env_bin) {
+        let e = env_bin.trim()
+        if !e.is_empty() && is_executable_file(e) {
+            return .Some(btest.shim.get_realpath(e))
+        }
+    }
+    let self_exe = btest.shim.get_self_exe()
+    if !self_exe.is_empty() && self_exe != "btest" {
+        if (try std.path.parent(self_exe)) is .Ok(self_dir) {
+            let sib1 = std.path.join(self_dir, "bpython")
+            if is_executable_file(sib1) {
+                return .Some(btest.shim.get_realpath(sib1))
+            }
+            if (try std.path.parent(self_dir)) is .Ok(parent_dir) {
+                let sib2 = std.path.join(parent_dir, "bpython/bpython")
+                if is_executable_file(sib2) {
+                    return .Some(btest.shim.get_realpath(sib2))
+                }
+            }
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let local_bin = std.path.join(home, ".local/bin/bpython")
+        if is_executable_file(local_bin) {
+            return .Some(btest.shim.get_realpath(local_bin))
+        }
+    }
+    if std.sys.which("bpython", std.sys.WhichMode.AllowScripts) is .Some(found) {
+        if is_executable_file(found) {
+            return .Some(btest.shim.get_realpath(found))
+        }
+    }
+    .None
+}
+
+pub fn resolve_engine_with_bpython(requested: EngineKind, bpython_bin: Option<str>) -> EngineKind {
     match requested {
-        EngineKind.Auto => if bpy_available() { EngineKind.Bpy } else { EngineKind.Embed },
+        EngineKind.Auto => if bpython_bin.is_some() { EngineKind.Bpython } else if bpy_available() { EngineKind.Bpy } else { EngineKind.Embed },
         EngineKind.Embed => EngineKind.Embed,
         EngineKind.Bpy => EngineKind.Bpy,
-        EngineKind.Aot => if aot_available() { EngineKind.Aot } else { EngineKind.Bpy },
+        EngineKind.Bpython => EngineKind.Bpython,
+        EngineKind.Aot => if aot_available() { EngineKind.Aot } else if bpython_bin.is_some() { EngineKind.Bpython } else { EngineKind.Bpy },
     }
 }
 
@@ -118,25 +189,28 @@ pub fn aot_run_module(
     btest.bpy.run_python_module_aot(req)
 }
 
-test "engine CLI parsing and Stage 2/3 bpy + aot seam resolution" {
+test "engine CLI parsing and Stage 7B 5-tier ladder resolution" {
     assert parse_engine("auto") == .Ok(EngineKind.Auto)
     assert parse_engine("embed") == .Ok(EngineKind.Embed)
     assert parse_engine("bpy") == .Ok(EngineKind.Bpy)
+    assert parse_engine("bpython") == .Ok(EngineKind.Bpython)
     assert parse_engine("aot") == .Ok(EngineKind.Aot)
     assert parse_engine("invalid").is_err()
 
     assert engine_name(EngineKind.Auto) == "auto"
     assert engine_name(EngineKind.Embed) == "embed"
     assert engine_name(EngineKind.Bpy) == "bpy"
+    assert engine_name(EngineKind.Bpython) == "bpython"
     assert engine_name(EngineKind.Aot) == "aot"
 
-    // Stage 2/3 active
     assert bpy_available()
     assert aot_available()
-    assert resolve_engine(EngineKind.Auto) == EngineKind.Bpy
-    assert resolve_engine(EngineKind.Embed) == EngineKind.Embed
-    assert resolve_engine(EngineKind.Bpy) == EngineKind.Bpy
-    assert resolve_engine(EngineKind.Aot) == EngineKind.Aot
+    assert resolve_engine_with_bpython(EngineKind.Auto, .Some("/usr/local/bin/bpython")) == EngineKind.Bpython
+    assert resolve_engine_with_bpython(EngineKind.Auto, .None) == EngineKind.Bpy
+    assert resolve_engine_with_bpython(EngineKind.Bpython, .None) == EngineKind.Bpython
+    assert resolve_engine_with_bpython(EngineKind.Embed, .None) == EngineKind.Embed
+    assert resolve_engine_with_bpython(EngineKind.Bpy, .None) == EngineKind.Bpy
+    assert resolve_engine_with_bpython(EngineKind.Aot, .None) == EngineKind.Aot
 
     let probe = bpy_try_run_module("test_demo", "tests/test_demo.py")
     assert probe.outcome == BpyDispatchOutcome.Executed
