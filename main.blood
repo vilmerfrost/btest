@@ -125,7 +125,7 @@ btest — zero-subprocess Blood test, E2B runner, bpython worker pool, pytest, P
 Usage:
   btest run --repo PATH [--blood-pkg PATH] [--engine auto|bpython|bpy|aot|embed]
             [--bpython-bin PATH] [--no-fallback | --strict-blood]
-            [--compact] [--flake-check] [--flake-strict]
+            [--compact] [--flake-check] [--flake-strict] [--flake-only]
             [--platform darwin|linux] [--darwin-only] [--include-selftests]
             [--chaos] [--chaos-runs N] [--chaos-seed 0x...] [--replay 0x...]
             [--jobs N] [--offset N] [--limit N] [--shard K/M]
@@ -134,7 +134,7 @@ Usage:
             [--isolate-home] [--verify-parity] [--ledger PATH] [--verbose] [--json]
   btest pytest [PATHS...] [--repo PATH] [--engine bpy|bpython|auto|embed]
             [--bpython-bin PATH] [--no-fallback | --strict-blood]
-            [--compact] [--flake-check] [--flake-strict]
+            [--compact] [--flake-check] [--flake-strict] [--flake-only]
             [--pg-pool] [--pg-tx-rollback | --no-pg-tx-rollback]
             [--pg-dsn|--pg-url DSN_OR_ENV] [--migrations-dir DIR]
             [--pg-template-name NAME] [--pg-init-sql PATH]
@@ -165,7 +165,7 @@ Usage:
   btest sig-check
 
 Environment:
-  BTEST_OFF=1         Bypass btest cleanly (only `btest run` falls back to stock python3; `pytest` and `selftests` exit 0, never 78)
+  BTEST_OFF=1         Fall back cleanly to stock runners (`run` -> python3, `pytest` -> stock pytest, `selftests` -> stock bash; exit 78 if unavailable, never silent 0)
   BTEST_BPYTHON_BIN   Override bpython executable path for --engine bpython|auto
   GATE_SHARD=i/n      Default shard spec for `btest shard`
   PARENT_GATE_UNITS   Comma-separated unit filter for `btest shard` and `btest selftests`
@@ -1073,6 +1073,129 @@ fn cmd_run_chaos_phase(
     }
 }
 
+priv fn emit_flake_only_report(
+    repo: str,
+    rel_paths: Vec<str>,
+    flake_strict: bool,
+    as_json: bool
+) -> u8 needs { btest.shim.Shim, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let rep = btest.flake_radar.scan_test_files(repo, rel_paths)
+    if as_json {
+        std.sys.Stdio.write_out("${std.json.encode(rep)}\n")?
+    } else {
+        std.sys.Stdio.write_out(btest.flake_radar.format_flake_report(rep, false))?
+    }
+    if flake_strict && !rep.hazards.is_empty() { 1 } else { 0 }
+}
+
+priv struct FlakeOnlyOpts {
+    repo: str
+    platform: str
+    single_mod: str
+    filter: str
+    flake_strict: bool
+    as_json: bool
+}
+
+priv fn cmd_run_flake_only(
+    opts: FlakeOnlyOpts
+) -> u8 needs { btest.shim.Shim, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let disc = btest.discover.discover_repo_parallel(opts.repo, opts.platform)?
+    let rels: Vec<str> = []
+    for m in disc.modules {
+        if !opts.single_mod.is_empty() && m.name != opts.single_mod { continue }
+        if !opts.filter.is_empty() && !m.name.contains(opts.filter) && !m.path.contains(opts.filter) { continue }
+        rels.push(m.path.clone())
+    }
+    emit_flake_only_report(opts.repo, rels, opts.flake_strict, opts.as_json)?
+}
+
+priv fn exit_status_u8(status: std.sys.Exit) -> u8 {
+    match status {
+        std.sys.Exit.Code { code } => code,
+        std.sys.Exit.Signal { number } => {
+            let sig = number.to_u64() + 128u64
+            if sig > 255u64 { 255u8 } else { sig.to_u8() }
+        }
+        std.sys.Exit.Unknown => 1u8,
+    }
+}
+
+priv fn resolve_stock_pytest_prefix(repo: str) -> Option<Vec<str>> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if std.sys.Env.var("BTEST_PYTEST_BIN") is .Some(custom) {
+        if custom.is_empty() { return .None }
+        let ok = std.sys.Fs.exists(custom) catch { std.sys.IoError { .. } => false }
+        return if ok { .Some([custom]) } else { .None }
+    }
+    let venv_pt = std.path.join(repo, ".venv/bin/pytest")
+    if (std.sys.Fs.exists(venv_pt) catch { std.sys.IoError { .. } => false }) {
+        return .Some([venv_pt])
+    }
+    if std.sys.which("pytest", .BinaryOnly) is .Some(found) {
+        return .Some([found])
+    }
+    let py = std.sys.Env.var("BTEST_PYTHON") ?? "python3"
+    let probe = std.sys.argv_command([py.clone(), "-m", "pytest", "--version"])
+    probe.stdout = .Null
+    probe.stderr = .Null
+    if (try { std.sys.Process.run_status(probe)? }) is .Ok(st) {
+        if exit_status_u8(st.status) == 0u8 {
+            return .Some([py, "-m", "pytest"])
+        }
+    }
+    .None
+}
+
+priv fn run_btest_off_pytest(
+    repo: str,
+    args: Vec<str>
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(prefix) = resolve_stock_pytest_prefix(repo) else {
+        std.sys.Stdio.eprintln("btest pytest: BTEST_OFF=1 stock pytest fallback unavailable (no pytest or python3 -m pytest found)")
+        return 78
+    }
+    let argv: Vec<str> = []
+    for p in prefix { argv.push(p.clone()) }
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--repo" || a == "--engine" || a == "--pg-dsn" || a == "--pg-url"
+            || a == "--migrations-dir" || a == "--bpython-bin"
+            || a == "--pg-image-digest" || a == "--pg-template-name" || a == "--pg-init-sql"
+            || a == "--jobs" || a == "-j" || a == "--cache-dir"
+            || a == "--ledger" || a == "--platform" || a == "--shard" || a == "--timings"
+            || a == "--units-filter"
+        {
+            i += 2
+            continue
+        }
+        if a == "--pg-pool" || a == "--pg-tx-rollback" || a == "--no-pg-tx-rollback"
+            || a == "--no-cache" || a == "--no-conftest" || a == "--no-fallback"
+            || a == "--strict-blood" || a == "--compact" || a == "--flake-check"
+            || a == "--flake-strict" || a == "--flake-only" || a == "--verify-parity"
+            || a == "--json"
+        {
+            i += 1
+            continue
+        }
+        argv.push(a.clone())
+        i += 1
+    }
+    let cmd = std.sys.argv_command(argv)
+    if (try { std.sys.Fs.stat(repo)? }) is .Ok(st) {
+        if st.kind == .Dir {
+            cmd.cwd = repo.clone()
+        }
+    }
+    let res = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("btest pytest: BTEST_OFF=1 failed to spawn stock pytest")
+            return 78
+        }
+    }
+    exit_status_u8(res.status)
+}
+
 priv fn run_flake_preflight(
     repo: str,
     rel_paths: Vec<str>,
@@ -1734,6 +1857,7 @@ fn cmd_run(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys.F
     let compact = has_flag(args, "--compact")
     let flake_check = has_flag(args, "--flake-check")
     let flake_strict = has_flag(args, "--flake-strict")
+    let flake_only = has_flag(args, "--flake-only")
     let strict_blood = has_flag(args, "--no-fallback") || has_flag(args, "--strict-blood")
     let bpython_bin_flag = find_flag(args, "--bpython-bin") ?? ""
     let ledger_path = find_flag(args, "--ledger") ?? ""
@@ -1785,6 +1909,17 @@ fn cmd_run(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys.F
     }
     let active_engine = btest.engine.resolve_engine_with_bpython(requested_engine, bpython_bin_opt)
     let active_engine_name = btest.engine.engine_name(active_engine)
+
+    if flake_only {
+        return cmd_run_flake_only(FlakeOnlyOpts {
+            repo,
+            platform,
+            single_mod,
+            filter,
+            flake_strict,
+            as_json,
+        })?
+    }
 
     // Native `blood test` passthrough: explicit `--blood-pkg PATH`, or auto-detect `package.blood` when no Python test suite exists
     let blood_target = if !blood_pkg_flag.is_empty() {
@@ -3843,6 +3978,7 @@ fn cmd_pytest(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sy
     let compact = has_flag(args, "--compact")
     let flake_check = has_flag(args, "--flake-check")
     let flake_strict = has_flag(args, "--flake-strict")
+    let flake_only = has_flag(args, "--flake-only")
     let cache_dir = find_flag(args, "--cache-dir") ?? std.path.join(
         std.sys.Env.var("TMPDIR") ?? "/tmp",
         "btest-cache"
@@ -3892,9 +4028,9 @@ fn cmd_pytest(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sy
         }
     }
 
-    // Kill switch BTEST_OFF=1 -> instant clean bypass with 0 executions
+    // Kill switch BTEST_OFF=1 -> fall back to stock pytest (real exit code, 78 if unavailable, NEVER silent 0!)
     if (std.sys.Env.var("BTEST_OFF") ?? "") == "1" {
-        return emit_stage4_bypass_ledger("pytest", repo, platform, as_json, ledger_path)?
+        return run_btest_off_pytest(repo, args)
     }
 
     let abs_repo = btest.shim.get_realpath(repo)
@@ -3937,6 +4073,10 @@ fn cmd_pytest(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sy
         }
     }
     rel_files.sort()
+
+    if flake_only {
+        return emit_flake_only_report(repo, rel_files, flake_strict, as_json)?
+    }
 
     let pairs: Vec<(str, str)> = []
     for rf in rel_files {

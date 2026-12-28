@@ -684,37 +684,6 @@ pub fn run_selftests(
     let os_fp = btest.shim.get_os_fingerprint()
     let engine_str = btest.engine.engine_name(opts.engine)
 
-    // Kill switch BTEST_OFF=1: bypass cleanly with 0 executions
-    if (std.sys.Env.var("BTEST_OFF") ?? "") == "1" {
-        let total_us: u64 = ((btest.shim.Shim.now_ns() - t_total0) / 1000).to_u64()
-        let ledger = SelftestLedger {
-            schema: "btest.dod_ledger_detail.v1",
-            dir: opts.dir.clone(),
-            platform: opts.platform.clone(),
-            engine: "btest-off-bypass",
-            jobs: opts.jobs,
-            fail_fast: opts.fail_fast,
-            os_fingerprint: os_fp,
-            discover_us: 0,
-            exec_us: 0,
-            total_us,
-            peak_rss_kb: btest.shim.Shim.peak_rss_kb(),
-            libpython_loaded: btest.shim.Shim.py_is_loaded() != 0,
-            modules_total: 0,
-            modules_cached: 0,
-            modules_executed: 0,
-            bpy_executed: 0,
-            os_process_executed: 0,
-            not_run: 0,
-            tests_passed: 0,
-            tests_failed: 0,
-            tests_errors: 0,
-            tests_skipped: 0,
-            units: [],
-        }
-        return .Ok(ledger)
-    }
-
     let t_disc0 = btest.shim.Shim.now_ns()
     let discovered = discover_selftests(opts.dir)?
     let plan = plan_selftests(discovered, SelftestFilter {
@@ -1137,28 +1106,116 @@ pub fn run_selftests(
     .Ok(ledger)
 }
 
+priv fn selftest_exit_u8(status: std.sys.Exit) -> u8 {
+    match status {
+        std.sys.Exit.Code { code } => code,
+        std.sys.Exit.Signal { number } => {
+            let sig = number.to_u64() + 128u64
+            if sig > 255u64 { 255u8 } else { sig.to_u8() }
+        }
+        std.sys.Exit.Unknown => 1u8,
+    }
+}
+
+priv fn resolve_stock_bash() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("BTEST_BASH") is .Some(custom) {
+        if custom.is_empty() { return .None }
+        let ok = std.sys.Fs.exists(custom) catch { std.sys.IoError { .. } => false }
+        return if ok { .Some(custom) } else { .None }
+    }
+    if std.sys.which("bash", .BinaryOnly) is .Some(found) {
+        return .Some(found)
+    }
+    let fallback = "/bin/bash"
+    let ok = std.sys.Fs.exists(fallback) catch { std.sys.IoError { .. } => false }
+    if ok { .Some(fallback) } else { .None }
+}
+
+priv fn run_btest_off_selftests(
+    opts: SelftestOpts
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(bash_bin) = resolve_stock_bash() else {
+        std.sys.Stdio.eprintln("btest selftests: BTEST_OFF=1 stock bash fallback unavailable")
+        return 78
+    }
+
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try { std.sys.Fs.stat(opts.dir)? }
+    let .Ok(st) = st_res else {
+        std.sys.Stdio.eprintln("btest selftests: BTEST_OFF=1 target '${opts.dir}' not found")
+        return 1
+    }
+
+    if st.kind == .File {
+        let cmd = std.sys.argv_command([bash_bin, opts.dir.clone()])
+        let out = std.sys.Process.run_status(cmd) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("btest selftests: BTEST_OFF=1 failed to execute stock bash")
+                return 78
+            }
+        }
+        return selftest_exit_u8(out.status)
+    }
+
+    let discovered = match discover_selftests(opts.dir) {
+        .Ok(d) => d,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("btest selftests: BTEST_OFF=1 $msg")
+            return 1
+        }
+    }
+    let plan = match plan_selftests(discovered, SelftestFilter {
+        only_csv: opts.only_csv.clone(),
+        exclude_csv: opts.exclude_csv.clone(),
+        first_csv: opts.first_csv.clone(),
+        platform: opts.platform.clone(),
+    }) {
+        .Ok(p) => p,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("btest selftests: BTEST_OFF=1 $msg")
+            return 1
+        }
+    }
+    let ordered: Vec<SelftestUnit> = []
+    for u in plan.alone { ordered.push(u.clone()) }
+    for u in plan.parallel { ordered.push(u.clone()) }
+    for u in plan.quiet { ordered.push(u.clone()) }
+
+    if ordered.is_empty() {
+        std.sys.Stdio.eprintln("btest selftests: BTEST_OFF=1 found 0 selftest-* targets in '${opts.dir}'")
+        return 78
+    }
+
+    let py = std.sys.Env.var("BTEST_PYTHON") ?? "python3"
+    let first_err: u8 = 0
+    for u in ordered {
+        let argv: Vec<str> = if u.is_python {
+            [bash_bin.clone(), "-c", "exec \"$1\" \"$2\"", "_", py.clone(), u.full_path.clone()]
+        } else {
+            [bash_bin.clone(), u.full_path.clone()]
+        }
+        let cmd = std.sys.argv_command(argv)
+        cmd.cwd = opts.dir.clone()
+        let out = std.sys.Process.run_status(cmd) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("btest selftests: BTEST_OFF=1 failed to spawn stock bash for ${u.label}")
+                return 78
+            }
+        }
+        let code = selftest_exit_u8(out.status)
+        if code != 0 {
+            if first_err == 0 { first_err = code }
+            if opts.fail_fast { return first_err }
+        }
+    }
+    first_err
+}
+
 pub fn cmd_selftests_exec(
     opts: SelftestOpts
 ) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
-    // Kill switch BTEST_OFF=1 -> instant clean bypass with 0 executions
+    // Kill switch BTEST_OFF=1 -> execute target selftests via stock bash (exit 78 if unavailable, NEVER silent 0!)
     if (std.sys.Env.var("BTEST_OFF") ?? "") == "1" {
-        match run_selftests(opts)? {
-            .Ok(ledger) => {
-                if !opts.ledger_path.is_empty() {
-                    std.sys.write_text(opts.ledger_path, std.json.encode(ledger))?
-                }
-                if opts.as_json {
-                    std.sys.Stdio.write_out("${std.json.encode(ledger)}\n")?
-                } else {
-                    std.sys.Stdio.write_out("btest selftests: bypassed cleanly (BTEST_OFF=1, 0 executions, libpython_loaded=false)\n")?
-                }
-                return 0
-            }
-            .Err(msg) => {
-                std.sys.Stdio.eprintln("btest selftests: $msg")
-                return 2
-            }
-        }
+        return run_btest_off_selftests(opts)
     }
 
     if opts.units_only || opts.list_only {

@@ -32,25 +32,237 @@ fn is_digit(b: u8) -> bool {
     b >= '0' && b <= '9'
 }
 
-fn detect_hardcoded_tmp(line: str) -> Option<str> {
+fn leading_indent(line: str) -> u64 {
+    let ind: u64 = 0
+    let i: u64 = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == ' ' {
+            ind += 1
+        } else if b == '\t' {
+            ind += 4
+        } else {
+            break
+        }
+        i += 1
+    }
+    ind
+}
+
+fn count_substr(s: str, sub: str) -> u64 {
+    if sub.is_empty() || s.len() < sub.len() { return 0 }
+    let count: u64 = 0
+    let pos: u64 = 0
+    while pos + sub.len() <= s.len() {
+        let rest = s[pos..s.len()].clone()
+        if (try rest.find(sub)) is .Ok(rel) {
+            count += 1
+            pos = pos + rel + sub.len()
+        } else {
+            break
+        }
+    }
+    count
+}
+
+fn contains_token_with_boundary(s: str, tok: str, disallow_dot_before: bool) -> bool {
+    if tok.is_empty() || s.len() < tok.len() { return false }
+    let pos: u64 = 0
+    while pos + tok.len() <= s.len() {
+        let rest = s[pos..s.len()].clone()
+        let rel = match try rest.find(tok) {
+            .Ok(v) => v,
+            .Err(_) => return false,
+        }
+        let abs_pos = pos + rel
+        let ok_before = if abs_pos == 0 {
+            true
+        } else {
+            let prev = s.byte(abs_pos - 1)
+            !is_ident_char(prev) && !(disallow_dot_before && prev == '.')
+        }
+        if ok_before {
+            return true
+        }
+        pos = abs_pos + 1
+    }
+    false
+}
+
+fn is_quoted_string_line(t: str) -> bool {
+    t.starts_with("\"") || t.starts_with("'")
+        || t.starts_with("r\"") || t.starts_with("r'")
+        || t.starts_with("f\"") || t.starts_with("f'")
+        || t.starts_with("b\"") || t.starts_with("b'")
+}
+
+fn is_assertion_or_mock_line(t: str) -> bool {
+    if t.starts_with("assert ") || t.starts_with("assert(")
+        || t.contains("assertEqual(") || t.contains("assertNotEqual(")
+        || t.contains("assertIn(") || t.contains("assertNotIn(")
+        || t.contains("assertTrue(") || t.contains("assertFalse(")
+        || t.contains("assertRaises(") || t.contains("self.assert")
+    {
+        return true
+    }
+    if t.contains("mock.patch") || t.contains("patch.object(") || t.contains("patch(")
+        || t.contains("return_value") || t.contains("side_effect")
+        || t.contains("MagicMock(") || t.contains("Mock(")
+        || t.contains("SimpleNamespace(") || t.contains("monkeypatch.setattr")
+    {
+        return true
+    }
+    false
+}
+
+fn has_real_tmp_io(t: str) -> bool {
+    if contains_token_with_boundary(t, "open(", false) { return true }
+    if contains_token_with_boundary(t, "Path(", false) { return true }
+    if t.contains(".write_text(") || t.contains(".write_bytes(")
+        || t.contains(".mkdir(") || t.contains(".unlink(")
+    {
+        return true
+    }
+    if contains_token_with_boundary(t, "os.", true) { return true }
+    if contains_token_with_boundary(t, "shutil.", true) { return true }
+    if t.contains("sqlite3.connect(") { return true }
+    if contains_token_with_boundary(t, "subprocess.", true) { return true }
+    if contains_token_with_boundary(t, "tempfile.", true) { return true }
+    if t.contains(" > /tmp/") || t.contains(" >> /tmp/")
+        || t.contains(">/tmp/") || t.contains(">>/tmp/")
+        || t.contains(" > /var/tmp/") || t.contains(" >> /var/tmp/")
+        || t.contains(">/var/tmp/") || t.contains(">>/var/tmp/")
+    {
+        return true
+    }
+    if contains_token_with_boundary(t, "touch ", true)
+        || contains_token_with_boundary(t, "cp ", true)
+        || contains_token_with_boundary(t, "mv ", true)
+    {
+        return true
+    }
+    false
+}
+
+fn is_simple_var_assignment(t: str) -> bool {
+    let eq = match try t.find("=") {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    if eq == 0 || (eq + 1 < t.len() && t.byte(eq + 1) == '=') { return false }
+    if t.byte(eq - 1) == '!' || t.byte(eq - 1) == '<' || t.byte(eq - 1) == '>' { return false }
+    let lhs = t[0..eq].trim()
+    if lhs.is_empty() { return false }
+    let i: u64 = 0
+    while i < lhs.len() {
+        if !is_ident_char(lhs.byte(i)) { return false }
+        i += 1
+    }
+    true
+}
+
+fn detect_hardcoded_tmp(line: str, prev_line: str, next_line: str) -> Option<str> {
     let t = line.trim()
-    if t.starts_with("#") { return .None }
+    if t.is_empty() || t.starts_with("#") { return .None }
+    if is_assertion_or_mock_line(t) { return .None }
+
     // Look for quoted "/tmp/..." or '/tmp/...' or "/var/tmp/..."
     let patterns: Vec<str> = ["\"/tmp/", "'/tmp/", "\"/var/tmp/", "'/var/tmp/"]
-    for pat in patterns {
+    let matched = for pat in patterns {
         if (try t.find(pat)) is .Ok(pos) {
             let after = t[(pos + pat.len())..t.len()].clone()
-            // Ignore bare "/tmp/" directory check or template like /tmp/foo-{pid}
+            // Ignore bare "/tmp/" directory check
             if after.starts_with("\"") || after.starts_with("'") {
                 continue
             }
-            if t.contains("tempfile.") || t.contains("mkdtemp") || t.contains("os.getpid()") || t.contains("uuid") {
+            if t.contains("tempfile.mkdtemp") || t.contains("tempfile.TemporaryDirectory")
+                || t.contains("tempfile.NamedTemporaryFile") || t.contains("mkdtemp")
+                || t.contains("os.getpid()") || t.contains("uuid")
+            {
                 continue
             }
-            return .Some("hardcoded literal temp path (use pytest `tmp_path` or `tempfile.TemporaryDirectory`)")
+            break true
         }
+    } else {
+        false
+    }
+    if !matched { return .None }
+
+    let prev_t = prev_line.trim()
+    let next_t = next_line.trim()
+    let io_here = !is_quoted_string_line(t) && has_real_tmp_io(t)
+    let io_prev = !prev_t.is_empty() && !prev_t.starts_with("#")
+        && !is_assertion_or_mock_line(prev_t)
+        && (prev_t.ends_with("(") || prev_t.ends_with(",") || prev_t.ends_with("\\"))
+        && has_real_tmp_io(prev_t)
+    let io_next = is_simple_var_assignment(t)
+        && !next_t.is_empty() && !next_t.starts_with("#")
+        && !is_assertion_or_mock_line(next_t)
+        && has_real_tmp_io(next_t)
+
+    if io_here || io_prev || io_next {
+        return .Some("hardcoded literal temp path (use pytest `tmp_path` or `tempfile.TemporaryDirectory`)")
     }
     .None
+}
+
+fn contains_global_mutation(t: str, gm: str) -> bool {
+    if t.is_empty() || t.starts_with("#") || is_quoted_string_line(t) { return false }
+    if gm.is_empty() || t.len() <= gm.len() { return false }
+    if contains_token_with_boundary(t, "$gm.clear()", true) { return false }
+
+    let mut_methods: Vec<str> = [
+        "$gm.append(",
+        "$gm.extend(",
+        "$gm.add(",
+        "$gm.update(",
+    ]
+    for mm in mut_methods {
+        if contains_token_with_boundary(t, mm, true) {
+            return true
+        }
+    }
+
+    // Check `$gm[...] = ...` with strict identifier boundary before `$gm` and assignment after `]`
+    let sub_tok = "$gm["
+    let pos: u64 = 0
+    while pos + sub_tok.len() <= t.len() {
+        let rest = t[pos..t.len()].clone()
+        let rel = match try rest.find(sub_tok) {
+            .Ok(v) => v,
+            .Err(_) => return false,
+        }
+        let abs_pos = pos + rel
+        let ok_before = if abs_pos == 0 {
+            true
+        } else {
+            let prev = t.byte(abs_pos - 1)
+            !is_ident_char(prev) && prev != '.'
+        }
+        if ok_before {
+            let scan = abs_pos + sub_tok.len()
+            let depth: u64 = 1
+            while scan < t.len() && depth > 0 {
+                let ch = t.byte(scan)
+                if ch == '[' { depth += 1 }
+                else if ch == ']' { depth -= 1 }
+                scan += 1
+            }
+            if depth == 0 && scan < t.len() {
+                let after = t[scan..t.len()].trim()
+                if (after.starts_with("=") && !after.starts_with("=="))
+                    || after.starts_with("+=") || after.starts_with("-=")
+                    || after.starts_with("*=") || after.starts_with("/=")
+                    || after.starts_with("|=") || after.starts_with("&=")
+                    || after.starts_with("^=")
+                {
+                    return true
+                }
+            }
+        }
+        pos = abs_pos + 1
+    }
+    false
 }
 
 fn detect_hardcoded_port(line: str) -> Option<str> {
@@ -135,9 +347,14 @@ fn scan_single_file(rel_path: str, text: str) -> Vec<FlakeHazard> {
         i += 1
     }
 
+    let in_def = false
+    let def_indent: u64 = 0
     let in_test_fn = false
     let in_try_block = false
     let test_has_finally = false
+    let has_chdir_cleanup = false
+    let in_docstring = false
+    let doc_delim = ""
     let reported_globals = Set.new<str>()
 
     let li: u64 = 0
@@ -146,35 +363,81 @@ fn scan_single_file(rel_path: str, text: str) -> Vec<FlakeHazard> {
         let t = raw.trim()
         let line_no = li + 1
 
-        if raw.starts_with("def test_") || raw.starts_with("async def test_")
-            || t.starts_with("def test_") || t.starts_with("async def test_") {
-            in_test_fn = true
+        // Track triple-quoted docstring blocks (`"""` / `'''`)
+        if in_docstring {
+            if (count_substr(t, doc_delim) % 2) == 1 {
+                in_docstring = false
+                doc_delim = ""
+            }
+            li += 1
+            continue
+        }
+        if t.starts_with("\"\"\"") || t.starts_with("r\"\"\"") || t.starts_with("f\"\"\"") || t.starts_with("b\"\"\"") {
+            let cnt = count_substr(t, "\"\"\"")
+            if (cnt % 2) == 1 {
+                in_docstring = true
+                doc_delim = "\"\"\""
+            }
+            li += 1
+            continue
+        }
+        if t.starts_with("'''") || t.starts_with("r'''") || t.starts_with("f'''") || t.starts_with("b'''") {
+            let cnt = count_substr(t, "'''")
+            if (cnt % 2) == 1 {
+                in_docstring = true
+                doc_delim = "'''"
+            }
+            li += 1
+            continue
+        }
+        if t.is_empty() || t.starts_with("#") {
+            li += 1
+            continue
+        }
+
+        let cur_indent = leading_indent(raw)
+        if t.starts_with("def ") || t.starts_with("async def ") {
+            in_def = true
+            def_indent = cur_indent
+            in_test_fn = t.starts_with("def test_") || t.starts_with("async def test_")
             in_try_block = false
             test_has_finally = false
-            // Quick lookahead for `finally:` in same function
+            has_chdir_cleanup = false
+            // Lookahead strictly within the same enclosing `def` indentation scope
             let la = li + 1
             while la < n {
                 let l2 = lines[la]
-                if !l2.is_empty() && l2.byte(0) != ' ' && l2.byte(0) != '\t' && !l2.starts_with("#") {
+                let l2t = l2.trim()
+                if l2t.is_empty() || l2t.starts_with("#") {
+                    la += 1
+                    continue
+                }
+                if leading_indent(l2) <= def_indent {
                     break
                 }
-                if l2.trim().starts_with("finally:") {
+                if l2t.starts_with("finally:") {
                     test_has_finally = true
-                    break
+                }
+                if l2t.contains("addCleanup(") && l2t.contains("os.chdir") {
+                    has_chdir_cleanup = true
                 }
                 la += 1
             }
-        } else if !raw.is_empty() && raw.byte(0) != ' ' && raw.byte(0) != '\t' && !raw.starts_with("#") {
+        } else if in_def && cur_indent <= def_indent {
+            in_def = false
             in_test_fn = false
             in_try_block = false
             test_has_finally = false
+            has_chdir_cleanup = false
         }
 
         if t.starts_with("try:") {
             in_try_block = true
         }
 
-        if detect_hardcoded_tmp(raw) is .Some(msg) {
+        let prev_raw = if li > 0 { lines[li - 1] } else { "" }
+        let next_raw = if li + 1 < n { lines[li + 1] } else { "" }
+        if detect_hardcoded_tmp(raw, prev_raw, next_raw) is .Some(msg) {
             out.push(FlakeHazard {
                 file: rel_path.clone(),
                 line: line_no,
@@ -192,8 +455,9 @@ fn scan_single_file(rel_path: str, text: str) -> Vec<FlakeHazard> {
             })
         }
 
-        if t.contains("os.chdir(") && !t.starts_with("#") {
-            if !(in_try_block || test_has_finally) {
+        let is_ctx_chdir = t.starts_with("with ") && t.contains("chdir")
+        if t.contains("os.chdir(") && !is_quoted_string_line(t) && !is_ctx_chdir && !t.contains("addCleanup(") {
+            if !(in_try_block || test_has_finally || has_chdir_cleanup) {
                 out.push(FlakeHazard {
                     file: rel_path.clone(),
                     line: line_no,
@@ -203,15 +467,10 @@ fn scan_single_file(rel_path: str, text: str) -> Vec<FlakeHazard> {
             }
         }
 
-        if in_test_fn && !global_mutables.is_empty() && !t.starts_with("#") {
+        if in_test_fn && !global_mutables.is_empty() {
             for gm in global_mutables {
                 if reported_globals.contains(gm) { continue }
-                let mutates = t.contains("$gm.append(")
-                    || t.contains("$gm.extend(")
-                    || t.contains("$gm.add(")
-                    || t.contains("$gm.update(")
-                    || t.contains("$gm[") && t.contains("=")
-                if mutates && !t.contains("$gm.clear()") {
+                if contains_global_mutation(t, gm) {
                     let _ = reported_globals.insert(gm.clone())
                     out.push(FlakeHazard {
                         file: rel_path.clone(),
@@ -325,7 +584,7 @@ import os, socket
 SHARED_CACHE = {}
 
 def test_hazards():
-    p = "/tmp/fixed_output.txt"
+    open("/tmp/fixed_output.txt", "w").write("x")
     s = socket.socket()
     s.bind(("127.0.0.1", 8899))
     os.chdir("/var")
@@ -344,4 +603,81 @@ def test_safe(tmp_path, monkeypatch):
     assert rules.contains("UNGUARDED_CHDIR")
     assert rules.contains("GLOBAL_MUTABLE_CACHE")
     assert found.len() == 4
+}
+
+test "flake radar bug1: hardcoded /tmp skips docstrings, comments, assertions and mocks but catches real I/O" {
+    let src = r#"
+from pathlib import Path
+from unittest import mock
+
+def test_non_io_strings():
+    """Docstring mentioning /tmp/fake_doc_path and open('/tmp/doc_open', 'w')"""
+    # Comment mentioning open("/tmp/comment_path", "w")
+    '''
+    Multiline docstring with Path("/tmp/multi_doc").mkdir()
+    '''
+    assert parsed.path == "/tmp/fake_assert"
+    self.assertEqual(out, "/tmp/expected_path")
+    with mock.patch("mod.get_dir", return_value=Path("/tmp/mocked")):
+        cfg = {"WatchPaths": ["/tmp/not_touched"]}
+    return cfg
+
+def test_real_io():
+    with open("/tmp/real_io_leak.txt", "w") as f:
+        f.write("boom")
+"#
+    let found = scan_single_file("tests/test_tmp_bug1.py", src)
+    assert found.len() == 1
+    assert found[0].rule == "HARDCODED_TMP"
+}
+
+test "flake radar bug2: global mutable cache enforces identifier boundary and real assignment" {
+    let src = r#"
+d = {}
+me = []
+
+def test_no_false_matches():
+    found = []
+    found.append(1)
+    cmd = {}
+    cmd["x"] = 2
+    name = "hello"
+    tail = name[1:]
+    assert d["k"] == "v"
+    val = d["k"]
+    return (found, cmd, tail, val)
+
+def test_real_global_mutation():
+    d["mutated"] = 42
+"#
+    let found = scan_single_file("tests/test_gm_bug2.py", src)
+    assert found.len() == 1
+    assert found[0].rule == "GLOBAL_MUTABLE_CACHE"
+}
+
+test "flake radar bug3: unguarded chdir respects class method boundaries and contextlib.chdir" {
+    let src = r#"
+import contextlib, os
+
+class TestChdirBoundaries:
+    def test_unguarded_first(self):
+        os.chdir("/var")
+
+    def test_guarded_second(self):
+        old = os.getcwd()
+        try:
+            os.chdir("/var")
+        finally:
+            os.chdir(old)
+
+    def test_contextlib_safe(self):
+        with contextlib.chdir("/var"):
+            pass
+        with chdir("/var"):
+            pass
+"#
+    let found = scan_single_file("tests/test_chdir_bug3.py", src)
+    assert found.len() == 1
+    assert found[0].rule == "UNGUARDED_CHDIR"
+    assert found[0].line == 6
 }

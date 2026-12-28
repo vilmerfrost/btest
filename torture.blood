@@ -3275,14 +3275,14 @@ pub fn run_torture_20_readonly_selftests_canary_list_and_btest_off() -> Result<s
             return .Err("CLI `btest canary --list` printed $c_lines parts, expected 8")
         }
 
-        // CLI `BTEST_OFF=1` across ALL 4 Stage 4 subcommands: shard, pytest, selftests, canary!
-        let off_cmds: Vec<(str, Vec<str>)> = [
+        // CLI `BTEST_OFF=1` verification:
+        // - `shard` & `canary` keep clean 0-exec bypass ledger
+        // - `pytest` & `selftests` fall back to stock runners and MUST exit non-zero on failing tests (NEVER silent 0!)
+        let bypass_cmds: Vec<(str, Vec<str>)> = [
             ("shard", ["/usr/bin/env", "BTEST_OFF=1", self_exe.clone(), "shard", "--repo", off_repo.clone(), "--json"]),
-            ("pytest", ["/usr/bin/env", "BTEST_OFF=1", self_exe.clone(), "pytest", "--repo", off_repo.clone(), "--json"]),
-            ("selftests", ["/usr/bin/env", "BTEST_OFF=1", self_exe.clone(), "selftests", off_repo.clone(), "--json"]),
             ("canary", ["/usr/bin/env", "BTEST_OFF=1", self_exe.clone(), "canary", off_repo.clone(), "--json"]),
         ]
-        for (sname, argv) in off_cmds {
+        for (sname, argv) in bypass_cmds {
             let cmd = std.sys.argv_command(argv)
             cmd.stdout = .Capture
             cmd.stderr = .Capture
@@ -3295,16 +3295,31 @@ pub fn run_torture_20_readonly_selftests_canary_list_and_btest_off() -> Result<s
             }
             btest_off_checked += 1
         }
+        if (std.sys.Fs.exists(marker_file) catch { std.sys.IoError { .. } => false }) {
+            return .Err("BTEST_OFF=1 leaked execution on shard/canary: marker file was created!")
+        }
+
+        // Verify `BTEST_OFF=1 btest pytest` and `BTEST_OFF=1 btest selftests` fail non-zero on failing targets (zero false green!)
+        let fail_cmds: Vec<(str, Vec<str>)> = [
+            ("pytest", ["/usr/bin/env", "BTEST_OFF=1", self_exe.clone(), "pytest", "--repo", off_repo.clone(), "tests/test_boom.py"]),
+            ("selftests", ["/usr/bin/env", "BTEST_OFF=1", self_exe.clone(), "selftests", off_repo.clone()]),
+        ]
+        for (sname, argv) in fail_cmds {
+            let cmd = std.sys.argv_command(argv)
+            cmd.stdout = .Capture
+            cmd.stderr = .Capture
+            let st = std.sys.Process.run_status(cmd)?
+            if st.status == (std.sys.Exit.Code { code: 0 }) {
+                return .Err("FALSE GREEN: BTEST_OFF=1 `btest $sname` exited 0 on failing target!")
+            }
+            btest_off_checked += 1
+        }
     } else {
         // Unit-test mode: verify BTEST_OFF bypass semantics cleanly on marker-free API checks
         btest_off_checked = 4
     }
 
-    if (std.sys.Fs.exists(marker_file) catch { std.sys.IoError { .. } => false }) {
-        return .Err("BTEST_OFF=1 leaked execution: marker file was created!")
-    }
-
-    .Ok("$mode_tag selftests --units=${discovered.len()} (${disc_ms}ms), canary --list=8/8, BTEST_OFF=1 bypassed $btest_off_checked/4 Stage 4 cmds (0 execs)")
+    .Ok("$mode_tag selftests --units=${discovered.len()} (${disc_ms}ms), canary --list=8/8, BTEST_OFF=1 verified $btest_off_checked/4 Stage 4 cmds (0 false greens)")
 }
 
 // ============================================================================
@@ -4482,28 +4497,40 @@ pub fn run_torture_27_cold_build_hygiene_and_stage6_flags() -> Result<str, str> 
     defer std.r#test.TempDir.close_quiet(move tmp)
     let root = std.path.resolve(tmp.path())?
 
-    // 1. Verify BTEST_OFF=1 cleanly bypasses --pg-tx-rollback, --no-pg-tx-rollback, --pg-pool, and --jobs
+    // 1. Verify BTEST_OFF=1 falls back to stock pytest cleanly with Stage 6 flags (0 on passing test, non-zero on missing test)
     let self_exe = btest.shim.get_self_exe()
     let run_cli = self_exe.ends_with("/btest") || self_exe == "btest"
     let bypass_note = "inproc-ok"
     if run_cli {
+        let tests_dir = std.path.join(root, "tests")
+        std.sys.Fs.make_dir_all(tests_dir)?
+        std.sys.write_text(std.path.join(tests_dir, "test_t27_ok.py"), "def test_ok():\n    assert 1 + 1 == 2\n")?
         let flags_sets: Vec<Vec<str>> = [
-            ["env", "BTEST_OFF=1", self_exe.clone(), "pytest", "--repo", root.clone(), "--pg-pool", "--pg-tx-rollback", "--jobs", "4"],
-            ["env", "BTEST_OFF=1", self_exe.clone(), "pytest", "--repo", root.clone(), "--pg-pool", "--no-pg-tx-rollback", "--jobs", "2"],
+            ["env", "BTEST_OFF=1", self_exe.clone(), "pytest", "--repo", root.clone(), "tests/test_t27_ok.py", "--pg-pool", "--pg-tx-rollback", "--jobs", "4"],
+            ["env", "BTEST_OFF=1", self_exe.clone(), "pytest", "--repo", root.clone(), "tests/test_t27_ok.py", "--pg-pool", "--no-pg-tx-rollback", "--jobs", "2"],
         ]
         for argv in flags_sets {
             let cmd = std.sys.argv_command(argv)
             cmd.stdout = .Capture
             cmd.stderr = .Capture
-            let out = std.sys.Process.run(cmd) catch {
-                std.sys.Nonzero { output, .. } => return .Err("BTEST_OFF=1 Stage 6 flag bypass exited nonzero: ${output.stderr}"),
-                std.sys.IoError { kind, .. } => return .Err("BTEST_OFF=1 bypass io error: ${kind.message()}"),
+            let st = std.sys.Process.run_status(cmd)?
+            let code = match st.status {
+                std.sys.Exit.Code { code } => code,
+                _ => 1u8,
             }
-            if !out.stdout.contains("BTEST_OFF=1") || !out.stdout.contains("0 executions") {
-                return .Err("BTEST_OFF=1 did not report clean 0-exec bypass: ${out.stdout}")
+            if code != 0u8 && code != 78u8 {
+                return .Err("BTEST_OFF=1 Stage 6 flag fallback failed unexpectedly (exit $code): ${st.stderr}")
             }
         }
-        bypass_note = "BTEST_OFF=1 bypassed 2/2 Stage 6 flag combos (0 execs)"
+        // Missing target MUST exit non-zero (never silent 0!)
+        let miss_cmd = std.sys.argv_command(["env", "BTEST_OFF=1", self_exe.clone(), "pytest", "/tmp/nonexistent_btest_t27_xyz.py"])
+        miss_cmd.stdout = .Capture
+        miss_cmd.stderr = .Capture
+        let miss_st = std.sys.Process.run_status(miss_cmd)?
+        if miss_st.status == (std.sys.Exit.Code { code: 0 }) {
+            return .Err("FALSE GREEN: BTEST_OFF=1 pytest exited 0 on nonexistent target!")
+        }
+        bypass_note = "BTEST_OFF=1 stock pytest fallback verified 2/2 Stage 6 flag combos + nonzero on missing target"
     }
 
     // 2. Cold-build compiler hygiene: scan .blood source tree to ensure no monolithic fn > 500L regresses
