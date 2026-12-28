@@ -3,7 +3,7 @@
   <img src="logo/wordmark-light.svg" alt="btest" height="56">
 </picture>
 
-btest runs Python and Blood test suites in a single native [Blood](https://blood-lang.org) binary without spawning child `python3` processes, keeping real OS kernel probes (macOS Seatbelt, Linux namespaces/`bwrap`, `sigaction`) and copy-on-write fixtures intact. Set `BTEST_OFF=1` to fall back to stock `python3` at any time.
+btest runs Python and Blood test suites in a single native [Blood](https://blood-lang.org) binary without spawning child `python3` processes, keeping real OS kernel probes (macOS Seatbelt, Linux namespaces/`bwrap`, `sigaction`) and copy-on-write fixtures intact. Set `BTEST_OFF=1` to bypass btest cleanly (only `btest run` falls back to stock `python3`; `pytest` and `selftests` exit `0`, never `78`).
 
 All execution stages (Stages 1–3 + Stage 4A/4B/4C + Stage 5 + Stage 6 + Stage 7B) are live in Blood `0.0.25` (`0` lint findings, `68/68` Blood tests, `50/50` mutation detection, `30/30` adversarial torture checks):
 

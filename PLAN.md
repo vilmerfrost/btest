@@ -1,6 +1,6 @@
 # btest — Master Execution Plan (Slice 0 -> Stage 3)
 
-> **Purpose:** Self-contained, agent-executable build plan for `btest` so any fresh session in `/Users/vilmerfrost/Projects/blood/btest` can pick up the next slice immediately with zero missing context.
+> **Purpose:** Self-contained, agent-executable build plan for `btest` so any fresh session in this repository's root can pick up the next slice immediately with zero missing context.
 >
 > **Companion docs:** [DESIGN.md](DESIGN.md) · [STATUS.md](STATUS.md) · [BENCHMARKS.md](BENCHMARKS.md)
 
