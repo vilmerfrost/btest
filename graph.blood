@@ -88,7 +88,7 @@ pub fn is_runtime_input_file(rel: str, name: str) -> bool {
     if name == "watch_status.json" || name.starts_with("watch_status.json.tmp") {
         return false
     }
-    if name == "uv.lock"
+    if global_config(rel, name) || name == "uv.lock"
         || is_script_path(rel, name)
         || name.ends_with(".md")
         || name.ends_with(".blood")
@@ -141,6 +141,7 @@ fn collect_repo_files(
         } else if e.kind == .File {
             let rel = if rel_dir.is_empty() { e.name.clone() } else { "$rel_dir/${e.name}" }
             if e.name.ends_with(".py") {
+                if global_config(rel, e.name) { out_rt.push(rel.clone()) }
                 out_py.push(rel)
             } else if is_runtime_input_file(rel, e.name) {
                 out_rt.push(rel)
@@ -197,12 +198,7 @@ fn scan_py_range(repo: str, rels: [str], start: u64, end: u64) -> Vec<LocalPyFil
                 continue
             }
         }
-        let hash = btest.discover.fnv1a_bytes(bytes.view_of())
-        let s256 = sha256_hex_bytes(bytes.view_of())
-        let text = btest.discover.decode_utf8_ascii_fallback(bytes.view_of())
-        let imports = btest.discover.extract_python_imports(text)
-        let symbols = btest.fn_hash.parse_python_symbols(text, s256)
-        out.push(LocalPyFile { rel_path: rel.clone(), hash, sha256: s256, imports, uses_subprocess: btest.discover.uses_subprocess_api(text), symbols })
+        out.push(parse_source(rel, bytes.view_of()))
         i += 1
     }
     out
@@ -625,10 +621,31 @@ pub linear struct CacheDb {
 }
 
 pub fn CacheDb.open(path: str) -> CacheDb needs { std.sys.Fs } fails { bsqlite.Error } {
+    // Bootstrap can race before the connection has a busy handler.
+    let attempts: u64 = 0
+    loop {
+        attempts += 1
+        return open_cache_once(path) catch {
+            bsqlite.Error.Busy => {
+                if attempts >= 8 { fail bsqlite.Error.Busy }
+                continue
+            }
+            e => fail e
+        }
+    }
+}
+
+fn open_cache_once(path: str) -> CacheDb needs { std.sys.Fs } fails { bsqlite.Error } {
     let db = bsqlite.Database.open_rw(path)?
     errdefer bsqlite.Database.close(move db)
+    let _ = db.query("PRAGMA busy_timeout=5000")?
+    let mode = db.query("PRAGMA journal_mode=WAL")?
+    if mode.cell(0, 0) is .Some(v) {
+        if (v.as_str() ?? "") != "wal" { fail bsqlite.Error.Unsupported }
+    } else { fail bsqlite.Error.Unsupported }
+    // A new table isolates legacy single-key rows with monotonic timestamps.
     let _ = db.exec(
-        "CREATE TABLE IF NOT EXISTS btest_cache (module TEXT PRIMARY KEY, cache_key TEXT NOT NULL, deps_json TEXT NOT NULL, test_count INTEGER NOT NULL, duration_us INTEGER NOT NULL, passed_at_ns INTEGER NOT NULL)"
+        "CREATE TABLE IF NOT EXISTS btest_cache_v2 (module TEXT NOT NULL, cache_key TEXT NOT NULL, deps_json TEXT NOT NULL, test_count INTEGER NOT NULL, duration_us INTEGER NOT NULL, passed_at_ns INTEGER NOT NULL, PRIMARY KEY(module, cache_key))"
     )?
     CacheDb { db: move db }
 }
@@ -638,16 +655,52 @@ pub fn CacheDb.close(move c: CacheDb) needs { std.sys.Fs } {
     bsqlite.Database.close(move db)
 }
 
+// A WAL snapshot can become stale despite the busy handler. Retry only Busy,
+// restarting the entire autocommit statement on each attempt.
+fn cache_write(mut db: bsqlite.Database, sql: str, values: [bsqlite.OwnedVal]) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let attempts: u64 = 0
+    loop {
+        attempts += 1
+        return db.exec_params(sql, values) catch {
+            bsqlite.Error.Busy => {
+                if attempts >= 4 { fail bsqlite.Error.Busy }
+                continue
+            }
+            e => fail e
+        }
+    }
+}
+
+fn cache_read(mut db: bsqlite.Database, sql: str, values: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {
+    let attempts: u64 = 0
+    loop {
+        attempts += 1
+        return db.query_params(sql, values) catch {
+            bsqlite.Error.Busy => {
+                if attempts >= 4 { fail bsqlite.Error.Busy }
+                continue
+            }
+            e => fail e
+        }
+    }
+}
+
 pub fn CacheDb.lookup(
     mut c: CacheDb,
     module: str,
     current_key: str,
     current_deps: Vec<DepEntry>
 ) -> CacheProof needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = c.db.query_params(
-        "SELECT cache_key, deps_json, test_count FROM btest_cache WHERE module = ?",
-        [bsqlite.OwnedVal.text(module)]
+    let rows = cache_read(mut c.db,
+        "SELECT cache_key, deps_json, test_count FROM btest_cache_v2 WHERE module = ? AND cache_key = ?",
+        [bsqlite.OwnedVal.text(module), bsqlite.OwnedVal.text(current_key)]
     )?
+    if rows.is_empty() {
+        rows = cache_read(mut c.db,
+            "SELECT cache_key, deps_json, test_count FROM btest_cache_v2 WHERE module = ? ORDER BY passed_at_ns DESC LIMIT 1",
+            [bsqlite.OwnedVal.text(module)]
+        )?
+    }
     if rows.is_empty() {
         return CacheProof {
             module: module.clone(),
@@ -726,8 +779,8 @@ pub fn CacheDb.record_pass(
     now_ns: i64
 ) needs { std.sys.Fs } fails { bsqlite.Error } {
     let deps_json = std.json.encode(deps)
-    let _ = c.db.exec_params(
-        "INSERT OR REPLACE INTO btest_cache (module, cache_key, deps_json, test_count, duration_us, passed_at_ns) VALUES (?, ?, ?, ?, ?, ?)",
+    let _ = cache_write(mut c.db,
+        "INSERT OR REPLACE INTO btest_cache_v2 (module, cache_key, deps_json, test_count, duration_us, passed_at_ns) VALUES (?, ?, ?, ?, ?, ?)",
         [
             bsqlite.OwnedVal.text(module),
             bsqlite.OwnedVal.text(cache_key),
@@ -740,15 +793,15 @@ pub fn CacheDb.record_pass(
 }
 
 pub fn CacheDb.invalidate(mut c: CacheDb, module: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = c.db.exec_params(
-        "DELETE FROM btest_cache WHERE module = ?",
+    let _ = cache_write(mut c.db,
+        "DELETE FROM btest_cache_v2 WHERE module = ?",
         [bsqlite.OwnedVal.text(module)]
     )?
 }
 
 pub fn CacheDb.export_all_rows(mut c: CacheDb) -> Vec<CacheRow> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = c.db.query(
-        "SELECT module, cache_key, deps_json, test_count, duration_us, passed_at_ns FROM btest_cache ORDER BY module ASC"
+    let rows = cache_read(mut c.db,
+        "SELECT module, cache_key, deps_json, test_count, duration_us, passed_at_ns FROM btest_cache_v2 ORDER BY module ASC, cache_key ASC", []
     )?
     let out: Vec<CacheRow> = []
     let i: u64 = 0
@@ -781,8 +834,8 @@ pub fn CacheDb.export_all_rows(mut c: CacheDb) -> Vec<CacheRow> needs { std.sys.
 }
 
 pub fn CacheDb.import_row(mut c: CacheDb, row: CacheRow) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = c.db.exec_params(
-        "INSERT OR REPLACE INTO btest_cache (module, cache_key, deps_json, test_count, duration_us, passed_at_ns) VALUES (?, ?, ?, ?, ?, ?)",
+    let _ = cache_write(mut c.db,
+        "INSERT OR REPLACE INTO btest_cache_v2 (module, cache_key, deps_json, test_count, duration_us, passed_at_ns) VALUES (?, ?, ?, ?, ?, ?)",
         [
             bsqlite.OwnedVal.text(row.module),
             bsqlite.OwnedVal.text(row.cache_key),
@@ -910,5 +963,23 @@ test "unimported Python hook invalidates warm subprocess and full gate selftest 
         let (sk2, sd2) = selftest_deps(edited, sf, "py", "os")
         assert !cache.lookup("cli", k2, d2)?.hit
         assert !cache.lookup("check", sk2, sd2)?.hit
+    }
+}
+
+test "shared WAL retains distinct content keys for one module" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("btest-wal")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = CacheDb.open(std.path.join(tmp.path(), "cache.sqlite"))?
+        defer CacheDb.close(move db)
+        let journal = db.db.query("PRAGMA journal_mode")?
+        let timeout = db.db.query("PRAGMA busy_timeout")?
+        if journal.cell(0, 0) is .Some(v) { assert v.as_str() == .Some("wal") } else { assert false }
+        if timeout.cell(0, 0) is .Some(v) { assert v.as_i64() == .Some(5000) } else { assert false }
+        db.record_pass("test_a", "first", [], 1, 23, 100)?
+        db.record_pass("test_a", "second", [], 2, 42, 105)?
+        assert db.lookup("test_a", "first", [])?.test_count == 1
+        assert db.lookup("test_a", "second", [])?.test_count == 2
+        assert !db.lookup("test_a", "absent", [])?.hit
     }
 }

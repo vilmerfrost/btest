@@ -68,6 +68,7 @@ pub struct BpythonItemOutcome {
 }
 
 pub struct BpythonPoolConfig {
+    pub progress: str = ""
     pub bpython_bin: str
     pub repo: str
     pub cache_dir: str
@@ -313,7 +314,7 @@ fn run_single_worker(
     items: [BpythonWorkItem],
     next_slot: std.sync.Atomic<u64>,
     pool_mtx: std.sync.Mutex<Option<btest.pg.PgTemplatePool>>
-) -> Vec<BpythonItemOutcome> needs { btest.shim.Shim, std.sys.Net, std.sys.Process, std.tasks.Tasks } {
+) -> Vec<BpythonItemOutcome> needs { std.sys.Fs, std.sys.Stdio, btest.shim.Shim, std.sys.Net, std.sys.Process, std.tasks.Tasks } {
     let abs_repo = btest.shim.get_realpath(cfg.repo)
     let use_bridge = cfg.pg_pool_flag || !cfg.pg_dsn.is_empty() || !worker_dsn.is_empty()
     let pid = btest.shim.Shim.proc_getpid()
@@ -364,7 +365,7 @@ fn worker_exec_loop(
     items: [BpythonWorkItem],
     next_slot: std.sync.Atomic<u64>,
     pool_mtx: std.sync.Mutex<Option<btest.pg.PgTemplatePool>>
-) -> Vec<BpythonItemOutcome> needs { btest.shim.Shim, std.sys.Net, std.sys.Process } {
+) -> Vec<BpythonItemOutcome> needs { std.sys.Fs, std.sys.Stdio, btest.shim.Shim, std.sys.Net, std.sys.Process } {
     let child_opt: Vec<std.sys.IoChild> = []
     defer {
         std.Vec.drain_with(move child_opt) { move ch =>
@@ -386,12 +387,14 @@ fn worker_exec_loop(
             match spawn_bpython_child(cfg.bpython_bin, layout, extra_paths, sock_path) {
                 .Ok(ch) => child_opt.push(move ch),
                 .Err(msg) => {
-                    out.push(BpythonItemOutcome {
+                    let finished = BpythonItemOutcome {
                         orig_idx: item.orig_idx,
                         result: make_crash_result(item, msg),
                         fallback_reason: "",
                         clone_fallback_ran: false,
-                    })
+                    }
+                    if finished.fallback_reason.is_empty() { btest.progress.module(cfg.progress, finished.result) }
+                    out.push(move finished)
                     continue
                 }
             }
@@ -408,12 +411,14 @@ fn worker_exec_loop(
                     active_pg_url = dsn
                 }
                 .Err(msg) => {
-                    out.push(BpythonItemOutcome {
+                    let finished = BpythonItemOutcome {
                         orig_idx: item.orig_idx,
                         result: make_crash_result(item, "pg-pool clone failed: $msg"),
                         fallback_reason: "",
                         clone_fallback_ran: false,
-                    })
+                    }
+                    if finished.fallback_reason.is_empty() { btest.progress.module(cfg.progress, finished.result) }
+                    out.push(move finished)
                     continue
                 }
             }
@@ -455,24 +460,28 @@ fn worker_exec_loop(
 
         match resp_res {
             .Err(emsg) => {
-                out.push(BpythonItemOutcome {
+                let finished = BpythonItemOutcome {
                     orig_idx: item.orig_idx,
                     result: make_crash_result(item, emsg),
                     fallback_reason: "",
                     clone_fallback_ran: false,
-                })
+                }
+                if finished.fallback_reason.is_empty() { btest.progress.module(cfg.progress, finished.result) }
+                out.push(move finished)
             }
             .Ok(resp) => {
                 if resp.needs_clone_fallback && cfg.pg_pool_flag && tx_rollback {
                     // Transparently re-run this module on an isolated DB clone inside the SAME warm bpython worker!
                     match clone_db_locked(pool_mtx, "fb_${worker_idx}_$slot") {
                         .Err(cmsg) => {
-                            out.push(BpythonItemOutcome {
+                            let finished = BpythonItemOutcome {
                                 orig_idx: item.orig_idx,
                                 result: make_crash_result(item, "clone fallback failed: $cmsg"),
                                 fallback_reason: "",
                                 clone_fallback_ran: true,
-                            })
+                            }
+                            if finished.fallback_reason.is_empty() { btest.progress.module(cfg.progress, finished.result) }
+                            out.push(move finished)
                         }
                         .Ok((fb_db, fb_dsn)) => {
                             let _ = send_bridge_ctrl(sock_path, "set_mode", false)
@@ -508,32 +517,38 @@ fn worker_exec_loop(
                             drop_db_locked(pool_mtx, fb_db)
                             match fb_res {
                                 .Ok(fr) => {
-                                    out.push(BpythonItemOutcome {
+                                    let finished = BpythonItemOutcome {
                                         orig_idx: item.orig_idx,
                                         result: resp_to_module_result(item, fr),
                                         fallback_reason: fr.fallback_reason,
                                         clone_fallback_ran: true,
-                                    })
+                                    }
+                                    if finished.fallback_reason.is_empty() { btest.progress.module(cfg.progress, finished.result) }
+                                    out.push(move finished)
                                 }
                                 .Err(fe) => {
-                                    out.push(BpythonItemOutcome {
+                                    let finished = BpythonItemOutcome {
                                         orig_idx: item.orig_idx,
                                         result: make_crash_result(item, fe),
                                         fallback_reason: "",
                                         clone_fallback_ran: true,
-                                    })
+                                    }
+                                    if finished.fallback_reason.is_empty() { btest.progress.module(cfg.progress, finished.result) }
+                                    out.push(move finished)
                                 }
                             }
                         }
                     }
                 } else {
                     let fb_why = resp.fallback_reason.clone()
-                    out.push(BpythonItemOutcome {
+                    let finished = BpythonItemOutcome {
                         orig_idx: item.orig_idx,
                         result: resp_to_module_result(item, resp),
                         fallback_reason: fb_why,
                         clone_fallback_ran: false,
-                    })
+                    }
+                    if finished.fallback_reason.is_empty() { btest.progress.module(cfg.progress, finished.result) }
+                    out.push(move finished)
                 }
             }
         }
@@ -547,7 +562,7 @@ pub fn run_bpython_pool(
     cfg: BpythonPoolConfig,
     items: Vec<BpythonWorkItem>,
     pool_mtx: std.sync.Mutex<Option<btest.pg.PgTemplatePool>>
-) -> Result<Vec<BpythonItemOutcome>, str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.tasks.Tasks } {
+) -> Result<Vec<BpythonItemOutcome>, str> needs { std.sys.Stdio, btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.tasks.Tasks } {
     if items.is_empty() {
         return .Ok([])
     }

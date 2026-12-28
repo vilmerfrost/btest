@@ -1,0 +1,154 @@
+namespace btest.torture
+
+fn fixture_git(repo: str, args: Vec<str>) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.argv_command(["git", "-C", repo.clone(), "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false"])
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.Process.run_status(cmd)?.status == (std.sys.Exit.Code { code: 0 })
+}
+
+fn shared_command(exe: str, root: str, repo: str, flags: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.argv_command(["env", "XDG_CACHE_HOME=$root/cache", exe.clone(),
+        "pytest", "--repo", repo.clone(), "--engine", "bpy", "--cache-shared", "--json"])
+    for flag in flags { std.sys.arg(mut cmd, flag) }
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd.timeout_ns = 60000000000
+    cmd
+}
+
+fn valid_events(raw: str, cached: bool, expected: u64) -> bool {
+    let seen = Set.new<str>()
+    for line in raw.lines() {
+        let event = std.json.decode<btest.progress.Event>(line) catch { std.json.Bad { .. } => return false }
+        if event.status != "pass" || event.cached != cached || (cached && event.duration_us != 0) { return false }
+        if !seen.insert(event.module.clone()) { return false }
+    }
+    seen.len() == expected
+}
+
+fn pack_fixture(dir: str, now: i64, second: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = btest.graph.CacheDb.open("$dir/btest-cache.sqlite")?
+    defer btest.graph.CacheDb.close(move db)
+    db.record_pass("test_a", "first", [], 1, if second { 42 } else { 41 }, now)?
+    if second {
+        db.record_pass("test_a", "other", [], 1, 13, now)?
+    } else {
+        db.record_pass("test_old", "expired", [], 1, 3, now - 259200000000000)?
+    }
+}
+
+fn verify_merged_pack(exe: str, root: str) -> bool needs { btest.shim.Shim, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let now = std.sys.Clock.wall().ns
+    for part in ["a", "b"] {
+        let dir = "$root/$part"
+        std.sys.Fs.make_dir_all(dir)?
+        if (try pack_fixture(dir, if part == "a" { now - 1 } else { now }, part == "b")).is_err() { return false }
+        if btest.e2b.pack_cache(dir, "$dir.pack", "bpy")?.is_err() { return false }
+    }
+    let cmd = std.sys.argv_command([exe.clone(), "cache", "merge", "--out", "$root/out.pack",
+        "--max-age-days", "1", "$root/b.pack", "$root/a.pack"])
+    if std.sys.Process.run_status(cmd)?.status != (std.sys.Exit.Code { code: 0 }) { return false }
+    let .Ok((pack, _)) = btest.e2b.decode_and_verify_pack(std.sys.Fs.read_text("$root/out.pack") ?? "") else { return false }
+    if pack.entries.len() != 2 { return false }
+    let keys = Set.new<str>()
+    for row in pack.entries {
+        if row.module != "test_a" || row.passed_at_ns != now { return false }
+        if row.cache_key == "first" && row.duration_us != 42 { return false }
+        let _ = keys.insert(row.cache_key.clone())
+    }
+    keys.contains("first") && keys.contains("other")
+}
+
+fn run_torture_32(exe: str) -> Result<str, str> needs { btest.shim.Shim, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("btest-shared")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let root = std.path.resolve(tmp.path())?
+    let main = "$root/main"
+    let wt = "$root/topic"
+    std.sys.Fs.make_dir_all("$main/tests")?
+    std.sys.write_text("$main/core.py", "def used():\n    return 1\n\ndef other():\n    return 1\n")?
+    std.sys.write_text("$main/helper.py", "from core import used\n\ndef caller():\n    return used()\n")?
+    std.sys.write_text("$main/tests/test_a.py", "from helper import caller\n\ndef test_a():\n    assert caller() > 0\n")?
+    std.sys.write_text("$main/tests/test_b.py", "from core import other\n\ndef test_b():\n    assert other() == 1\n")?
+    if !fixture_git(main, ["init", "-b", "main"])? || !fixture_git(main, ["add", "."])?
+        || !fixture_git(main, ["commit", "-m", "base"])? || !fixture_git(main, ["worktree", "add", "-b", "topic", wt.clone()])? {
+        return .Err("Git fixture failed")
+    }
+    let ok = std.sys.Exit.Code { code: 0 }
+    let cold = std.sys.Process.run_status(shared_command(exe, root, main, ["--progress-jsonl", "$root/cold"]))?
+    if cold.status != ok || !valid_events(std.sys.Fs.read_text("$root/cold") ?? "", false, 2) { return .Err("invalid cold stream") }
+    let warm = std.sys.Process.run_status(shared_command(exe, root, wt, ["--progress-jsonl", "-"]))?
+    if warm.status != ok || !valid_events(warm.stdout, true, 2) { return .Err("second worktree missed warm rows: ${warm.stdout.trim()} ${warm.stderr.trim()}") }
+    // Both processes must write to the same DB, in addition to the prior read-only warm proof.
+    for dir in [main.clone(), wt.clone()] {
+        let filename = if dir == main { "test_main" } else { "test_new" }
+        std.sys.write_text("$dir/tests/$filename.py", "def test_new():\n    assert True\n")?
+    }
+    let rows = std.sys.run_capture_batch([shared_command(exe, root, main, []), shared_command(exe, root, wt, [])], 2)?
+    if rows.len() != 2 { return .Err("missing concurrent writer") }
+    for row in rows {
+        if row.status != ok || row.truncated || row.timed_out || !row.stderr.is_empty() { return .Err("concurrent WAL diagnostic or failure: ${btest.discover.decode_utf8_ascii_fallback(row.stderr.view_of())}") }
+    }
+    for dir in [main.clone(), wt.clone()] {
+        let again = std.sys.Process.run_status(shared_command(exe, root, dir, ["--progress-jsonl", "-"]))?
+        if again.status != ok || !valid_events(again.stdout, true, 3) { return .Err("lost concurrent write: ${again.stdout.trim()} ${again.stderr.trim()}") }
+    }
+    if !fixture_git(wt, ["add", "."])? || !fixture_git(wt, ["commit", "-m", "added test"])? { return .Err("commit failed") }
+    let diff: Vec<str> = ["--changed-from", "main", "--no-cache", "--progress-jsonl", "$root/diff"]
+    std.sys.write_text("$wt/core.py", "def used():\n    return 2\n\ndef other():\n    return 1\n")?
+    let changed = std.sys.Process.run_status(shared_command(exe, root, wt, diff))?
+    let events = std.sys.Fs.read_text("$root/diff") ?? ""
+    if changed.status != ok || !valid_events(events, false, 2) || !events.contains("tests/test_a") || !events.contains("tests/test_new") || events.contains("tests/test_b") {
+        return .Err("wrong transitive selection")
+    }
+    std.sys.write_text("$wt/core.py", "def used():\n    return 0\n\ndef other():\n    return 1\n")?
+    if !fixture_git(wt, ["add", "core.py"])? { return .Err("stage failed") }
+    let broken = std.sys.Process.run_status(shared_command(exe, root, wt, diff))?
+    if broken.status != (std.sys.Exit.Code { code: 1 }) || !broken.stdout.contains("\"tests_failed\":1") { return .Err("missed staged regression") }
+    std.sys.write_text("$wt/tests/conftest.py", "# changed\n")?
+    let all = std.sys.Process.run_status(shared_command(exe, root, wt, diff))?
+    if all.status != (std.sys.Exit.Code { code: 1 }) || !all.stdout.contains("\"fallback_full\":true") || !all.stdout.contains("\"impacted_count\":3") {
+        return .Err("global fallback failed")
+    }
+    let clean = std.sys.Process.run_status(shared_command(exe, root, wt, ["--changed-from", "bad-ref"]))?
+    if clean.status != (std.sys.Exit.Code { code: 2 }) { return .Err("unknown ref accepted") }
+    let missing = std.sys.Process.run_status(shared_command(exe, root, main, ["missing.py", "--changed-from", "main"]))?
+    if missing.status != (std.sys.Exit.Code { code: 4 }) { return .Err("missing path accepted") }
+    let zero = std.sys.Process.run_status(shared_command(exe, root, main, ["tests/test_b.py", "--changed-from", "main"]))?
+    if zero.status != ok || !zero.stdout.contains("\"impacted_count\":0") || !zero.stdout.contains("\"fallback_full\":false") { return .Err("bad empty impact") }
+    if !verify_merged_pack(exe, root)? { return .Err("pack merge failed") }
+    .Ok("2 concurrent writers, 0 busy errors, 2/2 warm at 0 us, 2/3 impacted, staged failure caught, conftest 3/3, NDJSON valid, 2 keys retained, newest wins, 1 expired")
+}
+
+test "shared progress and global config classification" {
+    assert valid_events(r#"{"module":"test_x","status":"pass","duration_us":0,"cached":true}"#, true, 1)
+    assert !valid_events("malformed", false, 1)
+    for name in ["requirements-dev.txt", "pyproject.toml", "pytest.ini", "setup.cfg", "uv.lock", "conftest.py"] {
+        assert btest.graph.is_runtime_input_file(name, name)
+    }
+}
+
+test "cold selection sees deleted imports, subprocess targets and untracked tests" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("btest-diff")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = tmp.path()
+        assert fixture_git(repo, ["init", "-b", "main"])?
+        std.sys.write_text("$repo/core.py", "VALUE = 1\n")?
+        std.sys.write_text("$repo/test_a.py", "from core import VALUE\n")?
+        std.sys.write_text("$repo/test_b.py", "import os\n")?
+        std.sys.write_text("$repo/test_cli.py", "import subprocess\nsubprocess.run(['python3', 'core.py'])\n")?
+        assert fixture_git(repo, ["add", "."])?
+        assert fixture_git(repo, ["commit", "-m", "base"])?
+        std.sys.Fs.remove("$repo/core.py")?
+        std.sys.write_text("$repo/test_new.py", "def test_new(): pass\n")?
+        let graph = btest.graph.build_dep_graph(repo)?
+        if btest.graph.changes(graph, "main") is .Some(change) {
+            assert !change.fallback_full
+            assert btest.graph.impacted(change, graph, "test_a.py", false)
+            assert btest.graph.impacted(change, graph, "test_cli.py", false)
+            assert btest.graph.impacted(change, graph, "test_new.py", false)
+            assert !btest.graph.impacted(change, graph, "test_b.py", false)
+        } else { assert false }
+    }
+}

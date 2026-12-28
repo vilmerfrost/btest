@@ -9,13 +9,30 @@ btest runs Python and Blood test suites in a single native [Blood](https://blood
 
 `btest pytest tests`, `btest shard` and `btest run --engine bpython` collect functions and methods starting with `test`, inherited methods, nested `Test*` classes and `unittest.TestCase` subclasses of any name. Plain test classes with custom constructors are excluded. Module and class hooks, fixture teardown, subtests, unexpected successes and failing cleanups affect the exit status. A new collection version invalidates older cached results. Empty modules cannot produce cached passes.
 
-For example, select one test with `btest pytest FILE.py::LoginTests::testLogin` or `btest pytest FILE.py::testLogin`. Paths are relative to `--repo` when supplied, otherwise to the process working directory. The `run` command rejects node IDs with exit `2`, as does `btest pytest` for individual parameter IDs. Missing paths exit `4`. Empty selections exit `5`. Use `BTEST_GATE_UNITS` for the comma-separated shard and selftest filter.
+For example, select one test with `btest pytest FILE.py::LoginTests::testLogin` or `btest pytest FILE.py::testLogin`. Paths are relative to `--repo` when supplied, otherwise to the process working directory. The `run` command rejects node IDs with exit `2`, as does `btest pytest` for individual parameter IDs. Missing paths exit `4`. Ordinary empty selections exit `5`. Use `BTEST_GATE_UNITS` for the comma-separated shard and selftest filter.
 
 Torture check #31 uses stock pytest, Python 3 and bpython to compare failing fixtures, passing controls, node IDs, relative paths and bypass behavior. It checks which engine ran and validates error details and warm cache counts. The virtual clock, watch and doctor checks allow five seconds of wall time to detect hangs. Their measured timings and the AOT speedup are diagnostic. The AOT check requires correct cold and warm outcomes, binary reuse and detection of a deliberate defect.
 
 The full gate scans through 16 directory levels. Runtime inputs include Markdown, Blood, service and template files, plus extensionless text scripts up to 8 MiB in the tested repository’s `bin`, `ci`, `lib` and `src` directories, and in the `bin`, `hooks`, `evals` and `lib` subdirectories of `config`. The graph skips symlinks, generated directories and every `.env` or `.env.*` basename before reading files. Full-gate selftests and Python modules that use subprocesses also depend on a sorted repository source digest, so changes to unimported Python helpers invalidate them.
 
-All execution stages (Stages 1–3 + Stage 4A/4B/4C + Stage 5 + Stage 6 + Stage 7B) are live in Blood `0.0.25` (`0` lint findings, `74/74` Blood tests, `50/50` mutation detection, `31/31` adversarial torture checks):
+### Worktrees and affected tests
+
+```sh
+btest pytest tests --cache-shared --json
+btest run --repo . --changed-from main --cache-shared --progress-jsonl events.jsonl
+btest shard --shard 1/4 --changed-from main --progress-jsonl - --ledger report.json
+btest cache pack --cache-shared --out first.pack
+btest cache merge --out warm.pack --max-age-days 7 first.pack second.pack
+btest cache unpack --cache-shared --in warm.pack
+```
+
+With `--cache-shared`, worktrees use one `btest-cache.sqlite` under `$XDG_CACHE_HOME/btest/<id>` or `$HOME/.cache/btest/<id>`. The ID hashes Git's absolute common directory. `--cache-dir` overrides the location. WAL uses a 5000 ms busy timeout and retries transient contention. Rows keep distinct module and content key pairs. The new table starts cold when upgrading from a single-key database. Unchanged tests with the same environment, engine and platform can report zero execution time. Discovery and hashing still take time.
+
+For Python suites, `run`, `pytest` and `shard` accept `--changed-from REF`. The selection uses the merge base with HEAD plus staged, unstaged and untracked paths. It compares transitive imports and function hashes even on a cold machine. Subprocess users and full-gate selftests conservatively depend on all source files. A global runtime change, including `conftest.py`, requirements files, locks and project configuration, runs the full requested selection. A failed Git comparison exits 2. A valid comparison that removes every candidate exits 0 and reports `changed_from`, `impacted_count: 0` and `fallback_full: false`. Missing paths and originally empty suites retain their usual errors.
+
+Use `--progress-jsonl FILE` for one event per completed module or selftest. Each line has `module`, `status` (pass, fail, skip or error), `duration_us` and `cached`. A file starts fresh per invocation. Use `-` for events alone on stdout and `--ledger PATH` for the summary. Cache merge keeps the newest UTC `passed_at_ns` per module and content key. Omit `--max-age-days` to keep entries of any age. Older packs with monotonic timestamps can expire immediately when pruning is enabled.
+
+All execution stages (Stages 1–3 + Stage 4A/4B/4C + Stage 5 + Stage 6 + Stage 7B) are live in Blood `0.0.25` (`0` lint findings, `77/77` Blood tests, `50/50` mutation detection, `32/32` adversarial torture checks):
 
 - **Stage 1 (`--engine embed`):** Single embedded `libpython` with `VExec` in-process subprocess virtualization, persistent macOS Seatbelt micro-child pool (`~17–75 µs/probe`), APFS `clonefile` / Linux reflink CoW fixtures, parallel AST discovery, transitive `bsqlite` skip cache, and native `--blood-pkg` passthrough. Verified at **100% parity across 1,271 real modules (`22,494` test/subtest outcomes)** with **0 false greens, 0 false reds** and **3.8x** aggregate cold speedup (**141.6x** warm).
 - **Stage 2 (`--engine bpy`, default via `--engine auto`):** Pure-Blood Python `.py` compiler, CPython `.pyc` `marshal` v4 decoder, zero-GC bytecode VM, and Blood-native stdlib (`unittest`/`mock`, `json`, `re`->`regex`, `sqlite3`->`bsqlite`, `os`/`pathlib`/`tempfile`/`io`, `hashlib`/`base64`/`collections`/`itertools`/`functools`/`dataclasses`/`datetime`). Runs pure-Python suites with **`libpython_loaded=false`**, `0` `python3` spawns, and **`9–10 MB` RSS** (`3.1x` batch / up to `8.1x` per-module speedup), falling back transparently to Stage 1 only on C extensions.
@@ -64,7 +81,7 @@ Measured on Apple Silicon macOS (Blood `0.0.23`–`0.0.25` release builds) again
 - **E2B-native runner, pure-Blood `pytest` & Postgres Wire v3:** `btest doctor --e2b` runs in **11.5 ms** at **2.7 MB** RSS (`libpython_loaded=false`); portable SHA-256 shard packs (`2,958 B`, 0 host paths) wake fresh ephemeral VMs at **0.00 ms exec**; pure-Blood `btest pytest` + `bpy_pg` (`SCRAM-SHA-256`, Extended Query, `--pg-pool`) runs at **7–8 MB** RSS with **0** `python3` spawns and **10.9x** single-module / **27.0x** warm speedup on real `pytest` modules.
 - **Pure-Blood `selftests`, Linux `bwrap_pool` & `canary`:** Read-only `132`-unit `selftests --units` discovery finishes in **7.46 ms** at **4.05 MB** RSS (**315.4x** faster than Bash); warm `bsqlite` hits execute in **0.00 ms** for both `selftests` (**21.8x**) and 8-part `canary` (**11.3x**) with `libpython_loaded=false` and `BTEST_OFF=1` stock output and exit status for `pytest` and `selftests`, with exit `78` for `shard` and `canary`.
 - **Turbo cold Docker Postgres (`--pg-tx-rollback` + `--jobs N`):** Transparent `BEGIN`/`SAVEPOINT`/`ROLLBACK` isolation + migration-hashed persistent warm templates + pre-authenticated TCP workers run a 160-test real unmodified `pgvector/pgvector:pg17` SQL suite **`10.0x–12.4x`** faster cold on disk PG17 (`0.671 s` vs `8.332 s` stock `pytest -n 0`) and **`13.4x–18.5x`** faster cold on stock `tmpfs` PG17 (`0.263 s` vs `4.857 s` `-n 0` / `10.4x` vs `-n 8`, `8.2 MB` footprint, `libpython_loaded=false`).
-- **Zero false greens:** `1,271/1,271` monorepo modules (`22,494` outcomes), **`238/270` (`88.1%`)** real Docker `pgvector:pg17` full-`conftest.py` pure-Blood `bpython` + `bpy_pg` green modules (`636/636` 1:1 stock `pytest` parity on 40-module real DB+unit+crypto+pydantic slice, `libpython_loaded=false`, `0` `python3` spawns, `1,069x` warm speedup), `50/50` `mutate-check`, and `31/31` `torture-check --all` (Stages 1–7B). [All measurements](BENCHMARKS.md)
+- **Zero false greens:** `1,271/1,271` monorepo modules (`22,494` outcomes), **`238/270` (`88.1%`)** real Docker `pgvector:pg17` full-`conftest.py` pure-Blood `bpython` + `bpy_pg` green modules (`636/636` 1:1 stock `pytest` parity on 40-module real DB+unit+crypto+pydantic slice, `libpython_loaded=false`, `0` `python3` spawns, `1,069x` warm speedup), `50/50` `mutate-check`, and `32/32` `torture-check --all` (Stages 1–7B). [All measurements](BENCHMARKS.md)
 
 ## Build & Verify
 
@@ -73,7 +90,7 @@ blood check && blood lint && blood test   # needs Blood 0.0.25 and a C compiler 
 blood build --release -o btest            # builds the native release binary (22.5 s cold, 2.59 GiB peak footprint)
 ./btest doctor --e2b                      # <10 ms E2B / container cgroup & pure-Blood readiness check
 ./btest mutate-check                      # 50/50 mutation gauntlet (0 false greens)
-./btest torture-check --all               # 31/31 adversarial Stage 1-7B torture suite
+./btest torture-check --all               # 32/32 adversarial Stage 1-7B torture suite
 ```
 
 Run `btest --help` to list subcommands (`run`, `pytest`, `shard`, `selftests`, `canary`, `cache`, `doctor`, `watch`, `discover`, `graph`, `verify-parity`, `mutate-check`, `torture-check`, `probe-darwin`, `sandbox-pool-bench`, `clone-bench`, `sig-check`).

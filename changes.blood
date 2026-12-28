@@ -1,0 +1,111 @@
+namespace btest.graph
+
+pub struct Changes {
+    pub reference: str = ""
+    pub fallback_full: bool = false
+    pub paths: Set<str> = Set.new<str>()
+    pub prior: Option<DepGraph> = .None
+}
+
+fn global_config(path: str, name: str) -> bool {
+    name == "conftest.py" || name == "setup.py" || name == "uv.lock"
+        || (name.starts_with("requirements") && name.ends_with(".txt"))
+        || (!path.contains("/") && (name.ends_with(".lock") || name.ends_with(".config")
+            || name.ends_with("rc") || name == ".gitignore" || name == ".gitattributes"
+            || name == "Makefile" || name == "Dockerfile" || name == "Pipfile"))
+}
+
+fn parse_source(rel: str, bytes: [u8]) -> LocalPyFile {
+    let text = btest.discover.decode_utf8_ascii_fallback(bytes)
+    let sha = sha256_hex_bytes(bytes)
+    LocalPyFile {
+        rel_path: rel.clone(), hash: btest.discover.fnv1a_bytes(bytes), sha256: sha.clone(),
+        imports: btest.discover.extract_python_imports(text),
+        uses_subprocess: btest.discover.uses_subprocess_api(text),
+        symbols: btest.fn_hash.parse_python_symbols(text, sha),
+    }
+}
+
+fn git_text(repo: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(["git", "-C", repo.clone()])
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return .None }
+    if out.status != (std.sys.Exit.Code { code: 0 }) { return .None }
+    .Some(out.stdout)
+}
+
+pub fn shared_dir(repo: str) -> Option<str> needs { std.sys.Process, std.sys.Env } {
+    let .Some(common) = git_text(repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"]) else { return .None }
+    let id = sha256_hex_str(common.trim())
+    let root = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+    if !root.starts_with("/") {
+        let .Some(home) = std.sys.Env.var("HOME") else { return .None }
+        root = std.path.join(home, ".cache")
+    }
+    .Some(std.path.join(root, "btest/$id"))
+}
+
+// Compare effective hashes using the same import and symbol traversal as cache lookup.
+// Only changed Python blobs need a Git read. Rebuild aliases to cover removals and renames.
+pub fn changes(graph: DepGraph, reference: str) -> Option<Changes> needs { std.sys.Process } {
+    if reference.is_empty() { return .Some(Changes {}) }
+    let repo = graph.repo
+    let .Some(rev) = git_text(repo, ["rev-parse", "--verify", "--end-of-options", "${reference}^{commit}"]) else { return .None }
+    let .Some(common) = git_text(repo, ["merge-base", rev.trim(), "HEAD"]) else { return .None }
+    let base = common.trim()
+    let result = Changes { reference: reference.clone() }
+    let commands: Vec<Vec<str>> = [
+        ["diff", "--relative", "--name-only", "--no-renames", "-z", base.clone(), "HEAD", "--", "."],
+        ["diff", "--relative", "--name-only", "--no-renames", "-z", "--cached", "HEAD", "--", "."],
+        ["diff", "--relative", "--name-only", "--no-renames", "-z", "--", "."],
+        ["ls-files", "-z", "--others", "--exclude-standard", "--", "."],
+    ]
+    let py = Set.new<str>()
+    for command in commands {
+        let .Some(raw) = git_text(repo, command) else { return .None }
+        for path in raw.split("\0") {
+            if path.is_empty() || !result.paths.insert(path.clone()) { continue }
+            let name = std.path.file_name(path) ?? path.clone()
+            if is_env_file(name) { continue }
+            if is_runtime_input_file(path, name) {
+                result.fallback_full = true
+                return .Some(result)
+            }
+            if path.ends_with(".py") { let _ = py.insert(path.clone()) }
+        }
+    }
+    if py.len() == 0 { return .Some(result) }
+    let .Some(list) = git_text(repo, ["ls-tree", "-r", "-z", "--name-only", base.clone(), "--", "."]) else { return .None }
+    let .Some(prefix) = git_text(repo, ["rev-parse", "--show-prefix"]) else { return .None }
+    let files = graph.files.clone()
+    let aliases = Map.new<str, Vec<str>>()
+    for path in py.items_view() { let _ = files.remove(path) }
+    for path in list.split("\0") {
+        if !py.contains(path) { continue }
+        let .Some(blob) = git_text(repo, ["show", "$base:${prefix.trim()}$path"]) else { return .None }
+        files.insert(path.clone(), parse_source(path, std.bytes.of_str(blob).view_of()))
+    }
+    for path in files.keys_view() { register_file_aliases(mut aliases, path) }
+    result.prior = .Some(DepGraph {
+        repo: repo.clone(), files, by_module: aliases,
+        runtime_files: [], runtime_file_sha256: Map.new<str, str>(),
+        runtime_inputs_hash: graph.runtime_inputs_hash, runtime_inputs_sha256: graph.runtime_inputs_sha256.clone(),
+        // Dynamic subprocess targets and gate selftests conservatively depend on every source.
+        sources_sha256: "changed-sources",
+    })
+    .Some(result)
+}
+
+pub fn impacted(change: Changes, graph: DepGraph, path: str, selftest: bool) -> bool {
+    if change.reference.is_empty() || change.fallback_full || change.paths.contains(path) { return true }
+    if !selftest && !graph.files.contains(path) { return true }
+    if change.prior is .Some(old) {
+        if selftest { return true }
+        let (before, _) = compute_module_deps(old, path, "", "")
+        let (after, _) = compute_module_deps(graph, path, "", "")
+        return before != after
+    }
+    false
+}
