@@ -26,7 +26,7 @@ fn valid_events(raw: str, cached: bool, expected: u64) -> bool {
     seen.len() == expected
 }
 
-fn pack_fixture(dir: str, now: i64, second: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+fn pack_fixture(dir: str, now: i64, second: bool) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let db = btest.graph.CacheDb.open("$dir/btest-cache.sqlite")?
     defer btest.graph.CacheDb.close(move db)
     db.record_pass("test_a", "first", [], 1, if second { 42 } else { 41 }, now)?
@@ -59,6 +59,54 @@ fn verify_merged_pack(exe: str, root: str) -> bool needs { btest.shim.Shim, std.
     keys.contains("first") && keys.contains("other")
 }
 
+fn old_schema(dir: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw("$dir/btest-cache.sqlite")?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("CREATE TABLE btest_cache (module TEXT PRIMARY KEY, cache_key TEXT, deps_json TEXT, test_count INTEGER, duration_us INTEGER, passed_at_ns INTEGER)")?
+    let _ = db.exec("INSERT INTO btest_cache VALUES ('test_a', 'legacy', '[]', 1, 0, 1)")?
+}
+
+fn cold_race(exe: str, root: str, repo: str, legacy: bool) -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let dir = if legacy { "$root/upgrade" } else { "$root/fresh" }
+    std.sys.Fs.make_dir_all(dir)?
+    if legacy && (try old_schema(dir)).is_err() { return false }
+    let cmds: Vec<std.sys.Command> = []
+    for _ in 0u64..4u64 {
+        cmds.push(shared_command(exe, root, repo, ["--cache-dir", dir.clone()]))
+    }
+    let rows = std.sys.run_capture_batch(cmds, 4)?
+    if rows.len() != 4 { return false }
+    for row in rows {
+        if row.status != (std.sys.Exit.Code { code: 0 }) || row.truncated || row.timed_out || !row.stderr.is_empty() { return false }
+    }
+    let warm = std.sys.Process.run_status(shared_command(exe, root, repo, ["--cache-dir", dir.clone(), "--progress-jsonl", "-"]))?
+    warm.status == (std.sys.Exit.Code { code: 0 }) && valid_events(warm.stdout, true, 2)
+}
+
+fn check_regression(exe: str, root: str, name: str, fixture: (str, str, str)) -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let (code, good, bad) = fixture
+    let repo = "$root/case-$name"
+    std.sys.Fs.make_dir_all("$repo/tests")?
+    std.sys.write_text("$repo/tests/test_data.py", code.replace("@repo", repo))?
+    std.sys.write_text("$repo/$name", good)?
+    if !fixture_git(repo, ["init", "-b", "main"])? || !fixture_git(repo, ["add", "."])? || !fixture_git(repo, ["commit", "-m", "passing"])? { return false }
+    let ok = std.sys.Exit.Code { code: 0 }
+    // Each failure invalidates its row. Prime and verify a fresh warm hit
+    // before each mode so both have a stale pass available to reject.
+    for compare in [false, true] {
+        std.sys.write_text("$repo/$name", good)?
+        let cold = std.sys.Process.run_status(shared_command(exe, root, repo, []))?
+        let warm = std.sys.Process.run_status(shared_command(exe, root, repo, ["--progress-jsonl", "-"]))?
+        if cold.status != ok || warm.status != ok || !valid_events(warm.stdout, true, 1) { return false }
+        std.sys.write_text("$repo/$name", bad)?
+        let flags: Vec<str> = if compare { ["--changed-from", "main"] } else { [] }
+        let result = std.sys.Process.run_status(shared_command(exe, root, repo, flags))?
+        if result.status != (std.sys.Exit.Code { code: 1 }) || !result.stdout.contains("\"tests_failed\":1") { return false }
+        if compare && !name.ends_with(".py") && !result.stdout.contains("\"fallback_full\":true") { return false }
+    }
+    true
+}
+
 fn run_torture_32(exe: str) -> Result<str, str> needs { btest.shim.Shim, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let tmp = std.r#test.TempDir.with_prefix("btest-shared")?
     defer std.r#test.TempDir.close_quiet(move tmp)
@@ -75,6 +123,12 @@ fn run_torture_32(exe: str) -> Result<str, str> needs { btest.shim.Shim, std.sys
         return .Err("Git fixture failed")
     }
     let ok = std.sys.Exit.Code { code: 0 }
+    if !cold_race(exe, root, main, false)? { return .Err("fresh four-way WAL race") }
+    if !cold_race(exe, root, main, true)? { return .Err("legacy four-way WAL race") }
+    for file in ["data.csv", "data.html"] {
+        if !check_regression(exe, root, file, ("def test_data():\n    assert open('@repo/$file').read() == 'good'\n", "good", "bad"))? { return .Err("missed $file regression") }
+    }
+    if !check_regression(exe, root, "plugin.py", ("import importlib\n\ndef test_data():\n    assert importlib.import_module('plugin').VALUE == 1\n", "VALUE = 1\n", "VALUE = 2\n"))? { return .Err("missed importlib regression") }
     let cold = std.sys.Process.run_status(shared_command(exe, root, main, ["--progress-jsonl", "$root/cold"]))?
     if cold.status != ok || !valid_events(std.sys.Fs.read_text("$root/cold") ?? "", false, 2) { return .Err("invalid cold stream") }
     let warm = std.sys.Process.run_status(shared_command(exe, root, wt, ["--progress-jsonl", "-"]))?
@@ -117,7 +171,7 @@ fn run_torture_32(exe: str) -> Result<str, str> needs { btest.shim.Shim, std.sys
     let zero = std.sys.Process.run_status(shared_command(exe, root, main, ["tests/test_b.py", "--changed-from", "main"]))?
     if zero.status != ok || !zero.stdout.contains("\"impacted_count\":0") || !zero.stdout.contains("\"fallback_full\":false") { return .Err("bad empty impact") }
     if !verify_merged_pack(exe, root)? { return .Err("pack merge failed") }
-    .Ok("2 concurrent writers, 0 busy errors, 2/2 warm at 0 us, 2/3 impacted, staged failure caught, conftest 3/3, NDJSON valid, 2 keys retained, newest wins, 1 expired")
+    .Ok("4/4 fresh + 4/4 upgrade, CSV/HTML/importlib failures caught warm and changed, 2 concurrent writers, 0 busy errors, 2/2 warm at 0 us, 2/3 impacted, staged failure caught, conftest 3/3, NDJSON valid, 2 keys retained, newest wins, 1 expired")
 }
 
 test "shared progress and global config classification" {
@@ -150,5 +204,34 @@ test "cold selection sees deleted imports, subprocess targets and untracked test
             assert btest.graph.impacted(change, graph, "test_new.py", false)
             assert !btest.graph.impacted(change, graph, "test_b.py", false)
         } else { assert false }
+    }
+}
+
+test "data edits and dynamic imports invalidate selection and warm keys" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("btest-data")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = tmp.path()
+        assert fixture_git(repo, ["init", "-b", "main"])?
+        for marker in ["importlib", "import_module", "__import__"] {
+            assert btest.discover.uses_subprocess_api(marker)
+        }
+        std.sys.write_text("$repo/test_data.py", "import importlib\nimportlib.import_module('plugin')\n")?
+        std.sys.write_text("$repo/plugin.py", "VALUE = 1\n")?
+        assert fixture_git(repo, ["add", "."])?
+        assert fixture_git(repo, ["commit", "-m", "base"])?
+        let base = btest.graph.build_dep_graph(repo)?
+        let (old, _) = btest.graph.compute_module_deps(base, "test_data.py", "", "")
+        for name in ["plugin.py", "data.csv", "data.html", "data.txt", "data.xml", "raw.dat", "raw.bin"] {
+            std.sys.write_text("$repo/$name", "VALUE = 2\n")?
+            let g = btest.graph.build_dep_graph(repo)?
+            let .Some(c) = btest.graph.changes(g, "main") else { assert false; return }
+            assert c.fallback_full == (name != "plugin.py")
+            assert btest.graph.impacted(c, g, "test_data.py", false)
+            let (key, _) = btest.graph.compute_module_deps(g, "test_data.py", "", "")
+            if !name.starts_with("raw.") { assert key != old }
+            if name == "plugin.py" { std.sys.write_text("$repo/plugin.py", "VALUE = 1\n")? }
+            else { std.sys.Fs.remove("$repo/$name")? }
+        }
     }
 }

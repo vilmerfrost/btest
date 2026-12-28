@@ -73,7 +73,7 @@ fn should_skip_dir(name: str) -> bool {
 }
 
 pub fn is_env_file(name: str) -> bool {
-    name == ".env" || name.starts_with(".env.")
+    name.starts_with(".env")
 }
 
 fn is_script_path(rel: str, name: str) -> bool {
@@ -90,6 +90,10 @@ pub fn is_runtime_input_file(rel: str, name: str) -> bool {
     }
     if global_config(rel, name) || name == "uv.lock"
         || is_script_path(rel, name)
+        || name.ends_with(".csv")
+        || name.ends_with(".html")
+        || name.ends_with(".xml")
+        || name.ends_with(".txt")
         || name.ends_with(".md")
         || name.ends_with(".blood")
         || name.ends_with(".service")
@@ -354,7 +358,7 @@ pub fn build_dep_graph(repo: str) -> DepGraph needs { std.sys.Fs, std.tasks.Task
         }
     }
 
-    // Import edges cannot describe a shell script or an external process.
+    // Static imports cannot describe subprocess targets or dynamic imports.
     let sources = std.crypto.Sha256.new()
     for path in rels {
         if files.get_view(path) is .Some(file) {
@@ -618,16 +622,32 @@ pub fn compute_migrations_hash(repo: str, migrations_dir: str) -> str needs { st
 
 pub linear struct CacheDb {
     db: bsqlite.Database
+    disabled: bool = false
 }
 
-pub fn CacheDb.open(path: str) -> CacheDb needs { std.sys.Fs } fails { bsqlite.Error } {
-    // Bootstrap can race before the connection has a busy handler.
-    let attempts: u64 = 0
+// A pager can return Busy before its handler is installed or when its WAL
+// snapshot expires. Charge both pager waits and backoff to the same deadline.
+fn remaining(deadline: u64) -> u64 needs { std.sys.Clock } fails { bsqlite.Error } {
+    let now = std.sys.Clock.now()
+    if now >= deadline { fail bsqlite.Error.Busy }
+    deadline - now
+}
+
+fn backoff(deadline: u64, mut delay_ms: u64) needs { std.sys.Clock } fails { bsqlite.Error } {
+    let left = remaining(deadline)?
+    let pause = delay_ms * 1000000 + std.sys.Clock.now() % 10000000
+    std.sys.Clock.sleep(std.time.Duration { ns: (if pause < left { pause } else { left }).to_i64() })
+    delay_ms = if delay_ms == 20 { 50 } else { 100 }
+    let _ = remaining(deadline)?
+}
+
+pub fn CacheDb.open(path: str) -> CacheDb needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let deadline = std.sys.Clock.now() + 5000000000
+    let delay: u64 = 20
     loop {
-        attempts += 1
-        return open_cache_once(path) catch {
+        return open_cache_once(path, deadline) catch {
             bsqlite.Error.Busy => {
-                if attempts >= 8 { fail bsqlite.Error.Busy }
+                backoff(deadline, mut delay)?
                 continue
             }
             e => fail e
@@ -635,35 +655,50 @@ pub fn CacheDb.open(path: str) -> CacheDb needs { std.sys.Fs } fails { bsqlite.E
     }
 }
 
-fn open_cache_once(path: str) -> CacheDb needs { std.sys.Fs } fails { bsqlite.Error } {
+// Cache management commands still surface contention. Test runners can
+// continue with a disabled handle and preserve the real test exit status.
+pub fn CacheDb.open_for_run(path: str) -> CacheDb needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+    CacheDb.open(path) catch {
+        bsqlite.Error.Busy => {
+            std.sys.Stdio.eprintln("btest: warning: cache busy after 5000 ms, running uncached")
+            let db = bsqlite.Database.open_memory([], .Exclusive)?
+            CacheDb { db: move db, disabled: true }
+        }
+        e => fail e
+    }
+}
+
+fn open_cache_once(path: str, deadline: u64) -> CacheDb needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let db = bsqlite.Database.open_rw(path)?
     errdefer bsqlite.Database.close(move db)
     let _ = db.query("PRAGMA busy_timeout=5000")?
+    db.set_busy_timeout(std.time.Duration { ns: remaining(deadline)?.to_i64() })
     let mode = db.query("PRAGMA journal_mode=WAL")?
     if mode.cell(0, 0) is .Some(v) {
         if (v.as_str() ?? "") != "wal" { fail bsqlite.Error.Unsupported }
     } else { fail bsqlite.Error.Unsupported }
+    db.set_busy_timeout(std.time.Duration { ns: remaining(deadline)?.to_i64() })
     // A new table isolates legacy single-key rows with monotonic timestamps.
     let _ = db.exec(
         "CREATE TABLE IF NOT EXISTS btest_cache_v2 (module TEXT NOT NULL, cache_key TEXT NOT NULL, deps_json TEXT NOT NULL, test_count INTEGER NOT NULL, duration_us INTEGER NOT NULL, passed_at_ns INTEGER NOT NULL, PRIMARY KEY(module, cache_key))"
     )?
+    db.set_busy_timeout(std.time.Duration { ns: 5000000000 })
     CacheDb { db: move db }
 }
 
 pub fn CacheDb.close(move c: CacheDb) needs { std.sys.Fs } {
-    let CacheDb { db } = move c
+    let CacheDb { db, .. } = move c
     bsqlite.Database.close(move db)
 }
 
-// A WAL snapshot can become stale despite the busy handler. Retry only Busy,
-// restarting the entire autocommit statement on each attempt.
-fn cache_write(mut db: bsqlite.Database, sql: str, values: [bsqlite.OwnedVal]) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let attempts: u64 = 0
+fn cache_write(mut c: CacheDb, sql: str, values: [bsqlite.OwnedVal]) -> i64 needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let deadline = std.sys.Clock.now() + 5000000000
+    let delay: u64 = 20
     loop {
-        attempts += 1
-        return db.exec_params(sql, values) catch {
+        c.db.set_busy_timeout(std.time.Duration { ns: remaining(deadline)?.to_i64() })
+        return c.db.exec_params(sql, values) catch {
             bsqlite.Error.Busy => {
-                if attempts >= 4 { fail bsqlite.Error.Busy }
+                backoff(deadline, mut delay)?
                 continue
             }
             e => fail e
@@ -671,18 +706,47 @@ fn cache_write(mut db: bsqlite.Database, sql: str, values: [bsqlite.OwnedVal]) -
     }
 }
 
-fn cache_read(mut db: bsqlite.Database, sql: str, values: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {
-    let attempts: u64 = 0
+fn cache_read(mut c: CacheDb, sql: str, values: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let deadline = std.sys.Clock.now() + 5000000000
+    let delay: u64 = 20
     loop {
-        attempts += 1
-        return db.query_params(sql, values) catch {
+        c.db.set_busy_timeout(std.time.Duration { ns: remaining(deadline)?.to_i64() })
+        return c.db.query_params(sql, values) catch {
             bsqlite.Error.Busy => {
-                if attempts >= 4 { fail bsqlite.Error.Busy }
+                backoff(deadline, mut delay)?
                 continue
             }
             e => fail e
         }
     }
+}
+
+fn disable_cache(mut c: CacheDb) needs { std.sys.Stdio } {
+    c.disabled = true
+    std.sys.Stdio.eprintln("btest: warning: cache busy after 5000 ms, running uncached")
+}
+
+pub fn CacheDb.lookup_for_run(
+    mut c: CacheDb,
+    module: str,
+    current_key: str,
+    current_deps: Vec<DepEntry>
+) -> CacheProof needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+    if !c.disabled {
+        return c.lookup(module, current_key, current_deps) catch {
+            bsqlite.Error.Busy => {
+                disable_cache(mut c)
+                disabled_proof(module, current_key, current_deps)
+            }
+            e => fail e
+        }
+    }
+    disabled_proof(module, current_key, current_deps)
+}
+
+fn disabled_proof(module: str, key: str, deps: Vec<DepEntry>) -> CacheProof {
+    CacheProof { module: module.clone(), cache_key: key.clone(), hit: false, test_count: 0,
+        invalidated_by: ["cache_disabled"], dep_count: deps.len(), deps: deps.clone() }
 }
 
 pub fn CacheDb.lookup(
@@ -690,13 +754,13 @@ pub fn CacheDb.lookup(
     module: str,
     current_key: str,
     current_deps: Vec<DepEntry>
-) -> CacheProof needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = cache_read(mut c.db,
+) -> CacheProof needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let rows = cache_read(mut c,
         "SELECT cache_key, deps_json, test_count FROM btest_cache_v2 WHERE module = ? AND cache_key = ?",
         [bsqlite.OwnedVal.text(module), bsqlite.OwnedVal.text(current_key)]
     )?
     if rows.is_empty() {
-        rows = cache_read(mut c.db,
+        rows = cache_read(mut c,
             "SELECT cache_key, deps_json, test_count FROM btest_cache_v2 WHERE module = ? ORDER BY passed_at_ns DESC LIMIT 1",
             [bsqlite.OwnedVal.text(module)]
         )?
@@ -769,6 +833,22 @@ pub fn CacheDb.lookup(
     }
 }
 
+pub fn CacheDb.record_pass_for_run(
+    mut c: CacheDb,
+    module: str,
+    cache_key: str,
+    deps: Vec<DepEntry>,
+    test_count: u64,
+    duration_us: u64,
+    now_ns: i64
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+    if c.disabled { return () }
+    c.record_pass(module, cache_key, deps, test_count, duration_us, now_ns) catch {
+        bsqlite.Error.Busy => disable_cache(mut c)
+        e => fail e
+    }
+}
+
 pub fn CacheDb.record_pass(
     mut c: CacheDb,
     module: str,
@@ -777,9 +857,9 @@ pub fn CacheDb.record_pass(
     test_count: u64,
     duration_us: u64,
     now_ns: i64
-) needs { std.sys.Fs } fails { bsqlite.Error } {
+) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let deps_json = std.json.encode(deps)
-    let _ = cache_write(mut c.db,
+    let _ = cache_write(mut c,
         "INSERT OR REPLACE INTO btest_cache_v2 (module, cache_key, deps_json, test_count, duration_us, passed_at_ns) VALUES (?, ?, ?, ?, ?, ?)",
         [
             bsqlite.OwnedVal.text(module),
@@ -792,15 +872,19 @@ pub fn CacheDb.record_pass(
     )?
 }
 
-pub fn CacheDb.invalidate(mut c: CacheDb, module: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = cache_write(mut c.db,
+pub fn CacheDb.invalidate(mut c: CacheDb, module: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+    if c.disabled { return () }
+    let _ = cache_write(mut c,
         "DELETE FROM btest_cache_v2 WHERE module = ?",
         [bsqlite.OwnedVal.text(module)]
-    )?
+    ) catch {
+        bsqlite.Error.Busy => { disable_cache(mut c); return () }
+        e => fail e
+    }
 }
 
-pub fn CacheDb.export_all_rows(mut c: CacheDb) -> Vec<CacheRow> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = cache_read(mut c.db,
+pub fn CacheDb.export_all_rows(mut c: CacheDb) -> Vec<CacheRow> needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let rows = cache_read(mut c,
         "SELECT module, cache_key, deps_json, test_count, duration_us, passed_at_ns FROM btest_cache_v2 ORDER BY module ASC, cache_key ASC", []
     )?
     let out: Vec<CacheRow> = []
@@ -833,8 +917,8 @@ pub fn CacheDb.export_all_rows(mut c: CacheDb) -> Vec<CacheRow> needs { std.sys.
     out
 }
 
-pub fn CacheDb.import_row(mut c: CacheDb, row: CacheRow) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = cache_write(mut c.db,
+pub fn CacheDb.import_row(mut c: CacheDb, row: CacheRow) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let _ = cache_write(mut c,
         "INSERT OR REPLACE INTO btest_cache_v2 (module, cache_key, deps_json, test_count, duration_us, passed_at_ns) VALUES (?, ?, ?, ?, ?, ?)",
         [
             bsqlite.OwnedVal.text(row.module),
