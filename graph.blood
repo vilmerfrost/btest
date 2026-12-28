@@ -21,6 +21,7 @@ pub struct LocalPyFile {
     pub hash: u64
     pub sha256: str
     pub imports: Vec<str>
+    pub uses_subprocess: bool
     pub symbols: btest.fn_hash.PyModuleSymbols
 }
 
@@ -32,6 +33,7 @@ pub struct DepGraph {
     pub runtime_file_sha256: Map<str, str>
     pub runtime_inputs_hash: u64
     pub runtime_inputs_sha256: str
+    pub sources_sha256: str
 }
 
 @derive(std.Json)
@@ -69,13 +71,28 @@ fn should_skip_dir(name: str) -> bool {
         || name.starts_with(".")
 }
 
-fn is_runtime_input_file(rel: str, name: str) -> bool {
+pub fn is_env_file(name: str) -> bool {
+    name == ".env" || name.starts_with(".env.")
+}
+
+fn is_script_path(rel: str, name: str) -> bool {
+    !name.contains(".") && (rel.starts_with("bin/") || rel.starts_with("config/bin/")
+        || rel.starts_with("config/hooks/") || rel.starts_with("config/evals/")
+        || rel.starts_with("ci/") || rel.starts_with("lib/")
+        || rel.starts_with("config/lib/") || rel.starts_with("src/"))
+}
+
+pub fn is_runtime_input_file(rel: str, name: str) -> bool {
+    if is_env_file(name) { return false }
     if name == "watch_status.json" || name.starts_with("watch_status.json.tmp") {
         return false
     }
     if name == "uv.lock"
-        || name == ".env"
-        || name == ".env.local"
+        || is_script_path(rel, name)
+        || name.ends_with(".md")
+        || name.ends_with(".blood")
+        || name.ends_with(".service")
+        || name.ends_with(".template")
         || name.ends_with(".json")
         || name.ends_with(".toml")
         || name.ends_with(".sh")
@@ -105,7 +122,7 @@ fn collect_repo_files(
     mut out_py: Vec<str>,
     mut out_rt: Vec<str>
 ) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if depth > 4 {
+    if depth > 16 {
         return ()
     }
     let full_dir = if rel_dir.is_empty() { repo.clone() } else { std.path.join(repo, rel_dir) }
@@ -113,12 +130,14 @@ fn collect_repo_files(
         std.sys.IoError { .. } => return ()
     }
     for e in entries {
+        // Exclude secrets before Python, fixture and migration classification.
+        if is_env_file(e.name) { continue }
         if e.kind == .Dir {
             if !should_skip_dir(e.name) {
                 let child = if rel_dir.is_empty() { e.name.clone() } else { "$rel_dir/${e.name}" }
                 collect_repo_files(repo, child, depth + 1, mut out_py, mut out_rt)?
             }
-        } else {
+        } else if e.kind == .File {
             let rel = if rel_dir.is_empty() { e.name.clone() } else { "$rel_dir/${e.name}" }
             if e.name.ends_with(".py") {
                 out_py.push(rel)
@@ -135,11 +154,27 @@ fn scan_runtime_range(repo: str, rels: [str], start: u64, end: u64) -> Vec<(DepE
     while i < end {
         let rel = rels[i]
         let full = std.path.join(repo, rel)
-        let bytes = std.sys.Fs.read(full) catch {
+        let name = std.path.file_name(rel) ?? rel.clone()
+        let script = is_script_path(rel, name)
+        let limit: u64 = if script { 8388608 } else { std.u64.MAX }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(full, limit) catch {
             std.sys.IoError { .. } => {
                 i += 1
                 continue
             }
+        }
+        let binary = false
+        if script {
+            for byte in bytes.view_of() {
+                if byte == 0 {
+                    binary = true
+                    break
+                }
+            }
+        }
+        if binary {
+            i += 1
+            continue
         }
         let hash = btest.discover.fnv1a_bytes(bytes.view_of())
         let s256 = sha256_hex_bytes(bytes.view_of())
@@ -155,7 +190,7 @@ fn scan_py_range(repo: str, rels: [str], start: u64, end: u64) -> Vec<LocalPyFil
     while i < end {
         let rel = rels[i]
         let full = std.path.join(repo, rel)
-        let bytes = std.sys.Fs.read(full) catch {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(full, std.u64.MAX) catch {
             std.sys.IoError { .. } => {
                 i += 1
                 continue
@@ -166,7 +201,7 @@ fn scan_py_range(repo: str, rels: [str], start: u64, end: u64) -> Vec<LocalPyFil
         let text = btest.discover.decode_utf8_ascii_fallback(bytes.view_of())
         let imports = btest.discover.extract_python_imports(text)
         let symbols = btest.fn_hash.parse_python_symbols(text, s256)
-        out.push(LocalPyFile { rel_path: rel.clone(), hash, sha256: s256, imports, symbols })
+        out.push(LocalPyFile { rel_path: rel.clone(), hash, sha256: s256, imports, uses_subprocess: btest.discover.uses_subprocess_api(text), symbols })
         i += 1
     }
     out
@@ -280,7 +315,7 @@ pub fn build_dep_graph(repo: str) -> DepGraph needs { std.sys.Fs, std.tasks.Task
         files.insert(rp, move f)
     }
 
-    // Hash non-Python runtime inputs (.json, .toml, .sh, .sql, .sb, uv.lock, etc.) in parallel
+    // Hash runtime files once, in sorted path order across parallel chunks.
     let runtime_files: Vec<DepEntry> = []
     let runtime_file_sha256 = Map.new<str, str>()
     let rt_workers: u64 = if width <= 1 || rt_rels.len() < 16 { 1 } else if width > rt_rels.len() { rt_rels.len() } else { width }
@@ -322,12 +357,23 @@ pub fn build_dep_graph(repo: str) -> DepGraph needs { std.sys.Fs, std.tasks.Task
         }
     }
 
+    // Import edges cannot describe a shell script or an external process.
+    let sources = std.crypto.Sha256.new()
+    for path in rels {
+        if files.get_view(path) is .Some(file) {
+            sources.update(std.bytes.of_str("$path\0${file.sha256}\n").view_of())
+        }
+    }
     let rt_hash: u64 = 14695981039346656037
     let rt_hasher = std.crypto.Sha256.new()
     for rf in runtime_files {
         rt_hash = fnv1a_mix_str(rt_hash, rf.path)
         rt_hash = fnv1a_mix_u64(rt_hash, rf.hash)
         let s256 = runtime_file_sha256.lookup(rf.path) ?? ""
+        let name = std.path.file_name(rf.path) ?? rf.path.clone()
+        if name.ends_with(".sh") || name.ends_with(".blood") || is_script_path(rf.path, name) {
+            sources.update(std.bytes.of_str("${rf.path}\0$s256\n").view_of())
+        }
         rt_hasher.update(std.bytes.of_str("${rf.path}\0$s256\n").view_of())
     }
     let rt_sha256 = std.enc.hex_32(rt_hasher.finish())
@@ -340,6 +386,7 @@ pub fn build_dep_graph(repo: str) -> DepGraph needs { std.sys.Fs, std.tasks.Task
         runtime_file_sha256,
         runtime_inputs_hash: rt_hash,
         runtime_inputs_sha256: rt_sha256,
+        sources_sha256: std.enc.hex_32(sources.finish()),
     }
 }
 
@@ -375,6 +422,19 @@ pub fn hex_u64(v: u64) -> str {
     out
 }
 
+pub fn selftest_deps(graph: DepGraph, sf: btest.discover.SelftestInfo, env: str, os: str) -> (str, Vec<DepEntry>) {
+    let key = sha256_hex_str("selftest-v2\0${sf.rel_path}\0${sf.hash}\0$env\0$os\0${graph.runtime_inputs_sha256}\0${graph.sources_sha256}")
+    (key, [
+        DepEntry { path: sf.rel_path.clone(), hash: sf.hash },
+        DepEntry { path: "<runtime_inputs>", hash: graph.runtime_inputs_hash },
+        source_dep(graph),
+    ])
+}
+
+fn source_dep(graph: DepGraph) -> DepEntry {
+    DepEntry { path: "<repo_sources>", hash: btest.discover.fnv1a_bytes(std.bytes.of_str(graph.sources_sha256).view_of()) }
+}
+
 pub fn compute_module_deps(
     graph: DepGraph,
     entry_rel_path: str,
@@ -392,12 +452,14 @@ pub fn compute_module_deps(
         queue.push(entry_rel_path.clone())
     }
 
+    let subprocess = false
     let q_idx: u64 = 0
     while q_idx < queue.len() {
         let cur_path = queue[q_idx].clone()
         q_idx += 1
 
         if graph.files.get_view(cur_path) is .Some(file_info) {
+            subprocess = subprocess || file_info.uses_subprocess
             let cur_is_dynamic = file_info.symbols.has_dynamic_access
 
             // 1. Record explicit `from mod import sym1, sym2` references
@@ -470,6 +532,10 @@ pub fn compute_module_deps(
     let hasher = std.crypto.Sha256.new()
     hasher.update(std.bytes.of_str("btest-cache-v4-fnhash\0$env_contract\0$os_kernel\0${graph.runtime_inputs_sha256}\0").view_of())
 
+    if subprocess {
+        hasher.update(std.bytes.of_str("subprocess\0${graph.sources_sha256}\0").view_of())
+        deps.push(source_dep(graph))
+    }
     for p in dep_paths {
         let fh: u64 = 0
         let fsha = ""
@@ -513,12 +579,14 @@ fn collect_migration_files(base_dir: str, rel_dir: str, depth: u64, mut out: Vec
         std.sys.IoError { .. } => return ()
     }
     for e in entries {
+        // Exclude secrets before Python, fixture and migration classification.
+        if is_env_file(e.name) { continue }
         if e.kind == .Dir {
             if !e.name.starts_with(".") {
                 let child = if rel_dir.is_empty() { e.name.clone() } else { "$rel_dir/${e.name}" }
                 collect_migration_files(base_dir, child, depth + 1, mut out)
             }
-        } else if e.name.ends_with(".sql") || e.name.ends_with(".py") {
+        } else if e.kind == .File && (e.name.ends_with(".sql") || e.name.ends_with(".py")) {
             let rel = if rel_dir.is_empty() { e.name.clone() } else { "$rel_dir/${e.name}" }
             out.push(rel)
         }
@@ -544,7 +612,7 @@ pub fn compute_migrations_hash(repo: str, migrations_dir: str) -> str needs { st
     hasher.update(std.bytes.of_str("btest-migrations-v1\0").view_of())
     for rel in rels {
         let full = std.path.join(abs_dir, rel)
-        let bytes = std.sys.Fs.read(full) catch { std.sys.IoError { .. } => continue }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(full, std.u64.MAX) catch { std.sys.IoError { .. } => continue }
         let fsha = sha256_hex_bytes(bytes.view_of())
         hasher.update(std.bytes.of_str("$rel\0$fsha\n").view_of())
     }
@@ -767,5 +835,74 @@ test "transitive import graph invalidates only dependent tests in bsqlite cache"
         assert !pa2.hit
         assert pa2.invalidated_by.contains("lib/core.py")
         assert pb2.hit
+    }
+}
+
+test "warm cache tracks deep scripts and docs but never collects dotenv files" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("btest-runtime-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let deep = "config/agents/providers/a/b/c/d/e"
+        std.sys.Fs.make_dir_all("$root/$deep")?
+        std.sys.Fs.make_dir_all("$root/config/bin")?
+        std.sys.Fs.make_dir_all("$root/fixtures")?
+        std.sys.write_text("$root/test_unit.py", "import os\n")?
+        std.sys.write_text("$root/config/bin/tool", "echo old")?
+        std.sys.write_text("$root/$deep/SKILL.md", "old")?
+        let cache = CacheDb.open("$root/cache.sqlite")?
+        defer CacheDb.close(move cache)
+        let g = build_dep_graph(root)?
+        let (key, deps) = compute_module_deps(g, "test_unit.py", "py", "os")
+        cache.record_pass("unit", key, deps, 1, 1, 1)?
+        for file in [".env", ".env.local", "fixtures/.env.json", "fixtures/.env.py", "fixtures/.env.sql"] {
+            assert !is_runtime_input_file("fixtures/$file", std.path.file_name(file) ?? file.clone())
+            std.sys.write_text("$root/$file", "ignored")?
+        }
+        let warm = build_dep_graph(root)?
+        assert warm.runtime_inputs_sha256 == g.runtime_inputs_sha256
+        assert warm.sources_sha256 == g.sources_sha256
+        assert warm.files.len() == 1
+        assert warm.runtime_files.len() == 2
+        let (kw, dw) = compute_module_deps(warm, "test_unit.py", "py", "os")
+        assert cache.lookup("unit", kw, dw)?.hit
+        for file in ["config/bin/tool", "$deep/SKILL.md"] {
+            std.sys.write_text("$root/$file", "changed")?
+            let changed = build_dep_graph(root)?
+            assert changed.runtime_inputs_sha256 != g.runtime_inputs_sha256
+            let (k, d) = compute_module_deps(changed, "test_unit.py", "py", "os")
+            let proof = cache.lookup("unit", k, d)?
+            assert !proof.hit
+            assert proof.invalidated_by.contains(file)
+            std.sys.write_text("$root/$file", if file == "config/bin/tool" { "echo old" } else { "old" })?
+        }
+    }
+}
+
+test "unimported Python hook invalidates warm subprocess and full gate selftest caches" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("btest-hook-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all("$root/config/hooks")?
+        std.sys.write_text("$root/config/hooks/foo.py", "exit(0)")?
+        std.sys.write_text("$root/test_cli.py", "import subprocess\nsubprocess.run(['python3', 'config/hooks/foo.py'])\n")?
+        let sf = btest.discover.SelftestInfo { name: "check", rel_path: "check", full_path: "$root/check", hash: 42 }
+        let cache = CacheDb.open("$root/cache.sqlite")?
+        defer CacheDb.close(move cache)
+        let g = build_dep_graph(root)?
+        let (k, d) = compute_module_deps(g, "test_cli.py", "py", "os")
+        let (sk, sd) = selftest_deps(g, sf, "py", "os")
+        cache.record_pass("cli", k, d, 1, 1, 1)?
+        cache.record_pass("check", sk, sd, 1, 1, 1)?
+        assert cache.lookup("cli", k, d)?.hit
+        assert cache.lookup("check", sk, sd)?.hit
+        std.sys.write_text("$root/config/hooks/foo.py", "exit(1)")?
+        let edited = build_dep_graph(root)?
+        assert g.runtime_inputs_sha256 == edited.runtime_inputs_sha256
+        let (k2, d2) = compute_module_deps(edited, "test_cli.py", "py", "os")
+        let (sk2, sd2) = selftest_deps(edited, sf, "py", "os")
+        assert !cache.lookup("cli", k2, d2)?.hit
+        assert !cache.lookup("check", sk2, sd2)?.hit
     }
 }
