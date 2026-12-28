@@ -33,7 +33,7 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
   - `btest watch --repo . --once --json`
   - `btest doctor --e2b`
 - **Flag hygiene:** Unknown flags are silently ignored — always verify flag spelling against `btest --help`.
-- **Kill switch (`BTEST_OFF=1`):** Falls back to stock runners (`run` -> `python3`, `pytest` -> stock `pytest`, `selftests` -> stock `bash`) returning their real exit codes, or exits `78` if unavailable (never silent `0`).
+- **Kill switch (`BTEST_OFF=1`):** Falls back to stock runners (`run` -> `python3`, `pytest` -> stock `pytest`, `selftests` -> stock `bash`) with inherited output and the real exit status. Missing runners, `shard` and `canary` exit `78`.
 - **Strict Blood & flake radar:** Use `--strict-blood` / `--no-fallback` to forbid engine fallback and `--flake-check` / `--flake-strict` / `--flake-only` for parallel-flake detection.
-- **Mechanical size & torture gates:** Keep top-level `fn`/`pub fn` `<= 450` lines (torture check `#27` mechanically enforces `<= 500` lines for top-level `fn`/`pub fn`). Run `./btest torture-check --all` (`30/30`) and `./btest mutate-check` (`50/50`) after behavioral changes.
+- **Mechanical size & torture gates:** Keep top-level `fn`/`pub fn` `<= 450` lines (torture check `#27` mechanically enforces `<= 500` lines for top-level `fn`/`pub fn`). Run `./btest torture-check --all` (`31/31`) and `./btest mutate-check` (`50/50`) after behavioral changes.
 - Never touch `logo/` or `LICENSE`. Stay 100% public-repo safe: zero personal local paths, private IPs, private client/repo names, or secrets.

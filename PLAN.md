@@ -10,7 +10,7 @@
 1. **Zero false greens:** Differential parity (`--verify-parity`) against stock `python3` MUST report `0` false greens (every test failing under CPython MUST fail under `btest`, verified with deliberate bug-injection mutations).
 2. **Real OS kernels for security boundaries:** Darwin Seatbelt (`sandbox_init`), Linux namespaces/`bwrap`, `sigaction`, `chflags`, `libproc`, `sysctl` always execute real kernel syscalls from native Blood micro-children — never mocked.
 3. **Read-only on target repos during R&D:** `btest --repo <PATH>` must NEVER mutate `<PATH>`; all test writes happen in isolated APFS `clonefile` / reflink temp dirs.
-4. **Instant kill switch:** `BTEST_OFF=1` always falls back to stock Python execution.
+4. **Instant kill switch:** `BTEST_OFF=1` preserves stock output and exit status for `run`, `pytest` and `selftests`. Missing runners, `shard` and `canary` exit `78`.
 5. **Public-repo hygiene:** Keep this repo free of private client names, private hostnames, secrets, or machine-specific paths.
 
 ---
@@ -107,4 +107,4 @@
 
 ### 3.3 Continuous Speculative Watch-Mode Live Gate (`btest watch`)
 - Silent `pkg/watch` (FSEvents / inotify) Blood daemon watches active worktrees.
-- Within `~200–500 ms` of a file save, incrementally recompiles changed functions, runs affected tests at ~0.5% CPU, and caches exact-tree-hash verification receipts — turning `parent-run` / light-gate calls into **`0 ms` cache hits** (or immediate failure capsules before commit).
+- Within `~200–500 ms` of a file save, incrementally recompiles changed functions, runs affected tests at ~0.5% CPU, and caches exact-tree-hash verification receipts — turning `gate runner` / light-gate calls into **`0 ms` cache hits** (or immediate failure capsules before commit).

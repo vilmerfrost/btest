@@ -717,12 +717,8 @@ class _RequestObj:
         return self._runner.resolve_fixture(name, self)
 
     def run_finalizers(self):
-        for fn in reversed(self._finalizers):
-            try:
-                fn()
-            except Exception:
-                pass
-        self._finalizers.clear()
+        while self._finalizers:
+            self._runner.finalize(self._finalizers.pop(), "request")
 
 
 def _get_marks(obj):
@@ -799,6 +795,7 @@ class _PytestModuleRunner:
         self.tmp_factory = _TempPathFactory()
         self.fixtures = {}
         self.autouse_fixtures = []
+        self.teardown_errors = []
         self.conftest_mods = []
         self.scope_cache = {"session": {}, "module": {}, "class": {}, "function": {}}
         self.scope_teardowns = {"session": [], "module": [], "class": [], "function": []}
@@ -857,19 +854,24 @@ class _PytestModuleRunner:
                     except Exception:
                         pass
 
+    def finalize(self, item, scope):
+        try:
+            if callable(item):
+                item()
+            else:
+                try:
+                    next(item)
+                except StopIteration:
+                    return
+                raise RuntimeError("fixture yielded more than once")
+        except BaseException:
+            self.teardown_errors.append({"id": f"{self.filepath}::{scope} teardown", "status": "error",
+                                         "duration_us": 0, "detail": traceback.format_exc()})
+
     def teardown_scope(self, scope):
         tds = self.scope_teardowns[scope]
         while tds:
-            item = tds.pop()
-            try:
-                if callable(item):
-                    item()
-                else:
-                    next(item)
-            except StopIteration:
-                pass
-            except Exception:
-                pass
+            self.finalize(tds.pop(), scope)
         self.scope_cache[scope].clear()
 
     def resolve_fixture(self, name, req, resolving=None):
@@ -965,7 +967,13 @@ class _PytestModuleRunner:
             return val
         if inspect.isasyncgen(res):
             val = asyncio.run(res.__anext__())
-            self.scope_teardowns[eff_scope].append(lambda g=res: asyncio.run(g.aclose()))
+            async def finish():
+                try:
+                    await res.__anext__()
+                except StopAsyncIteration:
+                    return
+                raise RuntimeError("async fixture yielded more than once")
+            self.scope_teardowns[eff_scope].append(lambda: asyncio.run(finish()))
             self.scope_cache[eff_scope][name] = val
             return val
         if inspect.iscoroutine(res):
@@ -1056,7 +1064,11 @@ class _PytestModuleRunner:
         detail = ""
         clone_fb = None
         c_ext_fb = None
+        method_ready = False
         try:
+            if instance is not None:
+                _call_method_hook(instance, "setup_method", fn)
+                method_ready = True
             # Run autouse fixtures first (session/module/class/function)
             for af in self.autouse_fixtures:
                 self.resolve_fixture(af, req)
@@ -1113,6 +1125,8 @@ class _PytestModuleRunner:
         finally:
             req.run_finalizers()
             self.teardown_scope("function")
+            if method_ready:
+                self.finalize(lambda: _call_method_hook(instance, "teardown_method", fn), full_id)
             self.current_param_values = {}
             self.current_fixture_params = {}
             self.cur_capsys = None
@@ -1199,6 +1213,79 @@ class _DetailedUnittestResult(unittest.TestResult):
             self.items.append({"id": subtest.id(), "status": "fail" if is_fail else "error", "duration_us": 0, "detail": self._exc_info_to_string(err, subtest)})
 
 
+def _call_method_hook(instance, name, method):
+    hook = getattr(instance, name, None)
+    if callable(hook):
+        if inspect.signature(hook).parameters:
+            hook(method)
+        else:
+            hook()
+
+
+def _call_hook(owner, name):
+    hook = getattr(owner, name, None)
+    if callable(hook):
+        if inspect.signature(hook).parameters:
+            hook(owner)
+        else:
+            hook()
+
+
+def _collect_class(name, cls, selector, ancestors=()):
+    if cls in ancestors or cls is unittest.TestCase:
+        return
+    case = issubclass(cls, unittest.TestCase)
+    if not case and (not name.split("::")[-1].startswith("Test") or cls.__init__ is not object.__init__):
+        return
+    # Keep the first definition in MRO order, including non-callable overrides.
+    members = {}
+    for base in cls.__mro__:
+        for key, value in vars(base).items():
+            members.setdefault(key, value)
+    methods = []
+    for key, value in members.items():
+        if isinstance(value, type) or not key.startswith("test"):
+            continue
+        if selector and selector not in (name, f"{name}::{key}"):
+            continue
+        fn = getattr(cls, key)
+        if callable(fn) and not hasattr(fn, "_btest_fixture"):
+            methods.append((key, fn))
+    if methods:
+        yield name, cls, methods
+    for key, value in members.items():
+        if isinstance(value, type):
+            yield from _collect_class(f"{name}::{key}", value, selector, ancestors + (cls,))
+
+
+def _collect_tests(mod, selector):
+    for name, obj in list(vars(mod).items()):
+        if isinstance(obj, type):
+            yield from _collect_class(name, obj, selector)
+        elif name.startswith("test") and callable(obj) and not hasattr(obj, "_btest_fixture"):
+            if not selector or selector == name:
+                yield name, obj, None
+
+
+def _with_case_fixtures(case, runner, mod, marks, tests_out):
+    # TestSuite owns setUpClass/tearDownClass. Wrap each case inside its class
+    # lifetime so autouse fixtures are torn down even when the case fails.
+    run_case = case.run
+    def run(result):
+        def invoke():
+            run_case(result)
+        item = runner.run_test_callable(case.id(), invoke, marks, cls=type(case), instance=case,
+                                        mod=mod, test_seq=len(result.items))
+        if "_c_ext_fallback" in item or "_clone_fallback" in item:
+            result.fallback_reason = item.get("_c_ext_fallback") or item.get("_clone_fallback")
+            result.stop()
+        elif item["status"] != "pass":
+            tests_out.append(item)
+        return result
+    case.run = run
+    return case
+
+
 def _run_pytest_full(req, mod_name):
     filepath = req["file"]
     repo = req.get("repo") or "."
@@ -1211,58 +1298,61 @@ def _run_pytest_full(req, mod_name):
     fallback_reason = ""
     needs_clone_fb = False
     test_seq = 0
+    module_ready = False
     try:
         runner.load_conftests()
         mod = _load_py_module(filepath, mod_name)
         runner.register_fixtures_from_mod(mod)
         mod_marks = _get_marks(mod)
 
-        # Collect unittest.TestCase subclasses, Test* classes, and test_* functions in source order
-        for attr_name, obj in list(mod.__dict__.items()):
-            if isinstance(obj, type) and getattr(obj, "__module__", None) == mod_name:
-                if issubclass(obj, unittest.TestCase) and obj is not unittest.TestCase:
-                    suite = unittest.defaultTestLoader.loadTestsFromTestCase(obj)
-                    ures = _DetailedUnittestResult()
-                    suite.run(ures)
-                    tests_out.extend(ures.items)
-                elif attr_name.startswith("Test"):
-                    cls_marks = mod_marks + _get_marks(obj)
-                    saved_fix = dict(runner.fixtures)
-                    saved_auto = list(runner.autouse_fixtures)
-                    runner.register_fixtures_from_cls(obj)
-                    try:
-                        setup_cls = getattr(obj, "setup_class", None)
-                        if callable(setup_cls):
-                            setup_cls()
-                        for mname, raw_m in list(obj.__dict__.items()):
-                            if not mname.startswith("test_") or not callable(raw_m):
-                                continue
-                            m_marks = cls_marks + _get_marks(raw_m)
-                            for pid, pmap, emarks in _expand_parametrize(raw_m, m_marks):
-                                for fpid, fmap in runner.collect_param_fixture_combos(raw_m, pmap):
-                                    test_seq += 1
-                                    inst = obj()
-                                    bound = getattr(inst, mname)
-                                    full_pid = f"{fpid}-{pid}" if (fpid and pid) else (fpid or pid)
-                                    tid = f"{attr_name}.{mname}[{full_pid}]" if full_pid else f"{attr_name}.{mname}"
-                                    item = runner.run_test_callable(tid, bound, m_marks + emarks, cls=obj, instance=inst, mod=mod, param_map=pmap, fixture_params=fmap, test_seq=test_seq)
-                                    if "_clone_fallback" in item:
-                                        needs_clone_fb = True
-                                        fallback_reason = item["_clone_fallback"]
-                                        return tests_out, needs_clone_fb, fallback_reason
-                                    if "_c_ext_fallback" in item:
-                                        fallback_reason = item["_c_ext_fallback"]
-                                        return tests_out, False, fallback_reason
-                                    tests_out.append(item)
-                    finally:
-                        td_cls = getattr(obj, "teardown_class", None)
-                        if callable(td_cls):
-                            try: td_cls()
-                            except Exception: pass
-                        runner.teardown_scope("class")
-                        runner.fixtures = saved_fix
-                        runner.autouse_fixtures = saved_auto
-            elif attr_name.startswith("test_") and callable(obj) and getattr(obj, "__module__", None) == mod_name:
+        collected = list(_collect_tests(mod, req.get("selector", "")))
+        if collected:
+            _call_hook(mod, "setup_module")
+            module_ready = True
+        for attr_name, obj, methods in collected:
+            if methods is not None:
+                cls_marks = mod_marks + _get_marks(obj)
+                saved_fix = dict(runner.fixtures)
+                saved_auto = list(runner.autouse_fixtures)
+                runner.register_fixtures_from_cls(obj)
+                class_ready = False
+                try:
+                    _call_hook(obj, "setup_class")
+                    class_ready = True
+                    if issubclass(obj, unittest.TestCase):
+                        cases = [_with_case_fixtures(obj(m), runner, mod, cls_marks + _get_marks(fn), tests_out)
+                                 for m, fn in sorted(methods)]
+                        ures = _DetailedUnittestResult()
+                        unittest.TestSuite(cases).run(ures)
+                        if ures.fallback_reason:
+                            return tests_out, False, ures.fallback_reason
+                        tests_out.extend(ures.items)
+                        continue
+                    for mname, raw_m in methods:
+                        m_marks = cls_marks + _get_marks(raw_m)
+                        for pid, pmap, emarks in _expand_parametrize(raw_m, m_marks):
+                            for fpid, fmap in runner.collect_param_fixture_combos(raw_m, pmap):
+                                test_seq += 1
+                                inst = obj()
+                                bound = getattr(inst, mname)
+                                full_pid = f"{fpid}-{pid}" if (fpid and pid) else (fpid or pid)
+                                tid = f"{attr_name}.{mname}[{full_pid}]" if full_pid else f"{attr_name}.{mname}"
+                                item = runner.run_test_callable(tid, bound, m_marks + emarks, cls=obj, instance=inst, mod=mod, param_map=pmap, fixture_params=fmap, test_seq=test_seq)
+                                if "_clone_fallback" in item:
+                                    needs_clone_fb = True
+                                    fallback_reason = item["_clone_fallback"]
+                                    return tests_out, needs_clone_fb, fallback_reason
+                                if "_c_ext_fallback" in item:
+                                    fallback_reason = item["_c_ext_fallback"]
+                                    return tests_out, False, fallback_reason
+                                tests_out.append(item)
+                finally:
+                    runner.teardown_scope("class")
+                    if class_ready:
+                        runner.finalize(lambda: _call_hook(obj, "teardown_class"), attr_name)
+                    runner.fixtures = saved_fix
+                    runner.autouse_fixtures = saved_auto
+            else:
                 fn_marks = mod_marks + _get_marks(obj)
                 for pid, pmap, emarks in _expand_parametrize(obj, fn_marks):
                     for fpid, fmap in runner.collect_param_fixture_combos(obj, pmap):
@@ -1291,8 +1381,12 @@ def _run_pytest_full(req, mod_name):
             else:
                 tests_out.append({"id": filepath, "status": "error", "duration_us": 0, "detail": traceback.format_exc()})
     finally:
+        runner.teardown_scope("class")
         runner.teardown_scope("module")
+        if module_ready:
+            runner.finalize(lambda: _call_hook(mod, "teardown_module"), "module")
         runner.teardown_scope("session")
+        tests_out.extend(runner.teardown_errors)
         runner.tmp_factory.cleanup()
         if tx_rollback and pg_url:
             _pg_bridge_op("tx_reset_module")

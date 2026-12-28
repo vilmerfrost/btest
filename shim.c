@@ -207,7 +207,7 @@ BTEST_EXPORT int32_t btest_self_exe(unsigned char *out_ptr, size_t out_cap, uint
 static int btest_env_is_volatile(const char *entry) {
     static const char *const kSkip[] = {
         "_=", "SHLVL=", "OLDPWD=", "PWD=", "RANDOM=", "BTEST_CACHE_DIR=",
-        "E2B_SANDBOX_ID=", "GATE_SHARD=", "PARENT_GATE_UNITS=", "HOSTNAME=",
+        "E2B_SANDBOX_ID=", "GATE_SHARD=", "BTEST_GATE_UNITS=", "HOSTNAME=",
         "TMPDIR=", NULL
     };
     for (int i = 0; kSkip[i] != NULL; i++) {

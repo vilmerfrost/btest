@@ -62,7 +62,7 @@ Replace multi-process Python test orchestration with **one native Blood `0.0.23+
 1. **Zero false greens:** Differential parity mode (`btest --verify-parity`) compares `btest` against stock `python3` across every test and a deliberate mutation suite. Any test that fails under CPython MUST fail under `btest` 100.00% of the time.
 2. **Real OS kernel enforcement:** Seatbelt, Linux namespaces/`bwrap`, signals, and filesystem flags are always probed via real kernel syscalls from native Blood micro-children — never mocked.
 3. **Hermetic in-process isolation:** Every `VExec` call runs with isolated `argv`, `env`, `cwd`, `stdin`/`stdout`/`stderr`, `PATH`-mutation detection, network-disable enforcement, and `sigaction` leak detection.
-4. **Clean fallback:** `BTEST_OFF=1` reverts immediately to stock Python execution.
+4. **Clean fallback:** `BTEST_OFF=1` preserves stock output and exit status for `run`, `pytest` and `selftests`. Missing runners, `shard` and `canary` exit `78`.
 
 ---
 

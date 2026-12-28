@@ -164,11 +164,17 @@ Usage:
   btest clone-bench --src DIR [--iters N]
   btest sig-check
 
+Selection:
+  pytest FILE.py::test_name or FILE.py::ClassName::test_name (nested classes supported)
+  Relative paths use --repo or the current working directory.
+  Exit 2 for unsupported selectors, 4 for missing paths, 5 for no tests.
+
 Environment:
-  BTEST_OFF=1         Fall back cleanly to stock runners (`run` -> python3, `pytest` -> stock pytest, `selftests` -> stock bash; exit 78 if unavailable, never silent 0)
+  BTEST_OFF=1         Inherit stock output and status (run: python3, pytest: pytest, selftests: bash)
+                      Exit 78 for shard, canary, or an unavailable stock runner
   BTEST_BPYTHON_BIN   Override bpython executable path for --engine bpython|auto
   GATE_SHARD=i/n      Default shard spec for `btest shard`
-  PARENT_GATE_UNITS   Comma-separated unit filter for `btest shard` and `btest selftests`
+  BTEST_GATE_UNITS    Comma-separated unit filter for `btest shard` and `btest selftests`
   SELFTEST_EXCLUDE    Comma-separated unit exclusions for `btest selftests`
   SELFTEST_JOBS       Default parallel worker count for `btest selftests`
   SELFTEST_FAIL_FAST  Set to 1 to stop launching new selftests on first failure
@@ -426,6 +432,7 @@ fn cmd_graph(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Fs, std.sys.
             module: m.name.clone(),
             cache_key: key,
             hit: false,
+            test_count: 0,
             invalidated_by: [],
             dep_count: deps.len(),
             deps,
@@ -1187,6 +1194,8 @@ priv fn run_btest_off_pytest(
             cmd.cwd = repo.clone()
         }
     }
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
     let res = std.sys.Process.run_status(cmd) catch {
         std.sys.IoError { .. } => {
             std.sys.Stdio.eprintln("btest pytest: BTEST_OFF=1 failed to spawn stock pytest")
@@ -1243,7 +1252,7 @@ priv fn cmd_run_bpython_phase(
             label: u.name.clone(),
             rel_path: u.rel_path.clone(),
             full_path: u.full_path.clone(),
-            mode: if u.kind == "selftest" { "exec" } else { "unittest" },
+            mode: if u.kind == "selftest" { "exec" } else { "pytest" },
             cache_key: u.cache_key.clone(),
             invalidated_by: u.invalidated_by.clone(),
         })
@@ -1255,7 +1264,7 @@ priv fn cmd_run_bpython_phase(
         repo: repo.clone(),
         cache_dir: cache_dir.clone(),
         jobs: requested_jobs,
-        no_conftest: true,
+        no_conftest: false,
         pg_pool_flag: false,
         tx_rollback: false,
         pg_dsn: "",
@@ -1726,16 +1735,16 @@ priv fn cmd_run_select_units(
             cache_db.lookup(m.name, key, deps) catch {
                 e => {
                     std.sys.Stdio.eprintln("btest: cache lookup warning (${m.name}): ${bsqlite.error_text(e)}")
-                    btest.graph.CacheProof { module: m.name.clone(), cache_key: key.clone(), hit: false, invalidated_by: ["cache_error"], dep_count: deps.len(), deps }
+                    btest.graph.CacheProof { module: m.name.clone(), cache_key: key.clone(), hit: false, test_count: 0, invalidated_by: ["cache_error"], dep_count: deps.len(), deps }
                 }
             }
         } else {
-            btest.graph.CacheProof { module: m.name.clone(), cache_key: key.clone(), hit: false, invalidated_by: ["cache_disabled"], dep_count: deps.len(), deps }
+            btest.graph.CacheProof { module: m.name.clone(), cache_key: key.clone(), hit: false, test_count: 0, invalidated_by: ["cache_disabled"], dep_count: deps.len(), deps }
         }
         let prio: u64 = m.test_count + (if m.touches_kernel { 500 } else { 0 }) + (if m.uses_subprocess { 100 } else { 0 })
         units.push(WorkUnit {
             kind: "module", name: m.name.clone(), rel_path: m.path.clone(), full_path: std.path.join(opts.repo, m.path),
-            test_count: m.test_count, priority: prio, cache_key: proof.cache_key, cache_hit: proof.hit,
+            test_count: if proof.hit { proof.test_count } else { m.test_count }, priority: prio, cache_key: proof.cache_key, cache_hit: proof.hit,
             invalidated_by: proof.invalidated_by, deps: proof.deps,
         })
         if opts.limit > 0 && units.len() >= opts.limit { break }
@@ -1750,11 +1759,11 @@ priv fn cmd_run_select_units(
                 cache_db.lookup(sf.name, key, deps) catch {
                     e => {
                         std.sys.Stdio.eprintln("btest: cache lookup warning (${sf.name}): ${bsqlite.error_text(e)}")
-                        btest.graph.CacheProof { module: sf.name.clone(), cache_key: key.clone(), hit: false, invalidated_by: ["cache_error"], dep_count: deps.len(), deps }
+                        btest.graph.CacheProof { module: sf.name.clone(), cache_key: key.clone(), hit: false, test_count: 0, invalidated_by: ["cache_error"], dep_count: deps.len(), deps }
                     }
                 }
             } else {
-                btest.graph.CacheProof { module: sf.name.clone(), cache_key: key.clone(), hit: false, invalidated_by: ["cache_disabled"], dep_count: deps.len(), deps }
+                btest.graph.CacheProof { module: sf.name.clone(), cache_key: key.clone(), hit: false, test_count: 0, invalidated_by: ["cache_disabled"], dep_count: deps.len(), deps }
             }
             units.push(WorkUnit {
                 kind: "selftest", name: sf.name.clone(), rel_path: sf.rel_path.clone(), full_path: sf.full_path.clone(),
@@ -1821,7 +1830,7 @@ priv fn cmd_run_merge_results(
                 cache_db.invalidate(res.module) catch {
                     e => std.sys.Stdio.eprintln("btest: cache invalidate warning (${res.module}): ${bsqlite.error_text(e)}")
                 }
-            } else if use_cache {
+            } else if use_cache && res.passed + res.skipped > 0 {
                 cache_db.record_pass(res.module, u.cache_key, u.deps, res.passed + res.skipped, res.duration_us, btest.shim.Shim.now_ns()) catch {
                     e => std.sys.Stdio.eprintln("btest: cache record warning (${res.module}): ${bsqlite.error_text(e)}")
                 }
@@ -1833,8 +1842,27 @@ priv fn cmd_run_merge_results(
     out
 }
 
+fn checked_repo(path: str) -> Option<str> needs { btest.shim.Shim, std.sys.Fs, std.sys.Stdio } {
+    if (try { std.sys.Fs.stat(path)? }) is .Ok(st) && st.kind == .Dir {
+        return .Some(btest.shim.get_realpath(path))
+    }
+    std.sys.Stdio.eprintln("btest: directory not found: $path")
+    .None
+}
+
+fn no_tests() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("btest: no tests collected")
+    5
+}
+
 fn cmd_run(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
-    let repo = find_flag(args, "--repo") ?? "."
+    let .Some(repo) = checked_repo(find_flag(args, "--repo") ?? ".") else { return 4 }
+    for arg in args {
+        if arg.contains(".py::") {
+            std.sys.Stdio.eprintln("btest run: use btest pytest FILE.py::NAME for node selection")
+            return 2
+        }
+    }
     let blood_pkg_flag = find_flag(args, "--blood-pkg") ?? ""
     let engine_raw = find_flag(args, "--engine") ?? "auto"
     let platform = find_flag(args, "--platform") ?? "darwin"
@@ -1986,10 +2014,20 @@ fn cmd_run(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys.F
         }
         let cmd = std.sys.argv_command(cmd_args)
         cmd.cwd = repo.clone()
-        let st = std.sys.Process.run_status(cmd)?
-        return if st.status == (std.sys.Exit.Code { code: 0 }) { 0 } else { 1 }
+        cmd.stdout = .Inherit
+        cmd.stderr = .Inherit
+        let st = std.sys.Process.run_status(cmd) catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("btest run: cannot start stock Python"); return 78 }
+        }
+        return exit_status_u8(st.status)
     }
 
+    if !(std.sys.Fs.exists(std.path.join(repo, "tests")) catch { std.sys.IoError { .. } => false }) {
+        if active_engine == btest.engine.EngineKind.Bpython && single_mod.is_empty() && filter.is_empty() {
+            return cmd_pytest(args)?
+        }
+        return no_tests()
+    }
     let t_total0 = btest.shim.Shim.now_ns()
 
     // 1. Parallel discovery
@@ -2054,6 +2092,7 @@ fn cmd_run(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys.F
         os_fp: os_fp.clone(),
     }, disc, graph, mut cache_db)?
 
+    if units.is_empty() { return no_tests() }
     let flake_rels: Vec<str> = []
     for u in units { flake_rels.push(u.rel_path.clone()) }
     if !run_flake_preflight(repo, flake_rels, flake_check, flake_strict, requested_jobs, as_json) {
@@ -2251,7 +2290,7 @@ fn cmd_run(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys.F
         as_json
     )?
 
-    if any_fail || parity_failed { 1 } else { 0 }
+    if any_fail || parity_failed { 1 } else if tests_passed + tests_skipped == 0 { no_tests() } else { 0 }
 }
 
 priv fn mutate_setup_helpers(root: str, bin_dir: str, lib_dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -3015,7 +3054,7 @@ fn collect_pytest_paths_from_args(args: Vec<str>) -> Vec<str> {
 
 fn collect_py_files_in_dir(repo: str, rel_dir: str, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
     if depth > 6 { return () }
-    let full = if rel_dir.is_empty() { repo.clone() } else { std.path.join(repo, rel_dir) }
+    let full = if rel_dir.is_empty() { repo.clone() } else if rel_dir.starts_with("/") { rel_dir.clone() } else { std.path.join(repo, rel_dir) }
     let entries = std.sys.Fs.list(full) catch {
         std.sys.IoError { .. } => return ()
     }
@@ -3046,10 +3085,12 @@ priv fn run_stock_pytest_single(
 ) -> btest.py_embed.ModuleRunResult needs { btest.shim.Shim, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
     let t0 = btest.shim.Shim.now_ns()
     let py = std.sys.Env.var("BTEST_PYTHON") ?? "python3"
+    let selector = btest.bpy.node_selector(target.module_name)
+    let target_path = if selector.is_empty() { target.rel_path.clone() } else { "${target.rel_path}::$selector" }
     let cmd_argv: Vec<str> = if !target.pg_url.is_empty() {
-        ["env", "PYTHONDONTWRITEBYTECODE=1", "TEST_POSTGRES_URL=${target.pg_url}", py, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--tb=short", target.rel_path.clone()]
+        ["env", "PYTHONDONTWRITEBYTECODE=1", "TEST_POSTGRES_URL=${target.pg_url}", py, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--tb=short", target_path]
     } else {
-        ["env", "PYTHONDONTWRITEBYTECODE=1", py, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--tb=short", target.rel_path.clone()]
+        ["env", "PYTHONDONTWRITEBYTECODE=1", py, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--tb=short", target_path]
     }
     let cmd = std.sys.argv_command(cmd_argv)
     cmd.cwd = target.repo.clone()
@@ -3471,6 +3512,7 @@ priv fn execute_pytest_units(
     jobs: u64,
     extra: PytestExtraOpts
 ) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    if units.is_empty() { return no_tests() }
     let t_total0 = btest.shim.Shim.now_ns()
     let bpython_bin_opt = btest.engine.discover_bpython_bin(extra.bpython_bin_flag)
     if requested_engine == btest.engine.EngineKind.Bpython && bpython_bin_opt.is_none() {
@@ -3524,15 +3566,15 @@ priv fn execute_pytest_units(
             cache_db.lookup(label, key, deps) catch {
                 e => {
                     std.sys.Stdio.eprintln("btest pytest: cache lookup warning ($label): ${bsqlite.error_text(e)}")
-                    btest.graph.CacheProof { module: label.clone(), cache_key: key.clone(), hit: false, invalidated_by: ["cache_error"], dep_count: deps.len(), deps }
+                    btest.graph.CacheProof { module: label.clone(), cache_key: key.clone(), hit: false, test_count: 0, invalidated_by: ["cache_error"], dep_count: deps.len(), deps }
                 }
             }
         } else {
-            btest.graph.CacheProof { module: label.clone(), cache_key: key.clone(), hit: false, invalidated_by: ["cache_disabled"], dep_count: deps.len(), deps }
+            btest.graph.CacheProof { module: label.clone(), cache_key: key.clone(), hit: false, test_count: 0, invalidated_by: ["cache_disabled"], dep_count: deps.len(), deps }
         }
         if proof.hit {
             cached_map.insert(uidx, btest.py_embed.ModuleRunResult {
-                module: label.clone(), ok: true, passed: 1, failed: 0, errors: 0, skipped: 0, duration_us: 0,
+                module: label.clone(), ok: true, passed: proof.test_count, failed: 0, errors: 0, skipped: 0, duration_us: 0,
                 path_mutated: false, sigaction_leaked: false, vexec_inproc: 0, vexec_real: 0, vexec_python_real: 0,
                 vexec_sandbox_pool_hits: 0, cached_pass: true, cache_key: proof.cache_key, invalidated_by: [], tests: [],
             })
@@ -3670,6 +3712,7 @@ priv fn execute_pytest_units(
     let tests_errors: u64 = 0
     let tests_skipped: u64 = 0
     let any_fail = false
+    let unmatched_node = false
 
     // Index deps by orig_idx for cache recording
     let deps_map = Map.new<u64, Vec<btest.graph.DepEntry>>()
@@ -3690,13 +3733,18 @@ priv fn execute_pytest_units(
             tests_failed += res.failed
             tests_errors += res.errors
             tests_skipped += res.skipped
+            if res.ok && res.passed + res.skipped == 0 && !btest.bpy.node_selector(res.module).is_empty() {
+                let missing = res.module.clone()
+                std.sys.Stdio.eprintln("btest pytest: node not found: $missing")
+                unmatched_node = true
+            }
             if !res.ok {
                 any_fail = true
                 if !as_json && !extra.compact { emit_live_failure(res) }
                 cache_db.invalidate(res.module) catch {
                     e => std.sys.Stdio.eprintln("btest pytest: cache invalidate warning (${res.module}): ${bsqlite.error_text(e)}")
                 }
-            } else if use_cache {
+            } else if use_cache && res.passed + res.skipped > 0 {
                 let d_list = deps_map.lookup(i) ?? []
                 cache_db.record_pass(res.module, res.cache_key, d_list, res.passed + res.skipped, res.duration_us, btest.shim.Shim.now_ns()) catch {
                     e => std.sys.Stdio.eprintln("btest pytest: cache record warning (${res.module}): ${bsqlite.error_text(e)}")
@@ -3795,7 +3843,7 @@ priv fn execute_pytest_units(
             "  time:  graph=${graph_us / 1000}ms  exec=${exec_us / 1000}.${(exec_us % 1000) / 10}ms  total=${total_us / 1000}.${(total_us % 1000) / 10}ms  rss=${peak_rss / 1024}MB\n"
         )?
     }
-    if any_fail { 1 } else { 0 }
+    if any_fail { 1 } else if tests_passed + tests_skipped == 0 { no_tests() } else if unmatched_node { 4 } else { 0 }
 }
 
 fn emit_stage4_bypass_ledger(
@@ -3853,9 +3901,9 @@ fn emit_stage4_bypass_ledger(
     if as_json {
         std.sys.Stdio.write_out("${std.json.encode(ledger)}\n")?
     } else {
-        std.sys.Stdio.write_out("btest $subcmd: bypassed cleanly (BTEST_OFF=1, 0 executions, libpython_loaded=false)\n")?
+        std.sys.Stdio.write_out("btest $subcmd: bypassed (BTEST_OFF=1, exit 78, 0 executions, libpython_loaded=false)\n")?
     }
-    0
+    78
 }
 
 fn cmd_shard(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
@@ -3864,7 +3912,7 @@ fn cmd_shard(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys
     let shard_raw = find_flag(args, "--shard") ?? (std.sys.Env.var("GATE_SHARD") ?? "1/1")
     let units_only = has_flag(args, "--units")
     let timings_path = find_flag(args, "--timings") ?? ""
-    let filter_raw = find_flag(args, "--units-filter") ?? (std.sys.Env.var("PARENT_GATE_UNITS") ?? "")
+    let filter_raw = find_flag(args, "--units-filter") ?? (std.sys.Env.var("BTEST_GATE_UNITS") ?? "")
     let engine_raw = find_flag(args, "--engine") ?? "bpy"
     let no_cache = has_flag(args, "--no-cache")
     let cache_dir = find_flag(args, "--cache-dir") ?? std.path.join(
@@ -3879,6 +3927,7 @@ fn cmd_shard(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys
         return emit_stage4_bypass_ledger("shard", repo, platform, as_json, ledger_path)?
     }
 
+    let .Some(repo_abs) = checked_repo(repo) else { return 4 }
     let (sh_i, sh_n) = match btest.e2b.parse_shard_spec(shard_raw) {
         .Ok(pair) => pair,
         .Err(msg) => {
@@ -3895,7 +3944,7 @@ fn cmd_shard(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys
     }
     let timings = btest.e2b.load_timings_map(timings_path)
     let ufilter = btest.e2b.parse_units_filter(filter_raw)
-    let all_units = btest.e2b.discover_shard_units(repo, platform, timings, ufilter)
+    let all_units = btest.e2b.discover_shard_units(repo_abs, platform, timings, ufilter)
     let plan = btest.e2b.partition_lpt(all_units, sh_i, sh_n)
 
     if units_only {
@@ -3906,7 +3955,7 @@ fn cmd_shard(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys
                 std.sys.Stdio.write_out("${u.label}\t${u.rel_path}\n")?
             }
         }
-        return 0
+        return if plan.selected_units.is_empty() { 5 } else { 0 }
     }
 
     let e2b_res = btest.e2b.detect_e2b_resources()
@@ -3921,7 +3970,7 @@ fn cmd_shard(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys
         pairs.push((u.label.clone(), u.rel_path.clone()))
     }
     execute_pytest_units(
-        repo,
+        repo_abs,
         pairs,
         requested_engine,
         platform,
@@ -3994,25 +4043,32 @@ fn cmd_pytest(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sy
         }
     }
 
-    let paths = collect_pytest_paths_from_args(args)
-    let repo = if !repo_flag.is_empty() {
-        repo_flag
-    } else if paths.len() == 1 && !paths[0].ends_with(".py") {
-        let cand = paths[0].clone()
-        match btest.bpy.detect_python_project_root(cand) {
-            .Some(root) => root,
-            .None => cand,
+    let .Some(base) = checked_repo(if repo_flag.is_empty() { "." } else { repo_flag }) else { return 4 }
+    if (std.sys.Env.var("BTEST_OFF") ?? "") == "1" { return run_btest_off_pytest(base, args) }
+
+    let paths: Vec<(str, str)> = []
+    for arg in collect_pytest_paths_from_args(args) {
+        let parts = arg.split("::")
+        let path = if parts[0].starts_with("/") { parts[0].clone() } else { std.path.join(base, parts[0]) }
+        if parts.len() > 1 {
+            if !path.ends_with(".py") || arg.contains("[") || parts.contains("") {
+                std.sys.Stdio.eprintln("btest pytest: unsupported node ID: $arg")
+                return 2
+            }
         }
-    } else if !paths.is_empty() {
-        match btest.bpy.detect_python_project_root(paths[0]) {
-            .Some(root) => root,
-            .None => ".",
+        let st = std.sys.Fs.stat(path) catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("btest pytest: file or directory not found: $arg"); return 4 }
         }
-    } else {
-        match btest.bpy.detect_python_project_root(".") {
-            .Some(root) => root,
-            .None => ".",
+        if st.kind != .Dir && (st.kind != .File || !path.ends_with(".py")) {
+            std.sys.Stdio.eprintln("btest pytest: expected a Python file or directory: $arg")
+            return 4
         }
+        paths.push((btest.shim.get_realpath(path), btest.bpy.node_selector(arg)))
+    }
+    let repo = base.clone()
+    if repo_flag.is_empty() {
+        let start = if paths.is_empty() { base.clone() } else { paths[0].0.clone() }
+        repo = btest.bpy.detect_python_project_root(start) ?? (if start.ends_with(".py") { btest.bpy.path_parent_str(start) } else { start })
     }
 
     // Auto-detect common SQL migration directories when --pg-pool is active and --migrations-dir was omitted
@@ -4026,60 +4082,30 @@ fn cmd_pytest(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sy
         }
     }
 
-    // Kill switch BTEST_OFF=1 -> fall back to stock pytest (real exit code, 78 if unavailable, NEVER silent 0!)
-    if (std.sys.Env.var("BTEST_OFF") ?? "") == "1" {
-        return run_btest_off_pytest(repo, args)
-    }
-
-    let abs_repo = btest.shim.get_realpath(repo)
+    if paths.is_empty() { paths.push((repo.clone(), "")) }
     let rel_files: Vec<str> = []
-    if paths.is_empty() {
-        let tdir = std.path.join(repo, "tests")
-        if (std.sys.Fs.exists(tdir) catch { std.sys.IoError { .. } => false }) {
+    for (path, selector) in paths {
+        let rel = if path == repo { "" }
+            else if path.starts_with("$repo/") { path[(repo.len() + 1)..path.len()].clone() }
+            else { path.clone() }
+        if path.ends_with(".py") {
+            rel_files.push(if selector.is_empty() { rel.clone() } else { "$rel::$selector" })
+        } else if rel.is_empty() && (std.sys.Fs.exists(std.path.join(repo, "tests")) catch { std.sys.IoError { .. } => false }) {
             collect_py_files_in_dir(repo, "tests", 0, mut rel_files)
         } else {
-            collect_py_files_in_dir(repo, "", 0, mut rel_files)
-        }
-    } else {
-        for p in paths {
-            let abs_p = btest.shim.get_realpath(p)
-            if p.ends_with(".py") {
-                if p.starts_with(repo) && p.len() > repo.len() + 1 && p.byte(repo.len()) == '/' {
-                    rel_files.push(p[(repo.len() + 1)..p.len()].clone())
-                } else if !abs_repo.is_empty() && abs_p.starts_with(abs_repo) && abs_p.len() > abs_repo.len() + 1 && abs_p.byte(abs_repo.len()) == '/' {
-                    rel_files.push(abs_p[(abs_repo.len() + 1)..abs_p.len()].clone())
-                } else {
-                    rel_files.push(p.clone())
-                }
-            } else if p == repo || (!abs_repo.is_empty() && abs_p == abs_repo) {
-                let tdir = std.path.join(repo, "tests")
-                if (std.sys.Fs.exists(tdir) catch { std.sys.IoError { .. } => false }) {
-                    collect_py_files_in_dir(repo, "tests", 0, mut rel_files)
-                } else {
-                    collect_py_files_in_dir(repo, "", 0, mut rel_files)
-                }
-            } else {
-                let rel_d = if p.starts_with(repo) && p.len() > repo.len() + 1 && p.byte(repo.len()) == '/' {
-                    p[(repo.len() + 1)..p.len()].clone()
-                } else if !abs_repo.is_empty() && abs_p.starts_with(abs_repo) && abs_p.len() > abs_repo.len() + 1 && abs_p.byte(abs_repo.len()) == '/' {
-                    abs_p[(abs_repo.len() + 1)..abs_p.len()].clone()
-                } else {
-                    p.clone()
-                }
-                collect_py_files_in_dir(repo, rel_d, 0, mut rel_files)
-            }
+            collect_py_files_in_dir(repo, rel, 0, mut rel_files)
         }
     }
     rel_files.sort()
-
-    if flake_only {
-        return emit_flake_only_report(repo, rel_files, flake_strict, as_json)?
-    }
+    if flake_only { return emit_flake_only_report(repo, rel_files, flake_strict, as_json)? }
 
     let pairs: Vec<(str, str)> = []
     for rf in rel_files {
-        let lbl = if rf.ends_with(".py") { rf[0..(rf.len() - 3)].clone() } else { rf.clone() }
-        pairs.push((lbl, rf.clone()))
+        let path = rf.split("::")[0].clone()
+        let stem = path[0..(path.len() - 3)].clone()
+        let selector = btest.bpy.node_selector(rf)
+        let label = if selector.is_empty() { stem.clone() } else { "$stem::$selector" }
+        pairs.push((label, path))
     }
 
     let e2b_res = btest.e2b.detect_e2b_resources()
@@ -4211,7 +4237,7 @@ fn cmd_selftests(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std
     }
 
     let platform = find_flag(args, "--platform") ?? btest.selftests.detect_host_platform()
-    let only_csv = find_flag(args, "--only") ?? (std.sys.Env.var("PARENT_GATE_UNITS") ?? "")
+    let only_csv = find_flag(args, "--only") ?? (std.sys.Env.var("BTEST_GATE_UNITS") ?? "")
     let exclude_csv = find_flag(args, "--exclude") ?? (std.sys.Env.var("SELFTEST_EXCLUDE") ?? "")
     let first_csv = find_flag(args, "--first") ?? (std.sys.Env.var("GATE_FIRST_SELFTESTS") ?? "")
     let fail_fast = has_flag(args, "--fail-fast") || ((std.sys.Env.var("SELFTEST_FAIL_FAST") ?? "") == "1")

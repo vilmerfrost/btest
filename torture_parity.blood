@@ -1,0 +1,153 @@
+namespace btest.torture
+
+// Each defect gets a fresh module. Check the actual outcome as well as the exit
+// status so a broken worker, import error, or empty selection cannot pass #31.
+fn run_torture_31_stock_parity() -> Result<str, str> needs { btest.shim.Shim, std.sys.Process } fails { std.sys.IoError } {
+    let source = r#"
+import json, os, subprocess, sys, tempfile
+from pathlib import Path
+
+exe = sys.argv[1]
+env = dict(os.environ, PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", PYTHONDONTWRITEBYTECODE="1", PWD="/")
+for key in ("BTEST_OFF", "PYTEST_ADDOPTS", "GATE_SHARD", "BTEST_GATE_UNITS"):
+    env.pop(key, None)
+stock = [env.get("BTEST_PYTEST_BIN") or "pytest", "-q", "-p", "no:cacheprovider"]
+native = [exe, "pytest"]
+worker = [exe, "run", "--engine", "bpython", "--repo", "suite"]
+shard = [exe, "shard", "--repo", "suite"]
+checks = 0
+
+def check(argv, expected, off=False):
+    global checks
+    child = subprocess.run(argv, capture_output=True, text=True, env=dict(env, BTEST_OFF="1") if off else env)
+    if child.returncode != expected:
+        raise RuntimeError(f"{argv}: expected {expected}, got {child.returncode}: {child.stdout} {child.stderr}")
+    checks += 1
+    return child
+
+def verdict(argv, expected, marker):
+    child = check(argv + ["--json", "--no-cache", "--strict-blood"], expected)
+    data = json.loads(child.stdout)
+    engine = "bpython" if "bpython" in argv else "bpy"
+    if data[engine + "_executed"] != 1 or data["libpython_loaded"]:
+        raise RuntimeError(f"wrong engine: {data}")
+    tests = data["results"][0]["tests"]
+    if expected:
+        failures = [t for t in tests if t["status"] in ("fail", "error")]
+        if not any(marker.lower() in (t["id"] + t["detail"]).lower() for t in failures):
+            raise RuntimeError(f"{argv}: missing {marker} in {tests}")
+    elif not tests:
+        raise RuntimeError(f"{argv}: empty control")
+
+def case(body, name="LoginTests"):
+    return f"import unittest\nclass {name}(unittest.TestCase):\n" + "\n".join("    " + line for line in body.splitlines()) + "\n"
+
+bad = "def test_bad(self): assert False"
+good = "def test_ok(self): pass"
+defects = [
+    (case(bad, name), "test_bad") for name in ("LoginTests", "AuthTestCase", "PaymentSuite")
+] + [
+    ("def testCamel(): assert False", "testCamel"),
+    ("def test(): assert False", "test"),
+    ("class TestOuter:\n    class TestInner:\n        def test_bad(self): assert False", "test_bad"),
+    ("class Base:\n    def test_inherited(self): assert False\nclass TestChild(Base): pass", "test_inherited"),
+    (case("def testCamel(self): assert False"), "testCamel"),
+    (case("def test(self): assert False"), "test"),
+    (case("def test_bad(self):\n    with self.subTest(n=1): self.fail('subtest-red')"), "subtest-red"),
+    (case("def broken(self): raise RuntimeError('cleanup-red')\ndef test_ok(self): self.addCleanup(self.broken)"), "cleanup-red"),
+    (case("@unittest.expectedFailure\n" + good), "unexpected success"),
+    ("import pytest\n@pytest.fixture\ndef resource():\n    yield 1\n    raise RuntimeError('fixture-red')\ndef test_ok(resource): assert resource == 1", "fixture-red"),
+    ("import pytest\n@pytest.fixture(scope='module', autouse=True)\ndef resource():\n    yield\n    raise RuntimeError('module-fixture-red')\ndef test_ok(): pass", "module-fixture-red"),
+]
+defects.extend([
+    ("import pytest\n@pytest.fixture(autouse=True)\ndef boom():\n    yield\n    raise RuntimeError('auto-red')\n" + case(good), "auto-red"),
+    (case("@classmethod\ndef teardown_class(cls): raise RuntimeError('case-class-red')\n" + good), "case-class-red"),
+    ("class TestMethod:\n    def teardown_method(self, method): raise RuntimeError('method-red')\n    " + good, "method-red"),
+    ("class TestStatic:\n    @staticmethod\n    def test_static(): assert False", "test_static"),
+    (case("def broken(self): raise RuntimeError('after-fail')\ndef test_bad(self):\n    self.addCleanup(self.broken)\n    self.fail('body')"), "after-fail"),
+])
+for hook in ("setUpClass", "tearDownClass", "setUp", "tearDown"):
+    head = "@classmethod\ndef " + hook + "(cls)" if hook.endswith("Class") else "def " + hook + "(self)"
+    defects.append((case(head + ": raise RuntimeError('hook-red')\n" + good), "hook-red"))
+for hook in ("setup_class", "teardown_class"):
+    defects.append((f"class TestHooks:\n    @classmethod\n    def {hook}(cls): raise RuntimeError('class-red')\n    {good}", "class-red"))
+for hook in ("setup_module", "teardown_module"):
+    defects.append((f"def {hook}(module): raise RuntimeError('module-red')\ndef test_ok(): pass", "module-red"))
+
+with tempfile.TemporaryDirectory(prefix="btest-parity-") as tmp:
+    os.chdir(tmp)
+    folder = Path("suite/tests")
+    folder.mkdir(parents=True)
+    file = folder / "test_case.py"
+    for src, marker in defects:
+        file.write_text(src + "\n")
+        check(stock + [str(file)], 1)
+        for cmd in (native + [str(folder)], worker, shard):
+            verdict(cmd, 1, marker)
+
+    controls = [
+        "class TestIgnore:\n    def __init__(self): pass\n    def test_bad(self): assert False\ndef test_ok(): pass",
+        case("@unittest.expectedFailure\n" + bad),
+        case("@classmethod\ndef setUpClass(cls): super().setUpClass()\n" + good),
+        "class TestPlain:\n    def setUp(self): assert False\n    def test_ok(me): pass",
+        "import os\ndef test_ok(): assert os.path.abspath(__file__) == __file__",
+        case("events = []\ndef test_a(self):\n    self.addCleanup(self.events.append, 1)\n    self.addCleanup(self.events.append, 2)\ndef test_b(self): self.assertEqual(self.events, [2, 1])"),
+    ]
+    for src in controls:
+        file.write_text(src + "\n")
+        check(stock + [str(file)], 0)
+        for cmd in (native + [str(folder)], worker, shard):
+            verdict(cmd, 0, "")
+
+    file.write_text(case(bad + "\n" + good, "T") + "def test_bad(): assert False\ndef test_ok(): pass\n")
+    for suffix in ("T::test_bad", "test_bad", "T::test_ok", "test_ok"):
+        target = f"{file}::{suffix}"
+        code = int(suffix.endswith("bad"))
+        check(stock + [target], code)
+        for cmd in (native, native + ["--engine", "bpython"]):
+            verdict(cmd + [target], code, "test_bad")
+    check(worker + [f"{file}::T::test_bad"], 2)
+    check(native + [f"{file}::test_ok[unknown]"], 2)
+    check(native + [f"{file}::test_missing"], 5)
+    check(native + [f"{file}::test_missing", f"{file}::test_ok"], 4)
+    missing = "absent/test_missing.py"
+    check(stock + [missing], 4)
+    for cmd in (native + [missing], [exe, "shard", "--repo", "absent"], [exe, "run", "--engine", "bpython", "--repo", "absent"]):
+        check(cmd, 4)
+    for cmd in ([exe, "shard"], [exe, "canary"]):
+        check(cmd, 78, off=True)
+    out = check(native + [missing], 4, off=True)
+    if "test_missing.py" not in out.stderr or not out.stdout:
+        raise RuntimeError("stock pytest output lost")
+    script = Path("selftest-output")
+    script.write_text("echo visible-out\necho visible-err >&2\nexit 9\n")
+    for target in (str(script), "."):
+        out = check([exe, "selftests", target], 9, off=True)
+        if "visible-out" not in out.stdout or "visible-err" not in out.stderr:
+            raise RuntimeError("bash output lost")
+    out = check([exe, "run", "--repo", "suite"], 1, off=True)
+    if "test_bad" not in out.stderr:
+        raise RuntimeError("unittest output lost")
+    for content, expected in (("def test(): pass\ndef testCamel(): pass\n", 0), ("x = 1\n", 5)):
+        file.write_text(content)
+        for cmd in (native + [str(folder)], worker, shard):
+            for attempt in range(2):
+                out = check(cmd + ["--json", "--cache-dir", str(Path.cwd() / "cache")], expected)
+                data = json.loads(out.stdout)
+                if data["tests_passed"] != (2 if not expected else 0) or (expected and data["modules_cached"]):
+                    raise RuntimeError(f"invalid cached collection: {data}")
+    file.write_text("x = 1\n")
+    for empty in (False, True):
+        if empty:
+            file.unlink()
+        for cmd in (stock + [str(folder)], native + [str(folder)], worker, shard):
+            check(cmd, 5)
+print(f"{len(defects)} defects + {len(controls)} controls, {checks} exact CLI checks, 0 false greens")
+"#
+    let cmd = std.sys.argv_command(["python3", "-c", source, btest.shim.get_self_exe()])
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let out = std.sys.Process.run_status(cmd)?
+    if out.status != (std.sys.Exit.Code { code: 0 }) { return .Err(out.stderr.trim()) }
+    .Ok(out.stdout.trim())
+}

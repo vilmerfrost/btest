@@ -4187,288 +4187,18 @@ fn vm_run_loaded_module_tests(
         }
     }
 
-    for (cls_name, cid) in test_classes {
-        // Check class-level @unittest.skip
-        if py_class_lookup_attr(vm, cid, "__unittest_skip__") is .Some(sk) && py_truthy(vm, sk) {
-            let why = match py_class_lookup_attr(vm, cid, "__unittest_skip_why__") {
-                .Some(w) => py_str(vm, w),
-                .None => "",
-            }
-            let methods = collect_test_methods(vm, cid)
-            for mname in methods {
-                skipped += 1
-                outcomes.push(btest.py_embed.TestCaseOutcome {
-                    id: "$module_name.$cls_name.$mname",
-                    status: "skip",
-                    duration_us: 0,
-                    detail: why.clone(),
-                })
-            }
-            continue
-        }
-
-        let methods = collect_test_methods(vm, cid)
-        if methods.is_empty() { continue }
-
-        // setUpClass
-        let setup_cls_ok = true
-        if py_class_lookup_attr(vm, cid, "setUpClass") is .Some(sc) {
-            let sc_bound = match vm_bind_descriptor(mut vm, sc, PyVal.Obj(cid)) {
-                .Ok(b) => b,
-                .Err(VmErr.Unsupported(u)) => return BpyModuleOutcome.Fallback(u),
-                .Err(_) => PyVal.NoneVal,
-            }
-            if !(sc_bound is PyVal.NoneVal) {
-                match vm_call(mut vm, sc_bound, [], []) {
-                    .Ok(_) => ()
-                    .Err(VmErr.Unsupported(u)) => return BpyModuleOutcome.Fallback(u),
-                    .Err(VmErr.PyExc(ex)) => {
-                        if vm.unsupported_reason is .Some(ur) { return BpyModuleOutcome.Fallback(ur.clone()) }
-                        setup_cls_ok = false
-                        errors += 1
-                        outcomes.push(btest.py_embed.TestCaseOutcome {
-                            id: "$module_name.$cls_name.setUpClass",
-                            status: "error",
-                            duration_us: 0,
-                            detail: format_py_exception(vm, ex),
-                        })
-                    }
-                }
-            }
-        }
-        if !setup_cls_ok { continue }
-
-        for mname in methods {
-            let tid = "$module_name.$cls_name.$mname"
-            let mt0 = btest.shim.Shim.now_ns()
-            vm.current_test_id = tid.clone()
-            vm.subtest_failures = []
-
-            // Check method-level @unittest.skip / @unittest.expectedFailure
-            let method_val = py_class_lookup_attr(vm, cid, mname) ?? PyVal.NoneVal
-            let is_skip = false
-            let skip_why = ""
-            let is_xfail = false
-            if method_val is PyVal.Obj(mfid) && mfid < vm.heap.len() {
-                if vm.heap[mfid] is HeapObj.Function(mf) {
-                    if attrs_get(mf.attrs.view_of(), "__unittest_skip__") is .Some(skv) && py_truthy(vm, skv) {
-                        is_skip = true
-                        skip_why = match attrs_get(mf.attrs.view_of(), "__unittest_skip_why__") {
-                            .Some(w) => py_str(vm, w),
-                            .None => "",
-                        }
-                    }
-                    if attrs_get(mf.attrs.view_of(), "__unittest_expecting_failure__") is .Some(xf) && py_truthy(vm, xf) {
-                        is_xfail = true
-                    }
-                }
-            }
-            if is_skip {
-                skipped += 1
-                outcomes.push(btest.py_embed.TestCaseOutcome {
-                    id: tid,
-                    status: "skip",
-                    duration_us: 0,
-                    detail: skip_why,
-                })
-                continue
-            }
-
-            // Instantiate TestCase
-            let cleanups_list = vm_make_list(mut vm, [])
-            let inst_val = vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
-                class_id: cid,
-                attrs: [
-                    ("_testMethodName", PyVal.Str(mname.clone())),
-                    ("_testId", PyVal.Str(tid.clone())),
-                    ("_cleanups", cleanups_list),
-                ],
-                native_kind: "TestCase",
-                native_idx: 0,
-            }))
-
-            let status = "pass"
-            let detail = ""
-            let did_setup = false
-
-            // setUp
-            if py_class_lookup_attr(vm, cid, "setUp") is .Some(su) {
-                match vm_call(mut vm, su, [inst_val.clone()], []) {
-                    .Ok(_) => did_setup = true,
-                    .Err(VmErr.Unsupported(u)) => return BpyModuleOutcome.Fallback(u),
-                    .Err(VmErr.PyExc(ex)) => {
-                        if vm.unsupported_reason is .Some(ur) { return BpyModuleOutcome.Fallback(ur.clone()) }
-                        if py_exc_matches(vm, ex, PyVal.Str("SkipTest")) {
-                            status = "skip"
-                            detail = py_str(vm, ex)
-                        } else {
-                            status = "error"
-                            detail = format_py_exception(vm, ex)
-                        }
-                    }
-                }
-            } else {
-                did_setup = true
-            }
-
-            // Test method body
-            if did_setup {
-                match vm_call(mut vm, method_val, [inst_val.clone()], []) {
-                    .Ok(_) => ()
-                    .Err(VmErr.Unsupported(u)) => return BpyModuleOutcome.Fallback(u),
-                    .Err(VmErr.PyExc(ex)) => {
-                        if vm.unsupported_reason is .Some(ur) { return BpyModuleOutcome.Fallback(ur.clone()) }
-                        if py_exc_matches(vm, ex, PyVal.Str("SkipTest")) {
-                            status = "skip"
-                            detail = py_str(vm, ex)
-                        } else if py_exc_matches(vm, ex, PyVal.Str("AssertionError")) {
-                            status = "fail"
-                            detail = format_py_exception(vm, ex)
-                        } else {
-                            status = "error"
-                            detail = format_py_exception(vm, ex)
-                        }
-                    }
-                }
-
-                // tearDown
-                if py_class_lookup_attr(vm, cid, "tearDown") is .Some(td) {
-                    match vm_call(mut vm, td, [inst_val.clone()], []) {
-                        .Ok(_) => ()
-                        .Err(VmErr.Unsupported(u)) => return BpyModuleOutcome.Fallback(u),
-                        .Err(VmErr.PyExc(ex)) => {
-                            if vm.unsupported_reason is .Some(ur) { return BpyModuleOutcome.Fallback(ur.clone()) }
-                            if status == "pass" {
-                                status = "error"
-                                detail = format_py_exception(vm, ex)
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Run addCleanup callbacks in LIFO order
-            if inst_val is PyVal.Obj(iid) && iid < vm.heap.len() {
-                let cbs: Vec<PyVal> = if vm.heap[iid] is HeapObj.Instance(inst) {
-                    if attrs_get(inst.attrs.view_of(), "_cleanups") is .Some(PyVal.Obj(clid)) && clid < vm.heap.len() {
-                        if vm.heap[clid] is HeapObj.List(l) { l.clone() } else { [] }
-                    } else { [] }
-                } else { [] }
-                let ci = cbs.len()
-                while ci > 0 {
-                    ci -= 1
-                    if cbs[ci] is PyVal.Obj(tid2) && tid2 < vm.heap.len() {
-                        let cparts: Option<Vec<PyVal>> = if vm.heap[tid2] is HeapObj.Tuple(parts) && parts.len() == 3 { .Some(parts.clone()) } else { .None }
-                        if cparts is .Some(parts) {
-                            let cfn = parts[0].clone()
-                            let cargs = match vm_to_vec(mut vm, parts[1]) {
-                                .Ok(v) => v,
-                                .Err(VmErr.Unsupported(u)) => return BpyModuleOutcome.Fallback(u),
-                                .Err(VmErr.PyExc(_)) => [],
-                            }
-                            let ckw: Vec<(str, PyVal)> = []
-                            if parts[2] is PyVal.Obj(kdid) && kdid < vm.heap.len() {
-                                if vm.heap[kdid] is HeapObj.Dict(ps) {
-                                    for (k, v) in ps { ckw.push((py_str(vm, k), v.clone())) }
-                                }
-                            }
-                            if vm_call(mut vm, cfn, cargs, ckw) is .Err(VmErr.Unsupported(u)) {
-                                return BpyModuleOutcome.Fallback(u)
-                            }
-                        }
-                    }
-                }
-            }
-
-            let mdur_us: u64 = if btest.shim.Shim.now_ns() > mt0 {
-                ((btest.shim.Shim.now_ns() - mt0) / 1000).to_u64()
-            } else { 0 }
-
-            // Handle subTest failures
-            let had_subtest_fail = !vm.subtest_failures.is_empty()
-            for sf in vm.subtest_failures {
-                if sf.status == "fail" { failed += 1 } else { errors += 1 }
-                outcomes.push(btest.py_embed.TestCaseOutcome {
-                    id: sf.id.clone(),
-                    status: sf.status.clone(),
-                    duration_us: 0,
-                    detail: sf.detail.clone(),
-                })
-            }
-
-            // Handle @unittest.expectedFailure
-            if is_xfail {
-                if status == "fail" || status == "error" || had_subtest_fail {
-                    status = "xfail"
-                    detail = ""
-                } else if status == "pass" {
-                    status = "fail"
-                    detail = "unexpected success"
-                }
-            }
-
-            if status == "pass" || status == "xfail" {
-                if !had_subtest_fail {
-                    passed += 1
-                    outcomes.push(btest.py_embed.TestCaseOutcome {
-                        id: tid,
-                        status,
-                        duration_us: mdur_us,
-                        detail,
-                    })
-                }
-            } else if status == "skip" {
-                skipped += 1
-                outcomes.push(btest.py_embed.TestCaseOutcome {
-                    id: tid,
-                    status,
-                    duration_us: mdur_us,
-                    detail,
-                })
-            } else if status == "fail" {
-                failed += 1
-                outcomes.push(btest.py_embed.TestCaseOutcome {
-                    id: tid,
-                    status,
-                    duration_us: mdur_us,
-                    detail,
-                })
-            } else {
-                errors += 1
-                outcomes.push(btest.py_embed.TestCaseOutcome {
-                    id: tid,
-                    status,
-                    duration_us: mdur_us,
-                    detail,
-                })
-            }
-        }
-
-        // tearDownClass
-        if py_class_lookup_attr(vm, cid, "tearDownClass") is .Some(tdc) {
-            let tdc_bound = match vm_bind_descriptor(mut vm, tdc, PyVal.Obj(cid)) {
-                .Ok(b) => b,
-                .Err(VmErr.Unsupported(u)) => return BpyModuleOutcome.Fallback(u),
-                .Err(_) => PyVal.NoneVal,
-            }
-            if !(tdc_bound is PyVal.NoneVal) {
-                match vm_call(mut vm, tdc_bound, [], []) {
-                    .Ok(_) => ()
-                    .Err(VmErr.Unsupported(u)) => return BpyModuleOutcome.Fallback(u),
-                    .Err(VmErr.PyExc(ex)) => {
-                        if vm.unsupported_reason is .Some(ur) { return BpyModuleOutcome.Fallback(ur.clone()) }
-                        errors += 1
-                        outcomes.push(btest.py_embed.TestCaseOutcome {
-                            id: "$module_name.$cls_name.tearDownClass",
-                            status: "error",
-                            duration_us: 0,
-                            detail: format_py_exception(vm, ex),
-                        })
-                    }
-                }
-            }
-        }
+    let cnt = PytestRunCounters { passed: 0, failed: 0, errors: 0, skipped: 0, outcomes: [] }
+    let mod_scope = scope_state_new()
+    let ses_scope = scope_state_new()
+    if run_unittest_classes(mut vm, module_name, test_classes, "", mut cnt,
+        Map.new<str, FixtureDef>(), mut mod_scope, mut ses_scope, "") is .Some(u) {
+        return BpyModuleOutcome.Fallback(u)
     }
+    passed = cnt.passed
+    failed = cnt.failed
+    errors = cnt.errors
+    skipped = cnt.skipped
+    outcomes = cnt.outcomes
 
     // Optional tearDownModule
     if vm_mod_get(vm, mod_id, "tearDownModule") is .Some(tdm_fn) {
@@ -4511,6 +4241,284 @@ fn vm_run_loaded_module_tests(
         invalidated_by: invalidated_by.clone(),
         tests: outcomes,
     })
+}
+
+fn pop_cleanup(mut vm: Vm, clid: u64) -> Option<PyVal> {
+    if clid < vm.heap.len() && vm.heap[clid] is HeapObj.List(items) {
+        if !items.is_empty() { return vm_list_pop_at(mut vm, clid, items.len() - 1) }
+    }
+    .None
+}
+
+fn run_cleanup(mut vm: Vm, rec: PyVal) -> Result<PyVal, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let parts = vm_to_vec(mut vm, rec)?
+    if parts.len() != 3 { return .Err(vm_exc_err(mut vm, "TypeError", "invalid cleanup")) }
+    let args = vm_to_vec(mut vm, parts[1])?
+    let kw: Vec<(str, PyVal)> = []
+    if parts[2] is PyVal.Obj(kid) && kid < vm.heap.len() && vm.heap[kid] is HeapObj.Dict(ps) {
+        for (k, v) in ps { kw.push((py_str(vm, k), v.clone())) }
+    }
+    vm_call(mut vm, parts[0], args, kw)
+}
+
+// Both the unittest and pytest entry points run the same TestCase lifecycle.
+fn run_unittest_classes(
+    mut vm: Vm, module_name: str, test_classes: Vec<(str, u64)>, selector: str, mut cnt: PytestRunCounters,
+    fixtures: Map<str, FixtureDef>, mut mod_scope: PytestScopeState, mut ses_scope: PytestScopeState, pg_url: str
+) -> Option<str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    for (cls_name, cid) in test_classes {
+        let methods = selected_methods(vm, cid, cls_name, selector)
+        if methods.is_empty() { continue }
+        // Check class-level @unittest.skip
+        if py_class_lookup_attr(vm, cid, "__unittest_skip__") is .Some(sk) && py_truthy(vm, sk) {
+            let why = match py_class_lookup_attr(vm, cid, "__unittest_skip_why__") {
+                .Some(w) => py_str(vm, w),
+                .None => "",
+            }
+            for mname in methods {
+                cnt.skipped += 1
+                cnt.outcomes.push(btest.py_embed.TestCaseOutcome {
+                    id: "$module_name.$cls_name.$mname",
+                    status: "skip",
+                    duration_us: 0,
+                    detail: why.clone(),
+                })
+            }
+            continue
+        }
+
+        // setUpClass
+        let setup_cls_ok = true
+        if py_class_lookup_attr(vm, cid, "setUpClass") is .Some(sc) {
+            let sc_bound = match vm_bind_descriptor(mut vm, sc, PyVal.Obj(cid)) {
+                .Ok(b) => b,
+                .Err(VmErr.Unsupported(u)) => return .Some(u),
+                .Err(_) => PyVal.NoneVal,
+            }
+            if !(sc_bound is PyVal.NoneVal) {
+                match vm_call(mut vm, sc_bound, [], []) {
+                    .Ok(_) => ()
+                    .Err(VmErr.Unsupported(u)) => return .Some(u),
+                    .Err(VmErr.PyExc(ex)) => {
+                        if vm.unsupported_reason is .Some(ur) { return .Some(ur.clone()) }
+                        setup_cls_ok = false
+                        cnt.errors += 1
+                        cnt.outcomes.push(btest.py_embed.TestCaseOutcome {
+                            id: "$module_name.$cls_name.setUpClass",
+                            status: "error",
+                            duration_us: 0,
+                            detail: format_py_exception(vm, ex),
+                        })
+                    }
+                }
+            }
+        }
+        if !setup_cls_ok { continue }
+
+        for mname in methods {
+            let tid = "$module_name.$cls_name.$mname"
+            let mt0 = btest.shim.Shim.now_ns()
+            vm.current_test_id = tid.clone()
+            vm.subtest_failures = []
+
+            // Check method-level @unittest.skip / @unittest.expectedFailure
+            let method_val = py_class_lookup_attr(vm, cid, mname) ?? PyVal.NoneVal
+            let is_skip = false
+            let skip_why = ""
+            let is_xfail = py_truthy(vm, py_class_lookup_attr(vm, cid, "__unittest_expecting_failure__") ?? PyVal.Bool(false))
+            if method_val is PyVal.Obj(mfid) && mfid < vm.heap.len() {
+                if vm.heap[mfid] is HeapObj.Function(mf) {
+                    if attrs_get(mf.attrs.view_of(), "__unittest_skip__") is .Some(skv) && py_truthy(vm, skv) {
+                        is_skip = true
+                        skip_why = match attrs_get(mf.attrs.view_of(), "__unittest_skip_why__") {
+                            .Some(w) => py_str(vm, w),
+                            .None => "",
+                        }
+                    }
+                    if attrs_get(mf.attrs.view_of(), "__unittest_expecting_failure__") is .Some(xf) && py_truthy(vm, xf) {
+                        is_xfail = true
+                    }
+                }
+            }
+            if is_skip {
+                cnt.skipped += 1
+                cnt.outcomes.push(btest.py_embed.TestCaseOutcome {
+                    id: tid,
+                    status: "skip",
+                    duration_us: 0,
+                    detail: skip_why,
+                })
+                continue
+            }
+
+            let fn_scope = scope_state_new_at(vm.pg_conns.len())
+            let tx_sp = pytest_tx_test_enter(mut vm, cnt.outcomes.len())
+            if resolve_autouse(mut vm, fixtures, mut fn_scope, mut mod_scope, mut ses_scope, pg_url) is .Err(e) {
+                teardown_scope(mut vm, mut fn_scope, mut cnt, tid)
+                pytest_tx_test_exit(mut vm, tx_sp)
+                match e {
+                    VmErr.Unsupported(u) => return .Some(u),
+                    VmErr.PyExc(ex) => pytest_record_outcome(mut cnt, tid, "error", 0, format_py_exception(vm, ex)),
+                }
+                continue
+            }
+
+            // Instantiate TestCase
+            let cleanups_list = vm_make_list(mut vm, [])
+            let inst_val = vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+                class_id: cid,
+                attrs: [
+                    ("_testMethodName", PyVal.Str(mname.clone())),
+                    ("_testId", PyVal.Str(tid.clone())),
+                    ("_cleanups", cleanups_list.clone()),
+                ],
+                native_kind: "TestCase",
+                native_idx: 0,
+            }))
+
+            let status = "pass"
+            let detail = ""
+            let did_setup = false
+
+            // setUp
+            if py_class_lookup_attr(vm, cid, "setUp") is .Some(su) {
+                match vm_call(mut vm, su, [inst_val.clone()], []) {
+                    .Ok(_) => did_setup = true,
+                    .Err(VmErr.Unsupported(u)) => return .Some(u),
+                    .Err(VmErr.PyExc(ex)) => {
+                        if vm.unsupported_reason is .Some(ur) { return .Some(ur.clone()) }
+                        if py_exc_matches(vm, ex, PyVal.Str("SkipTest")) {
+                            status = "skip"
+                            detail = py_str(vm, ex)
+                        } else {
+                            status = "error"
+                            detail = format_py_exception(vm, ex)
+                        }
+                    }
+                }
+            } else {
+                did_setup = true
+            }
+
+            // Test method body
+            if did_setup {
+                let method: Result<PyVal, VmErr> = match vm_bind_descriptor(mut vm, method_val, inst_val) {
+                    .Ok(bound) => vm_call(mut vm, bound, [], []),
+                    .Err(e) => .Err(e),
+                }
+                match method {
+                    .Ok(_) => ()
+                    .Err(VmErr.Unsupported(u)) => return .Some(u),
+                    .Err(VmErr.PyExc(ex)) => {
+                        if vm.unsupported_reason is .Some(ur) { return .Some(ur.clone()) }
+                        if py_exc_matches(vm, ex, PyVal.Str("SkipTest")) {
+                            status = "skip"
+                            detail = py_str(vm, ex)
+                        } else if py_exc_matches(vm, ex, PyVal.Str("AssertionError")) {
+                            status = "fail"
+                            detail = format_py_exception(vm, ex)
+                        } else {
+                            status = "error"
+                            detail = format_py_exception(vm, ex)
+                        }
+                    }
+                }
+
+                // Only body failures are expected. Setup, teardown and cleanup errors stay red.
+                if is_xfail && status != "skip" {
+                    if status == "fail" || status == "error" || !vm.subtest_failures.is_empty() {
+                        status = "xfail"
+                        detail = ""
+                        vm.subtest_failures.clear()
+                    } else {
+                        status = "fail"
+                        detail = "unexpected success"
+                    }
+                }
+
+                // tearDown
+                if py_class_lookup_attr(vm, cid, "tearDown") is .Some(td) {
+                    match vm_call(mut vm, td, [inst_val.clone()], []) {
+                        .Ok(_) => ()
+                        .Err(VmErr.Unsupported(u)) => return .Some(u),
+                        .Err(VmErr.PyExc(ex)) => {
+                            if vm.unsupported_reason is .Some(ur) { return .Some(ur.clone()) }
+                            if status != "error" {
+                                status = "error"
+                                detail = format_py_exception(vm, ex)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Drain the live stack so a cleanup can register another cleanup.
+            while true {
+                let PyVal.Obj(clid) = cleanups_list else { break }
+                let callback = pop_cleanup(mut vm, clid)
+                let .Some(rec) = callback else { break }
+                match run_cleanup(mut vm, rec) {
+                    .Ok(_) => ()
+                    .Err(VmErr.Unsupported(u)) => return .Some(u),
+                    .Err(VmErr.PyExc(ex)) => {
+                        status = "error"
+                        detail.push("\ncleanup: ")
+                        detail.push(format_py_exception(vm, ex))
+                    }
+                }
+            }
+
+            let mdur_us: u64 = if btest.shim.Shim.now_ns() > mt0 {
+                ((btest.shim.Shim.now_ns() - mt0) / 1000).to_u64()
+            } else { 0 }
+
+            teardown_scope(mut vm, mut fn_scope, mut cnt, tid)
+            pytest_tx_test_exit(mut vm, tx_sp)
+
+            // Handle subTest failures
+            let had_subtest_fail = !vm.subtest_failures.is_empty()
+            for sf in vm.subtest_failures {
+                if sf.status == "fail" { cnt.failed += 1 } else { cnt.errors += 1 }
+                cnt.outcomes.push(btest.py_embed.TestCaseOutcome {
+                    id: sf.id.clone(),
+                    status: sf.status.clone(),
+                    duration_us: 0,
+                    detail: sf.detail.clone(),
+                })
+            }
+
+            if !had_subtest_fail || status != "pass" {
+                pytest_record_outcome(mut cnt, tid, status, mdur_us, detail)
+            }
+        }
+
+        // tearDownClass
+        if py_class_lookup_attr(vm, cid, "tearDownClass") is .Some(tdc) {
+            let tdc_bound = match vm_bind_descriptor(mut vm, tdc, PyVal.Obj(cid)) {
+                .Ok(b) => b,
+                .Err(VmErr.Unsupported(u)) => return .Some(u),
+                .Err(_) => PyVal.NoneVal,
+            }
+            if !(tdc_bound is PyVal.NoneVal) {
+                match vm_call(mut vm, tdc_bound, [], []) {
+                    .Ok(_) => ()
+                    .Err(VmErr.Unsupported(u)) => return .Some(u),
+                    .Err(VmErr.PyExc(ex)) => {
+                        if vm.unsupported_reason is .Some(ur) { return .Some(ur.clone()) }
+                        cnt.errors += 1
+                        cnt.outcomes.push(btest.py_embed.TestCaseOutcome {
+                            id: "$module_name.$cls_name.tearDownClass",
+                            status: "error",
+                            duration_us: 0,
+                            detail: format_py_exception(vm, ex),
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    .None
 }
 
 pub fn vm_await_val(
@@ -4600,11 +4608,10 @@ fn collect_test_methods(vm: Vm, cls_id: u64) -> Vec<str> {
     for mid in mro {
         if mid < vm.heap.len() && vm.heap[mid] is HeapObj.Class(mc) {
             for (k, v) in mc.attrs {
-                if k.starts_with("test") && v is PyVal.Obj(vid) && vid < vm.heap.len() {
-                    if vm.heap[vid] is HeapObj.Function(_) || vm.heap[vid] is HeapObj.Instance(_) {
-                        if seen.insert(k.clone()) {
-                            out.push(k.clone())
-                        }
+                if k.starts_with("test") && seen.insert(k.clone()) && v is PyVal.Obj(vid) && vid < vm.heap.len() {
+                    if vm.heap[vid] is HeapObj.Function(_) || vm.heap[vid] is HeapObj.Instance(_)
+                        || vm.heap[vid] is HeapObj.StaticMethod(_) || vm.heap[vid] is HeapObj.ClassMethod(_) {
+                        if get_func_or_obj_attr(vm, v, "_pytest_fixture_scope").is_none() { out.push(k.clone()) }
                     }
                 }
             }

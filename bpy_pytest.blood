@@ -2249,13 +2249,19 @@ fn scope_state_new_at(pg_start_idx: u64) -> PytestScopeState {
     }
 }
 
-fn teardown_scope(mut vm: Vm, mut st: PytestScopeState) needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+fn teardown_scope(mut vm: Vm, mut st: PytestScopeState, mut cnt: PytestRunCounters, label: str) needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
     // 1. Resume yield fixtures in LIFO order
     let ti = st.teardowns.len()
     while ti > 0 {
         ti -= 1
         let gen = st.teardowns[ti].clone()
-        let _ = vm_iter_next_obj(mut vm, gen)
+        let detail = match vm_iter_next_obj(mut vm, gen) {
+            .Ok(.None) => "",
+            .Ok(.Some(_)) => "fixture yielded more than once",
+            .Err(VmErr.PyExc(ex)) => format_py_exception(vm, ex),
+            .Err(VmErr.Unsupported(u)) => u,
+        }
+        if !detail.is_empty() { pytest_record_outcome(mut cnt, "$label::teardown", "error", 0, detail) }
     }
     st.teardowns.clear()
 
@@ -2297,7 +2303,7 @@ fn func_param_names(vm: Vm, fn_val: PyVal, skip_self: bool) -> Vec<str> {
     if fid >= vm.heap.len() { return out }
     if vm.heap[fid] is HeapObj.Function(f) {
         let co = vm.units[f.code_unit_id].codes[f.code_id.to_u64()]
-        let start: u64 = if skip_self && !co.pos_params.is_empty() && co.pos_params[0] == "self" { 1 } else { 0 }
+        let start: u64 = if skip_self && !co.pos_params.is_empty() { 1 } else { 0 }
         let i = start
         while i < co.pos_params.len() {
             out.push(co.pos_params[i].clone())
@@ -2490,7 +2496,7 @@ fn resolve_fixture(
         is_gen = true
         match vm_iter_next_obj(mut vm, raw_res) {
             .Ok(.Some(yv)) => final_val = yv,
-            .Ok(.None) => final_val = PyVal.NoneVal,
+            .Ok(.None) => return .Err(vm_exc_err(mut vm, "ValueError", "fixture did not yield")),
             .Err(e) => return .Err(e),
         }
     }
@@ -2870,6 +2876,18 @@ fn pytest_tx_test_exit(mut vm: Vm, nested_sp: Option<str>) needs { std.sys.Net }
     }
 }
 
+fn resolve_autouse(
+    mut vm: Vm, fixtures: Map<str, FixtureDef>, mut fn_scope: PytestScopeState,
+    mut mod_scope: PytestScopeState, mut ses_scope: PytestScopeState, pg_url: str
+) -> Result<(), VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    for fk in fixtures.keys_view() {
+        if fixtures.lookup(fk) is .Some(fd) && fd.autouse {
+            let _ = resolve_fixture(mut vm, fd.name, fixtures, mut fn_scope, mut mod_scope, mut ses_scope, pg_url, 0)?
+        }
+    }
+    .Ok(())
+}
+
 fn pytest_run_top_funcs(
     mut vm: Vm,
     req: PytestFileRequest,
@@ -2910,15 +2928,10 @@ fn pytest_run_top_funcs(
             let status = "pass"
             let detail = ""
 
-            for fk in fixtures.keys_view() {
-                if fixtures.lookup(fk) is .Some(fd) && fd.autouse {
-                    if resolve_fixture(mut vm, fd.name, fixtures, mut fn_scope, mut mod_scope, mut ses_scope, req.pg_url, 0) is .Err(e) {
-                        match e {
-                            VmErr.Unsupported(u) => { teardown_scope(mut vm, mut fn_scope); return .Some(u) }
-                            VmErr.PyExc(ex) => { status = "error"; detail = format_py_exception(vm, ex) }
-                        }
-                        break
-                    }
+            if resolve_autouse(mut vm, fixtures, mut fn_scope, mut mod_scope, mut ses_scope, req.pg_url) is .Err(e) {
+                match e {
+                    VmErr.Unsupported(u) => { teardown_scope(mut vm, mut fn_scope, mut cnt, tid); return .Some(u) }
+                    VmErr.PyExc(ex) => { status = "error"; detail = format_py_exception(vm, ex) }
                 }
             }
             let call_args: Vec<PyVal> = []
@@ -2929,9 +2942,9 @@ fn pytest_run_top_funcs(
                     } else {
                         match resolve_fixture(mut vm, pn, fixtures, mut fn_scope, mut mod_scope, mut ses_scope, req.pg_url, 0) {
                             .Ok(fv) => call_args.push(fv),
-                            .Err(VmErr.Unsupported(u)) => { teardown_scope(mut vm, mut fn_scope); return .Some(u) }
+                            .Err(VmErr.Unsupported(u)) => { teardown_scope(mut vm, mut fn_scope, mut cnt, tid); return .Some(u) }
                             .Err(VmErr.PyExc(ex)) => {
-                                if vm.unsupported_reason.clone() is .Some(ur) { teardown_scope(mut vm, mut fn_scope); return .Some(ur) }
+                                if vm.unsupported_reason.clone() is .Some(ur) { teardown_scope(mut vm, mut fn_scope, mut cnt, tid); return .Some(ur) }
                                 status = "error"; detail = format_py_exception(vm, ex); break
                             }
                         }
@@ -2941,15 +2954,15 @@ fn pytest_run_top_funcs(
             if status == "pass" {
                 match pytest_exec_call_and_await(mut vm, fval, call_args) {
                     .Ok(_) => ()
-                    .Err(VmErr.Unsupported(u)) => { teardown_scope(mut vm, mut fn_scope); return .Some(u) }
+                    .Err(VmErr.Unsupported(u)) => { teardown_scope(mut vm, mut fn_scope, mut cnt, tid); return .Some(u) }
                     .Err(VmErr.PyExc(ex)) => {
-                        if vm.unsupported_reason.clone() is .Some(ur) { teardown_scope(mut vm, mut fn_scope); return .Some(ur) }
+                        if vm.unsupported_reason.clone() is .Some(ur) { teardown_scope(mut vm, mut fn_scope, mut cnt, tid); return .Some(ur) }
                         let (st, dt) = pytest_classify_exc(vm, ex)
                         status = st; detail = dt
                     }
                 }
             }
-            teardown_scope(mut vm, mut fn_scope)
+            teardown_scope(mut vm, mut fn_scope, mut cnt, tid)
             pytest_tx_test_exit(mut vm, tx_sp)
             if is_xfail {
                 if status == "fail" || status == "error" { status = "xfail"; detail = "" }
@@ -2962,6 +2975,84 @@ fn pytest_run_top_funcs(
     .None
 }
 
+// Node IDs stay in the unit label, never in the filename or dependency graph.
+pub fn node_selector(label: str) -> str {
+    let i = label.find("::") catch { std.NotFound { .. } => return "" }
+    label[(i + 2)..label.len()].clone()
+}
+
+fn selected_methods(vm: Vm, cid: u64, name: str, selector: str) -> Vec<str> {
+    let methods = collect_test_methods(vm, cid)
+    if selector.is_empty() || selector == name { return methods }
+    let out: Vec<str> = []
+    for m in methods {
+        if selector == "$name::$m" { out.push(m.clone()) }
+    }
+    out
+}
+
+fn is_test_case(vm: Vm, cid: u64) -> bool {
+    let .Some(tc) = vm.builtin_classes.lookup("TestCase") else { return false }
+    if cid != tc && vm.heap[cid] is HeapObj.Class(c) { return c.mro.contains(tc) }
+    false
+}
+
+fn collect_pytest_class(
+    vm: Vm, name: str, short_name: str, cid: u64, selector: str,
+    mut ancestors: Set<u64>, mut classes: Vec<(str, u64)>
+) {
+    let HeapObj.Class(c) = vm.heap[cid] else { return () }
+    if !is_test_case(vm, cid) {
+        if !short_name.starts_with("Test") || (vm.builtin_classes.lookup("TestCase") ?? 0) == cid { return () }
+        for base in c.mro {
+            if base != (vm.builtin_classes.lookup("object") ?? 0) && vm.heap[base] is HeapObj.Class(b)
+                && attrs_get(b.attrs.view_of(), "__init__").is_some() { return () }
+        }
+    }
+    if !ancestors.insert(cid) { return () }
+    if !selected_methods(vm, cid, name, selector).is_empty() { classes.push((name.clone(), cid)) }
+    let seen = Set.new<str>()
+    for base in c.mro {
+        if vm.heap[base] is HeapObj.Class(b) {
+            for (k, v) in b.attrs {
+                if seen.insert(k.clone()) && v is PyVal.Obj(child) && child < vm.heap.len() && vm.heap[child] is HeapObj.Class(_) {
+                    collect_pytest_class(vm, "$name::$k", k, child, selector, mut ancestors, mut classes)
+                }
+            }
+        }
+    }
+    let _ = ancestors.remove(cid)
+}
+
+// Hooks accept zero or one argument. Class descriptors are already bound by getattr.
+fn pytest_hook(mut vm: Vm, target: PyVal, hook: str, label: str, mut cnt: PytestRunCounters) -> bool
+    needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let PyVal.Obj(id) = target else { return true }
+    let raw = if vm.heap[id] is HeapObj.Class(_) { py_class_lookup_attr(vm, id, hook) } else { vm_mod_get(vm, id, hook) }
+    if raw.is_none() { return true }
+    let res: Result<PyVal, VmErr> = match vm_getattr(mut vm, target, hook) {
+        .Err(e) => .Err(e),
+        .Ok(f) => {
+            let args: Vec<PyVal> = []
+            if !func_param_names(vm, f, false).is_empty() { args.push(target.clone()) }
+            pytest_exec_call_and_await(mut vm, f, args)
+        }
+    }
+    let detail = match res {
+        .Ok(_) => return true,
+        .Err(VmErr.PyExc(ex)) => format_py_exception(vm, ex),
+        .Err(VmErr.Unsupported(u)) => u,
+    }
+    pytest_record_outcome(mut cnt, "$label::$hook", "error", 0, detail)
+    false
+}
+
+fn method_hook_args(vm: Vm, hook: PyVal, inst: PyVal, method: PyVal) -> Vec<PyVal> {
+    let args = [inst.clone()]
+    if !func_param_names(vm, hook, true).is_empty() { args.push(method.clone()) }
+    args
+}
+
 fn pytest_run_test_classes(
     mut vm: Vm,
     req: PytestFileRequest,
@@ -2972,11 +3063,31 @@ fn pytest_run_test_classes(
     mut cnt: PytestRunCounters
 ) -> Option<str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
     let mod_label = req.module_name.clone()
+    let selector = node_selector(mod_label)
     for (cls_name, cid) in test_classes {
+        let label = "$mod_label::$cls_name"
+        if !pytest_hook(mut vm, PyVal.Obj(cid), "setup_class", label, mut cnt) { continue }
+        if is_test_case(vm, cid) {
+            let fb = run_unittest_classes(mut vm, mod_label, [(cls_name.clone(), cid)], selector, mut cnt,
+                fixtures, mut mod_scope, mut ses_scope, req.pg_url)
+            let _ = pytest_hook(mut vm, PyVal.Obj(cid), "teardown_class", label, mut cnt)
+            if fb.is_some() { return fb }
+            continue
+        }
         let cls_skip = py_truthy(vm, get_func_or_obj_attr(vm, PyVal.Obj(cid), "_pytest_skip") ?? PyVal.Bool(false))
         let cls_skip_reason = py_str(vm, get_func_or_obj_attr(vm, PyVal.Obj(cid), "_pytest_skip_reason") ?? PyVal.Str("skipped"))
-        for mname in collect_test_methods(vm, cid) {
-            let .Some(mval) = py_class_lookup_attr(vm, cid, mname) else { continue }
+        for mname in selected_methods(vm, cid, cls_name, selector) {
+            let .Some(raw) = py_class_lookup_attr(vm, cid, mname) else { continue }
+            let mval = raw.clone()
+            let is_static = false
+            let is_class = false
+            if raw is PyVal.Obj(mid) && mid < vm.heap.len() {
+                match vm.heap[mid] {
+                    HeapObj.StaticMethod(f) => { mval = f.clone(); is_static = true }
+                    HeapObj.ClassMethod(f) => { mval = f.clone(); is_class = true }
+                    _ => ()
+                }
+            }
             let cases = match expand_parametrize(mut vm, mval) {
                 .Ok(cs) => cs,
                 .Err(VmErr.Unsupported(u)) => return .Some(u),
@@ -2988,7 +3099,7 @@ fn pytest_run_test_classes(
             let m_skip = cls_skip || py_truthy(vm, get_func_or_obj_attr(vm, mval, "_pytest_skip") ?? PyVal.Bool(false))
             let m_skip_reason = if cls_skip { cls_skip_reason } else { py_str(vm, get_func_or_obj_attr(vm, mval, "_pytest_skip_reason") ?? PyVal.Str("skipped")) }
             let m_xfail = py_truthy(vm, get_func_or_obj_attr(vm, mval, "_pytest_xfail") ?? PyVal.Bool(false))
-            let pnames = func_param_names(vm, mval, true)
+            let pnames = func_param_names(vm, mval, !is_static)
 
             for pc in cases {
                 let tid = if pc.id_suffix.is_empty() { "$mod_label::$cls_name::$mname" } else { "$mod_label::$cls_name::$mname[${pc.id_suffix}]" }
@@ -3005,24 +3116,30 @@ fn pytest_run_test_classes(
                     class_id: cid, attrs: [("_cleanups", vm_make_list(mut vm, []))], native_kind: "", native_idx: 0,
                 }))
                 let status = "pass"; let detail = ""
-                let setup_opt: Option<PyVal> = match py_class_lookup_attr(vm, cid, "setup_method") {
-                    .Some(s) => Option.Some(s), .None => py_class_lookup_attr(vm, cid, "setUp"),
-                }
-                if setup_opt is .Some(su) {
-                    if vm_call(mut vm, su, [inst_val.clone()], []) is .Err(e) {
+                if py_class_lookup_attr(vm, cid, "setup_method") is .Some(su) {
+                    let args = method_hook_args(vm, su, inst_val, mval)
+                    if vm_call(mut vm, su, args, []) is .Err(e) {
                         match e {
-                            VmErr.Unsupported(u) => { teardown_scope(mut vm, mut fn_scope); return .Some(u) }
+                            VmErr.Unsupported(u) => { teardown_scope(mut vm, mut fn_scope, mut cnt, tid); return .Some(u) }
                             VmErr.PyExc(ex) => { status = "error"; detail = format_py_exception(vm, ex) }
                         }
                     }
                 }
-                let call_args: Vec<PyVal> = [inst_val.clone()]
+                let did_setup = status == "pass"
+                if did_setup && resolve_autouse(mut vm, fixtures, mut fn_scope, mut mod_scope, mut ses_scope, req.pg_url) is .Err(e) {
+                    match e {
+                        VmErr.Unsupported(u) => { teardown_scope(mut vm, mut fn_scope, mut cnt, tid); return .Some(u) }
+                        VmErr.PyExc(ex) => { status = "error"; detail = format_py_exception(vm, ex) }
+                    }
+                }
+                let call_args: Vec<PyVal> = []
+                if !is_static { call_args.push(if is_class { PyVal.Obj(cid) } else { inst_val.clone() }) }
                 if status == "pass" {
                     for pn in pnames {
                         if attrs_get(pc.bindings.view_of(), pn) is .Some(pv) { call_args.push(pv) } else {
                             match resolve_fixture(mut vm, pn, fixtures, mut fn_scope, mut mod_scope, mut ses_scope, req.pg_url, 0) {
                                 .Ok(fv) => call_args.push(fv),
-                                .Err(VmErr.Unsupported(u)) => { teardown_scope(mut vm, mut fn_scope); return .Some(u) }
+                                .Err(VmErr.Unsupported(u)) => { teardown_scope(mut vm, mut fn_scope, mut cnt, tid); return .Some(u) }
                                 .Err(VmErr.PyExc(ex)) => { status = "error"; detail = format_py_exception(vm, ex); break }
                             }
                         }
@@ -3031,25 +3148,29 @@ fn pytest_run_test_classes(
                 if status == "pass" {
                     match pytest_exec_call_and_await(mut vm, mval, call_args) {
                         .Ok(_) => ()
-                        .Err(VmErr.Unsupported(u)) => { teardown_scope(mut vm, mut fn_scope); return .Some(u) }
+                        .Err(VmErr.Unsupported(u)) => { teardown_scope(mut vm, mut fn_scope, mut cnt, tid); return .Some(u) }
                         .Err(VmErr.PyExc(ex)) => {
-                            if vm.unsupported_reason.clone() is .Some(ur) { teardown_scope(mut vm, mut fn_scope); return .Some(ur) }
+                            if vm.unsupported_reason.clone() is .Some(ur) { teardown_scope(mut vm, mut fn_scope, mut cnt, tid); return .Some(ur) }
                             let (st, dt) = pytest_classify_exc(vm, ex)
                             status = st; detail = dt
                         }
                     }
                 }
-                let td_opt: Option<PyVal> = match py_class_lookup_attr(vm, cid, "teardown_method") {
-                    .Some(t) => Option.Some(t), .None => py_class_lookup_attr(vm, cid, "tearDown"),
+                if did_setup && py_class_lookup_attr(vm, cid, "teardown_method") is .Some(td) {
+                    let args = method_hook_args(vm, td, inst_val, mval)
+                    if vm_call(mut vm, td, args, []) is .Err(e) {
+                        let why = match e { VmErr.PyExc(ex) => format_py_exception(vm, ex), VmErr.Unsupported(u) => u }
+                        pytest_record_outcome(mut cnt, "$tid::teardown_method", "error", 0, why)
+                    }
                 }
-                if td_opt is .Some(td) { let _ = vm_call(mut vm, td, [inst_val.clone()], []) }
-                teardown_scope(mut vm, mut fn_scope)
+                teardown_scope(mut vm, mut fn_scope, mut cnt, tid)
                 pytest_tx_test_exit(mut vm, tx_sp)
                 if m_xfail && (status == "fail" || status == "error") { status = "xfail"; detail = "" }
                 let mdur_us: u64 = if btest.shim.Shim.now_ns() > mt0 { ((btest.shim.Shim.now_ns() - mt0) / 1000).to_u64() } else { 0 }
                 pytest_record_outcome(mut cnt, tid, status, mdur_us, detail)
             }
         }
+        let _ = pytest_hook(mut vm, PyVal.Obj(cid), "teardown_class", label, mut cnt)
     }
     .None
 }
@@ -3086,7 +3207,7 @@ pub fn run_pytest_file_bpy_pooled(
     move pooled_conn: Option<btest.pg.PgConn>
 ) -> (PooledPytestOutcome, Option<btest.pg.PgConn>) needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
     let t0 = btest.shim.Shim.now_ns()
-    let full_path = std.path.join(req.repo, req.rel_path)
+    let full_path = if req.rel_path.starts_with("/") { req.rel_path.clone() } else { std.path.join(req.repo, req.rel_path) }
     let raw = std.sys.Fs.read(full_path) catch {
         std.sys.IoError { .. } => return (PooledPytestOutcome.Fallback("cannot read ${req.rel_path}"), move pooled_conn)
     }
@@ -3145,14 +3266,16 @@ pub fn run_pytest_file_bpy_pooled(
     }
 
     collect_fixtures_from_module(vm, mod_id, mut fixtures)
+    let selector = node_selector(req.module_name)
+    let ancestors = Set.new<u64>()
     let top_funcs: Vec<(str, PyVal)> = []
     let test_classes: Vec<(str, u64)> = []
     if vm.heap[mod_id] is HeapObj.Module(m) {
         for (k, v) in m.attrs {
-            if k.starts_with("test_") && v is PyVal.Obj(fid) && fid < vm.heap.len() && vm.heap[fid] is HeapObj.Function(_) {
+            if k.starts_with("test") && (selector.is_empty() || selector == k) && v is PyVal.Obj(fid) && fid < vm.heap.len() && vm.heap[fid] is HeapObj.Function(_) {
                 if get_func_or_obj_attr(vm, v, "_pytest_fixture_scope") is .None { top_funcs.push((k.clone(), v.clone())) }
-            } else if k.starts_with("Test") && v is PyVal.Obj(cid) && cid < vm.heap.len() && vm.heap[cid] is HeapObj.Class(_) {
-                test_classes.push((k.clone(), cid))
+            } else if v is PyVal.Obj(cid) && cid < vm.heap.len() && vm.heap[cid] is HeapObj.Class(_) {
+                collect_pytest_class(vm, k, k, cid, selector, mut ancestors, mut test_classes)
             }
         }
     }
@@ -3161,19 +3284,17 @@ pub fn run_pytest_file_bpy_pooled(
     let ses_scope = scope_state_new_at(vm.pg_conns.len())
     let cnt = PytestRunCounters { passed: 0, failed: 0, errors: 0, skipped: 0, outcomes: [] }
 
-    if pytest_run_top_funcs(mut vm, req, top_funcs, fixtures, mut mod_scope, mut ses_scope, mut cnt) is .Some(fb) {
-        teardown_scope(mut vm, mut mod_scope)
-        teardown_scope(mut vm, mut ses_scope)
-        return pytest_finish_pooled(move vm, BpyModuleOutcome.Fallback(fb))
+    let fallback: Option<str> = .None
+    if (!top_funcs.is_empty() || !test_classes.is_empty()) && pytest_hook(mut vm, PyVal.Obj(mod_id), "setup_module", req.module_name, mut cnt) {
+        fallback = pytest_run_top_funcs(mut vm, req, top_funcs, fixtures, mut mod_scope, mut ses_scope, mut cnt)
+        if fallback.is_none() {
+            fallback = pytest_run_test_classes(mut vm, req, test_classes, fixtures, mut mod_scope, mut ses_scope, mut cnt)
+        }
+        teardown_scope(mut vm, mut mod_scope, mut cnt, req.module_name)
+        let _ = pytest_hook(mut vm, PyVal.Obj(mod_id), "teardown_module", req.module_name, mut cnt)
     }
-    if pytest_run_test_classes(mut vm, req, test_classes, fixtures, mut mod_scope, mut ses_scope, mut cnt) is .Some(fb) {
-        teardown_scope(mut vm, mut mod_scope)
-        teardown_scope(mut vm, mut ses_scope)
-        return pytest_finish_pooled(move vm, BpyModuleOutcome.Fallback(fb))
-    }
-
-    teardown_scope(mut vm, mut mod_scope)
-    teardown_scope(mut vm, mut ses_scope)
+    teardown_scope(mut vm, mut ses_scope, mut cnt, req.module_name)
+    if fallback is .Some(fb) { return pytest_finish_pooled(move vm, BpyModuleOutcome.Fallback(fb)) }
     let dur_us: u64 = if btest.shim.Shim.now_ns() > t0 { ((btest.shim.Shim.now_ns() - t0) / 1000).to_u64() } else { 0 }
     let res = btest.py_embed.ModuleRunResult {
         module: req.module_name.clone(),
