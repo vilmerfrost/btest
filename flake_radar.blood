@@ -49,20 +49,42 @@ fn leading_indent(line: str) -> u64 {
     ind
 }
 
-fn count_substr(s: str, sub: str) -> u64 {
-    if sub.is_empty() || s.len() < sub.len() { return 0 }
-    let count: u64 = 0
-    let pos: u64 = 0
-    while pos + sub.len() <= s.len() {
-        let rest = s[pos..s.len()].clone()
-        if (try rest.find(sub)) is .Ok(rel) {
-            count += 1
-            pos = pos + rel + sub.len()
-        } else {
-            break
+// Mask Python fixtures before both passes, including scope lookahead. Keep
+// executable code on either side and preserve the original line numbers.
+fn mask_triples(line: str, mut triple: u8) -> str {
+    let code = ""
+    let start = 0u64
+    let i = 0u64
+    let quote = 0u8
+    while i < line.len() {
+        let c = line.byte(i)
+        if c == 92u8 {
+            i += 2
+            continue
         }
+        if quote != 0u8 {
+            if c == quote { quote = 0u8 }
+        } else if triple == 0u8 && c == 35u8 {
+            break
+        } else if c == 34u8 || c == 39u8 {
+            if i + 2 < line.len() && line.byte(i + 1) == c && line.byte(i + 2) == c {
+                if triple == 0u8 {
+                    code.push(line[start..i])
+                    code.push(" ")
+                    triple = c
+                } else if triple == c {
+                    triple = 0u8
+                    start = i + 3
+                }
+                i += 3
+                continue
+            }
+            if triple == 0u8 { quote = c }
+        }
+        i += 1
     }
-    count
+    if triple == 0u8 { code.push(line[start..line.len()]) }
+    code
 }
 
 fn contains_token_with_boundary(s: str, tok: str, disallow_dot_before: bool) -> bool {
@@ -267,7 +289,7 @@ fn contains_global_mutation(t: str, gm: str) -> bool {
 
 fn detect_hardcoded_port(line: str) -> Option<str> {
     let t = line.trim()
-    if t.starts_with("#") { return .None }
+    if t.starts_with("#") || is_quoted_string_line(t) { return .None }
     // Detect bind(("127.0.0.1", N)) or bind(("localhost", N)) or HTTPServer(("127.0.0.1", N)) where N > 0
     if !(t.contains(".bind(") || t.contains("HTTPServer(") || t.contains("TCPServer(") || t.contains("ThreadingHTTPServer(")) {
         return .None
@@ -336,9 +358,11 @@ fn scan_single_file(rel_path: str, text: str) -> Vec<FlakeHazard> {
     let lines = text.split("\n")
     let n = lines.len()
 
+    let triple = 0u8
     let global_mutables: Vec<str> = []
     let i: u64 = 0
     while i < n {
+        lines[i] = mask_triples(lines[i], mut triple)
         if extract_global_mutable_name(lines[i]) is .Some(gname) {
             if !global_mutables.contains(gname) {
                 global_mutables.push(gname)
@@ -353,8 +377,6 @@ fn scan_single_file(rel_path: str, text: str) -> Vec<FlakeHazard> {
     let in_try_block = false
     let test_has_finally = false
     let has_chdir_cleanup = false
-    let in_docstring = false
-    let doc_delim = ""
     let reported_globals = Set.new<str>()
 
     let li: u64 = 0
@@ -363,33 +385,6 @@ fn scan_single_file(rel_path: str, text: str) -> Vec<FlakeHazard> {
         let t = raw.trim()
         let line_no = li + 1
 
-        // Track triple-quoted docstring blocks (`"""` / `'''`)
-        if in_docstring {
-            if (count_substr(t, doc_delim) % 2) == 1 {
-                in_docstring = false
-                doc_delim = ""
-            }
-            li += 1
-            continue
-        }
-        if t.starts_with("\"\"\"") || t.starts_with("r\"\"\"") || t.starts_with("f\"\"\"") || t.starts_with("b\"\"\"") {
-            let cnt = count_substr(t, "\"\"\"")
-            if (cnt % 2) == 1 {
-                in_docstring = true
-                doc_delim = "\"\"\""
-            }
-            li += 1
-            continue
-        }
-        if t.starts_with("'''") || t.starts_with("r'''") || t.starts_with("f'''") || t.starts_with("b'''") {
-            let cnt = count_substr(t, "'''")
-            if (cnt % 2) == 1 {
-                in_docstring = true
-                doc_delim = "'''"
-            }
-            li += 1
-            continue
-        }
         if t.is_empty() || t.starts_with("#") {
             li += 1
             continue
@@ -680,4 +675,25 @@ class TestChdirBoundaries:
     assert found.len() == 1
     assert found[0].rule == "UNGUARDED_CHDIR"
     assert found[0].line == 6
+}
+
+test "flake radar masks assigned triple strings before every detector" {
+    let quoted = r#"sample = """server = HTTPServer(("127.0.0.1", 8080), H)"""
+code = rf'''
+CACHE = {}
+open('/tmp/test', 'w')
+os.chdir('/var')
+server = HTTPServer(("127.0.0.1", 8080), H)
+'''
+def test_example():
+    CACHE['key'] = 1
+"#
+    assert scan_single_file("test_sample.py", quoted).is_empty()
+    let rows = r#"    'ThreadingHTTPServer(("127.0.0.1", 8080), H)\n'),
+    'pass  # s.bind(("127.0.0.1", 8080))', 'another row')"#
+    assert scan_single_file("test_rows.py", rows).is_empty()
+    let real = quoted.clone()
+    real.push("    server = HTTPServer((\"127.0.0.1\", 8080), H)\n")
+    let hits = scan_single_file("test_sample.py", real)
+    assert hits.len() == 1 && hits[0].rule == "HARDCODED_PORT" && hits[0].line == 10
 }
