@@ -1,0 +1,386 @@
+namespace btest.bpy
+
+// pytest `config`, `session`, `request` and `node` objects, conftest hooks, and `request` calls.
+// One `config` and one `session` live as long as the VM, so an attribute that a conftest sets on them
+// is there for every later hook, fixture and test in the same file.
+
+struct FixtureDef {
+    name: str
+    scope: str
+    autouse: bool
+    func_val: PyVal
+    param_names: Vec<str>
+}
+
+struct PytestScopeState {
+    values: Map<str, PyVal>
+    /// Suspended `yield` fixtures and `request.addfinalizer` callables, in setup order.
+    teardowns: Vec<PyVal>
+    monkeypatches: Vec<u64>
+    temp_dirs: Vec<str>
+    pg_start_idx: u64
+}
+
+/// The scopes of the running test. They move into the VM while Python code runs, so that
+/// `request.getfixturevalue` and `request.addfinalizer` act on the real scopes.
+struct PytestCallCtx {
+    fn_scope: PytestScopeState
+    mod_scope: PytestScopeState
+    ses_scope: PytestScopeState
+    pg_url: str
+}
+
+pub struct PytestVmState {
+    config: Option<u64> = .None
+    session: Option<u64> = .None
+    node: Option<(str, u64)> = .None
+    module: Option<u64> = .None
+    rel_path: str = ""
+    function: Option<PyVal> = .None
+    cls: Option<PyVal> = .None
+    instance: Option<PyVal> = .None
+    conftests: Vec<u64> = []
+    fixtures: Map<str, FixtureDef> = Map.new<str, FixtureDef>()
+    ctx: Option<PytestCallCtx> = .None
+    options: Vec<(str, PyVal)> = []
+    ini: Vec<(str, PyVal)> = []
+    /// DSN variables that btest itself put in the environment, not the test.
+    injected_env: Vec<str> = []
+}
+
+fn scope_state_new() -> PytestScopeState { scope_state_new_at(0) }
+
+fn scope_state_new_at(pg_start_idx: u64) -> PytestScopeState {
+    PytestScopeState {
+        values: Map.new<str, PyVal>(),
+        teardowns: [],
+        monkeypatches: [],
+        temp_dirs: [],
+        pg_start_idx,
+    }
+}
+
+fn pytest_ctx_enter(
+    mut vm: Vm, mut fn_scope: PytestScopeState, mut mod_scope: PytestScopeState,
+    mut ses_scope: PytestScopeState, pg_url: str
+) -> Option<PytestCallCtx> {
+    let ctx = PytestCallCtx {
+        fn_scope: std.mem.replace(mut fn_scope, scope_state_new()),
+        mod_scope: std.mem.replace(mut mod_scope, scope_state_new()),
+        ses_scope: std.mem.replace(mut ses_scope, scope_state_new()),
+        pg_url: pg_url.clone(),
+    }
+    std.mem.replace(mut vm.pytest.ctx, .Some(ctx))
+}
+
+fn pytest_ctx_leave(
+    mut vm: Vm, prev: Option<PytestCallCtx>, mut fn_scope: PytestScopeState,
+    mut mod_scope: PytestScopeState, mut ses_scope: PytestScopeState
+) {
+    if std.mem.replace(mut vm.pytest.ctx, prev.clone()) is .Some(ctx) {
+        fn_scope = ctx.fn_scope
+        mod_scope = ctx.mod_scope
+        ses_scope = ctx.ses_scope
+    }
+}
+
+fn pytest_native(mut vm: Vm, cls: str, kind: str, attrs: Vec<(str, PyVal)>) -> u64 {
+    let cid = match vm.builtin_classes.lookup(cls) {
+        .Some(c) => c,
+        .None => vm_reg_class(mut vm, cls, [vm.builtin_classes.lookup("object") ?? 0], "pytest"),
+    }
+    vm_alloc(mut vm, move HeapObj.Instance(PyInstance {
+        class_id: cid, attrs: attrs.clone(), native_kind: kind.clone(), native_idx: 0,
+    }))
+}
+
+pub fn pytest_config(mut vm: Vm) -> PyVal {
+    if vm.pytest.config is .Some(id) { return PyVal.Obj(id) }
+    let option = pytest_native(mut vm, "Namespace", "PytestOption", vm.pytest.options.clone())
+    let root = vm_make_path_obj(mut vm, vm.repo.clone())
+    let id = pytest_native(mut vm, "Config", "PytestConfig", [
+        ("option", PyVal.Obj(option)),
+        ("rootpath", root.clone()),
+        ("rootdir", root),
+        ("stash", vm_make_dict(mut vm, [])),
+    ])
+    vm.pytest.config = .Some(id)
+    PyVal.Obj(id)
+}
+
+pub fn pytest_session(mut vm: Vm) -> PyVal {
+    if vm.pytest.session is .Some(id) { return PyVal.Obj(id) }
+    let config = pytest_config(mut vm)
+    let id = pytest_native(mut vm, "Session", "PytestSession", [
+        ("config", config),
+        ("name", PyVal.Str("")),
+        ("nodeid", PyVal.Str("")),
+        ("path", vm_make_path_obj(mut vm, vm.repo.clone())),
+        ("stash", vm_make_dict(mut vm, [])),
+        ("testsfailed", PyVal.Int(0)),
+    ])
+    vm.pytest.session = .Some(id)
+    PyVal.Obj(id)
+}
+
+/// The node of the running test. All requests of one test share it.
+fn pytest_node(mut vm: Vm) -> PyVal {
+    if vm.pytest.node is .Some((tid, id)) && tid == vm.current_test_id { return PyVal.Obj(id) }
+    let tid = vm.current_test_id.clone()
+    let parts = tid.split("::")
+    let name = if parts.is_empty() { tid.clone() } else { parts[parts.len() - 1].clone() }
+    let nodeid = if parts.len() > 1 && !vm.pytest.rel_path.is_empty() {
+        let tail: Vec<str> = []
+        for i in 1u64..parts.len() { tail.push(parts[i].clone()) }
+        "${vm.pytest.rel_path}::${std.text.join(tail, "::")}"
+    } else { tid.clone() }
+    let bracket = try name.find("[")
+    let original = match bracket { .Ok(b) => name[0..b].clone(), .Err(_) => name.clone() }
+    let path = vm_make_path_obj(mut vm, std.path.join(vm.repo, vm.pytest.rel_path))
+    let config = pytest_config(mut vm)
+    let session = pytest_session(mut vm)
+    let id = pytest_native(mut vm, "Function", "PytestNode", [
+        ("name", PyVal.Str(name)), ("originalname", PyVal.Str(original)), ("nodeid", PyVal.Str(nodeid)),
+        ("config", config), ("session", session), ("path", path.clone()), ("fspath", path),
+        ("stash", vm_make_dict(mut vm, [])),
+    ])
+    vm.pytest.node = .Some((tid, id))
+    PyVal.Obj(id)
+}
+
+/// `scope` and `fixture` name the fixture that asks. An empty `fixture` is the test itself.
+fn pytest_request(mut vm: Vm, scope: str, fixture: str) -> PyVal {
+    let config = pytest_config(mut vm)
+    let session = pytest_session(mut vm)
+    let attrs: Vec<(str, PyVal)> = [
+        ("config", config), ("session", session.clone()), ("scope", PyVal.Str(scope.clone())),
+        ("fixturename", if fixture.is_empty() { PyVal.NoneVal } else { PyVal.Str(fixture.clone()) }),
+    ]
+    if scope == "session" {
+        attrs.push(("node", session))
+    } else {
+        attrs.push(("node", pytest_node(mut vm)))
+        if vm.pytest.module is .Some(mid) { attrs.push(("module", PyVal.Obj(mid))) }
+        attrs.push(("path", vm_make_path_obj(mut vm, std.path.join(vm.repo, vm.pytest.rel_path))))
+    }
+    if scope == "function" {
+        attrs.push(("function", vm.pytest.function.clone() ?? PyVal.NoneVal))
+        attrs.push(("cls", vm.pytest.cls.clone() ?? PyVal.NoneVal))
+        attrs.push(("instance", vm.pytest.instance.clone() ?? PyVal.NoneVal))
+    }
+    PyVal.Obj(pytest_native(mut vm, "FixtureRequest", "PytestRequest", attrs))
+}
+
+fn one_of_strs(name: str, all: [str]) -> bool {
+    for x in all { if x == name { return true } } else { false }
+}
+
+/// Attributes that the instance does not hold. `.None` becomes an `AttributeError`, so
+/// `hasattr(config, "workerinput")` is false, as in a pytest run without xdist.
+pub fn pytest_obj_getattr(mut vm: Vm, obj: PyVal, nk: str, attr: str) -> Result<Option<PyVal>, VmErr> {
+    if nk == "PytestItem" {
+        return .Err(vm_unsupported(mut vm, "pytest_collection_modifyitems uses item.$attr"))
+    }
+    let methods: Vec<str> = if nk == "PytestConfig" { ["getoption", "getini", "addinivalue_line"] }
+        else if nk == "PytestRequest" { ["getfixturevalue", "addfinalizer"] }
+        else if nk == "PytestParser" { ["addoption", "addini", "getgroup"] }
+        else { [] }
+    if methods.contains(attr) { return .Ok(.Some(vm_make_bound_builtin(mut vm, "pytest.obj.$attr", obj))) }
+    let PyVal.Obj(id) = obj else { return .Ok(.None) }
+    if vm.heap[id] is HeapObj.Instance(inst) && attrs_get(inst.attrs.view_of(), attr) is .Some(v) { return .Ok(.Some(v)) }
+    let known: Vec<str> = if nk == "PytestConfig" {
+        ["pluginmanager", "hook", "cache", "invocation_params", "inipath", "inifile", "args", "getvalue",
+            "add_cleanup", "issue_config_time_warning", "known_args_namespace", "trace", "notify_exception"]
+    } else if nk == "PytestRequest" {
+        ["param", "param_index", "fixturenames", "keywords", "applymarker", "raiseerror", "fspath"]
+    } else if nk == "PytestSession" {
+        ["items", "testscollected", "startdir", "startpath", "shouldstop", "shouldfail", "exitstatus", "perform_collect"]
+    } else if nk == "PytestNode" {
+        ["get_closest_marker", "iter_markers", "add_marker", "own_markers", "keywords", "listchain", "parent",
+            "getparent", "obj", "function", "cls", "module", "instance", "funcargs", "fixturenames", "location",
+            "user_properties", "warn", "addfinalizer", "callspec", "extra_keyword_matches"]
+    } else { [] }
+    // `request.param` is only there for a parametrized fixture, and those are refused where they are made.
+    if attr != "param" && known.contains(attr) {
+        return .Err(vm_unsupported(mut vm, "pytest ${nk[6..nk.len()].lower()}.$attr"))
+    }
+    .Ok(.None)
+}
+
+fn pytest_option_dest(name: str) -> str {
+    let n = name.clone()
+    while n.starts_with("-") { n = n[1..n.len()].clone() }
+    n.replace("-", "_")
+}
+
+fn pytest_getoption(mut vm: Vm, pos: Vec<PyVal>, kw: Vec<(str, PyVal)>) -> Result<PyVal, VmErr> {
+    let name = if pos.is_empty() { py_str(vm, attrs_get(kw.view_of(), "name") ?? PyVal.NoneVal) } else { py_str(vm, pos[0]) }
+    let dest = pytest_option_dest(name)
+    let _ = pytest_config(mut vm)
+    let found = attrs_get(vm.pytest.options.view_of(), dest)
+    if vm.pytest.config is .Some(cid) && vm.heap[cid] is HeapObj.Instance(c)
+        && attrs_get(c.attrs.view_of(), "option") is .Some(PyVal.Obj(oid)) && vm.heap[oid] is HeapObj.Instance(o)
+        && attrs_get(o.attrs.view_of(), dest) is .Some(v) { found = .Some(v) }
+    if found is .Some(v) { return .Ok(v) }
+    if one_of_strs(dest, ["v", "verbose", "q", "quiet", "maxfail"]) { return .Ok(PyVal.Int(0)) }
+    if one_of_strs(dest, ["k", "keyword", "m", "markexpr"]) { return .Ok(PyVal.Str("")) }
+    if one_of_strs(dest, ["collectonly", "collect_only", "x", "exitfirst", "lf", "ff", "strict_markers"]) { return .Ok(PyVal.Bool(false)) }
+    if pos.len() > 1 { return .Ok(pos[1].clone()) }
+    if attrs_get(kw.view_of(), "default") is .Some(d) { return .Ok(d) }
+    .Err(vm_exc_err(mut vm, "ValueError", "no option named '$name'"))
+}
+
+fn pytest_getini(mut vm: Vm, name: str) -> Result<PyVal, VmErr> needs { std.sys.Fs } {
+    let .Some(v) = attrs_get(vm.pytest.ini.view_of(), name) else {
+        return .Err(vm_unsupported(mut vm, "pytest config.getini('$name')"))
+    }
+    for f in ["pytest.ini", ".pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg"] {
+        let txt: Option<str> = try std.sys.Fs.read_text(std.path.join(vm.repo, f))
+        if txt is .Some(t) && t.contains(name) { return .Err(vm_unsupported(mut vm, "pytest config.getini('$name') set in $f")) }
+    }
+    .Ok(v)
+}
+
+fn pytest_getfixturevalue(mut vm: Vm, name: str) -> Result<PyVal, VmErr>
+    needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let taken = std.mem.replace(mut vm.pytest.ctx, .None)
+    let .Some(ctx) = taken else {
+        return .Err(vm_unsupported(mut vm, "request.getfixturevalue('$name') outside a running test"))
+    }
+    let fixtures = vm.pytest.fixtures.clone()
+    let res = resolve_fixture(mut vm, name, fixtures, mut ctx.fn_scope, mut ctx.mod_scope, mut ctx.ses_scope, ctx.pg_url, 1)
+    vm.pytest.ctx = .Some(ctx)
+    res
+}
+
+fn pytest_addfinalizer(mut vm: Vm, req: PyVal, func: PyVal) -> Result<PyVal, VmErr> {
+    let scope = py_str(vm, get_func_or_obj_attr(vm, req, "scope") ?? PyVal.Str("function"))
+    let taken = std.mem.replace(mut vm.pytest.ctx, .None)
+    let .Some(ctx) = taken else {
+        return .Err(vm_unsupported(mut vm, "request.addfinalizer outside a running test"))
+    }
+    if scope == "session" { ctx.ses_scope.teardowns.push(func.clone()) }
+    else if scope == "module" { ctx.mod_scope.teardowns.push(func.clone()) }
+    else { ctx.fn_scope.teardowns.push(func.clone()) }
+    vm.pytest.ctx = .Some(ctx)
+    .Ok(PyVal.NoneVal)
+}
+
+pub fn call_pytest_obj_builtin(mut vm: Vm, id: str, bound_self: Option<PyVal>, pos: Vec<PyVal>, kw: Vec<(str, PyVal)>)
+    -> Result<PyVal, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let me = bound_self.clone() ?? PyVal.NoneVal
+    let op = id[11..id.len()]
+    if op == "getoption" { return pytest_getoption(mut vm, pos, kw) }
+    if op == "addinivalue_line" { return .Ok(PyVal.NoneVal) }
+    if op == "getgroup" { return .Ok(me) }
+    if op == "addoption" {
+        let dest = if attrs_get(kw.view_of(), "dest") is .Some(d) { py_str(vm, d) } else {
+            let long = ""
+            for p in pos { if long.is_empty() || py_str(vm, p).starts_with("--") && !long.starts_with("--") { long = py_str(vm, p) } }
+            pytest_option_dest(long)
+        }
+        let action = py_str(vm, attrs_get(kw.view_of(), "action") ?? PyVal.Str("store"))
+        let fallback = if action == "store_true" { PyVal.Bool(false) } else if action == "store_false" { PyVal.Bool(true) } else { PyVal.NoneVal }
+        attrs_set(mut vm.pytest.options, dest, attrs_get(kw.view_of(), "default") ?? fallback)
+        return .Ok(PyVal.NoneVal)
+    }
+    if op == "addini" {
+        let name = if pos.is_empty() { py_str(vm, attrs_get(kw.view_of(), "name") ?? PyVal.NoneVal) } else { py_str(vm, pos[0]) }
+        let kind = if pos.len() > 2 { py_str(vm, pos[2]) } else { py_str(vm, attrs_get(kw.view_of(), "type") ?? PyVal.Str("string")) }
+        let given: Option<PyVal> = if pos.len() > 3 { .Some(pos[3].clone()) } else { attrs_get(kw.view_of(), "default") }
+        let empty = if kind == "bool" { PyVal.Bool(false) }
+            else if kind == "string" { PyVal.Str("") }
+            else { vm_make_list(mut vm, []) }
+        attrs_set(mut vm.pytest.ini, name, given ?? empty)
+        return .Ok(PyVal.NoneVal)
+    }
+    let arg = if !pos.is_empty() { pos[0].clone() } else if !kw.is_empty() { kw[0].1.clone() } else {
+        return .Err(vm_exc_err(mut vm, "TypeError", "$op() missing 1 required positional argument"))
+    }
+    if op == "getini" { return pytest_getini(mut vm, py_str(vm, arg)) }
+    if op == "getfixturevalue" { return pytest_getfixturevalue(mut vm, py_str(vm, arg)) }
+    if op == "addfinalizer" { return pytest_addfinalizer(mut vm, me, arg) }
+    .Err(vm_unsupported(mut vm, "pytest object method $op"))
+}
+
+/// Hooks that can change which tests run or how they end. btest does not run them, so it must not guess.
+const OUTCOME_HOOKS: [str; 14] = [
+    "pytest_generate_tests", "pytest_ignore_collect", "pytest_collect_file", "pytest_pycollect_makeitem",
+    "pytest_pycollect_makemodule", "pytest_collection", "pytest_runtestloop", "pytest_runtest_protocol",
+    "pytest_runtest_setup", "pytest_runtest_call", "pytest_runtest_teardown", "pytest_runtest_makereport",
+    "pytest_pyfunc_call", "pytest_fixture_setup",
+]
+
+/// Runs one hook in every loaded conftest. `.Some` is the reason why btest cannot go on.
+fn pytest_run_hook(mut vm: Vm, hook: str, args: Vec<(str, PyVal)>) -> Option<str>
+    needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    for mid in vm.pytest.conftests.clone() {
+        let .Some(f) = vm_mod_get(vm, mid, hook) else { continue }
+        let call: Vec<PyVal> = []
+        for p in func_param_names(vm, f, false) {
+            let .Some(v) = attrs_get(args.view_of(), p) else { return .Some("conftest $hook takes unknown argument '$p'") }
+            call.push(v)
+        }
+        match vm_call(mut vm, f, call, []) {
+            .Ok(PyVal.Obj(g)) if vm.heap[g] is HeapObj.Generator(_) => return .Some("conftest $hook is a hook wrapper"),
+            .Ok(_) => (),
+            .Err(VmErr.Unsupported(u)) => return .Some("conftest $hook: $u"),
+            .Err(VmErr.PyExc(ex)) => {
+                if vm.unsupported_reason.clone() is .Some(u) { return .Some("conftest $hook: $u") }
+                return .Some("conftest $hook failed: ${format_py_exception(vm, ex)}")
+            }
+        }
+    }
+    .None
+}
+
+/// pytest calls these before it imports the test module.
+fn pytest_start_hooks(mut vm: Vm) -> Option<str>
+    needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    for mid in vm.pytest.conftests.clone() {
+        for h in OUTCOME_HOOKS { if vm_mod_get(vm, mid, h).is_some() { return .Some("conftest defines $h") } }
+    }
+    let parser = PyVal.Obj(pytest_native(mut vm, "Parser", "PytestParser", []))
+    if pytest_run_hook(mut vm, "pytest_addoption", [("parser", parser), ("pluginmanager", PyVal.NoneVal)]) is .Some(why) { return .Some(why) }
+    let config = pytest_config(mut vm)
+    if pytest_run_hook(mut vm, "pytest_configure", [("config", config)]) is .Some(why) { return .Some(why) }
+    let session = pytest_session(mut vm)
+    pytest_run_hook(mut vm, "pytest_sessionstart", [("session", session)])
+}
+
+/// Gives the hook one opaque item per collected test. The run stops if the hook reads or changes them.
+fn pytest_modifyitems(mut vm: Vm, count: u64) -> Option<str>
+    needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let items: Vec<PyVal> = []
+    for _ in 0u64..count { items.push(PyVal.Obj(pytest_native(mut vm, "Function", "PytestItem", []))) }
+    let list = vm_make_list(mut vm, items)
+    let config = pytest_config(mut vm)
+    let session = pytest_session(mut vm)
+    if pytest_run_hook(mut vm, "pytest_collection_modifyitems", [("config", config), ("items", list.clone()), ("session", session)]) is .Some(why) {
+        return .Some(why)
+    }
+    let PyVal.Obj(lid) = list else { return .None }
+    let same = vm.heap[lid] is HeapObj.List(now) && now.len() == items.len() && (for i in 0u64..now.len() {
+        if !py_is_same(now[i], items[i]) { break false }
+    } else { true })
+    if same { .None } else { .Some("conftest pytest_collection_modifyitems changes the test list") }
+}
+
+/// Runs even when the tests could not: `pytest_configure` may have made files or started servers.
+fn pytest_end_hooks(mut vm: Vm, exitstatus: i64) -> Option<str>
+    needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let session = pytest_session(mut vm)
+    let config = pytest_config(mut vm)
+    let a = pytest_run_hook(mut vm, "pytest_sessionfinish", [("session", session), ("exitstatus", PyVal.Int(exitstatus))])
+    let b = pytest_run_hook(mut vm, "pytest_unconfigure", [("config", config)])
+    if a.is_some() { a } else { b }
+}
+
+/// Puts the active DSN where `libpq`, `psycopg.connect("")` and most suites look for it.
+fn pytest_inject_dsn(mut vm: Vm, pg_url: str) {
+    if pg_url.is_empty() { return () }
+    for (k, v) in btest.pg.pg_env_pairs(pg_url) {
+        vm.env_overlay.insert(k.clone(), .Some(v.clone()))
+        vm.pytest.injected_env.push(k.clone())
+    }
+}

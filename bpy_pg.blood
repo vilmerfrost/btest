@@ -20,6 +20,14 @@ pub struct PgDsn {
     pub password: str
     pub database: str
     pub unix_socket: str
+    pub sslmode: str = ""
+    pub options: str = ""
+}
+
+/// One bound parameter: its text form (`.None` is NULL) and type OID (`0` lets the server infer it).
+pub struct PgParam {
+    pub oid: u32
+    pub text: Option<str>
 }
 
 pub enum PgVal {
@@ -27,6 +35,7 @@ pub enum PgVal {
     Bool(bool),
     Int(i64),
     Float(f64),
+    Numeric(str),
     Text(str),
     JsonText(str),
     Bytea(Vec<u8>),
@@ -57,6 +66,8 @@ pub struct PgQueryResult {
     pub rows: Vec<Vec<PgVal>>
     pub command_tag: str
     pub rowcount: i64
+    /// Results of the later statements in one multi-statement query.
+    pub more: Vec<PgQueryResult> = []
 }
 
 pub linear struct PgConn {
@@ -65,72 +76,13 @@ pub linear struct PgConn {
     pub autocommit: bool
     pub tx_status: u8
     pub backend_pid: u32
+    pub server_version: str
     pub dsn: PgDsn
     pub rx_buf: std.bytes.Bytes
     pub tx_rollback_mode: bool
     pub tx_outer_open: bool
     pub tx_sp_counter: u64
     pub tx_fallback_reason: str
-}
-
-pub fn sqlstate_to_psycopg_exc(code: str) -> str {
-    // Class 23 — Integrity Constraint Violation
-    if code == "23001" { return "RestrictViolation" }
-    if code == "23502" { return "NotNullViolation" }
-    if code == "23503" { return "ForeignKeyViolation" }
-    if code == "23505" { return "UniqueViolation" }
-    if code == "23514" { return "CheckViolation" }
-    if code == "23P01" { return "ExclusionViolation" }
-    if code.starts_with("23") { return "IntegrityError" }
-    // Class 22 — Data Exception
-    if code == "22001" { return "StringDataRightTruncation" }
-    if code == "22003" { return "NumericValueOutOfRange" }
-    if code == "22007" { return "InvalidDatetimeFormat" }
-    if code == "22023" { return "InvalidParameterValue" }
-    if code == "22P02" { return "InvalidTextRepresentation" }
-    if code.starts_with("22") { return "DataError" }
-    // Class 42 — Syntax Error or Access Rule Violation
-    if code == "42501" { return "InsufficientPrivilege" }
-    if code == "42601" { return "SyntaxError" }
-    if code == "42703" { return "UndefinedColumn" }
-    if code == "42704" { return "UndefinedObject" }
-    if code == "42710" { return "DuplicateObject" }
-    if code == "42883" { return "UndefinedFunction" }
-    if code == "42P01" { return "UndefinedTable" }
-    if code == "42P04" { return "DuplicateDatabase" }
-    if code == "42P07" { return "DuplicateTable" }
-    if code == "42P10" { return "InvalidColumnReference" }
-    if code.starts_with("42") { return "ProgrammingError" }
-    // Class 40 — Transaction Rollback
-    if code == "40001" { return "SerializationFailure" }
-    if code == "40P01" { return "DeadlockDetected" }
-    // Class 55 / 57 — Object Not In Prerequisite State / Operator Intervention
-    if code == "55P03" { return "LockNotAvailable" }
-    if code == "57014" { return "QueryCanceled" }
-    if code == "57P01" { return "AdminShutdown" }
-    // Class 25 — Invalid Transaction State
-    if code == "25001" { return "ActiveSqlTransaction" }
-    if code == "25006" { return "ReadOnlySqlTransaction" }
-    if code == "25P02" { return "InFailedSqlTransaction" }
-    // Class 2B — Dependent Privilege Descriptors Still Exist
-    if code == "2BP01" { return "DependentObjectsStillExist" }
-    // Class P0 — PL/pgSQL Error
-    if code == "P0001" { return "RaiseException" }
-    if code == "P0002" { return "NoDataFound" }
-    // Class 3D / 3F — Invalid Catalog / Schema
-    if code == "3F000" { return "InvalidSchemaName" }
-    // Class 0A — Feature Not Supported
-    if code == "0A000" { return "FeatureNotSupported" }
-    if code.starts_with("08") || code.starts_with("28") || code.starts_with("57") || code.starts_with("53") || code.starts_with("40") || code.starts_with("55") {
-        return "OperationalError"
-    }
-    if code.starts_with("25") || code.starts_with("2B") || code.starts_with("3F") {
-        return "ProgrammingError"
-    }
-    if code.starts_with("P0") {
-        return "DatabaseError"
-    }
-    "Error"
 }
 
 fn pg_err(sqlstate: str, message: str) -> PgError {
@@ -153,11 +105,74 @@ fn percent_decode_simple(s: str) -> str {
     btest.discover.decode_utf8_ascii_fallback(bytes.view_of())
 }
 
+pub fn default_pg_dsn() -> PgDsn {
+    PgDsn { host: "127.0.0.1", port: 5432, user: "postgres", password: "", database: "postgres", unix_socket: "" }
+}
+
 pub fn parse_pg_dsn(raw: str) -> Result<PgDsn, str> {
-    let trimmed = raw.trim()
-    if trimmed.is_empty() {
+    if raw.trim().is_empty() {
         return .Err("empty postgres DSN")
     }
+    parse_pg_dsn_with(raw, default_pg_dsn())
+}
+
+/// Sets one libpq keyword. Keywords this client does not use are accepted and ignored.
+pub fn set_pg_dsn_key(mut dsn: PgDsn, key: str, v: str) -> Result<(), str> {
+    if key == "host" || key == "hostaddr" {
+        if v.starts_with("/") { dsn.unix_socket = v.clone() } else if !v.is_empty() { dsn.host = v.clone(); dsn.unix_socket = "" }
+    } else if key == "port" {
+        let pnum = std.num.parse_u64(v) catch {
+            std.Malformed { .. } => return .Err("invalid port '$v'")
+            std.Overflow { .. } => return .Err("invalid port '$v'")
+        }
+        if pnum == 0 || pnum > 65535 { return .Err("port out of range") }
+        dsn.port = pnum.to_u16()
+    } else if key == "user" {
+        if !v.is_empty() { dsn.user = v.clone() }
+    } else if key == "password" {
+        dsn.password = v.clone()
+    } else if key == "dbname" {
+        if !v.is_empty() { dsn.database = v.clone() }
+    } else if key == "sslmode" {
+        dsn.sslmode = v.clone()
+    } else if key == "options" {
+        dsn.options = v.clone()
+    }
+    .Ok(())
+}
+
+/// Splits a libpq `key=value` string, with single quotes and backslash escapes.
+fn split_conninfo(s: str) -> Result<Vec<(str, str)>, str> {
+    let out: Vec<(str, str)> = []
+    let n = s.len()
+    let i: u64 = 0
+    loop {
+        while i < n && (s.byte(i) == ' ' || s.byte(i) == '\n' || s.byte(i) == '\t') { i += 1 }
+        if i >= n { return .Ok(out) }
+        let eq = s.find_from("=", i) catch { std.NotFound { .. } => return .Err("missing \"=\" after \"${s[i..n]}\" in connection info string") }
+        let key = s[i..eq].trim()
+        i = eq + 1
+        while i < n && s.byte(i) == ' ' { i += 1 }
+        let quoted = i < n && s.byte(i) == '\''
+        if quoted { i += 1 }
+        let val = std.bytes.Bytes.new()
+        let closed = !quoted
+        while i < n {
+            let c = s.byte(i)
+            if c == '\\' && i + 1 < n { val.push_byte(s.byte(i + 1)); i += 2; continue }
+            if quoted && c == '\'' { closed = true; i += 1; break }
+            if !quoted && (c == ' ' || c == '\n' || c == '\t') { break }
+            val.push_byte(c)
+            i += 1
+        }
+        if !closed { return .Err("unterminated quoted string in connection info string") }
+        out.push((key, btest.discover.decode_utf8_ascii_fallback(val.view_of())))
+    }
+}
+
+/// Parses a URI or `key=value` conninfo. `base` supplies every value the text leaves out.
+pub fn parse_pg_dsn_with(raw: str, base: PgDsn) -> Result<PgDsn, str> {
+    let trimmed = raw.trim()
 
     if trimmed.starts_with("postgresql://") || trimmed.starts_with("postgres://") {
         let scheme_len: u64 = if trimmed.starts_with("postgresql://") { 13 } else { 11 }
@@ -171,7 +186,7 @@ pub fn parse_pg_dsn(raw: str) -> Result<PgDsn, str> {
         }
 
         let authority = main_part.clone()
-        let database = "postgres"
+        let database = base.database.clone()
         if (try main_part.find("/")) is .Ok(spos) {
             authority = main_part[0..spos].clone()
             let db_raw = main_part[(spos + 1)..main_part.len()].clone()
@@ -180,8 +195,8 @@ pub fn parse_pg_dsn(raw: str) -> Result<PgDsn, str> {
             }
         }
 
-        let user = "postgres"
-        let password = ""
+        let user = base.user.clone()
+        let password = base.password.clone()
         let hostport = authority.clone()
         if (try authority.find("@")) is .Ok(apos) {
             // Find last `@` in case password contains `@`
@@ -201,8 +216,9 @@ pub fn parse_pg_dsn(raw: str) -> Result<PgDsn, str> {
             }
         }
 
-        let host = "127.0.0.1"
-        let port: u16 = 5432
+        let host = base.host.clone()
+        let port: u16 = base.port
+        let unix_socket = if hostport.is_empty() { base.unix_socket.clone() } else { "" }
         if !hostport.is_empty() {
             if hostport.starts_with("[") {
                 if (try hostport.find("]")) is .Ok(rb) {
@@ -234,95 +250,75 @@ pub fn parse_pg_dsn(raw: str) -> Result<PgDsn, str> {
             }
         }
 
-        let unix_socket = ""
-        if !query.is_empty() {
-            for kv in query.split("&") {
-                if (try kv.find("=")) is .Ok(eq) {
-                    let k = kv[0..eq].trim()
-                    let v = percent_decode_simple(kv[(eq + 1)..kv.len()].trim())
-                    if k == "host" {
-                        if v.starts_with("/") {
-                            unix_socket = v
-                        } else if !v.is_empty() {
-                            host = v
-                        }
-                    } else if k == "port" {
-                        let pnum = std.num.parse_u64(v) catch {
-                            std.Malformed { .. } => continue
-                            std.Overflow { .. } => continue
-                        }
-                        if pnum > 0 && pnum <= 65535 { port = pnum.to_u16() }
-                    } else if k == "user" && !v.is_empty() {
-                        user = v
-                    } else if k == "password" {
-                        password = v
-                    } else if k == "dbname" && !v.is_empty() {
-                        database = v
-                    }
-                }
+        let dsn = PgDsn { host, port, user, password, database, unix_socket, sslmode: base.sslmode.clone(), options: base.options.clone() }
+        for kv in query.split("&") {
+            if (try kv.find("=")) is .Ok(eq) {
+                if set_pg_dsn_key(mut dsn, kv[0..eq].trim(), percent_decode_simple(kv[(eq + 1)..kv.len()].trim())) is .Err(m) { return .Err(m) }
             }
         }
-        if host == "localhost" { host = "127.0.0.1" }
-        return .Ok(PgDsn { host, port, user, password, database, unix_socket })
+        if dsn.host == "localhost" { dsn.host = "127.0.0.1" }
+        return .Ok(dsn)
     }
 
-    // Key=value libpq DSN
-    let host = "127.0.0.1"
-    let port: u16 = 5432
-    let user = "postgres"
-    let password = ""
-    let database = "postgres"
-    let unix_socket = ""
-    for tok in trimmed.split(" ") {
-        let t = tok.trim()
-        if t.is_empty() { continue }
-        if (try t.find("=")) is .Ok(eq) {
-            let k = t[0..eq].trim()
-            let v = t[(eq + 1)..t.len()].trim().replace("'", "")
-            if k == "host" {
-                if v.starts_with("/") { unix_socket = v } else if !v.is_empty() { host = v }
-            } else if k == "port" {
-                let pnum = std.num.parse_u64(v) catch {
-                    std.Malformed { .. } => return .Err("invalid port '$v'")
-                    std.Overflow { .. } => return .Err("invalid port '$v'")
-                }
-                if pnum == 0 || pnum > 65535 { return .Err("port out of range") }
-                port = pnum.to_u16()
-            } else if k == "user" {
-                user = v
-            } else if k == "password" {
-                password = v
-            } else if k == "dbname" {
-                database = v
+    let dsn = base.clone()
+    match split_conninfo(trimmed) {
+        .Ok(pairs) => {
+            for (k, v) in pairs {
+                if set_pg_dsn_key(mut dsn, k, v) is .Err(m) { return .Err(m) }
             }
         }
+        .Err(m) => return .Err(m),
     }
-    if host == "localhost" { host = "127.0.0.1" }
-    .Ok(PgDsn { host, port, user, password, database, unix_socket })
+    if dsn.host == "localhost" { dsn.host = "127.0.0.1" }
+    .Ok(dsn)
 }
 
 pub fn dsn_with_database(dsn: PgDsn, new_db: str) -> PgDsn {
-    PgDsn {
-        host: dsn.host.clone(),
-        port: dsn.port,
-        user: dsn.user.clone(),
-        password: dsn.password.clone(),
-        database: new_db.clone(),
-        unix_socket: dsn.unix_socket.clone(),
+    let out = dsn.clone()
+    out.database = new_db.clone()
+    out
+}
+
+fn percent_encode_component(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let hex = "0123456789ABCDEF"
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~'
+        if plain {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((c >> 4).to_u64()))
+            out.push_byte(hex.byte((c & 15).to_u64()))
+        }
     }
+    btest.discover.decode_utf8_ascii_fallback(out.view_of())
 }
 
 pub fn format_pg_dsn(dsn: PgDsn) -> str {
-    let auth = if dsn.password.is_empty() {
-        dsn.user.clone()
-    } else {
-        "${dsn.user}:${dsn.password}"
-    }
-    if !dsn.unix_socket.is_empty() {
-        "postgresql://$auth@/${dsn.database}?host=${dsn.unix_socket}&port=${dsn.port}"
-    } else {
-        "postgresql://$auth@${dsn.host}:${dsn.port}/${dsn.database}"
-    }
+    let user = percent_encode_component(dsn.user)
+    let auth = if dsn.password.is_empty() { user } else { "$user:${percent_encode_component(dsn.password)}" }
+    let query: Vec<str> = []
+    if !dsn.unix_socket.is_empty() { query.push("host=${dsn.unix_socket}"); query.push("port=${dsn.port}") }
+    if !dsn.sslmode.is_empty() { query.push("sslmode=${dsn.sslmode}") }
+    if !dsn.options.is_empty() { query.push("options=${percent_encode_component(dsn.options)}") }
+    let tail = if query.is_empty() { "" } else { "?${std.text.join(query, "&")}" }
+    let host = if dsn.host.contains(":") { "[${dsn.host}]" } else { dsn.host.clone() }
+    let place = if dsn.unix_socket.is_empty() { "$host:${dsn.port}" } else { "" }
+    "postgresql://$auth@$place/${percent_encode_component(dsn.database)}$tail"
+}
+
+/// The variables that carry a DSN to a test: `TEST_POSTGRES_URL` and `DATABASE_URL`, and the libpq set.
+pub fn pg_env_pairs(dsn: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [("TEST_POSTGRES_URL", dsn.clone()), ("DATABASE_URL", dsn.clone())]
+    let .Ok(d) = parse_pg_dsn(dsn) else { return out }
+    out.push(("PGHOST", if d.unix_socket.is_empty() { d.host.clone() } else { d.unix_socket.clone() }))
+    out.push(("PGPORT", "${d.port}"))
+    out.push(("PGUSER", d.user.clone()))
+    out.push(("PGDATABASE", d.database.clone()))
+    if !d.password.is_empty() { out.push(("PGPASSWORD", d.password.clone())) }
+    out
 }
 
 // ---------- Wire Framing Helpers ----------
@@ -521,88 +517,71 @@ fn make_client_nonce(seed: i64) -> str {
     std.enc.base64_str(v.slice(0, 18).view_of(), std.enc.Base64.Standard)
 }
 
-// ---------- Safe `%s` -> `$1..$n` SQL Translator ----------
+// ---------- `%s` -> `$1..$n` SQL Translator ----------
 
+/// Rewrites `%s` to `$n` and `%%` to `%` in the whole text. Like psycopg, it does not skip quotes or comments.
 pub fn translate_pyformat_to_pg_dollar(sql: str) -> (str, u64) {
     let out = std.bytes.Bytes.with_capacity(sql.len() + 16)
     let n = sql.len()
     let i: u64 = 0
     let param_idx: u64 = 0
-    let in_single = false
-    let in_double = false
     while i < n {
         let ch = sql.byte(i)
-        if in_single {
-            out.push_byte(ch)
-            if ch == '\'' {
-                if i + 1 < n && sql.byte(i + 1) == '\'' {
-                    out.push_byte('\'')
-                    i += 2
-                    continue
-                }
-                in_single = false
-            }
-            i += 1
-            continue
-        }
-        if in_double {
-            out.push_byte(ch)
-            if ch == '"' {
-                if i + 1 < n && sql.byte(i + 1) == '"' {
-                    out.push_byte('"')
-                    i += 2
-                    continue
-                }
-                in_double = false
-            }
-            i += 1
-            continue
-        }
-        if ch == '\'' {
-            in_single = true
-            out.push_byte(ch)
-            i += 1
-            continue
-        }
-        if ch == '"' {
-            in_double = true
-            out.push_byte(ch)
-            i += 1
-            continue
-        }
-        if ch == '%' && i + 1 < n {
-            let nxt = sql.byte(i + 1)
-            if nxt == 's' {
+        if ch == '%' && i + 1 < n && (sql.byte(i + 1) == 's' || sql.byte(i + 1) == '%') {
+            if sql.byte(i + 1) == 's' {
                 param_idx += 1
                 out.push_byte('$')
                 out.push_u64(param_idx)
-                i += 2
-                continue
-            }
-            if nxt == '%' {
+            } else {
                 out.push_byte('%')
-                i += 2
-                continue
             }
+            i += 2
+            continue
         }
         out.push_byte(ch)
         i += 1
     }
-    let translated = btest.discover.decode_utf8_ascii_fallback(out.view_of())
-    (translated, param_idx)
+    (btest.discover.decode_utf8_ascii_fallback(out.view_of()), param_idx)
 }
 
 // ---------- Connection Open, Auth & Query Execution ----------
+
+fn pg_open_socket(dsn: PgDsn) -> Result<std.os.Fd, PgError> needs { btest.shim.Shim, std.sys.Net } {
+    if !dsn.unix_socket.is_empty() {
+        let path = "${dsn.unix_socket}/.s.PGSQL.${dsn.port}"
+        let res: Result<std.os.Fd, std.sys.IoError> = provide { std.sys.Unix.Live } {
+            try { Result.Ok(std.sys.Unix.connect(path)?) } catch { e => Result.Err(e) }
+        }
+        return match move res {
+            .Ok(f) => .Ok(move f),
+            .Err(e) => .Err(pg_err("08001", "cannot connect to postgres socket $path: ${std.text.show(e)}")),
+        }
+    }
+    let addr = std.sys.SocketAddr.parse_ip(dsn.host, dsn.port) catch {
+        std.Malformed { .. } => {
+            let ip = btest.shim.resolve_host(dsn.host) ?? ""
+            std.sys.SocketAddr.parse_ip(ip, dsn.port) catch {
+                std.Malformed { .. } => return .Err(pg_err("08001", "cannot resolve postgres host '${dsn.host}'"))
+            }
+        }
+    }
+    let fd = std.sys.Net.connect(addr, .None) catch {
+        e => return .Err(pg_err("08001", "cannot connect to postgres at ${dsn.host}:${dsn.port}: ${std.text.show(e)}"))
+    }
+    .Ok(move fd)
+}
 
 pub fn PgConn.connect(
     dsn: PgDsn,
     autocommit: bool
 ) -> Result<PgConn, PgError> needs { btest.shim.Shim, std.sys.Net } {
-    let addr = std.sys.SocketAddr.parse_ip(dsn.host, dsn.port) catch {
-        std.Malformed { .. } => return .Err(pg_err("08001", "invalid postgres IP address '${dsn.host}' (use IPv4/IPv6 or localhost)"))
+    // Never fall back to plaintext when the caller asked for TLS.
+    if dsn.sslmode == "require" || dsn.sslmode.starts_with("verify-") {
+        return .Err(pg_err("08001", "sslmode=${dsn.sslmode} needs TLS, which the native client does not support"))
     }
-    let fd = std.sys.Net.connect(addr, .None) catch {
-        e => return .Err(pg_err("08001", "cannot connect to postgres at ${dsn.host}:${dsn.port}: ${std.text.show(e)}"))
+    let fd = match pg_open_socket(dsn) {
+        .Ok(f) => move f,
+        .Err(pe) => return .Err(pe),
     }
     errdefer std.sys.Net.close_quiet(move fd)
 
@@ -621,6 +600,12 @@ pub fn PgConn.connect(
     startup_body.push_byte(0u8)
     startup_body.push_str("UTF8")
     startup_body.push_byte(0u8)
+    if !dsn.options.is_empty() {
+        startup_body.push_str("options")
+        startup_body.push_byte(0u8)
+        startup_body.push_str(dsn.options)
+        startup_body.push_byte(0u8)
+    }
     startup_body.push_byte(0u8)
 
     let startup = std.bytes.Bytes.with_capacity(4 + startup_body.len())
@@ -635,6 +620,7 @@ pub fn PgConn.connect(
     let rx = std.bytes.Bytes.new()
     let tx_status: u8 = 'I'
     let backend_pid: u32 = 0
+    let server_version = ""
     let scram_client_nonce = ""
     let scram_client_first_bare = ""
     let scram_expected_srv_sig = ""
@@ -766,7 +752,11 @@ pub fn PgConn.connect(
             if !payload.is_empty() { tx_status = payload[0] }
             break
         } else {
-            // ParameterStatus ('S'), NoticeResponse ('N') — ignore cleanly
+            // Keep server_version from ParameterStatus ('S'). Ignore NoticeResponse ('N').
+            if tag == 'S' {
+                let (pname, next) = read_cstr(payload.view_of(), 0)
+                if pname == "server_version" { server_version = read_cstr(payload.view_of(), next).0 }
+            }
         }
     }
 
@@ -776,6 +766,7 @@ pub fn PgConn.connect(
         autocommit,
         tx_status,
         backend_pid,
+        server_version,
         dsn: dsn.clone(),
         rx_buf: rx,
         tx_rollback_mode: false,
@@ -802,6 +793,7 @@ pub fn PgConn.close(move c: PgConn) needs { std.sys.Net } {
         autocommit: _,
         tx_status: _,
         backend_pid: _,
+        server_version: _,
         dsn: _,
         rx_buf: _,
         tx_rollback_mode: _,
@@ -846,6 +838,22 @@ fn parse_pg_array_text(txt: str, elem_oid: u32) -> Vec<PgVal> {
             out.push(decode_pg_text_cell(elem_oid, buf.view_of()))
             while i < n && inner.byte(i) != ',' { i += 1 }
             if i < n && inner.byte(i) == ',' { i += 1 }
+        } else if inner.byte(i) == '{' {
+            // Nested array: find its closing brace outside quotes.
+            let start = i
+            let depth: u64 = 0
+            let quoted = false
+            while i < n {
+                let c = inner.byte(i)
+                if quoted && c == '\\' { i += 2; continue }
+                if c == '"' { quoted = !quoted }
+                if !quoted && c == '{' { depth += 1 }
+                if !quoted && c == '}' { depth -= 1 }
+                i += 1
+                if depth == 0 { break }
+            }
+            out.push(PgVal.Array(parse_pg_array_text(inner[start..std.num.min(i, n)].clone(), elem_oid)))
+            if i < n && inner.byte(i) == ',' { i += 1 }
         } else {
             let start = i
             while i < n && inner.byte(i) != ',' { i += 1 }
@@ -871,6 +879,9 @@ fn pg_array_elem_oid(oid: u32) -> Option<u32> {
     if oid == 1016 { return .Some(20) }   // int8[]
     if oid == 1021 { return .Some(700) }  // float4[]
     if oid == 1022 { return .Some(701) }  // float8[]
+    if oid == 1231 { return .Some(1700) } // numeric[]
+    if oid == 1182 { return .Some(1082) } // date[]
+    if oid == 1185 { return .Some(1184) } // timestamptz[]
     if oid == 2951 { return .Some(2950) } // uuid[]
     if oid == 3807 { return .Some(3802) } // jsonb[]
     if oid == 199 { return .Some(114) }   // json[]
@@ -885,11 +896,12 @@ fn decode_pg_text_cell(oid: u32, raw: [u8]) -> PgVal {
     if oid == 16 {
         return PgVal.Bool(txt == "t" || txt == "true" || txt == "1")
     }
-    if oid == 20 || oid == 21 || oid == 23 {
+    if oid == 20 || oid == 21 || oid == 23 || oid == 26 {
         let iv: Option<i64> = try std.num.parse_i64(txt)
         if iv is .Some(n) { return PgVal.Int(n) }
     }
-    if oid == 700 || oid == 701 || oid == 1700 {
+    if oid == 1700 { return PgVal.Numeric(txt) }
+    if oid == 700 || oid == 701 {
         let fv: Option<f64> = try std.num.parse_f64(txt)
         if fv is .Some(f) { return PgVal.Float(f) }
     }
@@ -932,7 +944,7 @@ fn collect_until_ready(
 ) -> Result<PgQueryResult, PgError> needs { std.sys.Net } {
     let cols: Vec<PgColumn> = []
     let rows: Vec<Vec<PgVal>> = []
-    let cmd_tag = ""
+    let done: Vec<PgQueryResult> = []
     let first_err: Option<PgError> = .None
 
     loop {
@@ -990,7 +1002,13 @@ fn collect_until_ready(
             }
         } else if tag == 'C' {
             let (ct, _) = read_cstr(payload.view_of(), 0)
-            cmd_tag = ct
+            let set_rows = std.mem.take(mut rows)
+            done.push(PgQueryResult {
+                columns: std.mem.take(mut cols),
+                rowcount: parse_command_tag_rowcount(ct, set_rows.len()),
+                rows: set_rows,
+                command_tag: ct,
+            })
         } else if tag == 'E' {
             if first_err is .None {
                 first_err = .Some(parse_error_response(payload.view_of()))
@@ -1006,13 +1024,13 @@ fn collect_until_ready(
     if first_err is .Some(err) {
         return .Err(err)
     }
-    let rc = parse_command_tag_rowcount(cmd_tag, rows.len())
-    .Ok(PgQueryResult {
-        columns: cols,
-        rows,
-        command_tag: cmd_tag,
-        rowcount: rc,
-    })
+    if done.is_empty() {
+        return .Ok(PgQueryResult { columns: cols, rows, command_tag: "", rowcount: -1 })
+    }
+    let more = done.slice(1, done.len())
+    let first = done[0].clone()
+    first.more = more
+    .Ok(first)
 }
 
 pub fn PgConn.simple_query(mut c: PgConn, sql: str) -> Result<PgQueryResult, PgError> needs { std.sys.Net } {
@@ -1120,6 +1138,19 @@ pub fn PgConn.execute(
     sql: str,
     params: Vec<Option<str>>
 ) -> Result<PgQueryResult, PgError> needs { std.sys.Net } {
+    if params.is_empty() { return c.execute_typed(sql, []) }
+    let typed: Vec<PgParam> = []
+    for p in params { typed.push(PgParam { oid: 0, text: p.clone() }) }
+    let (pg_sql, _) = translate_pyformat_to_pg_dollar(sql)
+    c.execute_typed(pg_sql, typed)
+}
+
+/// Runs SQL that already uses `$1..$n`. No parameters means the simple protocol, which allows several statements.
+pub fn PgConn.execute_typed(
+    mut c: PgConn,
+    sql: str,
+    params: Vec<PgParam>
+) -> Result<PgQueryResult, PgError> needs { std.sys.Net } {
     if c.closed {
         return .Err(pg_err("08003", "connection is closed"))
     }
@@ -1145,14 +1176,15 @@ pub fn PgConn.execute(
     }
 
     // Extended Query protocol: Parse ('P') -> Bind ('B') -> Describe ('D') -> Execute ('E') -> Sync ('S')
-    let (pg_sql, _) = translate_pyformat_to_pg_dollar(trimmed)
+    if params.len() > 65535 { return .Err(pg_err("54023", "a query takes at most 65535 parameters")) }
 
-    // 1. Parse ('P'): unnamed statement "", query, 0 param OIDs
+    // 1. Parse ('P'): unnamed statement "", query, one OID per parameter (0 = inferred by the server)
     let p_body = std.bytes.Bytes.new()
     p_body.push_byte(0u8)
-    p_body.push_str(pg_sql)
+    p_body.push_str(trimmed)
     p_body.push_byte(0u8)
-    p_body.push_u16_be(0u16)
+    p_body.push_u16_be(params.len().to_u16())
+    for pm in params { p_body.push_u32_be(pm.oid) }
     if send_tagged_msg(c.fd, 'P', p_body.view_of()) is .Err(pe) { c.closed = true; return .Err(pe) }
 
     // 2. Bind ('B'): unnamed portal "", unnamed stmt "", 0 param format codes (all text), N params, 0 result format codes (all text)
@@ -1162,7 +1194,7 @@ pub fn PgConn.execute(
     b_body.push_u16_be(0u16)
     b_body.push_u16_be(params.len().to_u16())
     for pm in params {
-        match pm {
+        match pm.text {
             .None => b_body.push_u32_be(0xffffffffu32),
             .Some(s) => {
                 let sb = std.bytes.of_str(s)
@@ -1293,15 +1325,20 @@ pub fn init_pg_template_pool_with_opts(
 
     let need_migrate = false
     let template_reused = false
+    let conn_res = PgConn.connect(admin_dsn, true)
+    let conn = match move conn_res {
+        .Ok(c) => move c,
+        .Err(e) => return .Err("pg-pool connect failed: ${e.message}"),
+    }
+    defer PgConn.close(move conn)
+    // Two btest processes can want the same template. The lock lasts until this connection closes, so the
+    // second one waits for finished migrations. The loopback simulator has no such lock.
+    let lock_key: u64 = 7
+    for b in std.bytes.of_str(tpl_db).view_of() { lock_key = (lock_key * 31 + b.to_u64()) % 2147483647 }
+    let locked = conn.simple_query("SELECT pg_advisory_lock($lock_key)").is_ok()
+    let has_work = !migrations_dir.is_empty() || !init_sql.trim().is_empty()
     {
-        let conn_res = PgConn.connect(admin_dsn, true)
-        let conn = match move conn_res {
-            .Ok(c) => move c,
-            .Err(e) => return .Err("pg-pool connect failed: ${e.message}"),
-        }
-        defer PgConn.close(move conn)
-
-        // Check if template DB already exists and whether its migration hash matches
+        // The comment is written after the last migration. A template without it is stale or half built.
         let expected_tag = "btest_mig:$short_hash"
         let check_res = match conn.execute("SELECT 1 FROM pg_database WHERE datname = %s", [.Some(tpl_db.clone())]) {
             .Ok(r) => r,
@@ -1313,8 +1350,7 @@ pub fn init_pg_template_pool_with_opts(
             }
             let _ = conn.simple_query("ALTER DATABASE $tpl_db WITH IS_TEMPLATE true")
             need_migrate = true
-        } else if !template_name_override.trim().is_empty() {
-            // Custom template name: check COMMENT ON DATABASE to detect 1-byte migration edits
+        } else {
             let tag_matches = match conn.execute(
                 "SELECT shobj_description(oid, 'pg_database') FROM pg_database WHERE datname = %s",
                 [.Some(tpl_db.clone())]
@@ -1336,13 +1372,15 @@ pub fn init_pg_template_pool_with_opts(
                 let _ = conn.simple_query("ALTER DATABASE $tpl_db WITH IS_TEMPLATE true")
                 need_migrate = true
             }
-        } else {
-            template_reused = true
         }
     }
+    // Without the lock this connection has no more work, and a one-client test server needs it closed.
+    if !locked {
+        if need_migrate && !has_work { let _ = conn.simple_query("COMMENT ON DATABASE $tpl_db IS 'btest_mig:$short_hash'") }
+        conn.terminate()
+    }
 
-    // Apply SQL migrations once into template DB (after admin conn closed)
-    if need_migrate && (!migrations_dir.is_empty() || !init_sql.trim().is_empty()) {
+    if need_migrate && has_work {
         let abs_mig = if migrations_dir.is_empty() {
             ""
         } else if migrations_dir.starts_with("/") {
@@ -1351,41 +1389,41 @@ pub fn init_pg_template_pool_with_opts(
             std.path.join(repo, migrations_dir)
         }
         let sql_files = collect_sorted_sql_files(abs_mig)
-        if !sql_files.is_empty() || !init_sql.trim().is_empty() {
-            let tpl_conn_res = PgConn.connect(dsn_with_database(admin_dsn, tpl_db), true)
-            let tpl_conn = match move tpl_conn_res {
-                .Ok(c) => move c,
-                .Err(e) => return .Err("pg-pool connect to template DB failed: ${e.message}"),
-            }
-            defer PgConn.close(move tpl_conn)
-            // Ensure standard schema_migrations ledger table exists before replaying SQL files
-            let _ = tpl_conn.simple_query(
-                "CREATE TABLE IF NOT EXISTS schema_migrations (filename TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP)"
-            )
-            for fname in sql_files {
-                let full = std.path.join(abs_mig, fname)
-                let sql_txt = std.sys.Fs.read_text(full) catch {
-                    std.sys.IoError { .. } => return .Err("pg-pool cannot read migration '$fname'")
-                    std.Malformed { .. } => return .Err("pg-pool invalid UTF-8 in migration '$fname'")
-                }
-                if !sql_txt.trim().is_empty() {
-                    if tpl_conn.simple_query(sql_txt) is .Err(e) {
-                        return .Err("pg-pool migration '$fname' failed: ${e.message}")
-                    }
-                    let _ = tpl_conn.execute(
-                        "INSERT INTO schema_migrations (filename) VALUES (%s) ON CONFLICT (filename) DO NOTHING",
-                        [.Some(fname.clone())]
-                    )
-                }
-            }
-            if !init_sql.trim().is_empty() {
-                if tpl_conn.simple_query(init_sql) is .Err(e) {
-                    return .Err("pg-pool --pg-init-sql failed: ${e.message}")
-                }
-            }
-            // Stamp migration hash onto the template database comment on the same connection
-            let _ = tpl_conn.simple_query("COMMENT ON DATABASE $tpl_db IS 'btest_mig:$short_hash'")
+        let tpl_conn_res = PgConn.connect(dsn_with_database(admin_dsn, tpl_db), true)
+        let tpl_conn = match move tpl_conn_res {
+            .Ok(c) => move c,
+            .Err(e) => return .Err("pg-pool connect to template DB failed: ${e.message}"),
         }
+        defer PgConn.close(move tpl_conn)
+        // Ensure standard schema_migrations ledger table exists before replaying SQL files
+        let _ = tpl_conn.simple_query(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (filename TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+        )
+        for fname in sql_files {
+            let full = std.path.join(abs_mig, fname)
+            let sql_txt = std.sys.Fs.read_text(full) catch {
+                std.sys.IoError { .. } => return .Err("pg-pool cannot read migration '$fname'")
+                std.Malformed { .. } => return .Err("pg-pool invalid UTF-8 in migration '$fname'")
+            }
+            if !sql_txt.trim().is_empty() {
+                if tpl_conn.simple_query(sql_txt) is .Err(e) {
+                    return .Err("pg-pool migration '$fname' failed: ${e.message}")
+                }
+                let _ = tpl_conn.execute(
+                    "INSERT INTO schema_migrations (filename) VALUES (%s) ON CONFLICT (filename) DO NOTHING",
+                    [.Some(fname.clone())]
+                )
+            }
+        }
+        if !init_sql.trim().is_empty() {
+            if tpl_conn.simple_query(init_sql) is .Err(e) {
+                return .Err("pg-pool --pg-init-sql failed: ${e.message}")
+            }
+        }
+        // Stamp migration hash onto the template database comment on the same connection
+        let _ = tpl_conn.simple_query("COMMENT ON DATABASE $tpl_db IS 'btest_mig:$short_hash'")
+    } else if need_migrate && locked {
+        let _ = conn.simple_query("COMMENT ON DATABASE $tpl_db IS 'btest_mig:$short_hash'")
     }
 
     .Ok(PgTemplatePool {
@@ -1556,33 +1594,6 @@ fn srv_send_rows(fd: std.os.Fd, cols: Vec<(str, u32)>, rows: Vec<Vec<Option<str>
     srv_send_cmd_complete(fd, cmd_tag)
 }
 
-fn srv_pg_dollar_to_sqlite_qmark(sql: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(sql.len())
-    let n = sql.len()
-    let i: u64 = 0
-    let in_sq = false
-    while i < n {
-        let ch = sql.byte(i)
-        if ch == '\'' {
-            in_sq = !in_sq
-            out.push_byte(ch)
-            i += 1
-            continue
-        }
-        if !in_sq && ch == '$' && i + 1 < n && sql.byte(i + 1) >= '0' && sql.byte(i + 1) <= '9' {
-            out.push_byte('?')
-            i += 1
-            while i < n && sql.byte(i) >= '0' && sql.byte(i) <= '9' {
-                i += 1
-            }
-            continue
-        }
-        out.push_byte(ch)
-        i += 1
-    }
-    btest.discover.decode_utf8_ascii_fallback(out.view_of())
-}
-
 fn srv_db_file(data_dir: str, db_name: str) -> str {
     std.path.join(data_dir, "$db_name.sqlite")
 }
@@ -1621,298 +1632,44 @@ fn srv_bsqlite_err_sqlstate(db: bsqlite.Database, msg: str) -> str {
     "42601"
 }
 
-fn srv_exec_sql(
-    fd: std.os.Fd,
-    mut db: bsqlite.Database,
-    data_dir: str,
-    raw_sql: str,
-    params: Vec<Option<str>>,
-    mut tx_status: u8
-) -> bool needs { std.sys.Fs, std.sys.Net } {
-    let sql = raw_sql.trim()
-    while sql.ends_with(";") {
-        sql = sql[0..(sql.len() - 1)].trim()
+/// Text form of a parameter that the client sent in binary format.
+fn srv_binary_text(oid: u32, b: [u8]) -> str {
+    if oid == 16 && b.len() == 1 { return if b[0] == 0 { "f" } else { "t" } }
+    if (oid == 20 || oid == 21 || oid == 23 || oid == 26) && !b.is_empty() && b.len() <= 8 {
+        let n: i64 = if b[0] >= 128 { -1 } else { 0 }
+        for x in b { n = (n << 8) | x.to_i64() }
+        return "$n"
     }
-    if sql.is_empty() {
-        return srv_send_msg(fd, 'I', [])
+    if oid == 701 && b.len() == 8 {
+        let bits: u64 = 0
+        for x in b { bits = (bits << 8) | x.to_u64() }
+        return std.text.show(std.f64.from_bits(bits))
     }
-    let upper = btest.bpy.str_to_upper(sql)
+    if oid == 700 && b.len() == 4 { return std.text.show(std.f32.from_bits(read_u32_be(b, 0))) }
+    if oid == 3802 && !b.is_empty() { return btest.discover.decode_utf8_ascii_fallback(b[1..b.len()]) }
+    btest.discover.decode_utf8_ascii_fallback(b)
+}
 
-    // Handle `SELECT shobj_description(oid, 'pg_database') FROM pg_database WHERE datname = ...`
-    if upper.contains("SHOBJ_DESCRIPTION") && upper.contains("FROM PG_DATABASE") {
-        let target_db = if !params.is_empty() {
-            params[0].clone() ?? ""
-        } else if (try sql.find("'")) is .Ok(q1) {
-            let rest = sql[(q1 + 1)..sql.len()].clone()
-            if (try rest.find("'")) is .Ok(q2) { rest[0..q2].clone() } else { "" }
-        } else { "" }
-        let cpath = srv_db_comment_file(data_dir, target_db)
-        let ctxt_opt: Option<str> = try std.sys.Fs.read_text(cpath)
-        let rows: Vec<Vec<Option<str>>> = match ctxt_opt {
-            .Some(ctxt) => if !ctxt.is_empty() { [[.Some(ctxt)]] } else { [[.None]] },
-            .None => [[.None]],
-        }
-        return srv_send_rows(fd, [("shobj_description", 25)], rows, "SELECT 1")
-    }
-
-    // Handle `COMMENT ON DATABASE <name> IS '<val>'`
-    if upper.starts_with("COMMENT ON DATABASE ") {
-        let rest = sql[20..sql.len()].trim()
-        if (try btest.bpy.str_to_upper(rest).find(" IS ")) is .Ok(is_pos) {
-            let db_n = rest[0..is_pos].trim().replace("\"", "")
-            let val_raw = rest[(is_pos + 4)..rest.len()].trim()
-            let val = if val_raw.len() >= 2 && val_raw.starts_with("'") && val_raw.ends_with("'") {
-                val_raw[1..(val_raw.len() - 1)].clone()
-            } else { val_raw }
-            if (try std.sys.write_text(srv_db_comment_file(data_dir, db_n), val)) is .Err(_) {
-                return srv_send_error(fd, "58030", "failed to persist database comment")
-            }
-        }
-        return srv_send_cmd_complete(fd, "COMMENT")
-    }
-
-    // Handle `SELECT 1 FROM pg_database WHERE datname = ...`
-    if upper.contains("FROM PG_DATABASE") && upper.contains("DATNAME") {
-        let target_db = if !params.is_empty() {
-            params[0].clone() ?? ""
-        } else if (try sql.find("'")) is .Ok(q1) {
-            let rest = sql[(q1 + 1)..sql.len()].clone()
-            if (try rest.find("'")) is .Ok(q2) { rest[0..q2].clone() } else { "" }
-        } else { "" }
-        let exists = !target_db.is_empty() && (std.sys.Fs.exists(srv_db_file(data_dir, target_db)) catch { std.sys.IoError { .. } => false })
-        let rows: Vec<Vec<Option<str>>> = if exists { [[.Some("1")]] } else { [] }
-        return srv_send_rows(fd, [("?column?", 23)], rows, "SELECT ${rows.len()}")
-    }
-
-    // Handle `CREATE DATABASE <name> [TEMPLATE <tpl>]`
-    if upper.starts_with("CREATE DATABASE ") {
-        let rest = sql[16..sql.len()].trim()
-        let toks: Vec<str> = []
-        for t in rest.split(" ") {
-            let tt = t.trim()
-            if !tt.is_empty() { toks.push(tt) }
-        }
-        if toks.is_empty() {
-            return srv_send_error(fd, "42601", "syntax error in CREATE DATABASE")
-        }
-        let new_db = toks[0].replace("\"", "")
-        let dst_path = srv_db_file(data_dir, new_db)
-        if toks.len() >= 3 && btest.bpy.str_to_upper(toks[1]) == "TEMPLATE" {
-            let tpl_name = toks[2].replace("\"", "")
-            let src_path = srv_db_file(data_dir, tpl_name)
-            let data = std.sys.Fs.read(src_path) catch {
-                std.sys.IoError { .. } => return srv_send_error(fd, "3D000", "template database \"$tpl_name\" does not exist")
-            }
-            let w_res = try std.sys.Fs.write(dst_path, data)
-            if w_res is .Err(_) {
-                return srv_send_error(fd, "58030", "failed to clone template database")
-            }
-        } else {
-            let created = bsqlite.Database.open_rw(dst_path) catch {
-                e => return srv_send_error(fd, "58030", "failed to create database: ${bsqlite.error_text(e)}")
-            }
-            bsqlite.Database.close(move created)
-        }
-        return srv_send_cmd_complete(fd, "CREATE DATABASE")
-    }
-
-    // Handle `DROP DATABASE [IF EXISTS] <name> [WITH (FORCE)]`
-    if upper.starts_with("DROP DATABASE ") {
-        let rest = sql[14..sql.len()].trim()
-        let toks: Vec<str> = []
-        for t in rest.split(" ") {
-            let tt = t.trim()
-            if !tt.is_empty() { toks.push(tt) }
-        }
-        let idx: u64 = 0
-        if toks.len() >= 2 && btest.bpy.str_to_upper(toks[0]) == "IF" && btest.bpy.str_to_upper(toks[1]) == "EXISTS" {
-            idx = 2
-        }
-        if idx < toks.len() {
-            let target = toks[idx].replace("\"", "")
-            let p = srv_db_file(data_dir, target)
-            if (try std.sys.Fs.remove(p)) is .Err(_) {
-                // Missing DB file is ignored for DROP DATABASE IF EXISTS
-            }
-            if (try std.sys.Fs.remove(srv_db_comment_file(data_dir, target))) is .Err(_) {
-                // Missing comment sidecar is ignored for DROP DATABASE IF EXISTS
-            }
-        }
-        return srv_send_cmd_complete(fd, "DROP DATABASE")
-    }
-
-    // Handle `ALTER DATABASE ...` and `RESET ALL` cleanly on loopback server
-    if upper.starts_with("ALTER DATABASE ") {
-        return srv_send_cmd_complete(fd, "ALTER DATABASE")
-    }
-    if upper == "RESET ALL" || upper.starts_with("RESET ") {
-        return srv_send_cmd_complete(fd, "RESET")
-    }
-
-    // Transaction & savepoint commands
-    if upper == "BEGIN" || upper.starts_with("BEGIN ") {
-        if (try db.exec("BEGIN")) is .Err(_) {
-            // Nested BEGIN ignored cleanly
-        }
-        tx_status = 'T'
-        return srv_send_cmd_complete(fd, "BEGIN")
-    }
-    if upper.starts_with("SAVEPOINT ") {
-        if (try db.exec(sql)) is .Err(_) {
-            // Savepoint outside active SQLite tx ignored cleanly
-        }
-        return srv_send_cmd_complete(fd, "SAVEPOINT")
-    }
-    if upper.starts_with("RELEASE SAVEPOINT ") {
-        if (try db.exec(sql)) is .Err(_) {
-            // Already released
-        }
-        return srv_send_cmd_complete(fd, "RELEASE")
-    }
-    if upper.starts_with("ROLLBACK TO SAVEPOINT ") {
-        if (try db.exec(sql)) is .Err(_) {
-            // Savepoint rollback ignored outside tx
-        }
-        if tx_status == 'E' { tx_status = 'T' }
-        return srv_send_cmd_complete(fd, "ROLLBACK")
-    }
-    if upper == "COMMIT" {
-        if (try db.exec("COMMIT")) is .Err(_) {
-            // No active SQLite tx
-        }
-        tx_status = 'I'
-        return srv_send_cmd_complete(fd, "COMMIT")
-    }
-    if upper == "ROLLBACK" {
-        if (try db.exec("ROLLBACK")) is .Err(_) {
-            // No active SQLite tx
-        }
-        tx_status = 'I'
-        return srv_send_cmd_complete(fd, "ROLLBACK")
-    }
-
-    // Support multiple `;`-separated DDL statements in simple query (e.g. migrations)
-    if params.is_empty() && sql.contains(";") {
-        let stmts = sql.split(";")
-        let last_tag = "OK"
-        for st in stmts {
-            let part = st.trim()
-            if part.is_empty() { continue }
-            let _ = db.exec(part) catch {
-                e => {
-                    if tx_status == 'T' { tx_status = 'E' }
-                    let msg = bsqlite.error_text(e)
-                    let code = srv_bsqlite_err_sqlstate(db, msg)
-                    return srv_send_error(fd, code, msg)
-                }
-            }
-            last_tag = "CREATE TABLE"
-        }
-        return srv_send_cmd_complete(fd, last_tag)
-    }
-
-    let q_sql = srv_pg_dollar_to_sqlite_qmark(sql)
-    let bparams: Vec<bsqlite.OwnedVal> = []
-    for pm in params {
-        match pm {
-            .None => bparams.push(bsqlite.OwnedVal.Null),
-            .Some(s) => {
-                // Keep numeric strings as ints if pure digits? No, text/int binding works cleanly in SQLite;
-                // convert exact integers so ORDER BY / arithmetic works natively.
-                let iv: Option<i64> = try std.num.parse_i64(s)
-                if iv is .Some(n) && "${n}" == s {
-                    bparams.push(bsqlite.OwnedVal.Int(n))
-                } else {
-                    bparams.push(bsqlite.OwnedVal.text(s))
-                }
-            }
+/// The password that logs `user` in: the server's own user, or a role that `CREATE ROLE ... LOGIN PASSWORD` made.
+fn srv_password(cfg: LoopbackPgConfig, database: str, user: str) -> Option<str> needs { std.sys.Fs } {
+    if user == cfg.user { return .Some(cfg.password.clone()) }
+    let path = srv_db_file(cfg.data_dir, database)
+    if !(std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }) { return .None }
+    let db = bsqlite.Database.open_rw(path) catch {
+        e => {
+            // The client sees the same error as for a wrong password; PostgreSQL does not say more either.
+            let _reason = bsqlite.error_text(e)
+            return .None
         }
     }
-
-    let is_select = upper.starts_with("SELECT") || upper.starts_with("WITH") || upper.contains(" RETURNING ")
-    if is_select {
-        let rs = if bparams.is_empty() {
-            db.query(q_sql) catch {
-                e => {
-                    if tx_status == 'T' { tx_status = 'E' }
-                    let msg = bsqlite.error_text(e)
-                    let code = srv_bsqlite_err_sqlstate(db, msg)
-                    return srv_send_error(fd, code, msg)
-                }
-            }
-        } else {
-            db.query_params(q_sql, bparams.view_of()) catch {
-                e => {
-                    if tx_status == 'T' { tx_status = 'E' }
-                    let msg = bsqlite.error_text(e)
-                    let code = srv_bsqlite_err_sqlstate(db, msg)
-                    return srv_send_error(fd, code, msg)
-                }
-            }
-        }
-
-        let cols: Vec<(str, u32)> = []
-        let ci: u64 = 0
-        while ci < rs.columns.len() {
-            let oid: u32 = if rs.len() > 0 {
-                match rs.cell(0, ci) {
-                    .Some(bsqlite.OwnedVal.Int(_)) => 23,
-                    .Some(bsqlite.OwnedVal.Real(_)) => 701,
-                    _ => 25,
-                }
-            } else { 25 }
-            cols.push((rs.columns[ci].name.clone(), oid))
-            ci += 1
-        }
-        let out_rows: Vec<Vec<Option<str>>> = []
-        let ri: u64 = 0
-        while ri < rs.len() {
-            let row: Vec<Option<str>> = []
-            for c_idx in 0u64..cols.len() {
-                match rs.cell(ri, c_idx) {
-                    .Some(bsqlite.OwnedVal.Null) | .None => row.push(.None),
-                    .Some(bsqlite.OwnedVal.Int(n)) => row.push(.Some("$n")),
-                    .Some(bsqlite.OwnedVal.Real(f)) => row.push(.Some("${std.text.show(f)}")),
-                    .Some(bsqlite.OwnedVal.Text(bs)) => row.push(.Some(btest.discover.decode_utf8_ascii_fallback(bs.view_of()))),
-                    .Some(bsqlite.OwnedVal.Blob(bs)) => row.push(.Some("\\x${std.enc.hex_str(bs.view_of())}")),
-                }
-            }
-            out_rows.push(row)
-            ri += 1
-        }
-        return srv_send_rows(fd, cols, out_rows, "SELECT ${out_rows.len()}")
+    defer bsqlite.Database.close(move db)
+    match sim_load(mut db) {
+        .Ok(cat) => match sim_find_role(cat, user) {
+            .Some(r) => if r.login && !r.password.is_empty() { .Some(r.password.clone()) } else { .None },
+            .None => .None,
+        },
+        .Err(_) => .None,
     }
-
-    if bparams.is_empty() {
-        let _ = db.exec(q_sql) catch {
-            e => {
-                if tx_status == 'T' { tx_status = 'E' }
-                let msg = bsqlite.error_text(e)
-                let code = srv_bsqlite_err_sqlstate(db, msg)
-                return srv_send_error(fd, code, msg)
-            }
-        }
-    } else {
-        let _ = db.exec_params(q_sql, bparams.view_of()) catch {
-            e => {
-                if tx_status == 'T' { tx_status = 'E' }
-                let msg = bsqlite.error_text(e)
-                let code = srv_bsqlite_err_sqlstate(db, msg)
-                return srv_send_error(fd, code, msg)
-            }
-        }
-    }
-    let chg = db.changes()
-    let tag = if upper.starts_with("INSERT") {
-        "INSERT 0 $chg"
-    } else if upper.starts_with("UPDATE") {
-        "UPDATE $chg"
-    } else if upper.starts_with("DELETE") {
-        "DELETE $chg"
-    } else {
-        "OK"
-    }
-    srv_send_cmd_complete(fd, tag)
 }
 
 fn srv_handle_client(
@@ -1923,11 +1680,19 @@ fn srv_handle_client(
     let rx = std.bytes.Bytes.new()
 
     // Read StartupMessage: 4-byte length + payload
-    let .Ok(len_hdr) = recv_exact(fd, mut rx, 4) else { return () }
-    let startup_len = read_u32_be(len_hdr.view_of(), 0).to_u64()
-    if startup_len < 8 || startup_len > 65536 { return () }
-    let .Ok(payload) = recv_exact(fd, mut rx, startup_len - 4) else { return () }
-    let proto = read_u32_be(payload.view_of(), 0)
+    let payload: Vec<u8> = []
+    let proto: u32 = 0
+    loop {
+        let .Ok(len_hdr) = recv_exact(fd, mut rx, 4) else { return () }
+        let startup_len = read_u32_be(len_hdr.view_of(), 0).to_u64()
+        if startup_len < 8 || startup_len > 65536 { return () }
+        let .Ok(body) = recv_exact(fd, mut rx, startup_len - 4) else { return () }
+        payload = body
+        proto = read_u32_be(payload.view_of(), 0)
+        // libpq first asks for TLS (80877103) or GSS encryption (80877104). `N` means: go on in clear text.
+        if proto != 80877103u32 && proto != 80877104u32 { break }
+        if (try std.sys.Net.send(fd, ['N'])) is .Err(_) { return () }
+    }
     if proto != 196608u32 {
         let _ = srv_send_error(fd, "0A000", "unsupported protocol version")
         return ()
@@ -2003,12 +1768,13 @@ fn srv_handle_client(
     let got_proof = client_final[(ppos + 3)..client_final.len()].clone()
     let auth_msg = "$client_first_bare,$srv_first,$client_final_no_proof"
 
-    let expected_res = scram_compute_proofs(cfg.password, srv_salt.view_of(), iters, auth_msg)
+    let password = srv_password(cfg, database, user)
+    let expected_res = scram_compute_proofs(password ?? "", srv_salt.view_of(), iters, auth_msg)
     let .Ok((expected_proof, srv_sig_b64)) = expected_res else {
         let _ = srv_send_error(fd, "28P01", "server SCRAM compute error")
         return ()
     }
-    if user != cfg.user || got_proof != expected_proof {
+    if password.is_none() || got_proof != expected_proof {
         let _ = srv_send_error(fd, "28P01", "password authentication failed for user \"$user\"")
         return ()
     }
@@ -2022,6 +1788,17 @@ fn srv_handle_client(
     let ok_msg = std.bytes.Bytes.new()
     ok_msg.push_u32_be(0u32)
     if !srv_send_msg(fd, 'R', ok_msg.view_of()) { return () }
+    for (k, v) in [
+        ("server_version", "16.0"), ("server_encoding", "UTF8"), ("client_encoding", "UTF8"), ("DateStyle", "ISO, MDY"),
+        ("TimeZone", "UTC"), ("integer_datetimes", "on"), ("standard_conforming_strings", "on"),
+    ] {
+        let ps = std.bytes.Bytes.new()
+        ps.push_str(k)
+        ps.push_byte(0u8)
+        ps.push_str(v)
+        ps.push_byte(0u8)
+        if !srv_send_msg(fd, 'S', ps.view_of()) { return () }
+    }
     if !srv_send_ready(fd, 'I') { return () }
 
     let db_path = srv_db_file(cfg.data_dir, database)
@@ -2035,7 +1812,11 @@ fn srv_handle_client(
 
     let tx_status: u8 = 'I'
     let parsed_sql = ""
-    let bound_params: Vec<Option<str>> = []
+    let parsed_oids: Vec<u32> = []
+    // Prepared statements by name; the unnamed one is "".
+    let prepared = Map.new<str, (str, Vec<u32>)>()
+    let bound_params: Vec<SimParam> = []
+    let session = sim_session_new(user, database, cfg.user)
 
     loop {
         let .Ok((tag, body)) = read_backend_msg(fd, mut rx) else { break }
@@ -2043,20 +1824,33 @@ fn srv_handle_client(
             break
         } else if tag == 'Q' {
             let (qsql, _) = read_cstr(body.view_of(), 0)
-            let _ = srv_exec_sql(fd, mut db, cfg.data_dir, qsql, [], mut tx_status)
+            let _ = srv_exec_sql(fd, mut db, cfg.data_dir, mut session, qsql, [], mut tx_status)
             if !srv_send_ready(fd, tx_status) { break }
         } else if tag == 'P' {
-            let (_, n1) = read_cstr(body.view_of(), 0) // stmt name
-            let (qsql, _) = read_cstr(body.view_of(), n1)
-            parsed_sql = qsql
+            let (stmt_name, n1) = read_cstr(body.view_of(), 0)
+            let (qsql, n2) = read_cstr(body.view_of(), n1)
+            let oids: Vec<u32> = []
+            if n2 + 2 <= body.len() {
+                let count = read_u16_be(body.view_of(), n2).to_u64()
+                for k in 0u64..count { if n2 + 6 + k * 4 <= body.len() { oids.push(read_u32_be(body.view_of(), n2 + 2 + k * 4)) } }
+            }
+            prepared.insert(stmt_name, (qsql, oids))
             if !srv_send_msg(fd, '1', []) { break }
         } else if tag == 'B' {
             let (_, n1) = read_cstr(body.view_of(), 0) // portal
-            let (_, n2) = read_cstr(body.view_of(), n1) // stmt
+            let (stmt_name, n2) = read_cstr(body.view_of(), n1)
+            let .Some((sql, oids)) = prepared.lookup(stmt_name) else {
+                let _ = srv_send_error(fd, "26000", "prepared statement \"$stmt_name\" does not exist")
+                continue
+            }
+            parsed_sql = sql.clone()
+            parsed_oids = oids.clone()
             let pos2 = n2
             bound_params.clear()
+            let binary: Vec<bool> = []
             if pos2 + 2 <= body.len() {
                 let nfmt = read_u16_be(body.view_of(), pos2).to_u64()
+                for k in 0u64..nfmt { if pos2 + 4 + k * 2 <= body.len() { binary.push(read_u16_be(body.view_of(), pos2 + 2 + k * 2) == 1) } }
                 pos2 += 2 + nfmt * 2
             }
             if pos2 + 2 <= body.len() {
@@ -2066,13 +1860,16 @@ fn srv_handle_client(
                 while pi < nparams && pos2 + 4 <= body.len() {
                     let plen = read_i32_be(body.view_of(), pos2)
                     pos2 += 4
+                    let oid = if pi < parsed_oids.len() { parsed_oids[pi] } else { 0 }
                     if plen < 0 {
-                        bound_params.push(.None)
+                        bound_params.push(SimParam { oid, text: .None })
                     } else {
                         let ulen = plen.to_u64()
                         let end = std.num.min(pos2 + ulen, body.len())
-                        let s = btest.discover.decode_utf8_ascii_fallback(body.view_of()[pos2..end])
-                        bound_params.push(.Some(s))
+                        let is_bin = if binary.len() == 1 { binary[0] } else { pi < binary.len() && binary[pi] }
+                        let s = if is_bin { srv_binary_text(oid, body.view_of()[pos2..end]) }
+                            else { btest.discover.decode_utf8_ascii_fallback(body.view_of()[pos2..end]) }
+                        bound_params.push(SimParam { oid, text: .Some(s) })
                         pos2 = end
                     }
                     pi += 1
@@ -2082,7 +1879,11 @@ fn srv_handle_client(
         } else if tag == 'D' {
             // RowDescription will be emitted on Execute ('E')
         } else if tag == 'E' {
-            let _ = srv_exec_sql(fd, mut db, cfg.data_dir, parsed_sql, bound_params, mut tx_status)
+            if !srv_exec_sql(fd, mut db, cfg.data_dir, mut session, parsed_sql, bound_params, mut tx_status) { break }
+        } else if tag == 'C' {
+            let (stmt_name, _) = read_cstr(body.view_of(), std.num.min(1, body.len()))
+            if !body.is_empty() && body[0] == 'S' { let _ = prepared.remove(stmt_name) }
+            if !srv_send_msg(fd, '3', []) { break }
         } else if tag == 'S' {
             if !srv_send_ready(fd, tx_status) { break }
         }
@@ -2333,4 +2134,17 @@ test "stage4c SQLSTATE hierarchy, array OID decoding and multi-statement migrati
             std.tasks.Task.join_ok(move srv)
         }
     }
+}
+
+test "DSN forms: URL, conninfo with quotes, percent escapes, socket host and the variables for tests" {
+    let .Ok(a) = parse_pg_dsn("postgresql://us%40er:p%2Fw@[::1]:6543/my%20db?sslmode=disable") else { assert false; return () }
+    assert a.user == "us@er" && a.password == "p/w" && a.host == "::1" && a.port == 6543 && a.database == "my db" && a.sslmode == "disable"
+    let .Ok(again) = parse_pg_dsn(format_pg_dsn(a)) else { assert false; return () }
+    assert again.user == a.user && again.password == a.password && again.host == a.host && again.database == a.database
+    let .Ok(b) = parse_pg_dsn("host=/tmp/sock dbname='a b' user=u password='it\\'s'") else { assert false; return () }
+    assert b.unix_socket == "/tmp/sock" && b.database == "a b" && b.password == "it's"
+    assert parse_pg_dsn("postgresql://h:port/x") is .Err(_)
+    let vars: Vec<str> = []
+    for (k, v) in pg_env_pairs("postgresql://u:p@h:1/d") { vars.push("$k=$v") }
+    assert std.text.join(vars, " ") == "TEST_POSTGRES_URL=postgresql://u:p@h:1/d DATABASE_URL=postgresql://u:p@h:1/d PGHOST=h PGPORT=1 PGUSER=u PGDATABASE=d PGPASSWORD=p"
 }

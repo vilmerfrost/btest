@@ -1,0 +1,587 @@
+namespace btest.bpy
+
+// `psycopg` 3 semantics for the `bpy` VM on top of the native Postgres wire client (`btest.pg.PgConn`):
+//   - typed parameter binding with psycopg's OID rules (`int2`/`int4`/`int8`, `jsonb`, arrays, ...)
+//   - `%s` / `%(name)s` placeholder parsing with the same errors as psycopg
+//   - `psycopg.sql` composition and literal quoting
+//   - conninfo + keyword arguments + `PG*` environment defaults
+
+pub struct PgResultSet {
+    pub col_names: Vec<str>
+    pub col_oids: Vec<u32>
+    pub rows: Vec<Vec<PyVal>>
+    pub rowcount: i64
+    pub status: str
+}
+
+pub const PG_ROW_TUPLE: u8 = 0
+pub const PG_ROW_DICT: u8 = 1
+pub const PG_ROW_SCALAR: u8 = 2
+
+pub fn pg_new_cursor(conn_idx: u64, row_mode: u8) -> PgCursorState {
+    PgCursorState {
+        conn_idx,
+        rows: [],
+        col_names: [],
+        col_oids: [],
+        pos: 0,
+        rowcount: -1,
+        row_mode,
+        closed: false,
+        status: "",
+        pending: [],
+    }
+}
+
+/// The row mode of a `row_factory` value. Factories without a native form send the module to the fallback engine.
+pub fn pg_row_mode(vm: Vm, v: PyVal) -> Result<u8, VmErr> {
+    if v is PyVal.NoneVal { return .Ok(PG_ROW_TUPLE) }
+    if v is PyVal.Obj(oid) && oid < vm.heap.len() && vm.heap[oid] is HeapObj.Builtin(b) {
+        if b.id == "pg.rows.dict_row" { return .Ok(PG_ROW_DICT) }
+        if b.id == "pg.rows.tuple_row" { return .Ok(PG_ROW_TUPLE) }
+        if b.id == "pg.rows.scalar_row" { return .Ok(PG_ROW_SCALAR) }
+    }
+    .Err(VmErr.Unsupported("psycopg row_factory other than tuple_row, dict_row or scalar_row"))
+}
+
+// ---------- Python value -> bound parameter ----------
+
+fn pg_param(oid: u32, text: str) -> btest.pg.PgParam {
+    btest.pg.PgParam { oid, text: .Some(text.clone()) }
+}
+
+fn pg_int_oid(n: i64) -> u32 {
+    if n >= -32768 && n <= 32767 { 21 } else if n >= -2147483648 && n <= 2147483647 { 23 } else { 20 }
+}
+
+fn pg_float_text(f: f64) -> str {
+    if std.f64.is_nan(f) { return "NaN" }
+    if f > 1.7976931348623157e308 { return "Infinity" }
+    if f < -1.7976931348623157e308 { return "-Infinity" }
+    std.text.show(f)
+}
+
+fn pg_two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+fn pg_inst_int(inst: PyInstance, name: str) -> i64 {
+    py_as_i64(attrs_get(inst.attrs.view_of(), name) ?? PyVal.Int(0)) ?? 0
+}
+
+fn pg_offset_us(vm: Vm, tz: PyVal) -> i64 {
+    if tz is PyVal.Obj(tid) && tid < vm.heap.len() && vm.heap[tid] is HeapObj.Instance(t) {
+        let off = attrs_get(t.attrs.view_of(), "offset") ?? PyVal.Int(0)
+        if off is PyVal.Obj(oid) && oid < vm.heap.len() && vm.heap[oid] is HeapObj.Instance(d) { return pg_inst_int(d, "_us") }
+    }
+    0
+}
+
+fn pg_micros(us: i64) -> str {
+    if us == 0 { return "" }
+    let digits = "$us"
+    while digits.len() < 6 { digits = "0$digits" }
+    ".$digits"
+}
+
+/// Builds the text from the fields: the VM's cached `_iso` string has no microseconds.
+fn pg_datetime_param(vm: Vm, inst: PyInstance, type_name: str) -> btest.pg.PgParam {
+    let year = "${pg_inst_int(inst, "year")}"
+    while year.len() < 4 { year = "0$year" }
+    let date = "$year-${pg_two(pg_inst_int(inst, "month"))}-${pg_two(pg_inst_int(inst, "day"))}"
+    if type_name == "date" { return pg_param(1082, date) }
+    let time = "${pg_two(pg_inst_int(inst, "hour"))}:${pg_two(pg_inst_int(inst, "minute"))}:${pg_two(pg_inst_int(inst, "second"))}${pg_micros(pg_inst_int(inst, "microsecond"))}"
+    let tz = attrs_get(inst.attrs.view_of(), "tzinfo") ?? PyVal.NoneVal
+    if tz is PyVal.NoneVal { return pg_param(1114, "$date $time") }
+    let off = pg_offset_us(vm, tz) / 60000000
+    let mag = if off < 0 { -off } else { off }
+    pg_param(1184, "$date $time${if off < 0 { "-" } else { "+" }}${pg_two(mag / 60)}:${pg_two(mag % 60)}")
+}
+
+fn pg_interval_text(total_us: i64) -> str {
+    // Same shape as Python's `str(timedelta)`, which Postgres reads as an interval.
+    let day: i64 = 86400000000
+    let days = total_us / day
+    if total_us % day < 0 { days -= 1 }
+    let rem = total_us - days * day
+    let secs = rem / 1000000
+    "$days day ${pg_two(secs / 3600)}:${pg_two((secs % 3600) / 60)}:${pg_two(secs % 60)}${pg_micros(rem % 1000000)}"
+}
+
+fn pg_array_oid(elem: u32) -> u32 {
+    let pairs: [(u32, u32); 16] = [
+        (16, 1000), (17, 1001), (20, 1016), (21, 1005), (23, 1007), (25, 1009), (114, 199), (701, 1022),
+        (1082, 1182), (1083, 1183), (1114, 1115), (1184, 1185), (1186, 1187), (1700, 1231), (2950, 2951), (3802, 3807),
+    ]
+    for (e, a) in pairs { if e == elem { return a } }
+    0
+}
+
+fn pg_array_token(s: str) -> str {
+    let plain = !s.is_empty() && str_to_upper(s) != "NULL"
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c == '"' || c == '{' || c == '}' || c == ',' || c == '\\' || c == ' ' || (c >= 9 && c <= 13) { plain = false }
+    }
+    if plain { return s.clone() }
+    let esc = s.replace("\\", "\\\\").replace("\"", "\\\"")
+    "\"$esc\""
+}
+
+fn pg_int_rank(oid: u32) -> u32 {
+    if oid == 21 { 1 } else if oid == 23 { 2 } else if oid == 20 { 3 } else if oid == 1700 { 4 } else { 0 }
+}
+
+fn pg_dump_list(mut vm: Vm, items: Vec<PyVal>, mut elem_oid: u32) -> Result<str, VmErr> {
+    let parts: Vec<str> = []
+    for x in items {
+        if x is PyVal.Obj(id) && id < vm.heap.len() && vm.heap[id] is HeapObj.List(inner) {
+            let copy = inner.clone()
+            parts.push(pg_dump_list(mut vm, copy, mut elem_oid)?)
+            continue
+        }
+        let p = pg_dump_param(mut vm, x)?
+        match p.text {
+            .None => parts.push("NULL"),
+            .Some(t) => {
+                // Integers widen to the largest element type, like psycopg.
+                if elem_oid == 0 || pg_int_rank(p.oid) > pg_int_rank(elem_oid) { elem_oid = p.oid }
+                parts.push(if p.oid == 16 { t[0..1].clone() } else { pg_array_token(t) })
+            }
+        }
+    }
+    .Ok("{${std.text.join(parts, ",")}}")
+}
+
+pub fn pg_dump_param(mut vm: Vm, v: PyVal) -> Result<btest.pg.PgParam, VmErr> {
+    match v {
+        PyVal.NoneVal => return .Ok(btest.pg.PgParam { oid: 0, text: .None }),
+        PyVal.Bool(b) => return .Ok(pg_param(16, if b { "true" } else { "false" })),
+        PyVal.Int(n) => return .Ok(pg_param(pg_int_oid(n), "$n")),
+        PyVal.Float(f) => return .Ok(pg_param(701, pg_float_text(f))),
+        PyVal.Str(s) => {
+            if s.contains("\0") { return .Err(vm_exc_err(mut vm, "DataError", "PostgreSQL text fields cannot contain NUL (0x00) bytes")) }
+            return .Ok(pg_param(0, s))
+        }
+        PyVal.Bytes(bs) => return .Ok(pg_param(17, "\\x${std.enc.hex_str(bs.view_of())}")),
+        _ => (),
+    }
+    if py_is_bigint_obj(vm, v) { return .Ok(pg_param(1700, py_str(vm, v))) }
+    let type_name = py_type_name(vm, v)
+    if v is PyVal.Obj(id) && id < vm.heap.len() {
+        if vm.heap[id] is HeapObj.List(xs) {
+            let items = xs.clone()
+            let elem: u32 = 0
+            let text = pg_dump_list(mut vm, items, mut elem)?
+            return .Ok(pg_param(pg_array_oid(elem), text))
+        }
+        if vm.heap[id] is HeapObj.Dict(_) || vm.heap[id] is HeapObj.Set { .. } {
+            return .Err(vm_exc_err(mut vm, "ProgrammingError", "cannot adapt type '$type_name' using placeholder '%s' (format: AUTO)"))
+        }
+        if vm.heap[id] is HeapObj.Instance(inst) {
+            let nk = inst.native_kind.clone()
+            if nk == "DateTime" { return .Ok(pg_datetime_param(vm, inst, type_name)) }
+            if nk == "TimeDelta" { return .Ok(pg_param(1186, pg_interval_text(pg_inst_int(inst, "_us")))) }
+            if nk == "UuidObj" || nk == "Uuid" { return .Ok(pg_param(2950, py_str(vm, attrs_get(inst.attrs.view_of(), "_str") ?? PyVal.Str("")))) }
+            if nk == "Decimal" { return .Ok(pg_param(1700, py_str(vm, attrs_get(inst.attrs.view_of(), "_str") ?? PyVal.Str("0")))) }
+            if nk == "PgJson" {
+                let oid: u32 = if attrs_get(inst.attrs.view_of(), "_jsonb") is .Some(PyVal.Bool(true)) { 3802 } else { 114 }
+                return .Ok(pg_param(oid, py_str(vm, attrs_get(inst.attrs.view_of(), "_json") ?? PyVal.Str("null"))))
+            }
+        }
+    }
+    .Ok(pg_param(0, py_str(vm, v)))
+}
+
+// ---------- Query text + parameters ----------
+
+/// Converts one psycopg query. Without parameters the text goes out unchanged, so `%` needs no doubling.
+fn pg_convert_query(
+    mut vm: Vm,
+    sql: str,
+    params_val: Option<PyVal>
+) -> Result<(str, Vec<btest.pg.PgParam>), VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let .Some(pv) = params_val else { return .Ok((sql.clone(), [])) }
+    if pv is PyVal.NoneVal { return .Ok((sql.clone(), [])) }
+    let dict_id: Option<u64> = if pv is PyVal.Obj(did) && did < vm.heap.len() && vm.heap[did] is HeapObj.Dict(_) { .Some(did) } else { .None }
+    if pv is PyVal.Str(_) || pv is PyVal.Bytes(_) {
+        return .Err(vm_exc_err(mut vm, "TypeError", "query parameters should be a sequence or a mapping, got ${py_type_name(vm, pv)}"))
+    }
+    let seq = if dict_id is .None { vm_to_vec(mut vm, pv)? } else { [] }
+
+    let out = std.bytes.Bytes.with_capacity(sql.len() + 16)
+    let params: Vec<btest.pg.PgParam> = []
+    let names: Vec<str> = []
+    let positional: u64 = 0
+    let n = sql.len()
+    let i: u64 = 0
+    while i < n {
+        let ch = sql.byte(i)
+        if ch != '%' || i + 1 >= n {
+            out.push_byte(ch)
+            i += 1
+            continue
+        }
+        let next = sql.byte(i + 1)
+        if next == '%' {
+            out.push_byte('%')
+            i += 2
+            continue
+        }
+        let close = if next == '(' { sql.find_from(")", i + 2) catch { std.NotFound { .. } => n } } else { n }
+        let named = close + 1 < n
+        let fmt = if named { sql.byte(close + 1) } else { next }
+        if fmt == ' ' {
+            return .Err(vm_exc_err(mut vm, "ProgrammingError", "incomplete placeholder: '%'; if you want to use '%' as an operator you can double it up, i.e. use '%%'"))
+        }
+        if fmt != 's' && fmt != 'b' && fmt != 't' {
+            let shown = sql[i..sql.floor_char_boundary(i + 2)].clone()
+            return .Err(vm_exc_err(mut vm, "ProgrammingError", "only '%s', '%b', '%t' are allowed as placeholders, got '$shown'"))
+        }
+        if (named && positional > 0) || (!named && !names.is_empty()) {
+            return .Err(vm_exc_err(mut vm, "ProgrammingError", "positional and named placeholders cannot be mixed"))
+        }
+        out.push_byte('$')
+        if named {
+            let name = sql[(i + 2)..close].clone()
+            let slot = names.len()
+            for k in 0u64..names.len() { if names[k] == name { slot = k } }
+            if slot == names.len() { names.push(name) }
+            out.push_u64(slot + 1)
+            i = close + 2
+        } else {
+            positional += 1
+            out.push_u64(positional)
+            i += 2
+        }
+    }
+    if dict_id is .Some(did) {
+        if positional > 0 { return .Err(vm_exc_err(mut vm, "TypeError", "positional placeholders (%s) require a sequence of parameters")) }
+        for name in names {
+            let val: Option<PyVal> = if vm.heap[did] is HeapObj.Dict(ps) { py_dict_lookup(vm, ps.view_of(), PyVal.Str(name.clone())) } else { .None }
+            let .Some(v) = val else { return .Err(vm_exc_err(mut vm, "ProgrammingError", "query parameter missing: $name")) }
+            params.push(pg_dump_param(mut vm, v)?)
+        }
+    } else {
+        if !names.is_empty() { return .Err(vm_exc_err(mut vm, "TypeError", "named placeholders require a mapping of parameters")) }
+        if positional != seq.len() {
+            return .Err(vm_exc_err(mut vm, "ProgrammingError", "the query has $positional placeholders but ${seq.len()} parameters were passed"))
+        }
+        for v in seq { params.push(pg_dump_param(mut vm, v)?) }
+    }
+    .Ok((btest.discover.decode_utf8_ascii_fallback(out.view_of()), params))
+}
+
+fn pg_result_set(mut vm: Vm, qr: btest.pg.PgQueryResult) -> Result<PgResultSet, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let names: Vec<str> = []
+    let oids: Vec<u32> = []
+    for c in qr.columns { names.push(c.name.clone()); oids.push(c.oid) }
+    let rows: Vec<Vec<PyVal>> = []
+    for r in qr.rows {
+        let row: Vec<PyVal> = []
+        for cell in r { row.push(pg_val_to_pyval(mut vm, cell)?) }
+        rows.push(row)
+    }
+    .Ok(PgResultSet { col_names: names, col_oids: oids, rows, rowcount: qr.rowcount, status: qr.command_tag.clone() })
+}
+
+fn pg_load_result(mut cur: PgCursorState, set: PgResultSet) {
+    cur.col_names = set.col_names.clone()
+    cur.col_oids = set.col_oids.clone()
+    cur.rows = set.rows.clone()
+    cur.pos = 0
+    cur.rowcount = set.rowcount
+    cur.status = set.status.clone()
+}
+
+/// The SQL text of a query argument: `str`, `bytes` or a `psycopg.sql` object.
+fn pg_query_text(vm: Vm, v: PyVal) -> str {
+    if v is PyVal.Bytes(bs) { return btest.discover.decode_utf8_ascii_fallback(bs.view_of()) }
+    py_str(vm, v)
+}
+
+pub fn pg_exec_on_cursor(
+    mut vm: Vm,
+    cur_idx: u64,
+    query: PyVal,
+    params_val: Option<PyVal>
+) -> Result<(), VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    if cur_idx >= vm.pg_cursors.len() || vm.pg_cursors[cur_idx].closed {
+        return .Err(vm_exc_err(mut vm, "InterfaceError", "the cursor is closed"))
+    }
+    let conn_idx = vm.pg_cursors[cur_idx].conn_idx
+    if conn_idx >= vm.pg_conns.len() || vm.pg_closed[conn_idx] {
+        return .Err(vm_exc_err(mut vm, "OperationalError", "the connection is closed"))
+    }
+    vm.pg_cursors[cur_idx] = pg_new_cursor(conn_idx, vm.pg_cursors[cur_idx].row_mode)
+    let (sql, params) = pg_convert_query(mut vm, pg_query_text(vm, query), params_val)?
+    let qr = match vm.pg_conns[conn_idx].execute_typed(sql, params) {
+        .Ok(r) => r,
+        .Err(pe) => {
+            if !vm.pg_conns[conn_idx].tx_fallback_reason.is_empty() {
+                let why = vm.pg_conns[conn_idx].tx_fallback_reason.clone()
+                vm.pg_tx_fallback_reason = .Some(why.clone())
+                return .Err(VmErr.Unsupported("btest_tx_rollback_fallback:$why"))
+            }
+            return .Err(pg_err_to_vmerr(mut vm, pe))
+        }
+    }
+    let pending: Vec<PgResultSet> = []
+    for later in qr.more { pending.push(pg_result_set(mut vm, later)?) }
+    let first = pg_result_set(mut vm, qr)?
+    pg_load_result(mut vm.pg_cursors[cur_idx], first)
+    vm.pg_cursors[cur_idx].pending = pending
+    .Ok(())
+}
+
+/// `execute(query, params=None)` for connections and cursors.
+pub fn pg_exec_call(
+    mut vm: Vm,
+    cur_idx: u64,
+    pos_args: Vec<PyVal>,
+    kw_args: Vec<(str, PyVal)>
+) -> Result<(), VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let query = if !pos_args.is_empty() { pos_args[0].clone() } else { attrs_get(kw_args.view_of(), "query") ?? PyVal.NoneVal }
+    if query is PyVal.NoneVal { return .Err(vm_exc_err(mut vm, "TypeError", "execute() missing 1 required positional argument: 'query'")) }
+    let params: Option<PyVal> = if pos_args.len() >= 2 { .Some(pos_args[1].clone()) } else { attrs_get(kw_args.view_of(), "params") }
+    pg_exec_on_cursor(mut vm, cur_idx, query, params)
+}
+
+/// Moves to the next result of a multi-statement query.
+pub fn pg_next_set(mut cur: PgCursorState) -> bool {
+    if cur.pending.is_empty() { return false }
+    let set = cur.pending[0].clone()
+    cur.pending = cur.pending.slice(1, cur.pending.len())
+    pg_load_result(mut cur, set)
+    true
+}
+
+/// Up to `limit` rows from the cursor position. Fails like psycopg when the last statement returned no rows at all.
+pub fn pg_fetch(mut vm: Vm, cur_idx: u64, limit: Option<u64>) -> Result<Vec<PyVal>, VmErr> {
+    if cur_idx >= vm.pg_cursors.len() || vm.pg_cursors[cur_idx].closed {
+        return .Err(vm_exc_err(mut vm, "InterfaceError", "the cursor is closed"))
+    }
+    let cur = vm.pg_cursors[cur_idx].clone()
+    if cur.col_oids.is_empty() && !cur.status.starts_with("SELECT") {
+        let msg = if cur.status.is_empty() { "no result available" } else { "the last operation didn't produce records (command status: ${cur.status})" }
+        return .Err(vm_exc_err(mut vm, "ProgrammingError", msg))
+    }
+    let total = cur.rows.len()
+    let end = if limit is .Some(k) { std.num.min(cur.pos + k, total) } else { total }
+    let out: Vec<PyVal> = []
+    for i in cur.pos..end { out.push(pg_make_row(mut vm, cur.col_names.view_of(), cur.rows[i].clone(), cur.row_mode)) }
+    vm.pg_cursors[cur_idx].pos = end
+    .Ok(out)
+}
+
+fn pg_make_row(mut vm: Vm, cols: [str], row: Vec<PyVal>, mode: u8) -> PyVal {
+    if mode == PG_ROW_SCALAR { return if row.is_empty() { PyVal.NoneVal } else { row[0].clone() } }
+    if mode == PG_ROW_TUPLE { return vm_make_tuple(mut vm, row) }
+    let did = vm_alloc(mut vm, move HeapObj.Dict([]))
+    for i in 0u64..std.num.min(cols.len(), row.len()) { py_dict_set_id(mut vm, did, PyVal.Str(cols[i].clone()), row[i].clone()) }
+    PyVal.Obj(did)
+}
+
+// ---------- psycopg.sql ----------
+
+fn pg_sql_part(mut vm: Vm, text: str) -> PyVal {
+    let cls_id = vm.builtin_classes.lookup("object") ?? 0
+    vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
+        class_id: cls_id, attrs: [("text", PyVal.Str(text.clone()))], native_kind: "PgSqlPart", native_idx: 0,
+    }))
+}
+
+fn pg_quote_text(s: str) -> str {
+    let q = s.replace("'", "''")
+    if s.contains("\\") { " E'${q.replace("\\", "\\\\")}'" } else { "'$q'" }
+}
+
+/// SQL literal text for a Python value, with the type casts psycopg adds.
+pub fn pg_literal(mut vm: Vm, v: PyVal) -> Result<str, VmErr> {
+    let p = pg_dump_param(mut vm, v)?
+    let .Some(t) = p.text else { return .Ok("NULL") }
+    let numeric = p.oid == 20 || p.oid == 21 || p.oid == 23 || p.oid == 701 || p.oid == 1700
+    if p.oid == 16 { return .Ok(t) }
+    if numeric && !t.ends_with("NaN") && !t.ends_with("Infinity") {
+        // The space keeps `- -5` from turning into a comment.
+        return .Ok(if t.starts_with("-") { " $t" } else { t })
+    }
+    let casts: [(u32, str); 27] = [
+        (17, "bytea"), (114, "json"), (199, "json[]"), (701, "float8"), (1000, "bool[]"), (1001, "bytea[]"), (1005, "int2[]"),
+        (1007, "int4[]"), (1009, "text[]"), (1016, "int8[]"), (1022, "float8[]"), (1082, "date"), (1083, "time"),
+        (1114, "timestamp"), (1115, "timestamp[]"), (1182, "date[]"), (1183, "time[]"), (1184, "timestamptz"), (1185, "timestamptz[]"),
+        (1186, "interval"), (1187, "interval[]"), (1231, "numeric[]"), (1700, "numeric"), (2950, "uuid"), (2951, "uuid[]"),
+        (3802, "jsonb"), (3807, "jsonb[]"),
+    ]
+    let quoted = pg_quote_text(t)
+    for (oid, name) in casts { if oid == p.oid { return .Ok("$quoted::$name") } }
+    .Ok(quoted)
+}
+
+/// Text of a `Composable`. Any other value becomes a quoted literal, so it can never add SQL syntax.
+fn pg_composable_text(mut vm: Vm, v: PyVal) -> Result<str, VmErr> {
+    if v is PyVal.Obj(id) && id < vm.heap.len() && vm.heap[id] is HeapObj.Instance(i) && i.native_kind == "PgSqlPart" {
+        return .Ok(py_str(vm, attrs_get(i.attrs.view_of(), "text") ?? PyVal.Str("")))
+    }
+    pg_literal(mut vm, v)
+}
+
+fn pg_sql_join(mut vm: Vm, sep: str, seq: Vec<PyVal>) -> Result<str, VmErr> {
+    let parts: Vec<str> = []
+    for x in seq { parts.push(pg_composable_text(mut vm, x)?) }
+    .Ok(std.text.join(parts, sep))
+}
+
+fn pg_sql_format(mut vm: Vm, tpl: str, args: Vec<PyVal>, kwargs: Vec<(str, PyVal)>) -> Result<str, VmErr> {
+    let out = std.bytes.Bytes.new()
+    let n = tpl.len()
+    let i: u64 = 0
+    let auto: u64 = 0
+    let manual = false
+    while i < n {
+        let c = tpl.byte(i)
+        if (c == '{' || c == '}') && i + 1 < n && tpl.byte(i + 1) == c {
+            out.push_byte(c)
+            i += 2
+            continue
+        }
+        if c == '}' { return .Err(vm_exc_err(mut vm, "ValueError", "Single '}' encountered in format string")) }
+        if c != '{' {
+            out.push_byte(c)
+            i += 1
+            continue
+        }
+        let end = tpl.find_from("}", i) catch {
+            std.NotFound { .. } => return .Err(vm_exc_err(mut vm, "ValueError", "expected '}' before end of string"))
+        }
+        let name = tpl[(i + 1)..end].clone()
+        i = end + 1
+        if name.contains(":") { return .Err(vm_exc_err(mut vm, "ValueError", "no format specification supported by SQL")) }
+        if name.contains("!") { return .Err(vm_exc_err(mut vm, "ValueError", "no format conversion supported by SQL")) }
+        let number: Option<u64> = try std.num.parse_u64(name)
+        if name.is_empty() || number.is_some() {
+            if name.is_empty() && manual { return .Err(vm_exc_err(mut vm, "ValueError", "cannot switch from manual field numbering to automatic")) }
+            if !name.is_empty() && auto > 0 { return .Err(vm_exc_err(mut vm, "ValueError", "cannot switch from automatic field numbering to manual")) }
+            let at = number ?? auto
+            if name.is_empty() { auto += 1 } else { manual = true }
+            if at >= args.len() { return .Err(vm_exc_err(mut vm, "IndexError", "tuple index out of range")) }
+            out.push_str(pg_composable_text(mut vm, args[at])?)
+        } else {
+            let .Some(v) = attrs_get(kwargs.view_of(), name) else { return .Err(vm_exc_err(mut vm, "KeyError", name)) }
+            out.push_str(pg_composable_text(mut vm, v)?)
+        }
+    }
+    .Ok(btest.discover.decode_utf8_ascii_fallback(out.view_of()))
+}
+
+pub fn call_psycopg_sql_builtin(
+    mut vm: Vm,
+    id: str,
+    bound_self: Option<PyVal>,
+    pos_args: Vec<PyVal>,
+    kw_args: Vec<(str, PyVal)>
+) -> Result<Option<PyVal>, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    if id == "pg.adapt.as_literal" {
+        let at: u64 = if bound_self.is_some() || pos_args.len() < 2 { 0 } else { 1 }
+        let lit = pg_literal(mut vm, if at < pos_args.len() { pos_args[at].clone() } else { PyVal.NoneVal })?
+        return .Ok(.Some(PyVal.Bytes(std.bytes.of_str(lit))))
+    }
+    if id == "pg.sql.SQL" {
+        if pos_args.is_empty() || !(pos_args[0] is PyVal.Str(_)) {
+            return .Err(vm_exc_err(mut vm, "TypeError", "SQL values must be strings"))
+        }
+        return .Ok(.Some(pg_sql_part(mut vm, py_str(vm, pos_args[0]))))
+    }
+    if id == "pg.sql.Identifier" {
+        if pos_args.is_empty() { return .Err(vm_exc_err(mut vm, "TypeError", "Identifier cannot be empty")) }
+        let parts: Vec<str> = []
+        for a in pos_args {
+            let PyVal.Str(name) = a else { return .Err(vm_exc_err(mut vm, "TypeError", "SQL identifier parts must be strings")) }
+            parts.push("\"${name.replace("\"", "\"\"")}\"")
+        }
+        return .Ok(.Some(pg_sql_part(mut vm, std.text.join(parts, "."))))
+    }
+    if id == "pg.sql.Literal" || id == "pg.sql.quote" {
+        let lit = pg_literal(mut vm, if pos_args.is_empty() { PyVal.NoneVal } else { pos_args[0].clone() })?
+        return .Ok(.Some(if id == "pg.sql.quote" { PyVal.Str(lit) } else { pg_sql_part(mut vm, lit) }))
+    }
+    if id == "pg.sql.Composed" {
+        let seq = if pos_args.is_empty() { [] } else { vm_to_vec(mut vm, pos_args[0])? }
+        let text = pg_sql_join(mut vm, "", seq)?
+        return .Ok(.Some(pg_sql_part(mut vm, text)))
+    }
+    if id == "pg.sql.Placeholder" {
+        let name_v = if !pos_args.is_empty() { pos_args[0].clone() } else { attrs_get(kw_args.view_of(), "name") ?? PyVal.NoneVal }
+        let name = if name_v is PyVal.NoneVal { "" } else { py_str(vm, name_v) }
+        return .Ok(.Some(pg_sql_part(mut vm, if name.is_empty() { "%s" } else { "%($name)s" })))
+    }
+    if !id.starts_with("pg.sql.part.") { return .Ok(.None) }
+    let me = bound_self ?? PyVal.NoneVal
+    let text = pg_composable_text(mut vm, me)?
+    let meth = id[12..id.len()].clone()
+    if meth == "format" {
+        let done = pg_sql_format(mut vm, text, pos_args, kw_args)?
+        return .Ok(.Some(pg_sql_part(mut vm, done)))
+    }
+    if meth == "join" {
+        let seq = if pos_args.is_empty() { [] } else { vm_to_vec(mut vm, pos_args[0])? }
+        let done = pg_sql_join(mut vm, text, seq)?
+        return .Ok(.Some(pg_sql_part(mut vm, done)))
+    }
+    if meth == "__add__" {
+        let rhs = if pos_args.is_empty() { "" } else { pg_composable_text(mut vm, pos_args[0])? }
+        return .Ok(.Some(pg_sql_part(mut vm, "$text$rhs")))
+    }
+    if meth == "as_string" || meth == "__str__" { return .Ok(.Some(PyVal.Str(text))) }
+    if meth == "as_bytes" { return .Ok(.Some(PyVal.Bytes(std.bytes.of_str(text)))) }
+    .Err(vm_exc_err(mut vm, "AttributeError", "'SQL' object has no attribute '$meth'"))
+}
+
+// ---------- Connection settings ----------
+
+/// Merges conninfo, keyword arguments and `PG*` variables, in libpq's order of precedence.
+pub fn pg_connect_dsn(
+    mut vm: Vm,
+    pos_args: Vec<PyVal>,
+    kw_args: Vec<(str, PyVal)>
+) -> Result<btest.pg.PgDsn, VmErr> needs { std.sys.Env } {
+    let raw = if !pos_args.is_empty() { pg_query_text(vm, pos_args[0]) }
+        else if attrs_get(kw_args.view_of(), "conninfo") is .Some(v) { py_str(vm, v) }
+        else { "" }
+    let base = btest.pg.default_pg_dsn()
+    let from_env = false
+    let env_keys: [(str, str); 7] = [
+        ("PGHOST", "host"), ("PGPORT", "port"), ("PGUSER", "user"), ("PGPASSWORD", "password"),
+        ("PGDATABASE", "dbname"), ("PGSSLMODE", "sslmode"), ("PGOPTIONS", "options"),
+    ]
+    for (env, key) in env_keys {
+        if vm_env_get(vm, env) is .Some(val) && !val.is_empty() {
+            if btest.pg.set_pg_dsn_key(mut base, key, val) is .Err(m) { return .Err(vm_exc_err(mut vm, "OperationalError", "$env: $m")) }
+            if env == "PGHOST" || env == "PGDATABASE" { from_env = true }
+        }
+    }
+    let dsn = match btest.pg.parse_pg_dsn_with(raw, base) {
+        .Ok(d) => d,
+        .Err(m) => return .Err(vm_exc_err(mut vm, "ProgrammingError", m)),
+    }
+    let named = false
+    for (k, v) in kw_args {
+        if v is PyVal.NoneVal { continue }
+        if k == "host" || k == "hostaddr" || k == "port" || k == "user" || k == "password" || k == "dbname" || k == "sslmode" || k == "options" {
+            named = true
+            if btest.pg.set_pg_dsn_key(mut dsn, k, py_str(vm, v)) is .Err(m) { return .Err(vm_exc_err(mut vm, "OperationalError", m)) }
+        }
+    }
+    if raw.trim().is_empty() && !named && !from_env {
+        return .Err(vm_exc_err(mut vm, "OperationalError", "no Postgres server given: pass a conninfo, set PGHOST, or run btest with --pg-dsn"))
+    }
+    if dsn.host == "localhost" { dsn.host = "127.0.0.1" }
+    .Ok(dsn)
+}
+
+/// `server_version` as libpq's integer: `16.4` is 160004.
+pub fn pg_server_version_num(text: str) -> i64 {
+    let head = text.split(" ")[0].clone()
+    let parts = head.split(".")
+    let major: i64 = try { std.num.parse_i64(parts[0])? } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+    let minor: i64 = if parts.len() < 2 { 0 } else { try { std.num.parse_i64(parts[1])? } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 } }
+    major * 10000 + minor
+}

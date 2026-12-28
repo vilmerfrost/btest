@@ -1,0 +1,502 @@
+namespace btest.pg
+
+// SQL text layer of the loopback Postgres simulator: a PostgreSQL tokenizer, `::` casts, pgvector
+// distance operators, result column names and NULL ordering. The simulator stores rows in `bsqlite`,
+// so each pass turns PostgreSQL tokens into SQL that `bsqlite` runs with the same result.
+
+struct SimErr {
+    code: str
+    msg: str
+}
+
+fn sim_err(code: str, msg: str) -> SimErr { SimErr { code: code.clone(), msg: msg.clone() } }
+
+fn sim_unsupported(what: str) -> SimErr { sim_err("0A000", "btest loopback Postgres does not support $what") }
+
+@derive(std.Eq, Copy)
+enum SqlKind { Word, Quoted, Text, Num, Param, Op, Raw }
+
+struct SqlTok {
+    kind: SqlKind
+    ws: str
+    text: str
+    /// Lower-case word, unquoted identifier, or string value.
+    val: str
+}
+
+struct SimParam {
+    oid: u32
+    text: Option<str>
+}
+
+fn sim_raw(text: str) -> SqlTok { SqlTok { kind: .Raw, ws: " ", text: text.clone(), val: "" } }
+
+fn sim_op(text: str) -> SqlTok { SqlTok { kind: .Op, ws: " ", text: text.clone(), val: text.clone() } }
+
+fn sim_quote(s: str) -> str { "'${s.replace("'", "''")}'" }
+
+fn sim_ident(s: str) -> str { "\"${s.replace("\"", "\"\"")}\"" }
+
+fn sim_text_tok(s: str) -> SqlTok { SqlTok { kind: .Text, ws: " ", text: sim_quote(s), val: s.clone() } }
+
+fn sim_is(toks: [SqlTok], i: u64, word: str) -> bool {
+    i < toks.len() && toks[i].kind == SqlKind.Word && toks[i].val == word
+}
+
+fn sim_is_any(toks: [SqlTok], i: u64, words: [str]) -> bool {
+    if i >= toks.len() || toks[i].kind != SqlKind.Word { return false }
+    for w in words { if toks[i].val == w { return true } } else { false }
+}
+
+fn sim_is_op(toks: [SqlTok], i: u64, op: str) -> bool {
+    i < toks.len() && toks[i].kind == SqlKind.Op && toks[i].text == op
+}
+
+fn sim_is_name(toks: [SqlTok], i: u64) -> bool {
+    i < toks.len() && (toks[i].kind == SqlKind.Word || toks[i].kind == SqlKind.Quoted)
+}
+
+fn sim_render(toks: [SqlTok]) -> str {
+    let out = std.bytes.Bytes.new()
+    for t in toks { out.push_str(t.ws); out.push_str(t.text) }
+    btest.discover.decode_utf8_ascii_fallback(out.view_of()).trim()
+}
+
+fn sim_word_byte(c: u8) -> bool {
+    c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c >= 128
+}
+
+fn sim_find(sql: str, from: u64, needle: str) -> Option<u64> {
+    if from > sql.len() { return .None }
+    match try sql[from..sql.len()].find(needle) { .Ok(p) => .Some(from + p), .Err(_) => .None }
+}
+
+/// End of a quoted run that starts at `i`; a doubled quote stays inside it. `esc` allows `\'` (`E'..'`).
+fn sim_quoted_end(sql: str, i: u64, q: u8, esc: bool) -> Option<u64> {
+    let j = i + 1
+    while j < sql.len() {
+        let c = sql.byte(j)
+        if esc && c == '\\' { j += 2; continue }
+        if c == q {
+            if j + 1 < sql.len() && sql.byte(j + 1) == q { j += 2; continue }
+            return .Some(j + 1)
+        }
+        j += 1
+    }
+    .None
+}
+
+const SIM_OPS: [str; 21] = [
+    "<->", "<=>", "<#>", "<+>", "->>", "#>>", "::", "->", "#>", "||", "<=", ">=", "<>", "!=", "@>", "<@", "?|", "?&", ":=", "=>", "~*",
+]
+
+fn sim_lex(sql: str) -> Result<Vec<SqlTok>, SimErr> {
+    let out: Vec<SqlTok> = []
+    let n = sql.len()
+    let i: u64 = 0
+    let ws = ""
+    while i < n {
+        let c = sql.byte(i)
+        if c == ' ' || c == '\n' || c == '\t' || c == '\r' { ws = " "; i += 1; continue }
+        if c == '-' && i + 1 < n && sql.byte(i + 1) == '-' {
+            i = sim_find(sql, i, "\n") ?? n
+            ws = " "
+            continue
+        }
+        if c == '/' && i + 1 < n && sql.byte(i + 1) == '*' {
+            let .Some(e) = sim_find(sql, i + 2, "*/") else { return .Err(sim_err("42601", "unterminated /* comment")) }
+            i = e + 2
+            ws = " "
+            continue
+        }
+        let start = i
+        let kind = SqlKind.Op
+        let val = ""
+        let is_e = (c == 'E' || c == 'e') && i + 1 < n && sql.byte(i + 1) == '\''
+        if c == '\'' || is_e {
+            let at = if is_e { i + 1 } else { i }
+            let .Some(e) = sim_quoted_end(sql, at, '\'', is_e) else { return .Err(sim_err("42601", "unterminated quoted string")) }
+            val = sql[(at + 1)..(e - 1)].clone().replace("''", "'")
+            if is_e { val = val.replace("\\n", "\n").replace("\\t", "\t").replace("\\'", "'").replace("\\\\", "\\") }
+            out.push(SqlTok { kind: .Text, ws: ws.clone(), text: sim_quote(val), val })
+            i = e
+            ws = ""
+            continue
+        } else if c == '"' {
+            let .Some(e) = sim_quoted_end(sql, i, '"', false) else { return .Err(sim_err("42601", "unterminated quoted identifier")) }
+            kind = .Quoted
+            val = sql[(i + 1)..(e - 1)].clone().replace("\"\"", "\"")
+            i = e
+        } else if c == '$' && i + 1 < n && sql.byte(i + 1) >= '0' && sql.byte(i + 1) <= '9' {
+            i += 1
+            while i < n && sql.byte(i) >= '0' && sql.byte(i) <= '9' { i += 1 }
+            kind = .Param
+            val = sql[(start + 1)..i].clone()
+        } else if c == '$' {
+            let .Some(te) = sim_find(sql, i + 1, "$") else { return .Err(sim_err("42601", "syntax error at or near \"$\"")) }
+            let tag = sql[i..(te + 1)].clone()
+            let .Some(e) = sim_find(sql, te + 1, tag) else { return .Err(sim_err("42601", "unterminated dollar-quoted string")) }
+            val = sql[(te + 1)..e].clone()
+            out.push(SqlTok { kind: .Text, ws: ws.clone(), text: sim_quote(val), val })
+            i = e + tag.len()
+            ws = ""
+            continue
+        } else if c >= '0' && c <= '9' || c == '.' && i + 1 < n && sql.byte(i + 1) >= '0' && sql.byte(i + 1) <= '9' {
+            while i < n {
+                let d = sql.byte(i)
+                let sign = (d == '-' || d == '+') && (sql.byte(i - 1) == 'e' || sql.byte(i - 1) == 'E')
+                if !(sim_word_byte(d) || d == '.' || i > start && sign) { break }
+                i += 1
+            }
+            kind = .Num
+            val = sql[start..i].clone()
+        } else if sim_word_byte(c) {
+            while i < n && (sim_word_byte(sql.byte(i)) || sql.byte(i) == '$') { i += 1 }
+            kind = .Word
+            val = sql[start..i].lower()
+        } else {
+            let len: u64 = 1
+            for op in SIM_OPS {
+                if i + op.len() <= n && sql[i..n].starts_with(op) { len = op.len(); break }
+            }
+            i += len
+            val = sql[start..i].clone()
+        }
+        out.push(SqlTok { kind, ws: ws.clone(), text: sql[start..i].clone(), val })
+        ws = ""
+    }
+    .Ok(out)
+}
+
+fn sim_split(toks: [SqlTok]) -> Vec<Vec<SqlTok>> {
+    let out: Vec<Vec<SqlTok>> = []
+    let cur: Vec<SqlTok> = []
+    for i in 0u64..toks.len() {
+        if sim_is_op(toks, i, ";") {
+            if !cur.is_empty() { out.push(cur.clone()) }
+            cur = []
+        } else { cur.push(toks[i].clone()) }
+    }
+    if !cur.is_empty() { out.push(cur) }
+    out
+}
+
+/// Index of the `)` that closes the `(` at `i`, or the last token.
+fn sim_close(toks: [SqlTok], i: u64) -> u64 {
+    let depth: u64 = 0
+    let j = i
+    while j < toks.len() {
+        if sim_is_op(toks, j, "(") { depth += 1 }
+        if sim_is_op(toks, j, ")") { depth -= 1; if depth == 0 { return j } }
+        j += 1
+    }
+    toks.len() - 1
+}
+
+fn sim_open(toks: [SqlTok], i: u64) -> u64 {
+    let depth: u64 = 0
+    let j = i + 1
+    while j > 0 {
+        j -= 1
+        if sim_is_op(toks, j, ")") { depth += 1 }
+        if sim_is_op(toks, j, "(") { depth -= 1; if depth == 0 { return j } }
+    }
+    0
+}
+
+fn sim_slice(toks: [SqlTok], a: u64, b: u64) -> Vec<SqlTok> {
+    let out: Vec<SqlTok> = []
+    for i in a..std.num.min(b, toks.len()) { out.push(toks[i].clone()) }
+    out
+}
+
+fn sim_replace(toks: Vec<SqlTok>, a: u64, b: u64, with: Vec<SqlTok>) -> Vec<SqlTok> {
+    let out = sim_slice(toks, 0, a)
+    for t in with { out.push(t.clone()) }
+    for i in b..toks.len() { out.push(toks[i].clone()) }
+    out
+}
+
+/// First token of the operand that ends just before `i`: a literal, `a.b`, `f(..)` or `(..)`.
+fn sim_left_operand(toks: [SqlTok], i: u64) -> u64 {
+    if i == 0 { return 0 }
+    let j = i - 1
+    if sim_is_op(toks, j, ")") {
+        j = sim_open(toks, j)
+        if j == 0 || !sim_is_name(toks, j - 1) || sim_is_any(toks, j - 1, ["and", "or", "not", "select", "in", "by", "where", "on", "when", "then", "else", "values"]) { return j }
+        j -= 1
+    }
+    while j >= 2 && sim_is_op(toks, j - 1, ".") { j -= 2 }
+    j
+}
+
+/// One past the last token of the operand that starts at `i`.
+fn sim_right_operand(toks: [SqlTok], i: u64) -> u64 {
+    if sim_is_op(toks, i, "-") || sim_is_op(toks, i, "+") { return sim_right_operand(toks, i + 1) }
+    if sim_is_op(toks, i, "(") { return sim_close(toks, i) + 1 }
+    let j = i + 1
+    while sim_is_op(toks, j, ".") { j += 2 }
+    if sim_is_name(toks, j - 1) && sim_is_op(toks, j, "(") { return sim_close(toks, j) + 1 }
+    std.num.min(j, toks.len())
+}
+
+// ---------- Types ----------
+
+/// PostgreSQL type at `i`: internal name, dimension or length, and the index after it.
+fn sim_type_at(toks: [SqlTok], i: u64) -> Option<(str, Option<u64>, u64)> {
+    let j = i
+    if sim_is_op(toks, j + 1, ".") { j += 2 }
+    if !sim_is_name(toks, j) { return .None }
+    let name = match toks[j].val {
+        "int" | "integer" | "serial" => "int4", "bigint" | "bigserial" => "int8", "smallint" | "smallserial" => "int2",
+        "double" | "float" => "float8", "real" => "float4", "decimal" => "numeric", "boolean" => "bool",
+        "character" | "char" => "bpchar",
+        other => other.clone(),
+    }
+    j += 1
+    if sim_is(toks, j, "precision") { j += 1 }
+    if sim_is(toks, j, "varying") { j += 1; name = "varchar" }
+    let arg: Option<u64> = .None
+    if sim_is_op(toks, j, "(") {
+        arg = try std.num.parse_u64(toks[std.num.min(j + 1, toks.len() - 1)].val)
+        j = sim_close(toks, j) + 1
+    }
+    if sim_is_any(toks, j, ["with", "without"]) && sim_is(toks, j + 1, "time") {
+        if sim_is(toks, j, "with") { name = "${name}tz" }
+        j += 3
+    }
+    if sim_is_op(toks, j, "[") && sim_is_op(toks, j + 1, "]") { name = "${name}[]"; j += 2 }
+    .Some((name, arg, j))
+}
+
+fn sim_type_oid(name: str) -> u32 {
+    match name {
+        "bool" => 16, "int2" => 21, "int4" => 23, "int8" => 20, "float4" => 700, "float8" => 701, "numeric" => 1700,
+        "json" => 114, "jsonb" => 3802, "uuid" => 2950, "date" => 1082, "timestamp" => 1114, "timestamptz" => 1184,
+        "varchar" => 1043, "bpchar" => 1042, _ => 25,
+    }
+}
+
+/// Column storage in `bsqlite`. TEXT keeps JSON, UUID, time and vector values byte for byte.
+fn sim_storage(name: str) -> str {
+    match name {
+        "int2" | "int4" | "int8" | "bool" => "INTEGER", "float4" | "float8" => "REAL", "numeric" => "NUMERIC",
+        "bytea" => "BLOB", _ => "TEXT",
+    }
+}
+
+// ---------- pgvector ----------
+
+fn sim_f32_text(x: f32) -> str {
+    let s = std.text.show(x)
+    if s.ends_with(".0") { s[0..(s.len() - 2)].clone() } else { s }
+}
+
+fn sim_parse_vector(raw: str) -> Result<Vec<f32>, SimErr> {
+    let bad = sim_err("22P02", "invalid input syntax for type vector: \"$raw\"")
+    let t = raw.trim()
+    if !t.starts_with("[") || !t.ends_with("]") || t.len() < 2 { return .Err(bad) }
+    let body = t[1..(t.len() - 1)].trim()
+    if body.is_empty() { return .Err(sim_err("22000", "vector must have at least 1 dimension")) }
+    let out: Vec<f32> = []
+    for part in body.split(",") {
+        let p = part.trim()
+        let low = p.lower()
+        if low == "nan" { return .Err(sim_err("22000", "NaN not allowed in vector")) }
+        if low.contains("inf") { return .Err(sim_err("22000", "infinite value not allowed in vector")) }
+        match try std.num.parse_f32(p) { .Ok(x) => out.push(x), .Err(_) => return .Err(bad) }
+    }
+    .Ok(out)
+}
+
+fn sim_vector_text(v: Vec<f32>) -> str {
+    let parts: Vec<str> = []
+    for x in v { parts.push(sim_f32_text(x)) }
+    "[${std.text.join(parts, ",")}]"
+}
+
+/// Checks a stored or cast value against `vector(dim)` and returns its canonical text.
+fn sim_vector_value(raw: str, dim: Option<u64>) -> Result<str, SimErr> {
+    let v = sim_parse_vector(raw)?
+    if dim is .Some(d) && d != v.len() { return .Err(sim_err("22000", "expected $d dimensions, not ${v.len()}")) }
+    .Ok(sim_vector_text(v))
+}
+
+/// pgvector's `<->` (L2), `<=>` (cosine distance), `<#>` (negative inner product) and `<+>` (L1).
+/// Sums are 32-bit and the last step is 64-bit, as in the extension.
+fn sim_distance(op: str, a: Vec<f32>, b: Vec<f32>) -> Result<f64, SimErr> {
+    if a.len() != b.len() { return .Err(sim_err("22000", "different vector dimensions ${a.len()} and ${b.len()}")) }
+    let l1: f32 = 0.0
+    let l2: f32 = 0.0
+    let dot: f32 = 0.0
+    let na: f32 = 0.0
+    let nb: f32 = 0.0
+    for i in 0u64..a.len() {
+        let d = a[i] - b[i]
+        l1 += if d < 0.0 { -d } else { d }
+        l2 += d * d
+        dot += a[i] * b[i]
+        na += a[i] * a[i]
+        nb += b[i] * b[i]
+    }
+    if op == "<->" { return .Ok(std.f64.sqrt(l2.to_f64())) }
+    if op == "<+>" { return .Ok(l1.to_f64()) }
+    if op == "<#>" { return .Ok(0.0 - dot.to_f64()) }
+    let sim = dot.to_f64() / std.f64.sqrt(na.to_f64() * nb.to_f64())
+    if sim > 1.0 { sim = 1.0 } else if sim < -1.0 { sim = -1.0 }
+    .Ok(1.0 - sim)
+}
+
+fn sim_f64_sql(x: f64) -> str {
+    if std.f64.is_nan(x) { return "'NaN'" }
+    let s = std.text.show(x)
+    let r = if s.contains(".") || s.contains("e") { s } else { "$s.0" }
+    if x < 0.0 { "($r)" } else { r }
+}
+
+// ---------- Result column names ----------
+
+/// End of the SELECT or RETURNING list that starts at `i`.
+fn sim_list_end(toks: [SqlTok], i: u64) -> u64 {
+    let j = i
+    while j < toks.len() {
+        if sim_is_op(toks, j, "(") { j = sim_close(toks, j) + 1; continue }
+        if sim_is(toks, j, "from") && !sim_is(toks, j - 1, "distinct") { return j }
+        if sim_is_any(toks, j, ["into", "where", "group", "having", "window", "union", "intersect", "except", "order", "limit", "offset", "fetch", "for"]) { return j }
+        j += 1
+    }
+    j
+}
+
+/// PostgreSQL's name and type hint for one unaliased list item. `.None` means `bsqlite` names it the same way.
+fn sim_item_name(it: [SqlTok]) -> Option<(str, Option<str>)> {
+    let n = it.len()
+    if n == 0 || sim_is_op(it, n - 1, "*") && n <= 3 { return .None }
+    for i in 0u64..n { if sim_is(it, i, "as") && sim_close_depth(it, i) == 0 { return .None } }
+    if sim_is_name(it, n - 1) && n >= 2 && !sim_is(it, n - 1, "end") {
+        let prev_operand = sim_is_name(it, n - 2) && !sim_is_any(it, n - 2, ["and", "or", "not", "is", "in", "like", "ilike", "between", "from", "distinct"])
+            || sim_is_op(it, n - 2, ")") || it[n - 2].kind == SqlKind.Num || it[n - 2].kind == SqlKind.Text || it[n - 2].kind == SqlKind.Param
+        if prev_operand && !sim_is_any(it, n - 1, ["null", "true", "false", "unknown", "precision", "varying", "zone"]) { return .None }
+    }
+    let end = n
+    let cast: Option<str> = .None
+    let k = n
+    while k > 1 {
+        k -= 1
+        if sim_is_op(it, k, "::") && sim_left_operand(it, k) == 0 && sim_type_at(it, k + 1) is .Some((ty, _, after)) && after == end {
+            if cast.is_none() { cast = .Some(ty) }
+            end = k
+        }
+    }
+    let plain = sim_is_name(it, 0) && (for i in 0u64..end {
+        if i % 2 == 0 && !sim_is_name(it, i) || i % 2 == 1 && !sim_is_op(it, i, ".") { break false }
+    } else { true })
+    if plain && end % 2 == 1 {
+        let name = it[end - 1].val.clone()
+        if end == 1 && it[0].kind == SqlKind.Word && sim_is_any(it, 0, ["true", "false"]) {
+            return .Some((cast.clone() ?? "?column?", Option.Some(cast ?? "bool")))
+        }
+        if end == 1 && sim_is(it, 0, "null") { return .Some((cast.clone() ?? "?column?", cast)) }
+        return .Some((name, cast))
+    }
+    if sim_is_name(it, 0) && sim_is_op(it, 1, "(") {
+        let c = sim_close(it, 1) + 1
+        if c == end || sim_is_any(it, c, ["over", "filter"]) {
+            let hint: Option<str> = if cast.is_some() { cast } else if it[0].val == "exists" { .Some("bool") } else if it[0].val == "count" { .Some("int8") } else { .None }
+            return .Some((it[0].val.clone(), hint))
+        }
+    }
+    if sim_is(it, 0, "case") && sim_is(it, end - 1, "end") { return .Some(("case", cast)) }
+    .Some((cast.clone() ?? "?column?", cast))
+}
+
+fn sim_close_depth(toks: [SqlTok], at: u64) -> u64 {
+    let d: u64 = 0
+    for i in 0u64..at {
+        if sim_is_op(toks, i, "(") { d += 1 } else if sim_is_op(toks, i, ")") && d > 0 { d -= 1 }
+    }
+    d
+}
+
+/// Gives unaliased expressions the name that PostgreSQL gives them. Returns one type hint per column,
+/// or none when a `*` makes the count unknown.
+fn sim_name_columns(toks: Vec<SqlTok>) -> (Vec<SqlTok>, Vec<Option<str>>) {
+    let start: u64 = 0
+    while start < toks.len() && !(sim_is_any(toks, start, ["select", "returning"]) && sim_close_depth(toks, start) == 0) { start += 1 }
+    if start >= toks.len() { return (toks.clone(), []) }
+    start += 1
+    if sim_is_any(toks, start, ["distinct", "all"]) && !sim_is(toks, start + 1, "on") { start += 1 }
+    let end = sim_list_end(toks, start)
+    let list: Vec<SqlTok> = []
+    let hints: Vec<Option<str>> = []
+    let star = false
+    let a = start
+    let i = start
+    while i <= end {
+        if i == end || sim_is_op(toks, i, ",") {
+            let item = sim_slice(toks, a, i)
+            for t in item { list.push(t.clone()) }
+            star = star || !item.is_empty() && sim_is_op(item, item.len() - 1, "*") && item.len() <= 3
+            match sim_item_name(item) {
+                .Some((name, hint)) => {
+                    if !item.is_empty() { list.push(sim_raw("AS ${sim_ident(name)}")) }
+                    hints.push(hint)
+                }
+                .None => hints.push(.None),
+            }
+            if i < end { list.push(toks[i].clone()) }
+            a = i + 1
+        } else if sim_is_op(toks, i, "(") { i = sim_close(toks, i) }
+        i += 1
+    }
+    (sim_replace(toks, start, end, list), if star { [] } else { hints })
+}
+
+// ---------- NULL ordering ----------
+
+/// PostgreSQL sorts NULL last in ascending order and first in descending order; `bsqlite` does the reverse.
+fn sim_null_order(toks: Vec<SqlTok>) -> Vec<SqlTok> {
+    let out: Vec<SqlTok> = []
+    // One entry per open parenthesis: inside an ORDER BY list, DESC seen, NULLS seen.
+    let st: Vec<(bool, bool, bool)> = [(false, false, false)]
+    for i in 0u64..=toks.len() {
+        let top = st.len() - 1
+        let (on, desc, nulls) = st[top]
+        let ends = i == toks.len() || sim_is_op(toks, i, ")") || sim_is_op(toks, i, ",")
+            || sim_is_any(toks, i, ["limit", "offset", "fetch", "for", "rows", "range", "groups", "union", "returning"])
+        if on && ends {
+            if !nulls { out.push(sim_raw(if desc { "NULLS FIRST" } else { "NULLS LAST" })) }
+            st[top] = (i < toks.len() && sim_is_op(toks, i, ","), false, false)
+        }
+        if i == toks.len() { break }
+        if sim_is_op(toks, i, "(") { st.push((false, false, false)) }
+        if sim_is_op(toks, i, ")") && st.len() > 1 { st.truncate(st.len() - 1) }
+        if on && sim_is(toks, i, "desc") { st[top] = (true, true, nulls) }
+        if on && sim_is(toks, i, "nulls") { st[top] = (true, desc, true) }
+        if sim_is(toks, i, "by") && i > 0 && sim_is(toks, i - 1, "order") { st[top] = (true, false, false) }
+        out.push(toks[i].clone())
+    }
+    out
+}
+
+test "simulator SQL text layer: tokens, distances, column names and NULL order" {
+    let lexed = sim_lex("SELECT 'a;b', \"X\" -- c;\n , $$1::int; SELECT $$q$$z;'$$q$$")
+    assert lexed is .Ok(_)
+    let .Ok(toks) = lexed else { return () }
+    let stmts = sim_split(toks)
+    assert stmts.len() == 2
+    assert stmts[1][1].val == "z;'"
+    let .Ok(q) = sim_lex("select count(*), a.b, 1, x::int, y z from t order by a desc, b") else { return () }
+    assert sim_render(sim_null_order(sim_name_columns(q).0))
+        == "select count(*) AS \"count\", a.b AS \"b\", 1 AS \"?column?\", x::int AS \"x\", y z from t order by a desc NULLS FIRST, b NULLS LAST"
+    for (op, a, b, want) in [
+        ("<->", "[0,0]", "[3,4]", 5.0f64), ("<=>", "[1,0]", "[0,2]", 1.0f64), ("<#>", "[1,2]", "[3,4]", -11.0f64), ("<->", "[1,2]", "[1,2,3]", 99.0f64),
+    ] {
+        let .Ok(x) = sim_parse_vector(a) else { assert false; return () }
+        let .Ok(y) = sim_parse_vector(b) else { assert false; return () }
+        let got = match sim_distance(op, x, y) { .Ok(d) => d, .Err(_) => 99.0 }
+        assert got == want
+    }
+    assert sim_vector_value(" [1.0, 2.50,3e2] ", .Some(3)) is .Ok("[1,2.5,300]")
+    assert sim_vector_value("[1,2]", .Some(3)) is .Err(_)
+}

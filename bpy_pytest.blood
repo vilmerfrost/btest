@@ -29,55 +29,13 @@ pub struct PytestFileRequest {
 // Pure-Blood `psycopg` (Postgres Wire v3) Helpers
 // ============================================================================
 
-fn pg_array_elem_escape(s: str) -> str {
-    let esc = s.replace("\\", "\\\\").replace("\"", "\\\"")
-    "\"$esc\""
-}
-
-fn pyval_to_pg_param(vm: Vm, v: PyVal) -> Option<str> {
-    match v {
-        PyVal.NoneVal => .None,
-        PyVal.Bool(b) => .Some(if b { "true" } else { "false" }),
-        PyVal.Int(n) => .Some("$n"),
-        PyVal.Float(f) => .Some(std.text.show(f)),
-        PyVal.Str(s) => .Some(s.clone()),
-        PyVal.Bytes(bs) => .Some("\\x${std.enc.hex_str(bs.view_of())}"),
-        PyVal.Obj(oid) if oid < vm.heap.len() => {
-            match vm.heap[oid] {
-                HeapObj.List(xs) => {
-                    let parts: Vec<str> = []
-                    for x in xs {
-                        match pyval_to_pg_param(vm, x) {
-                            .None => parts.push("NULL"),
-                            .Some(es) => parts.push(pg_array_elem_escape(es)),
-                        }
-                    }
-                    .Some("{${std.text.join(parts, ",")}}")
-                }
-                HeapObj.Instance(inst) => {
-                    if inst.native_kind == "DateTime" {
-                        .Some(py_str(vm, attrs_get(inst.attrs.view_of(), "_iso") ?? PyVal.Str("")))
-                    } else if inst.native_kind == "UuidObj" {
-                        .Some(py_str(vm, attrs_get(inst.attrs.view_of(), "_str") ?? PyVal.Str("")))
-                    } else if inst.native_kind == "PgJson" {
-                        .Some(py_str(vm, attrs_get(inst.attrs.view_of(), "_json") ?? PyVal.Str("null")))
-                    } else {
-                        .Some(py_str(vm, v))
-                    }
-                }
-                _ => .Some(py_str(vm, v)),
-            }
-        }
-        _ => .Some(py_str(vm, v)),
-    }
-}
-
-fn pg_val_to_pyval(mut vm: Vm, v: btest.pg.PgVal) -> PyVal needs { btest.shim.Shim } {
-    match v {
+pub fn pg_val_to_pyval(mut vm: Vm, v: btest.pg.PgVal) -> Result<PyVal, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    .Ok(match v {
         btest.pg.PgVal.Null => PyVal.NoneVal,
         btest.pg.PgVal.Bool(b) => PyVal.Bool(b),
         btest.pg.PgVal.Int(n) => PyVal.Int(n),
         btest.pg.PgVal.Float(f) => PyVal.Float(f),
+        btest.pg.PgVal.Numeric(s) => vm_make_decimal(mut vm, s)?,
         btest.pg.PgVal.Text(s) => PyVal.Str(s.clone()),
         btest.pg.PgVal.Bytea(bs) => PyVal.Bytes(bs.clone()),
         btest.pg.PgVal.JsonText(s) => {
@@ -118,11 +76,11 @@ fn pg_val_to_pyval(mut vm: Vm, v: btest.pg.PgVal) -> PyVal needs { btest.shim.Sh
         btest.pg.PgVal.Array(xs) => {
             let items: Vec<PyVal> = []
             for x in xs {
-                items.push(pg_val_to_pyval(mut vm, x))
+                items.push(pg_val_to_pyval(mut vm, x)?)
             }
             vm_make_list(mut vm, items)
         }
-    }
+    })
 }
 
 fn pg_err_to_vmerr(mut vm: Vm, pe: btest.pg.PgError) -> VmErr {
@@ -150,146 +108,6 @@ fn pg_err_to_vmerr(mut vm: Vm, pe: btest.pg.PgError) -> VmErr {
         traceback: [],
     }))
     VmErr.PyExc(PyVal.Obj(exc_id))
-}
-
-fn pg_make_row(mut vm: Vm, cols: [str], row: Vec<PyVal>, as_dict: bool) -> PyVal {
-    if !as_dict {
-        return vm_make_tuple(mut vm, row)
-    }
-    let pairs: Vec<(PyVal, PyVal)> = []
-    let n = std.num.min(cols.len(), row.len())
-    for i in 0u64..n {
-        pairs.push((PyVal.Str(cols[i].clone()), row[i].clone()))
-    }
-    vm_make_dict(mut vm, pairs)
-}
-
-fn pg_is_dict_row_factory(vm: Vm, v: PyVal) -> bool {
-    match v {
-        PyVal.Obj(oid) if oid < vm.heap.len() => {
-            match vm.heap[oid] {
-                HeapObj.Builtin(b) => b.id == "pg.rows.dict_row",
-                HeapObj.Instance(i) => i.native_kind == "PgDictRowFactory",
-                _ => false,
-            }
-        }
-        PyVal.Str(s) => s == "dict_row",
-        _ => false,
-    }
-}
-
-fn pg_bind_named_params(
-    mut vm: Vm,
-    sql: str,
-    dict_id: u64
-) -> Result<(str, Vec<Option<str>>), VmErr> {
-    let out = std.bytes.Bytes.with_capacity(sql.len() + 16)
-    let params: Vec<Option<str>> = []
-    let n = sql.len()
-    let i: u64 = 0
-    let in_sq = false
-    while i < n {
-        let ch = sql.byte(i)
-        if ch == '\'' {
-            out.push_byte(ch)
-            i += 1
-            if in_sq && i < n && sql.byte(i) == '\'' {
-                out.push_byte('\'')
-                i += 1
-            } else {
-                in_sq = !in_sq
-            }
-            continue
-        }
-        if !in_sq && ch == '%' && i + 1 < n {
-            let nxt = sql.byte(i + 1)
-            if nxt == '%' {
-                out.push_byte('%')
-                out.push_byte('%')
-                i += 2
-                continue
-            }
-            if nxt == '(' {
-                let kstart = i + 2
-                let kend = kstart
-                while kend < n && sql.byte(kend) != ')' { kend += 1 }
-                if kend + 1 < n && sql.byte(kend) == ')' {
-                    let fmt_ch = sql.byte(kend + 1)
-                    if fmt_ch == 's' || fmt_ch == 'b' || fmt_ch == 't' {
-                        let key = sql[kstart..kend].clone()
-                        let val_opt: Option<PyVal> = if dict_id < vm.heap.len() && vm.heap[dict_id] is HeapObj.Dict(ps) {
-                            py_dict_lookup(vm, ps.view_of(), PyVal.Str(key.clone()))
-                        } else { .None }
-                        let .Some(pv) = val_opt else {
-                            return .Err(vm_exc_err(mut vm, "KeyError", key))
-                        }
-                        params.push(pyval_to_pg_param(vm, pv))
-                        out.push_str("%s")
-                        i = kend + 2
-                        continue
-                    }
-                }
-            }
-        }
-        out.push_byte(ch)
-        i += 1
-    }
-    .Ok((btest.discover.decode_utf8_ascii_fallback(out.view_of()), params))
-}
-
-fn pg_exec_on_cursor(
-    mut vm: Vm,
-    cur_idx: u64,
-    sql_in: str,
-    params_val: Option<PyVal>
-) -> Result<(), VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
-    if cur_idx >= vm.pg_cursors.len() || vm.pg_cursors[cur_idx].closed {
-        return .Err(vm_exc_err(mut vm, "ProgrammingError", "the cursor is closed"))
-    }
-    let conn_idx = vm.pg_cursors[cur_idx].conn_idx
-    if conn_idx >= vm.pg_conns.len() || vm.pg_closed[conn_idx] {
-        return .Err(vm_exc_err(mut vm, "OperationalError", "the connection is closed"))
-    }
-    let sql = sql_in.clone()
-    let pg_params: Vec<Option<str>> = []
-    if params_val is .Some(pv) && !(pv is PyVal.NoneVal) {
-        if pv is PyVal.Obj(did) && did < vm.heap.len() && vm.heap[did] is HeapObj.Dict(_) {
-            let (rewritten, bound) = pg_bind_named_params(mut vm, sql, did)?
-            sql = rewritten
-            pg_params = bound
-        } else {
-            let items = vm_to_vec(mut vm, pv)?
-            for it in items {
-                pg_params.push(pyval_to_pg_param(vm, it))
-            }
-        }
-    }
-    let qr = match vm.pg_conns[conn_idx].execute(sql, pg_params) {
-        .Ok(r) => r,
-        .Err(pe) => {
-            if !vm.pg_conns[conn_idx].tx_fallback_reason.is_empty() {
-                let why = vm.pg_conns[conn_idx].tx_fallback_reason.clone()
-                vm.pg_tx_fallback_reason = .Some(why.clone())
-                return .Err(VmErr.Unsupported("btest_tx_rollback_fallback:$why"))
-            }
-            return .Err(pg_err_to_vmerr(mut vm, pe))
-        }
-    }
-    let cols: Vec<str> = []
-    for c in qr.columns { cols.push(c.name.clone()) }
-    let py_rows: Vec<Vec<PyVal>> = []
-    for r in qr.rows {
-        let pr: Vec<PyVal> = []
-        for cell in r {
-            pr.push(pg_val_to_pyval(mut vm, cell))
-        }
-        py_rows.push(pr)
-    }
-    vm.pg_cursors[cur_idx].col_names = cols
-    vm.pg_cursors[cur_idx].rows = py_rows
-    vm.pg_cursors[cur_idx].pos = 0
-    vm.pg_cursors[cur_idx].rowcount = qr.rowcount
-    .Ok(())
 }
 
 // ============================================================================
@@ -390,7 +208,7 @@ fn vm_build_stage4a_module_part_1(mut vm: Vm, name: str) -> Option<u64> {
     if name == "psycopg.types.json" {
         return .Some(vm_make_mod(mut vm, "psycopg.types.json", [
             ("Json", vm_make_builtin(mut vm, "pg.types.Json")),
-            ("Jsonb", vm_make_builtin(mut vm, "pg.types.Json")),
+            ("Jsonb", vm_make_builtin(mut vm, "pg.types.Jsonb")),
         ]))
     }
     if name == "psycopg.types" {
@@ -407,15 +225,18 @@ fn vm_build_stage4a_module_part_1(mut vm: Vm, name: str) -> Option<u64> {
             ("Literal", vm_make_builtin(mut vm, "pg.sql.Literal")),
             ("Composed", vm_make_builtin(mut vm, "pg.sql.Composed")),
             ("Placeholder", vm_make_builtin(mut vm, "pg.sql.Placeholder")),
+            ("quote", vm_make_builtin(mut vm, "pg.sql.quote")),
+            ("NULL", pg_sql_part(mut vm, "NULL")),
+            ("DEFAULT", pg_sql_part(mut vm, "DEFAULT")),
         ]))
     }
     if name == "psycopg.rows" {
         return .Some(vm_make_mod(mut vm, "psycopg.rows", [
             ("dict_row", vm_make_builtin(mut vm, "pg.rows.dict_row")),
             ("tuple_row", vm_make_builtin(mut vm, "pg.rows.tuple_row")),
-            ("class_row", vm_make_builtin(mut vm, "pg.rows.tuple_row")),
-            ("namedtuple_row", vm_make_builtin(mut vm, "pg.rows.tuple_row")),
-            ("scalar_row", vm_make_builtin(mut vm, "pg.rows.tuple_row")),
+            ("class_row", vm_make_builtin(mut vm, "pg.rows.class_row")),
+            ("namedtuple_row", vm_make_builtin(mut vm, "pg.rows.namedtuple_row")),
+            ("scalar_row", vm_make_builtin(mut vm, "pg.rows.scalar_row")),
         ]))
     }
     if name == "psycopg.pq" {
@@ -476,96 +297,32 @@ fn vm_build_stage4a_module_part_2(mut vm: Vm, name: str) -> Option<u64> {
         let notsupp_err = vm.builtin_classes.lookup("NotSupportedError") ?? vm_reg_class(mut vm, "NotSupportedError", [db_err], "psycopg")
         let warn_cls = vm.builtin_classes.lookup("PgWarning") ?? vm_reg_class(mut vm, "Warning", [exc_base], "psycopg")
 
-        // IntegrityError subclasses (SQLSTATE 23xxx)
-        let restrict_err = vm.builtin_classes.lookup("RestrictViolation") ?? vm_reg_class(mut vm, "RestrictViolation", [int_err], "psycopg.errors")
-        let notnull_err = vm.builtin_classes.lookup("NotNullViolation") ?? vm_reg_class(mut vm, "NotNullViolation", [int_err], "psycopg.errors")
-        let fk_err = vm.builtin_classes.lookup("ForeignKeyViolation") ?? vm_reg_class(mut vm, "ForeignKeyViolation", [int_err], "psycopg.errors")
-        let uniq_err = vm.builtin_classes.lookup("UniqueViolation") ?? vm_reg_class(mut vm, "UniqueViolation", [int_err], "psycopg.errors")
-        let check_err = vm.builtin_classes.lookup("CheckViolation") ?? vm_reg_class(mut vm, "CheckViolation", [int_err], "psycopg.errors")
-        let excl_err = vm.builtin_classes.lookup("ExclusionViolation") ?? vm_reg_class(mut vm, "ExclusionViolation", [int_err], "psycopg.errors")
-
-        // DataError subclasses (SQLSTATE 22xxx)
-        let trunc_err = vm.builtin_classes.lookup("StringDataRightTruncation") ?? vm_reg_class(mut vm, "StringDataRightTruncation", [data_err], "psycopg.errors")
-        let num_err = vm.builtin_classes.lookup("NumericValueOutOfRange") ?? vm_reg_class(mut vm, "NumericValueOutOfRange", [data_err], "psycopg.errors")
-        let dt_err = vm.builtin_classes.lookup("InvalidDatetimeFormat") ?? vm_reg_class(mut vm, "InvalidDatetimeFormat", [data_err], "psycopg.errors")
-        let param_err = vm.builtin_classes.lookup("InvalidParameterValue") ?? vm_reg_class(mut vm, "InvalidParameterValue", [data_err], "psycopg.errors")
-        let textrep_err = vm.builtin_classes.lookup("InvalidTextRepresentation") ?? vm_reg_class(mut vm, "InvalidTextRepresentation", [data_err], "psycopg.errors")
-
-        // ProgrammingError subclasses (SQLSTATE 42xxx / 25xxx / 2Bxxx / 3Fxxx)
-        let priv_err = vm.builtin_classes.lookup("InsufficientPrivilege") ?? vm_reg_class(mut vm, "InsufficientPrivilege", [prog_err], "psycopg.errors")
-        let syn_err = vm.builtin_classes.lookup("PgSyntaxError") ?? vm_reg_class(mut vm, "SyntaxError", [prog_err], "psycopg.errors")
-        let ucol_err = vm.builtin_classes.lookup("UndefinedColumn") ?? vm_reg_class(mut vm, "UndefinedColumn", [prog_err], "psycopg.errors")
-        let uobj_err = vm.builtin_classes.lookup("UndefinedObject") ?? vm_reg_class(mut vm, "UndefinedObject", [prog_err], "psycopg.errors")
-        let dobj_err = vm.builtin_classes.lookup("DuplicateObject") ?? vm_reg_class(mut vm, "DuplicateObject", [prog_err], "psycopg.errors")
-        let ufn_err = vm.builtin_classes.lookup("UndefinedFunction") ?? vm_reg_class(mut vm, "UndefinedFunction", [prog_err], "psycopg.errors")
-        let utbl_err = vm.builtin_classes.lookup("UndefinedTable") ?? vm_reg_class(mut vm, "UndefinedTable", [prog_err], "psycopg.errors")
-        let ddb_err = vm.builtin_classes.lookup("DuplicateDatabase") ?? vm_reg_class(mut vm, "DuplicateDatabase", [prog_err], "psycopg.errors")
-        let dtbl_err = vm.builtin_classes.lookup("DuplicateTable") ?? vm_reg_class(mut vm, "DuplicateTable", [prog_err], "psycopg.errors")
-        let colref_err = vm.builtin_classes.lookup("InvalidColumnReference") ?? vm_reg_class(mut vm, "InvalidColumnReference", [prog_err], "psycopg.errors")
-        let dep_err = vm.builtin_classes.lookup("DependentObjectsStillExist") ?? vm_reg_class(mut vm, "DependentObjectsStillExist", [prog_err], "psycopg.errors")
-        let schema_err = vm.builtin_classes.lookup("InvalidSchemaName") ?? vm_reg_class(mut vm, "InvalidSchemaName", [prog_err], "psycopg.errors")
-        let acttx_err = vm.builtin_classes.lookup("ActiveSqlTransaction") ?? vm_reg_class(mut vm, "ActiveSqlTransaction", [prog_err], "psycopg.errors")
-        let ro_tx_err = vm.builtin_classes.lookup("ReadOnlySqlTransaction") ?? vm_reg_class(mut vm, "ReadOnlySqlTransaction", [prog_err], "psycopg.errors")
-        let failtx_err = vm.builtin_classes.lookup("InFailedSqlTransaction") ?? vm_reg_class(mut vm, "InFailedSqlTransaction", [prog_err], "psycopg.errors")
-
-        // OperationalError / Transaction / Intervention subclasses
-        let ser_err = vm.builtin_classes.lookup("SerializationFailure") ?? vm_reg_class(mut vm, "SerializationFailure", [op_err], "psycopg.errors")
-        let dead_err = vm.builtin_classes.lookup("DeadlockDetected") ?? vm_reg_class(mut vm, "DeadlockDetected", [op_err], "psycopg.errors")
-        let lock_err = vm.builtin_classes.lookup("LockNotAvailable") ?? vm_reg_class(mut vm, "LockNotAvailable", [op_err], "psycopg.errors")
-        let cancel_err = vm.builtin_classes.lookup("QueryCanceled") ?? vm_reg_class(mut vm, "QueryCanceled", [op_err], "psycopg.errors")
-        let admin_err = vm.builtin_classes.lookup("AdminShutdown") ?? vm_reg_class(mut vm, "AdminShutdown", [op_err], "psycopg.errors")
-
-        // PL/pgSQL & Feature errors
-        let raise_err = vm.builtin_classes.lookup("RaiseException") ?? vm_reg_class(mut vm, "RaiseException", [db_err], "psycopg.errors")
-        let nodata_err = vm.builtin_classes.lookup("NoDataFound") ?? vm_reg_class(mut vm, "NoDataFound", [db_err], "psycopg.errors")
-        let feat_err = vm.builtin_classes.lookup("FeatureNotSupported") ?? vm_reg_class(mut vm, "FeatureNotSupported", [notsupp_err], "psycopg.errors")
-
-        return .Some(vm_make_mod(mut vm, "psycopg.errors", [
-            ("Error", PyVal.Obj(err_cls)),
-            ("Warning", PyVal.Obj(warn_cls)),
-            ("InterfaceError", PyVal.Obj(iface_err)),
-            ("DatabaseError", PyVal.Obj(db_err)),
-            ("InternalError", PyVal.Obj(internal_err)),
-            ("NotSupportedError", PyVal.Obj(notsupp_err)),
-            ("IntegrityError", PyVal.Obj(int_err)),
-            ("RestrictViolation", PyVal.Obj(restrict_err)),
-            ("NotNullViolation", PyVal.Obj(notnull_err)),
-            ("ForeignKeyViolation", PyVal.Obj(fk_err)),
-            ("UniqueViolation", PyVal.Obj(uniq_err)),
-            ("CheckViolation", PyVal.Obj(check_err)),
-            ("ExclusionViolation", PyVal.Obj(excl_err)),
-            ("OperationalError", PyVal.Obj(op_err)),
-            ("SerializationFailure", PyVal.Obj(ser_err)),
-            ("DeadlockDetected", PyVal.Obj(dead_err)),
-            ("LockNotAvailable", PyVal.Obj(lock_err)),
-            ("QueryCanceled", PyVal.Obj(cancel_err)),
-            ("AdminShutdown", PyVal.Obj(admin_err)),
-            ("ProgrammingError", PyVal.Obj(prog_err)),
-            ("InsufficientPrivilege", PyVal.Obj(priv_err)),
-            ("SyntaxError", PyVal.Obj(syn_err)),
-            ("UndefinedColumn", PyVal.Obj(ucol_err)),
-            ("UndefinedObject", PyVal.Obj(uobj_err)),
-            ("DuplicateObject", PyVal.Obj(dobj_err)),
-            ("UndefinedFunction", PyVal.Obj(ufn_err)),
-            ("UndefinedTable", PyVal.Obj(utbl_err)),
-            ("DuplicateDatabase", PyVal.Obj(ddb_err)),
-            ("DuplicateTable", PyVal.Obj(dtbl_err)),
-            ("InvalidColumnReference", PyVal.Obj(colref_err)),
-            ("DependentObjectsStillExist", PyVal.Obj(dep_err)),
-            ("InvalidSchemaName", PyVal.Obj(schema_err)),
-            ("ActiveSqlTransaction", PyVal.Obj(acttx_err)),
-            ("ReadOnlySqlTransaction", PyVal.Obj(ro_tx_err)),
-            ("InFailedSqlTransaction", PyVal.Obj(failtx_err)),
+        let attrs: Vec<(str, PyVal)> = [
+            ("Error", PyVal.Obj(err_cls)), ("Warning", PyVal.Obj(warn_cls)), ("InterfaceError", PyVal.Obj(iface_err)),
+            ("DatabaseError", PyVal.Obj(db_err)), ("InternalError", PyVal.Obj(internal_err)), ("NotSupportedError", PyVal.Obj(notsupp_err)),
+            ("IntegrityError", PyVal.Obj(int_err)), ("OperationalError", PyVal.Obj(op_err)), ("ProgrammingError", PyVal.Obj(prog_err)),
             ("DataError", PyVal.Obj(data_err)),
-            ("StringDataRightTruncation", PyVal.Obj(trunc_err)),
-            ("NumericValueOutOfRange", PyVal.Obj(num_err)),
-            ("InvalidDatetimeFormat", PyVal.Obj(dt_err)),
-            ("InvalidParameterValue", PyVal.Obj(param_err)),
-            ("InvalidTextRepresentation", PyVal.Obj(textrep_err)),
-            ("RaiseException", PyVal.Obj(raise_err)),
-            ("NoDataFound", PyVal.Obj(nodata_err)),
-            ("FeatureNotSupported", PyVal.Obj(feat_err)),
-        ]))
+        ]
+        let by_code: Vec<(PyVal, PyVal)> = []
+        for (code, cname) in btest.pg.sqlstate_classes() {
+            let base_name = btest.pg.sqlstate_base_class(code)
+            let base = PyVal.NoneVal
+            for (an, av) in attrs { if an == base_name { base = av.clone() } }
+            let base_id = if base is PyVal.Obj(bid) { bid } else { db_err }
+            // `SyntaxError` and `SystemError` also name Python builtins, so reuse only classes made here.
+            let known = vm.builtin_classes.lookup("Pg:$cname")
+            let cid = known ?? vm_reg_class(mut vm, cname, [base_id], "psycopg.errors")
+            if known.is_none() {
+                vm.builtin_classes.insert("Pg:$cname", cid)
+                vm_class_set_attr(mut vm, cid, "sqlstate", PyVal.Str(code.clone()))
+            }
+            attrs.push((cname.clone(), PyVal.Obj(cid)))
+            by_code.push((PyVal.Str(code.clone()), PyVal.Obj(cid)))
+        }
+        let table = vm_make_dict(mut vm, by_code)
+        attrs.push(("_sqlcodes", table))
+        attrs.push(("lookup", vm_make_builtin(mut vm, "pg.errors.lookup")))
+        return .Some(vm_make_mod(mut vm, "psycopg.errors", attrs))
     }
     .None
 }
@@ -670,6 +427,8 @@ fn vm_build_stage4a_module_part_3(mut vm: Vm, name: str) -> Option<u64> {
         let mp_cls = vm_reg_class(mut vm, "MonkeyPatch", [obj_cls], "pytest")
         let cfg_cls = vm_reg_class(mut vm, "Config", [obj_cls], "pytest")
         let freq_cls = vm_reg_class(mut vm, "FixtureRequest", [obj_cls], "pytest")
+        let ses_cls = vm_reg_class(mut vm, "Session", [obj_cls], "pytest")
+        let parser_cls = vm_reg_class(mut vm, "Parser", [obj_cls], "pytest")
         return .Some(vm_make_mod(mut vm, "pytest", [
             ("fixture", vm_make_builtin(mut vm, "pytest.fixture")),
             ("hookimpl", vm_make_builtin(mut vm, "pytest.mark.custom")),
@@ -682,6 +441,8 @@ fn vm_build_stage4a_module_part_3(mut vm: Vm, name: str) -> Option<u64> {
             ("param", vm_make_builtin(mut vm, "pytest.param")),
             ("MonkeyPatch", PyVal.Obj(mp_cls)),
             ("Config", PyVal.Obj(cfg_cls)),
+            ("Session", PyVal.Obj(ses_cls)),
+            ("Parser", PyVal.Obj(parser_cls)),
             ("FixtureRequest", PyVal.Obj(freq_cls)),
         ]))
     }
@@ -719,8 +480,9 @@ pub fn vm_pytest_pg_getattr(
             return .Ok(.Some(PyVal.Bool(ac)))
         }
         if attr == "row_factory" {
-            let dr = if nidx < vm.pg_dict_row.len() { vm.pg_dict_row[nidx] } else { false }
-            return .Ok(.Some(if dr { vm_make_builtin(mut vm, "pg.rows.dict_row") } else { vm_make_builtin(mut vm, "pg.rows.tuple_row") }))
+            let mode = if nidx < vm.pg_row_mode.len() { vm.pg_row_mode[nidx] } else { PG_ROW_TUPLE }
+            let factory = if mode == PG_ROW_DICT { "dict_row" } else if mode == PG_ROW_SCALAR { "scalar_row" } else { "tuple_row" }
+            return .Ok(.Some(vm_make_builtin(mut vm, "pg.rows.$factory")))
         }
         if attr == "info" {
             let ts_code: i64 = if nidx < vm.pg_conns.len() {
@@ -731,6 +493,7 @@ pub fn vm_pytest_pg_getattr(
             let p: i64 = if nidx < vm.pg_conns.len() { vm.pg_conns[nidx].dsn.port.to_i64() } else { 5432 }
             let db = if nidx < vm.pg_conns.len() { vm.pg_conns[nidx].dsn.database.clone() } else { "" }
             let usr = if nidx < vm.pg_conns.len() { vm.pg_conns[nidx].dsn.user.clone() } else { "" }
+            let ver = if nidx < vm.pg_conns.len() { pg_server_version_num(vm.pg_conns[nidx].server_version) } else { 0 }
             let obj_cls = vm.builtin_classes.lookup("object") ?? 0
             return .Ok(.Some(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
                 class_id: obj_cls,
@@ -741,7 +504,7 @@ pub fn vm_pytest_pg_getattr(
                     ("dbname", PyVal.Str(db)),
                     ("user", PyVal.Str(usr)),
                     ("encoding", PyVal.Str("utf-8")),
-                    ("server_version", PyVal.Int(170000)),
+                    ("server_version", PyVal.Int(ver)),
                     ("pipeline_status", PyVal.Int(0)),
                 ],
                 native_kind: "PgConnInfo",
@@ -755,18 +518,30 @@ pub fn vm_pytest_pg_getattr(
             let rc: i64 = if nidx < vm.pg_cursors.len() { vm.pg_cursors[nidx].rowcount } else { -1 }
             return .Ok(.Some(PyVal.Int(rc)))
         }
+        if attr == "statusmessage" {
+            let st = if nidx < vm.pg_cursors.len() { vm.pg_cursors[nidx].status.clone() } else { "" }
+            return .Ok(.Some(if st.is_empty() { PyVal.NoneVal } else { PyVal.Str(st) }))
+        }
+        if attr == "connection" {
+            let conn_idx = if nidx < vm.pg_cursors.len() { vm.pg_cursors[nidx].conn_idx } else { 0 }
+            let cls_id = vm.builtin_classes.lookup("object") ?? 0
+            return .Ok(.Some(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance { class_id: cls_id, attrs: [], native_kind: "PgConn", native_idx: conn_idx }))))
+        }
         if attr == "description" {
             if nidx < vm.pg_cursors.len() && !vm.pg_cursors[nidx].col_names.is_empty() {
                 let cols = vm.pg_cursors[nidx].col_names.clone()
+                let oids = vm.pg_cursors[nidx].col_oids.clone()
                 let obj_cls = vm.builtin_classes.lookup("object") ?? 0
                 let items: Vec<PyVal> = []
-                for cn in cols {
-                    let col_tup = vm_make_tuple(mut vm, [PyVal.Str(cn.clone()), PyVal.Int(25), PyVal.NoneVal, PyVal.NoneVal, PyVal.NoneVal, PyVal.NoneVal, PyVal.NoneVal])
+                for ci in 0u64..cols.len() {
+                    let cn = cols[ci].clone()
+                    let type_code = PyVal.Int(oids[ci].to_i64())
+                    let col_tup = vm_make_tuple(mut vm, [PyVal.Str(cn.clone()), type_code.clone(), PyVal.NoneVal, PyVal.NoneVal, PyVal.NoneVal, PyVal.NoneVal, PyVal.NoneVal])
                     items.push(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
                         class_id: obj_cls,
                         attrs: [
                             ("name", PyVal.Str(cn.clone())),
-                            ("type_code", PyVal.Int(25)),
+                            ("type_code", type_code),
                             ("display_size", PyVal.NoneVal),
                             ("internal_size", PyVal.NoneVal),
                             ("precision", PyVal.NoneVal),
@@ -815,13 +590,13 @@ pub fn vm_pytest_pg_getattr(
         if attr == "__enter__" { return .Ok(.Some(vm_make_bound_builtin(mut vm, "ctx.self_enter", obj))) }
         if attr == "__exit__" { return .Ok(.Some(vm_make_bound_builtin(mut vm, "ctx.noop_exit", obj))) }
     }
-    if nk == "PgConnInfo" || nk == "PytestRequest" {
+    if nk == "PgConnInfo" {
         if obj is PyVal.Obj(oid) && oid < vm.heap.len() && vm.heap[oid] is HeapObj.Instance(inst) {
             if attrs_get(inst.attrs.view_of(), attr) is .Some(v) { return .Ok(.Some(v)) }
         }
-        if nk == "PytestRequest" {
-            return .Ok(.Some(vm_make_bound_builtin(mut vm, "pytest.request.$attr", obj)))
-        }
+    }
+    if one_of_strs(nk, ["PytestConfig", "PytestSession", "PytestRequest", "PytestNode", "PytestItem", "PytestParser", "PytestOption"]) {
+        return pytest_obj_getattr(mut vm, obj, nk, attr)
     }
     if nk == "PytestFailFn" {
         if attr == "__call__" { return .Ok(.Some(vm_make_builtin(mut vm, "pytest.fail"))) }
@@ -986,85 +761,35 @@ fn call_stage4a_builtin_part_1(mut vm: Vm,
         }
         return .Ok(.Some(PyVal.Str(std.text.join(parts, " "))))
     }
-    if id == "pg.types.Json" {
-        let val = if !pos_args.is_empty() { pos_args[0].clone() } else { PyVal.NoneVal }
-        let json_s = call_stdlib_builtin(mut vm, "json.dumps", .None, [val.clone()], [])?
+    if id == "pg.types.Json" || id == "pg.types.Jsonb" {
+        let val = if !pos_args.is_empty() { pos_args[0].clone() } else { attrs_get(kw_args.view_of(), "obj") ?? PyVal.NoneVal }
+        let dumps = if pos_args.len() >= 2 { pos_args[1].clone() } else { attrs_get(kw_args.view_of(), "dumps") ?? PyVal.NoneVal }
+        let json_s = if dumps is PyVal.NoneVal {
+            call_stdlib_builtin(mut vm, "json.dumps", .None, [val.clone()], [])?
+        } else {
+            vm_call(mut vm, dumps, [val.clone()], [])?
+        }
         let obj_cls = vm.builtin_classes.lookup("object") ?? 0
         return .Ok(.Some(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
             class_id: obj_cls,
-            attrs: [("obj", val), ("_json", json_s)],
+            attrs: [("obj", val), ("_json", PyVal.Str(pg_query_text(vm, json_s))), ("_jsonb", PyVal.Bool(id == "pg.types.Jsonb"))],
             native_kind: "PgJson",
             native_idx: 0,
         }))))
     }
-    // -------- psycopg.sql (SQL / Identifier / Literal / Composed) --------
-    if id == "pg.adapt.as_literal" {
-        let v = if bound_self.is_some() {
-            if !pos_args.is_empty() { pos_args[0].clone() } else { PyVal.NoneVal }
-        } else if pos_args.len() >= 2 {
-            pos_args[1].clone()
-        } else if !pos_args.is_empty() {
-            pos_args[0].clone()
-        } else { PyVal.NoneVal }
-        let lit = match v {
-            PyVal.NoneVal => "NULL",
-            PyVal.Bool(b) => if b { "true" } else { "false" },
-            PyVal.Int(n) => "$n",
-            PyVal.Float(f) => "$f",
-            PyVal.Str(s) => "'${s.replace("'", "''")}'",
-            other => "'${py_str(vm, other).replace("'", "''")}'",
+    if id == "pg.errors.lookup" {
+        let code = if pos_args.is_empty() { "" } else { py_str(vm, pos_args[0]) }
+        let cid = vm.builtin_classes.lookup("Pg:${btest.pg.sqlstate_to_psycopg_exc(code)}")
+        return match cid {
+            .Some(c) => .Ok(.Some(PyVal.Obj(c))),
+            .None => .Err(vm_exc_err(mut vm, "KeyError", code)),
         }
-        return .Ok(.Some(PyVal.Bytes(std.bytes.of_str(lit))))
     }
-    if id == "pg.sql.SQL" || id == "pg.sql.Identifier" || id == "pg.sql.Literal" || id == "pg.sql.Composed" || id == "pg.sql.Placeholder" {
-        let formatted = if id == "pg.sql.Identifier" {
-            let parts: Vec<str> = []
-            for a in pos_args {
-                let escaped = py_str(vm, a).replace("\"", "\"\"")
-                parts.push("\"$escaped\"")
-            }
-            std.text.join(parts, ".")
-        } else if id == "pg.sql.Literal" {
-            if pos_args.is_empty() || pos_args[0] is PyVal.NoneVal {
-                "NULL"
-            } else if pos_args[0] is PyVal.Bool(b) {
-                if b { "true" } else { "false" }
-            } else if pos_args[0] is PyVal.Int(n) {
-                "$n"
-            } else if pos_args[0] is PyVal.Float(f) {
-                std.text.show(f)
-            } else {
-                let escaped = py_str(vm, pos_args[0]).replace("'", "''")
-                "'$escaped'"
-            }
-        } else if id == "pg.sql.Composed" {
-            let parts: Vec<str> = []
-            if !pos_args.is_empty() {
-                let xs = vm_to_vec(mut vm, pos_args[0])?
-                for x in xs {
-                    if x is PyVal.Obj(xid) && xid < vm.heap.len() && vm.heap[xid] is HeapObj.Instance(xi) && xi.native_kind == "PgSqlPart" {
-                        parts.push(py_str(vm, attrs_get(xi.attrs.view_of(), "text") ?? PyVal.Str("")))
-                    } else {
-                        parts.push(py_str(vm, x))
-                    }
-                }
-            }
-            std.text.join(parts, "")
-        } else if id == "pg.sql.Placeholder" {
-            let nm = if !pos_args.is_empty() && !(pos_args[0] is PyVal.NoneVal) { py_str(vm, pos_args[0]) }
-                else if attrs_get(kw_args.view_of(), "name") is .Some(v) && !(v is PyVal.NoneVal) { py_str(vm, v) }
-                else { "" }
-            if nm.is_empty() { "%s" } else { "%($nm)s" }
-        } else {
-            if !pos_args.is_empty() { py_str(vm, pos_args[0]) } else { "" }
-        }
-        let cls_id = vm.builtin_classes.lookup("object") ?? 0
-        return .Ok(.Some(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
-            class_id: cls_id,
-            attrs: [("text", PyVal.Str(formatted))],
-            native_kind: "PgSqlPart",
-            native_idx: 0,
-        }))))
+    if id.starts_with("pg.adapt.") || id.starts_with("pg.sql.") {
+        return call_psycopg_sql_builtin(mut vm, id, bound_self, pos_args, kw_args)
+    }
+    if id == "pg.rows.class_row" || id == "pg.rows.namedtuple_row" {
+        return .Err(VmErr.Unsupported("psycopg row_factory other than tuple_row, dict_row or scalar_row"))
     }
     .Ok(.None)
 }
@@ -1073,96 +798,15 @@ fn call_stage4a_builtin_part_2(mut vm: Vm,
     id: str,
     bound_self: Option<PyVal>,
     pos_args: Vec<PyVal>,
-    kw_args: Vec<(str, PyVal)>) -> Result<Option<PyVal>, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
-    if id.starts_with("pg.sql.part.") {
-        let txt = if bound_self is .Some(PyVal.Obj(oid)) && oid < vm.heap.len() && vm.heap[oid] is HeapObj.Instance(i) {
-            py_str(vm, attrs_get(i.attrs.view_of(), "text") ?? PyVal.Str(""))
-        } else { "" }
-        let meth = id[12..id.len()].clone()
-        if meth == "format" {
-            let res = txt.clone()
-            for a in pos_args {
-                let repl = if a is PyVal.Obj(aid) && aid < vm.heap.len() && vm.heap[aid] is HeapObj.Instance(ai) && ai.native_kind == "PgSqlPart" {
-                    py_str(vm, attrs_get(ai.attrs.view_of(), "text") ?? PyVal.Str(""))
-                } else { py_str(vm, a) }
-                if (try res.find("{}")) is .Ok(pos) {
-                    res = "${res[0..pos]}$repl${res[(pos + 2)..res.len()]}"
-                }
-            }
-            for (k, v) in kw_args {
-                let repl = if v is PyVal.Obj(vid) && vid < vm.heap.len() && vm.heap[vid] is HeapObj.Instance(vi) && vi.native_kind == "PgSqlPart" {
-                    py_str(vm, attrs_get(vi.attrs.view_of(), "text") ?? PyVal.Str(""))
-                } else { py_str(vm, v) }
-                res = res.replace("{$k}", repl)
-            }
-            let cls_id = vm.builtin_classes.lookup("object") ?? 0
-            return .Ok(.Some(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
-                class_id: cls_id,
-                attrs: [("text", PyVal.Str(res))],
-                native_kind: "PgSqlPart",
-                native_idx: 0,
-            }))))
-        }
-        if meth == "join" {
-            let parts: Vec<str> = []
-            if !pos_args.is_empty() {
-                let xs = vm_to_vec(mut vm, pos_args[0])?
-                for x in xs {
-                    if x is PyVal.Obj(xid) && xid < vm.heap.len() && vm.heap[xid] is HeapObj.Instance(xi) && xi.native_kind == "PgSqlPart" {
-                        parts.push(py_str(vm, attrs_get(xi.attrs.view_of(), "text") ?? PyVal.Str("")))
-                    } else {
-                        parts.push(py_str(vm, x))
-                    }
-                }
-            }
-            let cls_id = vm.builtin_classes.lookup("object") ?? 0
-            return .Ok(.Some(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
-                class_id: cls_id,
-                attrs: [("text", PyVal.Str(std.text.join(parts, txt)))],
-                native_kind: "PgSqlPart",
-                native_idx: 0,
-            }))))
-        }
-        if meth == "__add__" {
-            let rhs = if !pos_args.is_empty() {
-                if pos_args[0] is PyVal.Obj(rid) && rid < vm.heap.len() && vm.heap[rid] is HeapObj.Instance(ri) && ri.native_kind == "PgSqlPart" {
-                    py_str(vm, attrs_get(ri.attrs.view_of(), "text") ?? PyVal.Str(""))
-                } else { py_str(vm, pos_args[0]) }
-            } else { "" }
-            let cls_id = vm.builtin_classes.lookup("object") ?? 0
-            return .Ok(.Some(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
-                class_id: cls_id,
-                attrs: [("text", PyVal.Str("$txt$rhs"))],
-                native_kind: "PgSqlPart",
-                native_idx: 0,
-            }))))
-        }
-        if meth == "as_string" || meth == "__str__" {
-            return .Ok(.Some(PyVal.Str(txt)))
-        }
-    }
-
+    kw_args: Vec<(str, PyVal)>) -> Result<Option<PyVal>, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Net } {
     // -------- psycopg (Pure-Blood Postgres Wire v3) --------
     if id == "pg.connect" {
-        let dsn_raw = if !pos_args.is_empty() {
-            py_str(vm, pos_args[0])
-        } else if attrs_get(kw_args.view_of(), "conninfo") is .Some(v) {
-            py_str(vm, v)
-        } else {
-            let parts: Vec<str> = []
-            for (k, v) in kw_args {
-                if k == "host" || k == "port" || k == "user" || k == "password" || k == "dbname" {
-                    parts.push("$k=${py_str(vm, v)}")
-                }
-            }
-            std.text.join(parts, " ")
-        }
-        let dsn = match btest.pg.parse_pg_dsn(dsn_raw) {
-            .Ok(d) => d,
-            .Err(msg) => return .Err(vm_exc_err(mut vm, "OperationalError", msg)),
+        let dsn = pg_connect_dsn(mut vm, pos_args, kw_args)?
+        if dsn.sslmode == "require" || dsn.sslmode.starts_with("verify-") {
+            return .Err(VmErr.Unsupported("psycopg sslmode=${dsn.sslmode} (TLS)"))
         }
         let autocommit = if attrs_get(kw_args.view_of(), "autocommit") is .Some(v) { py_truthy(vm, v) } else { false }
-        let dict_row = if attrs_get(kw_args.view_of(), "row_factory") is .Some(rf) { pg_is_dict_row_factory(vm, rf) } else { false }
+        let row_mode = if attrs_get(kw_args.view_of(), "row_factory") is .Some(rf) { pg_row_mode(vm, rf)? } else { PG_ROW_TUPLE }
         if vm.pg_tx_rollback && vm.pg_has_pooled && !vm.pg_worker_db.is_empty() && dsn.database == vm.pg_worker_db {
             if autocommit {
                 vm.pg_tx_fallback_reason = .Some("autocommit=True")
@@ -1182,7 +826,7 @@ fn call_stage4a_builtin_part_2(mut vm: Vm,
                 }
                 vm.pg_pooled_in_use = true
                 vm.pg_closed[0] = false
-                vm.pg_dict_row[0] = dict_row
+                vm.pg_row_mode[0] = row_mode
                 let cls_id = vm.builtin_classes.lookup("object") ?? 0
                 return .Ok(.Some(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
                     class_id: cls_id,
@@ -1199,7 +843,7 @@ fn call_stage4a_builtin_part_2(mut vm: Vm,
         let cidx = vm.pg_conns.len()
         vm.pg_conns.push(move conn)
         vm.pg_closed.push(false)
-        vm.pg_dict_row.push(dict_row)
+        vm.pg_row_mode.push(row_mode)
         let cls_id = vm.builtin_classes.lookup("object") ?? 0
         return .Ok(.Some(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
             class_id: cls_id,
@@ -1226,17 +870,15 @@ fn call_stage4a_builtin_part_3(mut vm: Vm,
         if meth == "__exit__" {
             let has_exc = !pos_args.is_empty() && !(pos_args[0] is PyVal.NoneVal)
             if cidx < vm.pg_conns.len() && !vm.pg_closed[cidx] {
-                if has_exc {
-                    let _ = vm.pg_conns[cidx].rollback()
-                } else {
-                    let _ = vm.pg_conns[cidx].commit()
-                }
+                let done = if has_exc { vm.pg_conns[cidx].rollback() } else { vm.pg_conns[cidx].commit() }
                 if vm.pg_tx_rollback && vm.pg_has_pooled && cidx == 0 {
                     vm.pg_pooled_in_use = false
                 } else {
                     vm.pg_conns[cidx].terminate()
                 }
                 vm.pg_closed[cidx] = true
+                // A deferred constraint fails at COMMIT, so the error must reach the test.
+                if !has_exc && done is .Err(pe) { return .Err(pg_err_to_vmerr(mut vm, pe)) }
             }
             return .Ok(.Some(PyVal.Bool(false)))
         }
@@ -1270,6 +912,10 @@ fn call_stage4a_builtin_part_3(mut vm: Vm,
             }
             return .Ok(.Some(PyVal.NoneVal))
         }
+        if meth == "set_autocommit" {
+            vm_setattr(mut vm, PyVal.Obj(cid), "autocommit", if pos_args.is_empty() { PyVal.NoneVal } else { pos_args[0].clone() })?
+            return .Ok(.Some(PyVal.NoneVal))
+        }
         if meth == "add_notice_handler" || meth == "remove_notice_handler" {
             return .Ok(.Some(PyVal.NoneVal))
         }
@@ -1301,21 +947,11 @@ fn call_stage4a_builtin_part_3(mut vm: Vm,
             }))))
         }
         if meth == "cursor" {
-            let dict_row = if attrs_get(kw_args.view_of(), "row_factory") is .Some(rf) {
-                pg_is_dict_row_factory(vm, rf)
-            } else if cidx < vm.pg_dict_row.len() {
-                vm.pg_dict_row[cidx]
-            } else { false }
+            let row_mode = if attrs_get(kw_args.view_of(), "row_factory") is .Some(rf) { pg_row_mode(vm, rf)? }
+                else if cidx < vm.pg_row_mode.len() { vm.pg_row_mode[cidx] } else { PG_ROW_TUPLE }
+            if vm.pg_closed[cidx] { return .Err(vm_exc_err(mut vm, "OperationalError", "the connection is closed")) }
             let cur_idx = vm.pg_cursors.len()
-            vm.pg_cursors.push(PgCursorState {
-                conn_idx: cidx,
-                rows: [],
-                col_names: [],
-                pos: 0,
-                rowcount: -1,
-                dict_row,
-                closed: false,
-            })
+            vm.pg_cursors.push(pg_new_cursor(cidx, row_mode))
             let cls_id = vm.builtin_classes.lookup("object") ?? 0
             return .Ok(.Some(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
                 class_id: cls_id,
@@ -1325,21 +961,10 @@ fn call_stage4a_builtin_part_3(mut vm: Vm,
             }))))
         }
         if meth == "execute" {
-            if pos_args.is_empty() { return .Err(vm_exc_err(mut vm, "TypeError", "execute() requires sql")) }
-            let sql = py_str(vm, pos_args[0])
-            let params_opt: Option<PyVal> = if pos_args.len() >= 2 { .Some(pos_args[1].clone()) } else { attrs_get(kw_args.view_of(), "params") }
-            let dict_row = if cidx < vm.pg_dict_row.len() { vm.pg_dict_row[cidx] } else { false }
+            let row_mode = if cidx < vm.pg_row_mode.len() { vm.pg_row_mode[cidx] } else { PG_ROW_TUPLE }
             let cur_idx = vm.pg_cursors.len()
-            vm.pg_cursors.push(PgCursorState {
-                conn_idx: cidx,
-                rows: [],
-                col_names: [],
-                pos: 0,
-                rowcount: -1,
-                dict_row,
-                closed: false,
-            })
-            pg_exec_on_cursor(mut vm, cur_idx, sql, params_opt)?
+            vm.pg_cursors.push(pg_new_cursor(cidx, row_mode))
+            pg_exec_call(mut vm, cur_idx, pos_args, kw_args)?
             let cls_id = vm.builtin_classes.lookup("object") ?? 0
             return .Ok(.Some(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
                 class_id: cls_id,
@@ -1429,19 +1054,15 @@ fn call_stage4a_builtin_part_5(mut vm: Vm,
             return .Ok(.Some(if meth == "__exit__" { PyVal.Bool(false) } else { PyVal.NoneVal }))
         }
         if meth == "execute" {
-            if pos_args.is_empty() { return .Err(vm_exc_err(mut vm, "TypeError", "execute() requires sql")) }
-            let sql = py_str(vm, pos_args[0])
-            let params_opt: Option<PyVal> = if pos_args.len() >= 2 { .Some(pos_args[1].clone()) } else { attrs_get(kw_args.view_of(), "params") }
-            pg_exec_on_cursor(mut vm, cur_idx, sql, params_opt)?
+            pg_exec_call(mut vm, cur_idx, pos_args, kw_args)?
             return .Ok(.Some(PyVal.Obj(cid)))
         }
         if meth == "executemany" {
             if pos_args.len() < 2 { return .Err(vm_exc_err(mut vm, "TypeError", "executemany() requires sql and seq")) }
-            let sql = py_str(vm, pos_args[0])
             let seq = vm_to_vec(mut vm, pos_args[1])?
             let total_rc: i64 = 0
             for item in seq {
-                pg_exec_on_cursor(mut vm, cur_idx, sql, .Some(item.clone()))?
+                pg_exec_on_cursor(mut vm, cur_idx, pos_args[0], .Some(item.clone()))?
                 if cur_idx < vm.pg_cursors.len() && vm.pg_cursors[cur_idx].rowcount > 0 {
                     total_rc += vm.pg_cursors[cur_idx].rowcount
                 }
@@ -1451,57 +1072,23 @@ fn call_stage4a_builtin_part_5(mut vm: Vm,
             }
             return .Ok(.Some(PyVal.Obj(cid)))
         }
+        if meth == "nextset" {
+            let moved = cur_idx < vm.pg_cursors.len() && pg_next_set(mut vm.pg_cursors[cur_idx])
+            return .Ok(.Some(if moved { PyVal.Bool(true) } else { PyVal.NoneVal }))
+        }
         if meth == "fetchone" {
-            if cur_idx >= vm.pg_cursors.len() { return .Ok(.Some(PyVal.NoneVal)) }
-            let p = vm.pg_cursors[cur_idx].pos
-            if p >= vm.pg_cursors[cur_idx].rows.len() { return .Ok(.Some(PyVal.NoneVal)) }
-            let row = vm.pg_cursors[cur_idx].rows[p].clone()
-            let cols = vm.pg_cursors[cur_idx].col_names.clone()
-            let dr = vm.pg_cursors[cur_idx].dict_row
-            vm.pg_cursors[cur_idx].pos = p + 1
-            return .Ok(.Some(pg_make_row(mut vm, cols.view_of(), row, dr)))
+            let got = pg_fetch(mut vm, cur_idx, .Some(1))?
+            return .Ok(.Some(if got.is_empty() { PyVal.NoneVal } else { got[0].clone() }))
         }
         if meth == "fetchall" {
-            if cur_idx >= vm.pg_cursors.len() { return .Ok(.Some(vm_make_list(mut vm, []))) }
-            let p = vm.pg_cursors[cur_idx].pos
-            let total = vm.pg_cursors[cur_idx].rows.len()
-            let cols = vm.pg_cursors[cur_idx].col_names.clone()
-            let dr = vm.pg_cursors[cur_idx].dict_row
-            let rows_snap: Vec<Vec<PyVal>> = []
-            let i = p
-            while i < total {
-                rows_snap.push(vm.pg_cursors[cur_idx].rows[i].clone())
-                i += 1
-            }
-            vm.pg_cursors[cur_idx].pos = total
-            let out: Vec<PyVal> = []
-            for r in rows_snap {
-                out.push(pg_make_row(mut vm, cols.view_of(), r, dr))
-            }
-            return .Ok(.Some(vm_make_list(mut vm, out)))
+            let got = pg_fetch(mut vm, cur_idx, .None)?
+            return .Ok(.Some(vm_make_list(mut vm, got)))
         }
         if meth == "fetchmany" {
-            if cur_idx >= vm.pg_cursors.len() { return .Ok(.Some(vm_make_list(mut vm, []))) }
-            let sz: u64 = if !pos_args.is_empty() {
-                let n = py_as_i64(pos_args[0]) ?? 1
-                if n > 0 { n.to_u64() } else { 0 }
-            } else { 1 }
-            let p = vm.pg_cursors[cur_idx].pos
-            let end = std.num.min(p + sz, vm.pg_cursors[cur_idx].rows.len())
-            let cols = vm.pg_cursors[cur_idx].col_names.clone()
-            let dr = vm.pg_cursors[cur_idx].dict_row
-            let rows_snap: Vec<Vec<PyVal>> = []
-            let i = p
-            while i < end {
-                rows_snap.push(vm.pg_cursors[cur_idx].rows[i].clone())
-                i += 1
-            }
-            vm.pg_cursors[cur_idx].pos = end
-            let out: Vec<PyVal> = []
-            for r in rows_snap {
-                out.push(pg_make_row(mut vm, cols.view_of(), r, dr))
-            }
-            return .Ok(.Some(vm_make_list(mut vm, out)))
+            let size = if !pos_args.is_empty() { pos_args[0].clone() } else { attrs_get(kw_args.view_of(), "size") ?? PyVal.Int(1) }
+            let want = py_as_i64(size) ?? 1
+            let got = pg_fetch(mut vm, cur_idx, .Some(if want > 0 { want.to_u64() } else { 0 }))?
+            return .Ok(.Some(vm_make_list(mut vm, got)))
         }
     }
 
@@ -1585,6 +1172,9 @@ fn call_stage4a_builtin_part_6(mut vm: Vm,
 
     // -------- pytest decorators & assertions --------
     if id == "pytest.fixture" {
+        if attrs_get(kw_args.view_of(), "params") is .Some(ps) && !(ps is PyVal.NoneVal) {
+            return .Err(vm_unsupported(mut vm, "pytest.fixture(params=...)"))
+        }
         // Used bare as `@pytest.fixture` -> pos_args[0] is a function
         if pos_args.len() == 1 && kw_args.is_empty() {
             if pos_args[0] is PyVal.Obj(fid) && fid < vm.heap.len() && vm.heap[fid] is HeapObj.Function(_) {
@@ -2132,18 +1722,6 @@ fn call_stage4a_builtin_part_10(mut vm: Vm,
             native_idx: 0,
         }))))
     }
-    if id == "pytest.request.addfinalizer" {
-        return .Ok(.Some(PyVal.NoneVal))
-    }
-    if id == "pytest.request.getfixturevalue" {
-        let fname = if !pos_args.is_empty() { py_str(vm, pos_args[0]) } else { "" }
-        if bound_self is .Some(PyVal.Obj(oid)) && oid < vm.heap.len() && vm.heap[oid] is HeapObj.Instance(inst) {
-            if fname == "pg_url" || fname == "exclusive_pg_url" {
-                if attrs_get(inst.attrs.view_of(), "_pg_url") is .Some(pv) { return .Ok(.Some(pv)) }
-            }
-        }
-        return .Err(vm_exc_err(mut vm, "LookupError", "fixture '$fname' not found"))
-    }
     if id == "pytest.caplog.clear" {
         vm.caplog_records.clear()
         return .Ok(.Some(PyVal.NoneVal))
@@ -2167,6 +1745,7 @@ pub fn call_stage4a_builtin(
     pos_args: Vec<PyVal>,
     kw_args: Vec<(str, PyVal)>
 ) -> Result<PyVal, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    if id.starts_with("pytest.obj.") { return call_pytest_obj_builtin(mut vm, id, bound_self, pos_args, kw_args) }
     if call_stage4a_builtin_part_1(mut vm, id, bound_self, pos_args, kw_args)? is .Some(v) { return .Ok(v) }
     if call_stage4a_builtin_part_2(mut vm, id, bound_self, pos_args, kw_args)? is .Some(v) { return .Ok(v) }
     if call_stage4a_builtin_part_3(mut vm, id, bound_self, pos_args, kw_args)? is .Some(v) { return .Ok(v) }
@@ -2213,49 +1792,17 @@ pub fn monkeypatch_undo(mut vm: Vm, mp_idx: u64) needs { btest.shim.Shim, std.sy
 // Pure-Blood `pytest` Discovery, Fixture Graph & Execution Engine
 // ============================================================================
 
-struct FixtureDef {
-    name: str
-    scope: str
-    autouse: bool
-    func_val: PyVal
-    param_names: Vec<str>
-}
-
-struct PytestScopeState {
-    values: Map<str, PyVal>
-    teardowns: Vec<PyVal>
-    monkeypatches: Vec<u64>
-    temp_dirs: Vec<str>
-    pg_start_idx: u64
-}
-
-fn scope_state_new() -> PytestScopeState {
-    PytestScopeState {
-        values: Map.new<str, PyVal>(),
-        teardowns: [],
-        monkeypatches: [],
-        temp_dirs: [],
-        pg_start_idx: 0,
-    }
-}
-
-fn scope_state_new_at(pg_start_idx: u64) -> PytestScopeState {
-    PytestScopeState {
-        values: Map.new<str, PyVal>(),
-        teardowns: [],
-        monkeypatches: [],
-        temp_dirs: [],
-        pg_start_idx,
-    }
-}
-
 fn teardown_scope(mut vm: Vm, mut st: PytestScopeState, mut cnt: PytestRunCounters, label: str) needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
     // 1. Resume yield fixtures in LIFO order
     let ti = st.teardowns.len()
     while ti > 0 {
         ti -= 1
         let gen = st.teardowns[ti].clone()
-        let detail = match vm_iter_next_obj(mut vm, gen) {
+        let is_gen = gen is PyVal.Obj(gid) && vm.heap[gid] is HeapObj.Generator(_)
+        let step: Result<Option<PyVal>, VmErr> = if is_gen { vm_iter_next_obj(mut vm, gen) } else {
+            match vm_call(mut vm, gen, [], []) { .Ok(_) => .Ok(.None), .Err(e) => .Err(e) }
+        }
+        let detail = match step {
             .Ok(.None) => "",
             .Ok(.Some(_)) => "fixture yielded more than once",
             .Err(VmErr.PyExc(ex)) => format_py_exception(vm, ex),
@@ -2360,6 +1907,18 @@ fn find_conftest_chain(repo: str, rel_path: str) -> Vec<str> needs { std.sys.Fs 
     out
 }
 
+/// Returns the raw result, the fixture value, and whether the raw result is a `yield` fixture to resume.
+fn pytest_call_fixture(mut vm: Vm, func: PyVal, args: Vec<PyVal>) -> Result<(PyVal, PyVal, bool), VmErr>
+    needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let raw = vm_call(mut vm, func, args, [])?
+    let is_gen = raw is PyVal.Obj(gid) && vm.heap[gid] is HeapObj.Generator(_)
+    if !is_gen { return .Ok((raw.clone(), raw, false)) }
+    match vm_iter_next_obj(mut vm, raw)? {
+        .Some(v) => .Ok((raw, v, true)),
+        .None => .Err(vm_exc_err(mut vm, "ValueError", "fixture did not yield")),
+    }
+}
+
 fn resolve_fixture(
     mut vm: Vm,
     name: str,
@@ -2448,58 +2007,28 @@ fn resolve_fixture(
         fn_scope.values.insert("exclusive_pg_url", pv.clone())
         return .Ok(pv)
     }
-    if name == "request" {
-        let obj_cls = vm.builtin_classes.lookup("object") ?? 0
-        let node_obj = vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
-            class_id: obj_cls,
-            attrs: [("name", PyVal.Str(vm.current_test_id.clone())), ("nodeid", PyVal.Str(vm.current_test_id.clone()))],
-            native_kind: "SimpleNamespace",
-            native_idx: 0,
-        }))
-        let cfg_obj = vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
-            class_id: obj_cls,
-            attrs: [
-                ("rootpath", vm_make_path_obj(mut vm, vm.repo.clone())),
-                ("addinivalue_line", vm_make_builtin(mut vm, "logging.noop")),
-            ],
-            native_kind: "SimpleNamespace",
-            native_idx: 0,
-        }))
-        let req_obj = vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
-            class_id: obj_cls,
-            attrs: [
-                ("node", node_obj),
-                ("config", cfg_obj),
-                ("_pg_url", PyVal.Str(pg_url.clone())),
-            ],
-            native_kind: "PytestRequest",
-            native_idx: 0,
-        }))
-        fn_scope.values.insert("request", req_obj.clone())
-        return .Ok(req_obj)
-    }
+    if name == "request" { return .Ok(pytest_request(mut vm, "function", "")) }
+    if name == "pytestconfig" { return .Ok(pytest_config(mut vm)) }
 
     let .Some(fdef) = fixtures.lookup(name) else {
-        return .Err(vm_exc_err(mut vm, "LookupError", "fixture '$name' not found"))
+        let hint = if name == "pg_url" || name == "exclusive_pg_url" { " (give btest a server with --pg-dsn)" } else { "" }
+        return .Err(vm_exc_err(mut vm, "LookupError", "fixture '$name' not found$hint"))
     }
 
     let args: Vec<PyVal> = []
     for dep in fdef.param_names {
+        if dep == "request" {
+            args.push(pytest_request(mut vm, fdef.scope, name))
+            continue
+        }
         let dv = resolve_fixture(mut vm, dep, fixtures, mut fn_scope, mut mod_scope, mut ses_scope, pg_url, depth + 1)?
         args.push(dv)
     }
 
-    let raw_res = vm_call(mut vm, fdef.func_val, args, [])?
-    let final_val = raw_res.clone()
-    let is_gen = false
-    if raw_res is PyVal.Obj(gid) && gid < vm.heap.len() && vm.heap[gid] is HeapObj.Generator(_) {
-        is_gen = true
-        match vm_iter_next_obj(mut vm, raw_res) {
-            .Ok(.Some(yv)) => final_val = yv,
-            .Ok(.None) => return .Err(vm_exc_err(mut vm, "ValueError", "fixture did not yield")),
-            .Err(e) => return .Err(e),
-        }
-    }
+    let outer = pytest_ctx_enter(mut vm, mut fn_scope, mut mod_scope, mut ses_scope, pg_url)
+    let called = pytest_call_fixture(mut vm, fdef.func_val, args)
+    pytest_ctx_leave(mut vm, outer, mut fn_scope, mut mod_scope, mut ses_scope)
+    let (raw_res, final_val, is_gen) = called?
 
     if fdef.scope == "session" {
         ses_scope.values.insert(name.clone(), final_val.clone())
@@ -2641,35 +2170,30 @@ pub fn detect_python_project_root(start_path: str) -> Option<str> needs { btest.
     .None
 }
 
+/// Adds a site-packages directory and the directories that its `.pth` files name.
+fn append_site_packages(sp_dir: str, mut extra_paths: Vec<str>) needs { std.sys.Fs } {
+    extra_paths.push(sp_dir.clone())
+    let entries = std.sys.Fs.list(sp_dir) catch { std.sys.IoError { .. } => [] }
+    for e in entries {
+        if e.kind == .Dir || !e.name.ends_with(".pth") { continue }
+        let text: Option<str> = try std.sys.Fs.read_text(std.path.join(sp_dir, e.name))
+        let .Some(pth) = text else { continue }
+        for line in pth.lines() {
+            let t = line.trim()
+            if t.is_empty() || t.starts_with("#") || t.starts_with("import ") { continue }
+            extra_paths.push(if t.starts_with("/") { t } else { std.path.join(sp_dir, t) })
+        }
+    }
+}
+
 fn append_venv_site_packages(root: str, mut extra_paths: Vec<str>) needs { std.sys.Fs } {
     if root.is_empty() { return () }
     let venv_lib = std.path.join(root, ".venv/lib")
     let venv_entries = std.sys.Fs.list(venv_lib) catch { std.sys.IoError { .. } => [] }
     for ve in venv_entries {
-        if ve.kind == .Dir && ve.name.starts_with("python") {
-            let sp_dir = std.path.join(std.path.join(venv_lib, ve.name), "site-packages")
-            if (std.sys.Fs.exists(sp_dir) catch { std.sys.IoError { .. } => false }) {
-                extra_paths.push(sp_dir.clone())
-                let sp_entries = std.sys.Fs.list(sp_dir) catch { std.sys.IoError { .. } => [] }
-                for spe in sp_entries {
-                    if spe.kind != .Dir && spe.name.ends_with(".pth") {
-                        let pth_txt: Option<str> = try std.sys.Fs.read_text(std.path.join(sp_dir, spe.name))
-                        if pth_txt is .Some(pt) {
-                            for line in pt.lines() {
-                                let t = line.trim()
-                                if !t.is_empty() && !t.starts_with("#") && !t.starts_with("import ") {
-                                    if t.starts_with("/") {
-                                        extra_paths.push(t)
-                                    } else {
-                                        extra_paths.push(std.path.join(sp_dir, t))
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        if ve.kind != .Dir || !ve.name.starts_with("python") { continue }
+        let sp_dir = std.path.join(std.path.join(venv_lib, ve.name), "site-packages")
+        if (std.sys.Fs.exists(sp_dir) catch { std.sys.IoError { .. } => false }) { append_site_packages(sp_dir, mut extra_paths) }
     }
 }
 
@@ -2725,9 +2249,10 @@ pub fn vm_populate_sys_path(
         }
         extra_paths.push(r.clone())
     }
-    for r in roots {
-        append_venv_site_packages(r, mut extra_paths)
-    }
+    // The selected interpreter's venv wins. Without one, look for a `.venv` next to the sources.
+    let selected = btest.python_env.active_site_packages()
+    if !selected.is_empty() { append_site_packages(selected, mut extra_paths) }
+    else { for r in roots { append_venv_site_packages(r, mut extra_paths) } }
     for old_p in vm.sys_path {
         extra_paths.push(old_p.clone())
     }
@@ -2838,7 +2363,7 @@ fn pytest_load_conftests(
         vm.modules.insert(ct_name, ct_mid)
         vm.modules.insert("conftest", ct_mid)
         match vm_exec_source_in_module(mut vm, ct_src, ct_path, ct_mid) {
-            .Ok(_) => collect_fixtures_from_module(vm, ct_mid, mut fixtures),
+            .Ok(_) => { collect_fixtures_from_module(vm, ct_mid, mut fixtures); vm.pytest.conftests.push(ct_mid) }
             .Err(VmErr.Unsupported(u)) => return .Some(BpyModuleOutcome.Fallback("conftest: $u")),
             .Err(VmErr.PyExc(ex)) => {
                 if vm.unsupported_reason is .Some(ur) { return .Some(BpyModuleOutcome.Fallback(ur.clone())) }
@@ -2922,6 +2447,9 @@ fn pytest_run_top_funcs(
             let fn_scope = scope_state_new_at(vm.pg_conns.len())
             let tx_sp = pytest_tx_test_enter(mut vm, cnt.outcomes.len())
             vm.current_test_id = tid.clone()
+            vm.pytest.function = .Some(fval.clone())
+            vm.pytest.cls = .None
+            vm.pytest.instance = .None
             vm.stdout_buf = ""
             vm.stderr_buf = ""
             vm.caplog_records.clear()
@@ -2952,7 +2480,10 @@ fn pytest_run_top_funcs(
                 }
             }
             if status == "pass" {
-                match pytest_exec_call_and_await(mut vm, fval, call_args) {
+                let outer = pytest_ctx_enter(mut vm, mut fn_scope, mut mod_scope, mut ses_scope, req.pg_url)
+                let ran = pytest_exec_call_and_await(mut vm, fval, call_args)
+                pytest_ctx_leave(mut vm, outer, mut fn_scope, mut mod_scope, mut ses_scope)
+                match ran {
                     .Ok(_) => ()
                     .Err(VmErr.Unsupported(u)) => { teardown_scope(mut vm, mut fn_scope, mut cnt, tid); return .Some(u) }
                     .Err(VmErr.PyExc(ex)) => {
@@ -3115,6 +2646,9 @@ fn pytest_run_test_classes(
                 let inst_val = vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
                     class_id: cid, attrs: [("_cleanups", vm_make_list(mut vm, []))], native_kind: "", native_idx: 0,
                 }))
+                vm.pytest.function = .Some(mval.clone())
+                vm.pytest.cls = .Some(PyVal.Obj(cid))
+                vm.pytest.instance = if is_static || is_class { .None } else { .Some(inst_val.clone()) }
                 let status = "pass"; let detail = ""
                 if py_class_lookup_attr(vm, cid, "setup_method") is .Some(su) {
                     let args = method_hook_args(vm, su, inst_val, mval)
@@ -3146,7 +2680,10 @@ fn pytest_run_test_classes(
                     }
                 }
                 if status == "pass" {
-                    match pytest_exec_call_and_await(mut vm, mval, call_args) {
+                    let outer = pytest_ctx_enter(mut vm, mut fn_scope, mut mod_scope, mut ses_scope, req.pg_url)
+                    let ran = pytest_exec_call_and_await(mut vm, mval, call_args)
+                    pytest_ctx_leave(mut vm, outer, mut fn_scope, mut mod_scope, mut ses_scope)
+                    match ran {
                         .Ok(_) => ()
                         .Err(VmErr.Unsupported(u)) => { teardown_scope(mut vm, mut fn_scope, mut cnt, tid); return .Some(u) }
                         .Err(VmErr.PyExc(ex)) => {
@@ -3217,6 +2754,8 @@ pub fn run_pytest_file_bpy_pooled(
     if !req.worker_tag.is_empty() {
         vm.env_overlay.insert("PYTEST_XDIST_WORKER", .Some(req.worker_tag.clone()))
     }
+    vm.pytest.rel_path = req.rel_path.clone()
+    pytest_inject_dsn(mut vm, req.pg_url)
     if tx_rollback {
         vm.pg_tx_rollback = true
         if !req.pg_url.is_empty() {
@@ -3229,7 +2768,7 @@ pub fn run_pytest_file_bpy_pooled(
         .Some(pc) => {
             vm.pg_conns.push(move pc)
             vm.pg_closed.push(true)
-            vm.pg_dict_row.push(false)
+            vm.pg_row_mode.push(PG_ROW_TUPLE)
             vm.pg_has_pooled = true
             vm.pg_pooled_in_use = false
         }
@@ -3241,7 +2780,21 @@ pub fn run_pytest_file_bpy_pooled(
     if pytest_load_conftests(mut vm, req, t0, mut fixtures) is .Some(early) {
         return pytest_finish_pooled(move vm, early)
     }
+    // A hook that fails ends the run, but the end hooks still run: they clean up what `pytest_configure` made.
+    let outcome = match pytest_start_hooks(mut vm) {
+        .Some(why) => BpyModuleOutcome.Fallback(why),
+        .None => pytest_run_module(mut vm, req, src, full_path, t0, mut fixtures),
+    }
+    let exit: i64 = match outcome { BpyModuleOutcome.Executed(r) => if r.ok { 0 } else { 1 }, BpyModuleOutcome.Fallback(_) => 3 }
+    if pytest_end_hooks(mut vm, exit) is .Some(why) && outcome is BpyModuleOutcome.Executed(_) {
+        outcome = BpyModuleOutcome.Fallback(why)
+    }
+    pytest_finish_pooled(move vm, outcome)
+}
 
+fn pytest_run_module(
+    mut vm: Vm, req: PytestFileRequest, src: str, full_path: str, t0: i64, mut fixtures: Map<str, FixtureDef>
+) -> BpyModuleOutcome needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
     let mod_id = vm_alloc(mut vm, move HeapObj.Module(PyModule {
         name: req.module_name.clone(),
         file: full_path.clone(),
@@ -3255,17 +2808,18 @@ pub fn run_pytest_file_bpy_pooled(
 
     match vm_exec_source_in_module(mut vm, src, full_path, mod_id) {
         .Ok(_) => ()
-        .Err(VmErr.Unsupported(u)) => return pytest_finish_pooled(move vm, BpyModuleOutcome.Fallback(u)),
+        .Err(VmErr.Unsupported(u)) => return BpyModuleOutcome.Fallback(u),
         .Err(VmErr.PyExc(ex)) => {
             if vm.unsupported_reason.clone() is .Some(ur) {
-                return pytest_finish_pooled(move vm, BpyModuleOutcome.Fallback(ur))
+                return BpyModuleOutcome.Fallback(ur)
             }
-            let err_out = pytest_make_import_err(req, t0, "import", format_py_exception(vm, ex))
-            return pytest_finish_pooled(move vm, err_out)
+            return pytest_make_import_err(req, t0, "import", format_py_exception(vm, ex))
         }
     }
 
     collect_fixtures_from_module(vm, mod_id, mut fixtures)
+    vm.pytest.fixtures = fixtures.clone()
+    vm.pytest.module = .Some(mod_id)
     let selector = node_selector(req.module_name)
     let ancestors = Set.new<u64>()
     let top_funcs: Vec<(str, PyVal)> = []
@@ -3279,6 +2833,8 @@ pub fn run_pytest_file_bpy_pooled(
             }
         }
     }
+
+    if pytest_modifyitems(mut vm, top_funcs.len() + test_classes.len()) is .Some(why) { return BpyModuleOutcome.Fallback(why) }
 
     let mod_scope = scope_state_new_at(vm.pg_conns.len())
     let ses_scope = scope_state_new_at(vm.pg_conns.len())
@@ -3294,7 +2850,7 @@ pub fn run_pytest_file_bpy_pooled(
         let _ = pytest_hook(mut vm, PyVal.Obj(mod_id), "teardown_module", req.module_name, mut cnt)
     }
     teardown_scope(mut vm, mut ses_scope, mut cnt, req.module_name)
-    if fallback is .Some(fb) { return pytest_finish_pooled(move vm, BpyModuleOutcome.Fallback(fb)) }
+    if fallback is .Some(fb) { return BpyModuleOutcome.Fallback(fb) }
     let dur_us: u64 = if btest.shim.Shim.now_ns() > t0 { ((btest.shim.Shim.now_ns() - t0) / 1000).to_u64() } else { 0 }
     let res = btest.py_embed.ModuleRunResult {
         module: req.module_name.clone(),
@@ -3315,7 +2871,7 @@ pub fn run_pytest_file_bpy_pooled(
         invalidated_by: req.invalidated_by.clone(),
         tests: cnt.outcomes,
     }
-    pytest_finish_pooled(move vm, BpyModuleOutcome.Executed(res))
+    BpyModuleOutcome.Executed(res)
 }
 
 pub fn run_pytest_file_bpy(

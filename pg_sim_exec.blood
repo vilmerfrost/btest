@@ -1,0 +1,581 @@
+namespace btest.pg
+
+// Statement execution of the loopback Postgres simulator: DDL for extensions, roles, grants and policies,
+// table privileges, row security, and the final step from PostgreSQL tokens to a `bsqlite` query.
+
+// ---------- Session functions ----------
+
+fn sim_arg_text(arg: [SqlTok], params: Vec<SimParam>) -> Result<Option<str>, SimErr> {
+    if arg.len() == 1 && arg[0].kind == SqlKind.Text { return .Ok(.Some(arg[0].val.clone())) }
+    if arg.len() == 1 && arg[0].kind == SqlKind.Param {
+        let num: Option<u64> = try std.num.parse_u64(arg[0].val)
+        let n = num ?? 0
+        if n == 0 || n > params.len() { return .Err(sim_err("42P02", "there is no parameter $$$n")) }
+        return .Ok(params[n - 1].text.clone())
+    }
+    if arg.len() == 1 && sim_is(arg, 0, "null") { return .Ok(.None) }
+    if arg.len() == 1 && (arg[0].kind == SqlKind.Word || arg[0].kind == SqlKind.Num) { return .Ok(.Some(arg[0].val.clone())) }
+    if arg.len() >= 3 && sim_is_op(arg, 1, "::") { return sim_arg_text(sim_slice(arg, 0, 1), params) }
+    .Err(sim_unsupported("a computed argument (${sim_render(arg)}) to a settings function"))
+}
+
+fn sim_args(toks: [SqlTok], open: u64) -> Vec<Vec<SqlTok>> {
+    let out: Vec<Vec<SqlTok>> = []
+    let end = sim_close(toks, open)
+    let a = open + 1
+    let i = open + 1
+    while i <= end {
+        if i == end || sim_is_op(toks, i, ",") {
+            if i > a { out.push(sim_slice(toks, a, i)) }
+            a = i + 1
+        } else if sim_is_op(toks, i, "(") { i = sim_close(toks, i) }
+        i += 1
+    }
+    out
+}
+
+const SIM_UUID_SQL: str = "(lower(hex(randomblob(4)))||'-'||lower(hex(randomblob(2)))||'-4'||substr(lower(hex(randomblob(2))),2)||'-a'||substr(lower(hex(randomblob(2))),2)||'-'||lower(hex(randomblob(6))))"
+
+/// Replaces `current_setting`, `set_config`, `current_user` and similar calls with their value, left to right.
+fn sim_session_funcs(mut s: SimSession, toks: Vec<SqlTok>, params: Vec<SimParam>) -> Result<Vec<SqlTok>, SimErr> {
+    let out: Vec<SqlTok> = []
+    let i: u64 = 0
+    while i < toks.len() {
+        let t = toks[i].clone()
+        let dotted = i > 0 && sim_is_op(toks, i - 1, ".") || sim_is_op(toks, i + 1, ".")
+        if t.kind != SqlKind.Word || dotted { out.push(t); i += 1; continue }
+        let call = sim_is_op(toks, i + 1, "(")
+        let next = if call { sim_close(toks, i + 1) + 1 } else { i + 1 }
+        let args = if call { sim_args(toks, i + 1) } else { [] }
+        if call && t.val == "current_setting" && !args.is_empty() {
+            let name = (sim_arg_text(args[0], params)? ?? "").lower()
+            let quiet = args.len() > 1 && (sim_arg_text(args[1], params)? ?? "f").starts_with("t")
+            match sim_get(s, name) {
+                .Some(v) => out.push(sim_text_tok(v)),
+                .None => if quiet { out.push(sim_raw("NULL")) } else { return .Err(sim_unknown_setting(name)) },
+            }
+        } else if call && t.val == "set_config" {
+            if args.len() != 3 { return .Err(sim_err("42883", "function set_config does not exist")) }
+            let name = (sim_arg_text(args[0], params)? ?? "").lower()
+            let val = sim_arg_text(args[1], params)? ?? ""
+            sim_set(mut s, name, val, (sim_arg_text(args[2], params)? ?? "f").starts_with("t"))?
+            out.push(sim_text_tok(val))
+        } else if !call && (t.val == "current_user" || t.val == "current_role") { out.push(sim_text_tok(sim_role(s))) }
+        else if !call && t.val == "session_user" { out.push(sim_text_tok(s.login)) }
+        else if call && t.val == "current_database" { out.push(sim_text_tok(s.database)) }
+        else if call && t.val == "current_schema" { out.push(sim_text_tok("public")) }
+        else if call && t.val == "version" { out.push(sim_text_tok("PostgreSQL 16.0 (btest loopback simulator)")) }
+        else if call && (t.val == "now" || t.val == "clock_timestamp" || t.val == "statement_timestamp") { out.push(sim_raw("CURRENT_TIMESTAMP")) }
+        else if call && (t.val == "gen_random_uuid" || t.val == "uuid_generate_v4") { out.push(sim_raw(SIM_UUID_SQL)) }
+        else if t.val == "ilike" { out.push(sim_raw("LIKE")) }
+        else { out.push(t); i += 1; continue }
+        i = next
+    }
+    .Ok(out)
+}
+
+/// Drops `public.` and `pg_catalog.` prefixes and a trailing row lock, which `bsqlite` does not know.
+fn sim_strip(toks: Vec<SqlTok>) -> Vec<SqlTok> {
+    let out: Vec<SqlTok> = []
+    let i: u64 = 0
+    while i < toks.len() {
+        if sim_is_name(toks, i) && (toks[i].val == "public" || toks[i].val == "pg_catalog") && sim_is_op(toks, i + 1, ".") {
+            let t = toks[std.num.min(i + 2, toks.len() - 1)].clone()
+            t.ws = toks[i].ws.clone()
+            out.push(t)
+            i += 3
+            continue
+        }
+        if sim_is(toks, i, "for") && sim_is_any(toks, i + 1, ["update", "share", "no", "key"]) { break }
+        out.push(toks[i].clone())
+        i += 1
+    }
+    out
+}
+
+// ---------- Casts and distances ----------
+
+fn sim_dim_err(x: SimCtx, ty: str) -> Result<(), SimErr> {
+    if ty == "vector" && !x.cat.exts.contains("vector") { .Err(sim_err("42704", "type \"vector\" does not exist")) } else { .Ok(()) }
+}
+
+fn sim_cast(x: SimCtx, operand: Vec<SqlTok>, ty: str, dim: Option<u64>, params: Vec<SimParam>) -> Result<Vec<SqlTok>, SimErr> {
+    sim_dim_err(x, ty)?
+    if ty.ends_with("[]") || ty.starts_with("reg") { return .Err(sim_unsupported("the cast ::$ty")) }
+    if ty == "vector" {
+        let lit = operand.len() == 1 && (operand[0].kind == SqlKind.Text || operand[0].kind == SqlKind.Param)
+        if !lit { return .Ok(operand.clone()) }
+        return match sim_arg_text(operand, params)? {
+            .Some(v) => .Ok([sim_text_tok(sim_vector_value(v, dim)?)]),
+            .None => .Ok([sim_raw("NULL")]),
+        }
+    }
+    let inner = sim_render(operand)
+    let sql = if ty == "bool" { "(CASE lower(CAST($inner AS TEXT)) WHEN 'true' THEN 1 WHEN 't' THEN 1 WHEN '1' THEN 1 WHEN 'false' THEN 0 WHEN 'f' THEN 0 WHEN '0' THEN 0 END)" }
+        else { "(CAST($inner AS ${sim_storage(ty)}))" }
+    let ws = if operand.is_empty() { " " } else { operand[0].ws.clone() }
+    let tok = sim_raw(sql)
+    tok.ws = ws
+    // Keep parameters visible to the later parameter pass: a raw token would hide `$$1`.
+    if (for t in operand { if t.kind == SqlKind.Param { break true } } else { false }) {
+        let out = sim_lex(if ty == "bool" { sql } else { "(CAST($inner AS ${sim_storage(ty)}))" })?
+        return .Ok(out)
+    }
+    .Ok([tok])
+}
+
+fn sim_casts(x: SimCtx, input: Vec<SqlTok>, params: Vec<SimParam>) -> Result<Vec<SqlTok>, SimErr> {
+    let toks = input.clone()
+    let i: u64 = 0
+    while i < toks.len() {
+        if sim_is_op(toks, i, "::") {
+            let .Some((ty, dim, end)) = sim_type_at(toks, i + 1) else { return .Err(sim_err("42601", "syntax error at or near \"::\"")) }
+            let a = sim_left_operand(toks, i)
+            let with = sim_cast(x, sim_slice(toks, a, i), ty, dim, params)?
+            toks = sim_replace(toks, a, end, with)
+            i = a + with.len()
+            continue
+        }
+        if sim_is(toks, i, "cast") && sim_is_op(toks, i + 1, "(") && toks[i].kind == SqlKind.Word {
+            let end = sim_close(toks, i + 1)
+            let k = end
+            while k > i && !sim_is(toks, k, "as") { k -= 1 }
+            if sim_type_at(toks, k + 1) is .Some((ty, dim, after)) && after == end && ty == "vector" {
+                let with = sim_cast(x, sim_slice(toks, i + 2, k), ty, dim, params)?
+                toks = sim_replace(toks, i, end + 1, with)
+                i += with.len()
+                continue
+            }
+        }
+        i += 1
+    }
+    .Ok(toks)
+}
+
+const SIM_MAX_VECTORS: u64 = 4000
+
+/// The values that one side of a distance operator can have: one constant, or every distinct value of a vector column.
+fn sim_vector_side(mut db: bsqlite.Database, x: SimCtx, side: Vec<SqlTok>, op: str, params: Vec<SimParam>)
+    -> Result<(str, Vec<str>, bool), SimErr> needs { std.sys.Fs } {
+    let t = side.clone()
+    while t.len() >= 3 && sim_is_op(t, 0, "(") && sim_close(t, 0) == t.len() - 1 { t = sim_slice(t, 1, t.len() - 1) }
+    if t.len() == 1 && (t[0].kind == SqlKind.Text || t[0].kind == SqlKind.Param) {
+        return match sim_arg_text(t, params)? {
+            .Some(v) => .Ok(("", [sim_vector_value(v, .None)?], true)),
+            .None => .Ok(("", [], true)),
+        }
+    }
+    if t.len() == 1 && (t[0].kind == SqlKind.Raw || sim_is(t, 0, "null")) && t[0].text == "NULL" { return .Ok(("", [], true)) }
+    // A scalar subquery over one vector column can only return a stored vector.
+    let k = sim_list_end(t, 1)
+    if sim_is(t, 0, "select") && k % 2 == 0 && sim_is_name(t, k - 1) {
+        let (_, vals, _) = sim_vector_side(mut db, x, [t[k - 1].clone()], op, params)?
+        return .Ok(("(${sim_render(t)})", vals, false))
+    }
+    let last = t.len() - 1
+    if !sim_is_name(t, last) || t.len() % 2 == 0 { return .Err(sim_unsupported("the operand ${sim_render(t)} of $op")) }
+    let vals: Vec<str> = []
+    let known = false
+    for (table, col, ty, _) in x.cat.cols {
+        if col != t[last].val || ty != "vector" { continue }
+        known = true
+        for row in sim_query_text(mut db, "SELECT DISTINCT ${sim_ident(col)} FROM ${sim_ident(table)} WHERE ${sim_ident(col)} IS NOT NULL LIMIT ${SIM_MAX_VECTORS + 1}")? {
+            let v = row[0].clone() ?? ""
+            if !vals.contains(v) { vals.push(v) }
+        }
+    }
+    if !known { return .Err(sim_err("42883", "operator does not exist: ${sim_render(t)} $op vector")) }
+    if vals.len() > SIM_MAX_VECTORS { return .Err(sim_unsupported("distances over more than $SIM_MAX_VECTORS distinct vectors")) }
+    .Ok((sim_render(t), vals, false))
+}
+
+/// `bsqlite` has no user functions, so each distance becomes a CASE over the stored vectors.
+fn sim_distances(mut db: bsqlite.Database, x: SimCtx, input: Vec<SqlTok>, params: Vec<SimParam>) -> Result<Vec<SqlTok>, SimErr> needs { std.sys.Fs } {
+    let toks = input.clone()
+    let i: u64 = 0
+    while i < toks.len() {
+        if !(toks[i].kind == SqlKind.Op && (toks[i].text == "<->" || toks[i].text == "<=>" || toks[i].text == "<#>" || toks[i].text == "<+>")) { i += 1; continue }
+        let op = toks[i].text.clone()
+        if !x.cat.exts.contains("vector") { return .Err(sim_err("42883", "operator does not exist: unknown $op unknown")) }
+        let a = sim_left_operand(toks, i)
+        let b = sim_right_operand(toks, i + 1)
+        let (lsql, lv, lconst) = sim_vector_side(mut db, x, sim_slice(toks, a, i), op, params)?
+        let (rsql, rv, rconst) = sim_vector_side(mut db, x, sim_slice(toks, i + 1, b), op, params)?
+        if lv.len() * rv.len() > SIM_MAX_VECTORS * 4 { return .Err(sim_unsupported("$op between two columns with this many vectors")) }
+        let sql = "NULL"
+        let arms: Vec<str> = []
+        for l in lv {
+            let lvec = sim_parse_vector(l)?
+            for r in rv {
+                let d = sim_f64_sql(sim_distance(op, lvec, sim_parse_vector(r)?)?)
+                if lconst && rconst { sql = d } else {
+                    arms.push(if lconst { "WHEN '$r' THEN $d" } else if rconst { "WHEN '$l' THEN $d" } else { "WHEN '$l|$r' THEN $d" })
+                }
+            }
+        }
+        if !arms.is_empty() {
+            let key = if lconst { rsql } else if rconst { lsql } else { "$lsql||'|'||$rsql" }
+            sql = "(CASE $key ${std.text.join(arms, " ")} END)"
+        }
+        toks = sim_replace(toks, a, b, [sim_raw(sql)])
+        i = a + 1
+    }
+    .Ok(toks)
+}
+
+// ---------- Privileges and row security ----------
+
+struct SimRef { idx: u64, table: str, aliased: bool, target: bool }
+
+const SIM_AFTER_TABLE: [str; 26] = [
+    "where", "join", "inner", "left", "right", "full", "cross", "natural", "on", "using", "group", "order", "limit", "offset", "union",
+    "intersect", "except", "having", "set", "values", "select", "returning", "window", "fetch", "for", "default",
+]
+
+/// Every table name in FROM, JOIN, INTO and UPDATE position. Names of common table expressions are left out.
+fn sim_refs(toks: Vec<SqlTok>) -> Vec<SimRef> {
+    let ctes: Vec<str> = []
+    if sim_is(toks, 0, "with") {
+        for i in 1u64..toks.len() { if sim_is(toks, i, "as") && sim_is_any(toks, i + 1, ["materialized", "not"]) || sim_is(toks, i, "as") && sim_is_op(toks, i + 1, "(") {
+            let k = i - 1
+            if sim_is_op(toks, k, ")") { k = sim_open(toks, k) - 1 }
+            if sim_is_name(toks, k) { ctes.push(toks[k].val.clone()) }
+        } }
+    }
+    let out: Vec<SimRef> = []
+    // Per open parenthesis: a FROM list is open, a table name comes next, FROM belongs to a function.
+    let st: Vec<(bool, bool, bool)> = [(false, false, false)]
+    for i in 0u64..toks.len() {
+        let top = st.len() - 1
+        let (in_from, expect, func) = st[top]
+        if sim_is_op(toks, i, "(") {
+            let f = i > 0 && sim_is_any(toks, i - 1, ["extract", "substring", "trim", "overlay", "position"])
+            st[top] = (in_from, false, func)
+            st.push((expect, expect && !sim_is_any(toks, i + 1, ["select", "with", "values"]), f))
+        } else if sim_is_op(toks, i, ")") {
+            if st.len() > 1 { st.truncate(st.len() - 1) }
+        } else if sim_is_op(toks, i, ",") {
+            if in_from { st[top] = (true, true, func) }
+        } else if expect && sim_is_any(toks, i, ["only", "lateral"]) {
+        } else if expect && sim_is_name(toks, i) {
+            st[top] = (in_from, false, func)
+            let target = i > 0 && (sim_is(toks, i - 1, "into") || sim_is(toks, i - 1, "update") || i > 1 && sim_is(toks, i - 1, "from") && sim_is(toks, i - 2, "delete"))
+            if (sim_is_op(toks, i + 1, "(") && !target) || ctes.contains(toks[i].val) { continue }
+            let aliased = sim_is(toks, i + 1, "as") || sim_is_name(toks, i + 1) && !sim_is_any(toks, i + 1, SIM_AFTER_TABLE)
+            out.push(SimRef { idx: i, table: toks[i].val.clone(), aliased, target })
+        } else if sim_is(toks, i, "from") && !func && !(i > 0 && sim_is(toks, i - 1, "distinct")) { st[top] = (true, true, func) }
+        else if sim_is_any(toks, i, ["join", "into"]) || sim_is(toks, i, "using") && sim_is(toks, 0, "delete") && !sim_is_op(toks, i + 1, "(") { st[top] = (in_from, true, func) }
+        else if sim_is(toks, i, "update") && (i == 0 || sim_is_op(toks, i - 1, "(") || sim_is_op(toks, i - 1, ")")) { st[top] = (in_from, true, func) }
+        else if sim_is_any(toks, i, ["where", "group", "order", "having", "limit", "union", "intersect", "except", "set", "values", "select", "returning"]) { st[top] = (false, false, func) }
+    }
+    out
+}
+
+fn sim_rls_on(x: SimCtx, table: str) -> bool {
+    if x.sup { return false }
+    let level = x.cat.rls.lookup(table) ?? 0
+    if level == 0 { return false }
+    for w in x.who { if x.cat.roles.len() > 0 && sim_find_role(x.cat, w) is .Some(r) && r.bypass && w == x.role { return false } }
+    level == 2 || !sim_is_owner(x, table)
+}
+
+/// The rows that a command may see (`check` false) or write (`check` true). No permissive policy means no rows.
+fn sim_policy_expr(mut s: SimSession, x: SimCtx, table: str, cmd: str, check: bool) -> Result<str, SimErr> {
+    let any: Vec<str> = []
+    let all: Vec<str> = []
+    for p in x.cat.policies {
+        if p.table != table || p.cmd != "all" && p.cmd != cmd { continue }
+        if !(for r in p.roles { if r == "public" || x.who.contains(r) { break true } } else { false }) { continue }
+        let text = if check && !p.check.is_empty() { p.check.clone() } else { p.using.clone() }
+        let toks = sim_session_funcs(mut s, sim_strip(sim_lex(if text.is_empty() { "true" } else { text })?), [])?
+        if !sim_refs(toks).is_empty() { return .Err(sim_unsupported("the subquery in policy \"${p.name}\"")) }
+        let e = "(${sim_render(sim_casts(x, toks, [])?)})"
+        if p.permissive { any.push(e) } else { all.push(e) }
+    }
+    if any.is_empty() { return .Ok("(false)") }
+    all.push("(${std.text.join(any, " OR ")})")
+    .Ok("(${std.text.join(all, " AND ")})")
+}
+
+fn sim_denied(table: str) -> SimErr { sim_err("42501", "permission denied for table $table") }
+
+fn sim_depth0(toks: [SqlTok], words: [str]) -> Option<u64> {
+    let i: u64 = 0
+    while i < toks.len() {
+        if sim_is_op(toks, i, "(") { i = sim_close(toks, i) } else if sim_is_any(toks, i, words) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Views of the simulator catalog under their PostgreSQL names.
+fn sim_catalog_view(s: SimSession, table: str) -> Option<str> {
+    match table {
+        "pg_roles" | "pg_authid" | "pg_user" => .Some("(SELECT ${sim_quote(s.superuser)} AS rolname, ${sim_quote(s.superuser)} AS usename, 1 AS rolsuper, 1 AS rolbypassrls, 1 AS rolcanlogin UNION ALL SELECT a, a, b LIKE '%s%', b LIKE '%b%', b LIKE '%l%' FROM $SIM_META WHERE kind = 'role')"),
+        "pg_extension" => .Some("(SELECT a AS extname, '0.8.0' AS extversion FROM $SIM_META WHERE kind = 'ext')"),
+        "pg_policies" => .Some("(SELECT 'public' AS schemaname, b AS tablename, a AS policyname, e AS qual FROM $SIM_META WHERE kind = 'policy')"),
+        _ => .None,
+    }
+}
+
+/// Checks privileges and adds row security to a query. Returns the new tokens and the table that a write changes.
+fn sim_guard(mut db: bsqlite.Database, mut s: SimSession, x: SimCtx, input: Vec<SqlTok>) -> Result<(Vec<SqlTok>, Option<SimRef>), SimErr> needs { std.sys.Fs } {
+    let toks = input.clone()
+    let refs = sim_refs(toks)
+    let target: Option<SimRef> = .None
+    let reads_target = sim_depth0(toks, ["where", "returning"]).is_some()
+    let k = refs.len()
+    while k > 0 {
+        k -= 1
+        let r = refs[k].clone()
+        if sim_catalog_view(s, r.table) is .Some(view) {
+            sim_exec(mut db, "CREATE TABLE IF NOT EXISTS $SIM_META (kind TEXT, a TEXT, b TEXT, c TEXT, d TEXT, e TEXT, f TEXT)")?
+            toks = sim_replace(toks, r.idx, r.idx + 1, [sim_raw(if r.aliased { view } else { "$view AS ${r.table}" })])
+            continue
+        }
+        if r.target {
+            if r.idx > 2 && !x.sup { return .Err(sim_unsupported("a write inside WITH for a role that is not superuser")) }
+            target = .Some(r.clone())
+        }
+        if r.table.starts_with("sqlite_") || r.table.starts_with("pragma_") { continue }
+        if !sim_table_exists(mut db, r.table)? { return .Err(sim_err("42P01", "relation \"${r.table}\" does not exist")) }
+        if x.sup { continue }
+        let cmd = if r.target { toks[0].val.clone() } else { "select" }
+        if !sim_may(x, r.table, cmd) || r.target && reads_target && !sim_may(x, r.table, "select") { return .Err(sim_denied(r.table)) }
+        if r.target || !sim_rls_on(x, r.table) { continue }
+        let sub = "(SELECT * FROM ${sim_ident(r.table)} WHERE ${sim_policy_expr(mut s, x, r.table, "select", false)?})"
+        toks = sim_replace(toks, r.idx, r.idx + 1, [sim_raw(if r.aliased { sub } else { "$sub AS ${sim_ident(r.table)}" })])
+    }
+    if target.clone() is .Some(t) && sim_rls_on(x, t.table) && !sim_is(toks, 0, "insert") {
+        let cmd = toks[0].val.clone()
+        if sim_depth0(toks, if cmd == "update" { ["from"] } else { ["using"] }).is_some() && t.idx < (sim_depth0(toks, if cmd == "update" { ["from"] } else { ["using"] }) ?? 0) {
+            return .Err(sim_unsupported("${cmd.upper()} with more than one table under row security"))
+        }
+        let cond = sim_policy_expr(mut s, x, t.table, cmd, false)?
+        if reads_target { cond = "($cond AND ${sim_policy_expr(mut s, x, t.table, "select", false)?})" }
+        let end = sim_depth0(toks, ["returning"]) ?? toks.len()
+        if sim_depth0(toks, ["where"]) is .Some(w) && w < end {
+            toks = sim_replace(toks, end, end, [sim_raw(")")])
+            toks = sim_replace(toks, w + 1, w + 1, [sim_raw("$cond AND (")])
+        } else { toks = sim_replace(toks, end, end, [SqlTok { kind: .Word, ws: " ", text: "WHERE", val: "where" }, sim_raw(cond)]) }
+    }
+    .Ok((toks, target))
+}
+
+// ---------- Running one query ----------
+
+fn sim_bind(p: SimParam) -> bsqlite.OwnedVal {
+    let .Some(t) = p.text.clone() else { return bsqlite.OwnedVal.Null }
+    if p.oid == 16 { return bsqlite.OwnedVal.Int(if t.starts_with("t") || t == "1" { 1 } else { 0 }) }
+    if p.oid == 700 || p.oid == 701 || p.oid == 1700 {
+        return match try std.num.parse_f64(t) { .Ok(f) => bsqlite.OwnedVal.Real(f), .Err(_) => bsqlite.OwnedVal.text(t) }
+    }
+    if p.oid == 0 || p.oid == 20 || p.oid == 21 || p.oid == 23 || p.oid == 26 {
+        let num: Option<i64> = try std.num.parse_i64(t)
+        if num is .Some(n) && "$n" == t { return bsqlite.OwnedVal.Int(n) }
+    }
+    bsqlite.OwnedVal.text(t)
+}
+
+/// Last passes, then the query. The parameters are renumbered because a pass can use one up.
+fn sim_run(mut db: bsqlite.Database, x: SimCtx, input: Vec<SqlTok>, params: Vec<SimParam>) -> Result<bsqlite.RowSet, SimErr> needs { std.sys.Fs } {
+    let toks = sim_null_order(sim_distances(mut db, x, sim_casts(x, input, params)?, params)?)
+    let used: Vec<u64> = []
+    let binds: Vec<bsqlite.OwnedVal> = []
+    for i in 0u64..toks.len() {
+        if toks[i].kind != SqlKind.Param { continue }
+        let num: Option<u64> = try std.num.parse_u64(toks[i].val)
+        let n = num ?? 0
+        if n == 0 || n > params.len() { return .Err(sim_err("42P02", "there is no parameter $$$n")) }
+        let at: u64 = 0
+        while at < used.len() && used[at] != n { at += 1 }
+        if at == used.len() { used.push(n); binds.push(sim_bind(params[n - 1])) }
+        toks[i].text = "?${at + 1}"
+    }
+    let sql = sim_render(toks)
+    if sim_is_any(toks, 0, ["insert", "update", "delete", "replace"]) {
+        match try db.returning_params(sql, binds.view_of()) { .Ok(r) => .Ok(move r), .Err(e) => .Err(sim_db_err(db, e)) }
+    } else if binds.is_empty() {
+        match try db.query(sql) { .Ok(r) => .Ok(move r), .Err(e) => .Err(sim_db_err(db, e)) }
+    } else {
+        match try db.query_params(sql, binds.view_of()) { .Ok(r) => .Ok(move r), .Err(e) => .Err(sim_db_err(db, e)) }
+    }
+}
+
+fn sim_rowids(mut db: bsqlite.Database, x: SimCtx, table: str, cond: str) -> Result<Vec<str>, SimErr> needs { std.sys.Fs } {
+    let toks = sim_lex("SELECT rowid FROM ${sim_ident(table)} WHERE $cond")?
+    let rs = sim_run(mut db, x, toks, [])?
+    let out: Vec<str> = []
+    for r in 0u64..rs.len() { out.push(sim_cell(rs, r, 0) ?? "") }
+    .Ok(out)
+}
+
+/// Checks and normalizes the vectors that a write stored.
+fn sim_check_vectors(mut db: bsqlite.Database, x: SimCtx, table: str, since: str) -> Result<(), SimErr> needs { std.sys.Fs } {
+    for (t, col, ty, dim) in x.cat.cols {
+        if t != table || ty != "vector" { continue }
+        let c = sim_ident(col)
+        for row in sim_query_text(mut db, "SELECT DISTINCT $c FROM ${sim_ident(table)} WHERE $c IS NOT NULL$since")? {
+            let raw = row[0].clone() ?? ""
+            let good = sim_vector_value(raw, dim)?
+            if good != raw { sim_exec(mut db, "UPDATE ${sim_ident(table)} SET $c = ${sim_quote(good)} WHERE $c = ${sim_quote(raw)}")? }
+        }
+    }
+    .Ok(())
+}
+
+fn sim_write(mut db: bsqlite.Database, mut s: SimSession, x: SimCtx, toks: Vec<SqlTok>, table: SimRef, params: Vec<SimParam>)
+    -> Result<(bsqlite.RowSet, i64), SimErr> needs { std.sys.Fs } {
+    let cmd = toks[0].val.clone()
+    let t = table.table
+    let guard = cmd != "delete" && sim_rls_on(x, t)
+    let bad = ""
+    let before: Vec<str> = []
+    let touched: Vec<str> = []
+    if guard {
+        let conflict = sim_depth0(toks, ["conflict"])
+        if conflict is .Some(c) && (for i in c..toks.len() { if sim_is(toks, i, "do") && sim_is(toks, i + 1, "update") { break true } } else { false }) {
+            return .Err(sim_unsupported("ON CONFLICT DO UPDATE under row security"))
+        }
+        bad = "(${sim_policy_expr(mut s, x, t, cmd, true)?}) IS NOT TRUE"
+        if sim_depth0(toks, ["returning"]).is_some() { bad = "($bad OR (${sim_policy_expr(mut s, x, t, "select", false)?}) IS NOT TRUE)" }
+        if cmd == "update" {
+            let end = sim_depth0(toks, ["returning"]) ?? toks.len()
+            let w = sim_depth0(toks, ["where"]) ?? end
+            let probe = sim_lex("SELECT rowid FROM")?
+            for i in 1u64..(sim_depth0(toks, ["set"]) ?? w) { probe.push(toks[i].clone()) }
+            for i in w..end { probe.push(toks[i].clone()) }
+            let rs = sim_run(mut db, x, probe, params)?
+            for r in 0u64..rs.len() { touched.push(sim_cell(rs, r, 0) ?? "") }
+        } else { before = sim_rowids(mut db, x, t, bad)? }
+    }
+    let since = ""
+    let has_vec = cmd != "delete" && (for (ct, _, ty, _) in x.cat.cols { if ct == t && ty == "vector" { break true } } else { false })
+    if has_vec && cmd == "insert" && sim_depth0(toks, ["conflict"]).is_none() {
+        since = " AND rowid > ${sim_query_text(mut db, "SELECT coalesce(max(rowid), 0) FROM ${sim_ident(t)}")?[0][0].clone() ?? "0"}"
+    }
+    let rs = sim_run(mut db, x, toks, params)?
+    let changed = db.changes()
+    if has_vec { sim_check_vectors(mut db, x, t, since)? }
+    if guard {
+        for id in sim_rowids(mut db, x, t, bad)? {
+            if if cmd == "update" { touched.contains(id) } else { !before.contains(id) } {
+                return .Err(sim_err("42501", "new row violates row-level security policy for table \"$t\""))
+            }
+        }
+    }
+    .Ok((move rs, changed))
+}
+
+/// Column OIDs: a cast or known function, then the declared column type, then the stored value.
+fn sim_columns(x: SimCtx, refs: Vec<SimRef>, hints: Vec<Option<str>>, rs: bsqlite.RowSet) -> Vec<(str, u32)> {
+    let cols: Vec<(str, u32)> = []
+    for c in 0u64..rs.columns.len() {
+        let name = rs.columns[c].name.clone()
+        let ty: Option<str> = if hints.len() == rs.columns.len() { hints[c].clone() } else { .None }
+        if ty.is_none() {
+            for (t, col, declared, _) in x.cat.cols {
+                if col == name && (for r in refs { if r.table == t { break true } } else { false }) { ty = .Some(declared.clone()); break }
+            }
+        }
+        let int = false
+        let real = false
+        let text = false
+        let big = false
+        for r in 0u64..rs.len() {
+            match rs.cell(r, c) {
+                .Some(bsqlite.OwnedVal.Int(n)) => { int = true; big = big || n > 2147483647 || n < -2147483648 }
+                .Some(bsqlite.OwnedVal.Real(_)) => real = true,
+                .Some(bsqlite.OwnedVal.Null) | .None => (),
+                _ => if (sim_cell(rs, r, c) ?? "") == "NaN" { real = true } else { text = true },
+            }
+        }
+        let by_value: u32 = if text { 25 } else if real { 701 } else if big { 20 } else if int { 23 } else { 25 }
+        let oid = match ty {
+            .Some(t) => {
+                let want = sim_type_oid(t)
+                let number = want == 16 || want == 20 || want == 21 || want == 23 || want == 700 || want == 701 || want == 1700
+                if number && text || !number && (int || real) { by_value } else { want }
+            }
+            .None => by_value,
+        }
+        cols.push((name, oid))
+    }
+    cols
+}
+
+/// `bsqlite` does not know the table alias in RETURNING. With one table the plain column name means the same.
+fn sim_returning_names(toks: Vec<SqlTok>) -> Vec<SqlTok> {
+    let .Some(at) = sim_depth0(toks, ["returning"]) else { return toks.clone() }
+    if sim_refs(toks).len() != 1 { return toks.clone() }
+    let out = sim_slice(toks, 0, at + 1)
+    let i = at + 1
+    while i < toks.len() {
+        if sim_is_name(toks, i) && sim_is_op(toks, i + 1, ".") && i + 2 < toks.len() {
+            let t = toks[i + 2].clone()
+            t.ws = " "
+            out.push(t)
+            i += 3
+        } else { out.push(toks[i].clone()); i += 1 }
+    }
+    out
+}
+
+/// PostgreSQL lets `INSERT INTO t VALUES (..)` leave out the last columns; `bsqlite` wants a column list then.
+fn sim_insert_columns(x: SimCtx, toks: Vec<SqlTok>) -> Vec<SqlTok> {
+    if !(sim_is(toks, 0, "insert") && sim_is(toks, 3, "values") && sim_is_op(toks, 4, "(")) { return toks.clone() }
+    let cols: Vec<str> = []
+    for (t, col, _, _) in x.cat.cols { if t == toks[2].val { cols.push(sim_ident(col)) } }
+    let given = sim_args(toks, 4).len()
+    if given == 0 || given >= cols.len() { return toks.clone() }
+    let list: Vec<str> = []
+    for i in 0u64..given { list.push(cols[i].clone()) }
+    sim_replace(toks, 3, 3, [sim_raw("(${std.text.join(list, ", ")})")])
+}
+
+fn sim_query(mut db: bsqlite.Database, mut s: SimSession, stmt: Vec<SqlTok>, params: Vec<SimParam>) -> Result<SimOut, SimErr> needs { std.sys.Fs } {
+    let x = sim_ctx(mut db, s)?
+    let rows_out = sim_is_any(stmt, 0, ["select", "with", "values"]) || sim_depth0(stmt, ["returning"]).is_some()
+    let named = sim_returning_names(sim_strip(stmt))
+    let hints: Vec<Option<str>> = []
+    if rows_out {
+        let (n, h) = sim_name_columns(named)
+        named = n
+        hints = h
+    }
+    let funcs = sim_session_funcs(mut s, sim_insert_columns(x, named), params)?
+    let refs = sim_refs(funcs)
+    let (toks, target) = sim_guard(mut db, mut s, x, funcs)?
+    let changed: i64 = 0
+    let writes = sim_is_any(toks, 0, ["insert", "update", "delete"])
+    let rs = match (if writes { target } else { Option<SimRef>.None }) {
+        .Some(t) => {
+            // A failed check must undo the write, also outside a transaction.
+            sim_exec(mut db, "SAVEPOINT __btest_write")?
+            match move sim_write(mut db, mut s, x, toks, t, params) {
+                .Ok((r, n)) => { sim_exec(mut db, "RELEASE SAVEPOINT __btest_write")?; changed = n; move r }
+                .Err(e) => {
+                    sim_exec(mut db, "ROLLBACK TO SAVEPOINT __btest_write")?
+                    sim_exec(mut db, "RELEASE SAVEPOINT __btest_write")?
+                    return .Err(e)
+                }
+            }
+        }
+        .None => sim_run(mut db, x, toks, params)?,
+    }
+    let word = stmt[0].val.upper()
+    let tag = if word == "INSERT" { "INSERT 0 $changed" } else if word == "UPDATE" || word == "DELETE" { "$word $changed" } else { "SELECT ${rs.len()}" }
+    if !rows_out { return .Ok(sim_done(if word == "INSERT" || word == "UPDATE" || word == "DELETE" { tag } else { word })) }
+    let cols = sim_columns(x, refs, hints, rs)
+    let rows: Vec<Vec<Option<str>>> = []
+    for r in 0u64..rs.len() {
+        let row: Vec<Option<str>> = []
+        for c in 0u64..cols.len() {
+            let v = sim_cell(rs, r, c)
+            if cols[c].1 == 16 && v is .Some(b) { v = .Some(if b == "1" || b == "t" || b == "true" { "t" } else { "f" }) }
+            row.push(v)
+        }
+        rows.push(row)
+    }
+    .Ok(SimOut { cols, rows, tag, has_rows: true })
+}

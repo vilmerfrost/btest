@@ -1,0 +1,180 @@
+namespace btest.python_env
+
+// Picks the Python interpreter for every stock and embedded CPython path.
+// Order: `--python PATH`, `BTEST_PYTHON`, `<repo>/.venv`, `<cwd>/.venv`, `$VIRTUAL_ENV`, `python3`.
+// Interpreter paths stay unresolved: a venv `bin/python` is a symlink, and its real path is the base Python.
+
+@derive(Copy, Eq)
+pub enum PythonSource {
+    Flag,
+    EnvVar,
+    RepoVenv,
+    CwdVenv,
+    ActiveVenv,
+    System,
+}
+
+pub struct PythonChoice {
+    pub path: str
+    pub source: PythonSource
+}
+
+pub fn source_name(source: PythonSource) -> str {
+    match source {
+        PythonSource.Flag => "--python",
+        PythonSource.EnvVar => "BTEST_PYTHON",
+        PythonSource.RepoVenv => "repo .venv",
+        PythonSource.CwdVenv => "cwd .venv",
+        PythonSource.ActiveVenv => "VIRTUAL_ENV",
+        PythonSource.System => "system",
+    }
+}
+
+fn absolute(path: str) -> str needs { btest.shim.Shim } {
+    if path.starts_with("/") { return path.clone() }
+    std.path.normalize(std.path.join(btest.shim.get_realpath("."), path))
+}
+
+fn venv_python(venv_dir: str) -> Option<str> needs { btest.shim.Shim, std.sys.Fs } {
+    if venv_dir.is_empty() { return .None }
+    for name in ["bin/python", "bin/python3"] {
+        let exe = std.path.join(venv_dir, name)
+        if btest.engine.is_executable_file(exe) { return .Some(absolute(exe)) }
+    }
+    .None
+}
+
+pub fn resolve_python(
+    flag: Option<str>,
+    repo: str
+) -> Result<PythonChoice, str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+    if flag is .Some(raw) {
+        let want = raw.trim()
+        if want.is_empty() || want.starts_with("--") { return .Err("missing value for --python") }
+        let exe = if want.contains("/") { absolute(want) } else { std.sys.which(want, .BinaryOnly) ?? "" }
+        if !btest.engine.is_executable_file(exe) { return .Err("--python '$want' is not an executable file") }
+        return .Ok(PythonChoice { path: exe, source: .Flag })
+    }
+    let env_python = std.sys.Env.var("BTEST_PYTHON") ?? ""
+    if !env_python.is_empty() {
+        return .Ok(PythonChoice { path: env_python, source: .EnvVar })
+    }
+    if venv_python(std.path.join(repo, ".venv")) is .Some(exe) {
+        return .Ok(PythonChoice { path: exe, source: .RepoVenv })
+    }
+    if venv_python(".venv") is .Some(exe) {
+        return .Ok(PythonChoice { path: exe, source: .CwdVenv })
+    }
+    if venv_python(std.sys.Env.var("VIRTUAL_ENV") ?? "") is .Some(exe) {
+        return .Ok(PythonChoice { path: exe, source: .ActiveVenv })
+    }
+    .Ok(PythonChoice { path: "python3", source: .System })
+}
+
+fn site_packages(venv_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let lib = std.path.join(venv_dir, "lib")
+    let entries = std.sys.Fs.list(lib) catch { std.sys.IoError { .. } => return .None }
+    for e in entries {
+        if e.kind == .Dir && e.name.starts_with("python") {
+            let sp = std.path.join(std.path.join(lib, e.name), "site-packages")
+            if (std.sys.Fs.exists(sp) catch { std.sys.IoError { .. } => false }) { return .Some(sp) }
+        }
+    }
+    .None
+}
+
+fn venv_of(python: str) -> Option<str> needs { std.sys.Fs } {
+    let bin = std.path.parent(python) catch { std.NotFound { .. } => return .None }
+    let dir = std.path.parent(bin) catch { std.NotFound { .. } => return .None }
+    let has_cfg = std.sys.Fs.exists(std.path.join(dir, "pyvenv.cfg")) catch { std.sys.IoError { .. } => false }
+    if has_cfg { .Some(dir) } else { .None }
+}
+
+/// The site-packages directory of the selected venv, or "" for a plain interpreter.
+pub fn active_site_packages() -> str needs { std.sys.Env, std.sys.Fs } {
+    let .Some(dir) = venv_of(std.sys.Env.var("BTEST_PYTHON") ?? "") else { return "" }
+    site_packages(dir) ?? ""
+}
+
+/// True when the interpreter's own virtual environment has pytest installed.
+pub fn venv_has_pytest(python: str) -> bool needs { std.sys.Fs } {
+    let .Some(dir) = venv_of(python) else { return false }
+    let .Some(sp) = site_packages(dir) else { return false }
+    std.sys.Fs.exists(std.path.join(sp, "pytest")) catch { std.sys.IoError { .. } => false }
+}
+
+/// Cache identity of the selected interpreter: the venv's Python version, its installed packages, and the
+/// text of loose modules and `.pth` files. It holds no absolute path, so worktrees with equal environments share warm results. Empty for plain `python3`.
+pub fn active_identity() -> str needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+    let python = std.sys.Env.var("BTEST_PYTHON") ?? ""
+    if python.is_empty() { return "" }
+    let .Some(dir) = venv_of(python) else {
+        let exe = if python.contains("/") { python } else { std.sys.which(python, .BinaryOnly) ?? python }
+        return btest.graph.sha256_hex_str("exe:${btest.shim.get_realpath(exe)}")[0..16].clone()
+    }
+    let facts: Vec<str> = []
+    let cfg: Option<str> = try std.sys.Fs.read_text(std.path.join(dir, "pyvenv.cfg"))
+    if cfg is .Some(text) {
+        for line in text.lines() {
+            let l = line.trim()
+            if l.starts_with("version") || l.starts_with("include-system-site-packages") { facts.push(l) }
+        }
+    }
+    if site_packages(dir) is .Some(sp) {
+        let entries = std.sys.Fs.list(sp) catch { std.sys.IoError { .. } => [] }
+        // An editable install names the checkout in its `.pth` file. Worktrees must still agree.
+        let home = std.path.parent(dir) catch { std.NotFound { .. } => dir.clone() }
+        for e in entries {
+            if e.name == "__pycache__" { continue }
+            facts.push(e.name.clone())
+            if e.kind != .File || !(e.name.ends_with(".py") || e.name.ends_with(".pth")) { continue }
+            let text: Option<str> = try std.sys.Fs.read_text(std.path.join(sp, e.name))
+            facts.push(btest.graph.sha256_hex_str((text ?? "").replace(home, "")))
+        }
+    }
+    facts.sort()
+    btest.graph.sha256_hex_str(std.text.join(facts, "\n"))[0..16].clone()
+}
+
+test "python resolution prefers the flag, then BTEST_PYTHON, repo venv, active venv and system python3" {
+    provide { std.sys.Host, btest.shim.Shim } {
+        let tmp = std.r#test.TempDir.with_prefix("btest-pyenv-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        let other = std.path.join(tmp.path(), "active")
+        for dir in [std.path.join(repo, ".venv"), other.clone()] {
+            std.sys.Fs.make_dir_all(std.path.join(dir, "bin"))?
+            std.sys.Fs.make_dir_all(std.path.join(dir, "lib/python3.12/site-packages/pytest"))?
+            std.sys.write_text(std.path.join(dir, "pyvenv.cfg"), "home = /usr/bin\nversion = 3.12.1\n")?
+            let exe = std.path.join(dir, "bin/python")
+            std.sys.write_text(exe, "#!/bin/sh\nexit 0\n")?
+            assert btest.shim.Shim.fs_chmod(std.bytes.of_str(exe).view_of(), 0o755) == 0
+        }
+        let none: [(str, str)] = []
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from(none)?) } {
+            let r = resolve_python(.None, repo)
+            assert r is .Ok(c) && c.source == PythonSource.RepoVenv && c.path == std.path.join(repo, ".venv/bin/python")
+            assert resolve_python(.None, tmp.path()) is .Ok(c2) && c2.source == PythonSource.System && c2.path == "python3"
+            assert resolve_python(.Some(std.path.join(other, "bin/python")), repo) is .Ok(c3) && c3.source == PythonSource.Flag
+            assert resolve_python(.Some(std.path.join(repo, "missing")), repo).is_err()
+            assert resolve_python(.Some("--json"), repo).is_err()
+            assert active_identity() == ""
+        }
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("VIRTUAL_ENV", other.clone())])?) } {
+            assert resolve_python(.None, tmp.path()) is .Ok(c) && c.source == PythonSource.ActiveVenv
+            assert resolve_python(.None, repo) is .Ok(c2) && c2.source == PythonSource.RepoVenv
+        }
+        let repo_py = std.path.join(repo, ".venv/bin/python")
+        assert venv_has_pytest(repo_py)
+        let before = provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("BTEST_PYTHON", repo_py.clone())])?) } {
+            assert resolve_python(.None, tmp.path()) is .Ok(c) && c.source == PythonSource.EnvVar
+            active_identity()
+        }
+        // Equal environments at another path share the identity; a new distribution changes it.
+        let twin = provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("BTEST_PYTHON", std.path.join(other, "bin/python"))])?) } { active_identity() }
+        assert before == twin && before.len() == 16
+        std.sys.Fs.make_dir_all(std.path.join(repo, ".venv/lib/python3.12/site-packages/acme-2.0.dist-info"))?
+        let after = provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("BTEST_PYTHON", repo_py.clone())])?) } { active_identity() }
+        assert after != before
+    }
+}

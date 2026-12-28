@@ -1,0 +1,165 @@
+namespace btest.stock_pytest
+
+// Runs the selected interpreter's own pytest and reads exact results per test from its JUnit report.
+
+pub struct Item {
+    pub orig_idx: u64
+    pub label: str
+    pub rel_path: str
+    pub cache_key: str
+    pub invalidated_by: Vec<str>
+    pub deps: Vec<btest.graph.DepEntry>
+}
+
+struct Case {
+    file: str
+    cls: str
+    name: str
+    status: str
+    duration_us: u64
+    detail: str
+}
+
+fn unescape(s: str) -> str {
+    s.replace("&#10;", "\n").replace("&#9;", "\t").replace("&#13;", "").replace("&lt;", "<").replace("&gt;", ">")
+        .replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
+}
+
+fn attr(tag: str, name: str) -> str {
+    let key = " $name=\""
+    let .Ok(p) = try tag.find(key) else { return "" }
+    let rest = tag[(p + key.len())..tag.len()].clone()
+    let .Ok(e) = try rest.find("\"") else { return "" }
+    unescape(rest[0..e].clone())
+}
+
+/// Reads every `<testcase>` of a pytest JUnit report. pytest escapes `<`, `>` and `"` in all values.
+fn parse_junit(xml: str) -> Vec<Case> {
+    let out: Vec<Case> = []
+    let parts = xml.split("<testcase ")
+    for i in 1u64..parts.len() {
+        let part = " ${parts[i]}"
+        let .Ok(gt) = try part.find(">") else { continue }
+        let head = part[0..gt].clone()
+        let body = ""
+        if !head.ends_with("/") {
+            let end = match try part.find("</testcase>") { .Ok(e) => e, .Err(_) => part.len() }
+            body = part[(gt + 1)..end].clone()
+        }
+        let status = if body.contains("<error ") || body.contains("<error>") { "error" } else if body.contains("<failure ") || body.contains("<failure>") { "fail" }
+            else if body.contains("type=\"pytest.xfail\"") { "xfail" } else if body.contains("<skipped") { "skip" } else { "pass" }
+        let detail = ""
+        if status != "pass" {
+            let .Ok(open) = try body.find(">") else { continue }
+            let text = body[(open + 1)..body.len()].clone()
+            let close = match try text.find("</") { .Ok(e) => e, .Err(_) => 0 }
+            detail = unescape(text[0..close].clone())
+            if detail.trim().is_empty() { detail = attr(body[0..open].clone(), "message") }
+        }
+        let secs: Option<f64> = try std.num.parse_f64(attr(head, "time"))
+        out.push(Case {
+            file: attr(head, "file"), cls: attr(head, "classname"), name: attr(head, "name"), status,
+            duration_us: ((secs ?? 0.0) * 1000000.0).to_u64(), detail,
+        })
+    }
+    out
+}
+
+fn owns(item: Item, c: Case) -> bool {
+    if !c.file.is_empty() {
+        return c.file == item.rel_path || item.rel_path.ends_with("/${c.file}") || c.file.ends_with("/${item.rel_path}")
+    }
+    // A file that does not import has no `file`: its name is the dotted module.
+    let dotted = item.rel_path.replace("/", ".")
+    let name = if c.cls.is_empty() { c.name.clone() } else { c.cls.clone() }
+    !name.is_empty() && (dotted == "$name.py" || dotted.ends_with(".$name.py") || c.name == item.rel_path)
+}
+
+fn collect(item: Item, cases: Vec<Case>, only: bool) -> btest.py_embed.ModuleRunResult {
+    let r = btest.py_embed.ModuleRunResult {
+        module: item.label.clone(), ok: true, passed: 0, failed: 0, errors: 0, skipped: 0, duration_us: 0,
+        path_mutated: false, sigaction_leaked: false, vexec_inproc: 0, vexec_real: 1, vexec_python_real: 1, vexec_sandbox_pool_hits: 0,
+        cached_pass: false, cache_key: item.cache_key.clone(), invalidated_by: item.invalidated_by.clone(), tests: [],
+    }
+    for c in cases {
+        if !only && !owns(item, c) { continue }
+        match c.status {
+            "pass" => r.passed += 1,
+            // The Blood engines count an expected failure as a pass; see `pytest_record_outcome`.
+            "xfail" => r.passed += 1,
+            "skip" => r.skipped += 1,
+            "fail" => { r.failed += 1; r.ok = false }
+            _ => { r.errors += 1; r.ok = false }
+        }
+        r.duration_us += c.duration_us
+        r.tests.push(btest.py_embed.TestCaseOutcome { id: "${item.label}::${c.name}", status: c.status.clone(), duration_us: c.duration_us, detail: c.detail.clone() })
+    }
+    r
+}
+
+/// Runs `items` in one pytest process. The result has one entry per item, in the same order.
+pub fn run(repo: str, items: Vec<Item>, pg_url: str) -> Vec<btest.py_embed.ModuleRunResult>
+    needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let report = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "btest-junit-${btest.shim.Shim.now_ns()}-${items[0].orig_idx}.xml")
+    let argv: Vec<str> = [
+        std.sys.Env.var("BTEST_PYTHON") ?? "python3", "-m", "pytest", "-q", "-p", "no:cacheprovider", "--tb=short",
+        "-o", "junit_family=xunit1", "--junitxml=$report",
+    ]
+    for it in items {
+        let selector = btest.bpy.node_selector(it.label)
+        argv.push(if selector.is_empty() { it.rel_path.clone() } else { "${it.rel_path}::$selector" })
+    }
+    let cmd = std.sys.argv_command(argv)
+    // The DSN goes through the environment only: a command line is visible to every local user.
+    let set: Vec<(str, str)> = if pg_url.is_empty() { [] } else { btest.pg.pg_env_pairs(pg_url) }
+    set.push(("PYTHONDONTWRITEBYTECODE", "1"))
+    let env: Vec<str> = []
+    for (k, v) in std.sys.Env.vars() {
+        if !(for (sk, _) in set { if sk == k { break true } } else { false }) { env.push("$k=$v") }
+    }
+    for (k, v) in set { env.push("$k=$v") }
+    cmd.env = .Some(env)
+    cmd.cwd = repo.clone()
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let clean = true
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output, .. } => { clean = false; output }
+        _ => ?
+    }
+    let xml: Option<str> = try std.sys.Fs.read_text(report)
+    if xml.is_some() { std.sys.Fs.remove(report)? }
+    let cases = parse_junit(xml ?? "")
+    let results: Vec<btest.py_embed.ModuleRunResult> = []
+    let explained = clean
+    for it in items {
+        let r = collect(it, cases, items.len() == 1)
+        if !r.ok { explained = true }
+        results.push(r)
+    }
+    // pytest exits 5 when it finds no test; any other failure without a red test is an error of the run itself.
+    if !explained && !(cases.is_empty() && out.stdout.contains("no tests ran")) {
+        for i in 0u64..results.len() {
+            results[i].ok = false
+            results[i].errors += 1
+            results[i].tests.push(btest.py_embed.TestCaseOutcome {
+                id: "${results[i].module}::stock_pytest", status: "error", duration_us: 0, detail: "${out.stdout}\n${out.stderr}",
+            })
+        }
+    }
+    results
+}
+
+test "stock pytest JUnit report gives exact results per file" {
+    let xml = "<testsuite><testcase classname=\"tests.test_a\" name=\"test_ok[1&lt;2]\" file=\"tests/test_a.py\" line=\"3\" time=\"0.5\" /><testcase classname=\"tests.test_a.TestX\" name=\"test_bad\" file=\"tests/test_a.py\" time=\"0.1\"><failure message=\"assert 1 == 2\">tests/test_a.py:4: in test_bad&#10;E assert</failure></testcase><testcase classname=\"tests.test_b\" name=\"test_skip\" file=\"tests/test_b.py\" time=\"0\"><skipped type=\"pytest.skip\" message=\"no\">x</skipped></testcase><testcase classname=\"\" name=\"tests.test_c\" time=\"0\"><error message=\"collection failure\">ImportError</error></testcase></testsuite>"
+    let cases = parse_junit(xml)
+    assert cases.len() == 4
+    assert cases[0].name == "test_ok[1<2]"
+    let got: Vec<str> = []
+    for p in ["tests/test_a.py", "tests/test_b.py", "tests/test_c.py"] {
+        let r = collect(Item { orig_idx: 0, label: p.clone(), rel_path: p.clone(), cache_key: "", invalidated_by: [], deps: [] }, cases, false)
+        got.push("${r.ok} ${r.passed} ${r.failed} ${r.errors} ${r.skipped}")
+    }
+    assert std.text.join(got, "|") == "false 1 1 0 0|true 0 0 0 1|false 0 0 1 0"
+    assert cases[1].detail == "tests/test_a.py:4: in test_bad\nE assert"
+}

@@ -14,6 +14,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <netdb.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -2573,4 +2574,32 @@ BTEST_EXPORT int32_t btest_fs_stat_uid(
     if (rc != 0) return errno;
     if (out_uid) *out_uid = (uint32_t)st.st_uid;
     return 0;
+}
+
+// Numeric address of a host name, IPv4 first. Returns 0 on success.
+BTEST_EXPORT int32_t btest_resolve_host(
+    const unsigned char *n_ptr, size_t n_len,
+    unsigned char *out_ptr, size_t out_cap, uint64_t *out_len
+) {
+    char name[256];
+    if (!n_ptr || n_len == 0 || n_len >= sizeof(name) || !out_ptr || !out_len) return EINVAL;
+    memcpy(name, n_ptr, n_len);
+    name[n_len] = '\0';
+    static const int families[] = { AF_INET, AF_INET6 };
+    for (size_t i = 0; i < 2; i++) {
+        struct addrinfo hints, *res = NULL;
+        memset(&hints, 0, sizeof(hints));
+        hints.ai_family = families[i];
+        hints.ai_socktype = SOCK_STREAM;
+        if (getaddrinfo(name, NULL, &hints, &res) != 0 || !res) continue;
+        char ip[NI_MAXHOST];
+        int rc = getnameinfo(res->ai_addr, res->ai_addrlen, ip, sizeof(ip), NULL, 0, NI_NUMERICHOST);
+        freeaddrinfo(res);
+        size_t len = rc == 0 ? strlen(ip) : 0;
+        if (len == 0 || len > out_cap) continue;
+        memcpy(out_ptr, ip, len);
+        *out_len = (uint64_t)len;
+        return 0;
+    }
+    return ENOENT;
 }

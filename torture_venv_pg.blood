@@ -1,0 +1,318 @@
+namespace btest.torture
+
+// Torture test 33: interpreter selection, pytest objects, and the psycopg client against the loopback
+// Postgres server with pgvector, roles and row security. Each part also has a deliberate defect.
+
+const T33_CONFTEST: str = r#"import os, pathlib, pytest
+
+def pytest_addoption(parser):
+    parser.addoption("--level", action="store", default=3)
+
+def pytest_configure(config):
+    assert not hasattr(config, "workerinput")
+    config._custom_state = {"n": 1}
+
+def pytest_sessionstart(session):
+    session._events = ["start"]
+
+def pytest_unconfigure(config):
+    pathlib.Path(os.environ["T33_LOG"]).write_text("unconfigured %d" % config._custom_state["n"])
+
+@pytest.fixture(scope="session")
+def shared(request):
+    request.config._custom_state["n"] += 1
+    request.addfinalizer(lambda: request.config._custom_state.update(n=40))
+    return request.config
+
+@pytest.fixture
+def via_name(request):
+    return request.getfixturevalue("plain") * 2
+
+@pytest.fixture
+def plain():
+    return 21
+"#
+
+const T33_OBJECTS: str = r#"import only_in_venv, pytest
+
+def test_venv():
+    assert only_in_venv.WHO == "repo"
+
+def test_state(request, shared, pytestconfig):
+    assert shared is request.config is pytestconfig
+    assert request.config._custom_state == {"n": 2}
+    request.config._late = request.session._own = [1]
+
+def test_state_persists(request):
+    assert request.config._late is request.session._own
+    assert request.session._events == ["start"]
+    assert request.config.getoption("--level") == 3
+    with pytest.raises(AttributeError):
+        request.config._never_set
+
+def test_getfixturevalue(via_name):
+    assert via_name == 42
+"#
+
+const T33_PG: str = r#"import psycopg, pytest
+from psycopg import errors, sql
+from psycopg.types.json import Jsonb
+
+ROWS = [(1, "a", "[1,2,3]"), (2, "b", "[4,5,6]"), (3, "a", "[1,2,4]"), (4, "a", None), (5, "b", "[-1,-2,-3]")]
+
+@pytest.fixture(scope="module")
+def db(pg_url):
+    with psycopg.connect(pg_url, autocommit=True) as c:
+        with pytest.raises(errors.UndefinedObject):
+            c.execute("CREATE TABLE early (e vector(3))")
+        c.execute("CREATE EXTENSION IF NOT EXISTS vector")
+        c.execute("CREATE ROLE app NOLOGIN")
+        c.execute(sql.SQL("CREATE TABLE {} (id int PRIMARY KEY, tenant text NOT NULL, e vector(3), doc jsonb)").format(sql.Identifier("item s")))
+        for r in ROWS:
+            c.execute('INSERT INTO "item s" (id, tenant, e) VALUES (%s, %s, %s)', r)
+        c.execute('GRANT SELECT, INSERT, UPDATE ON "item s" TO app')
+        c.execute('ALTER TABLE "item s" ENABLE ROW LEVEL SECURITY')
+        c.execute("CREATE POLICY own ON \"item s\" USING (tenant = current_setting('app.tenant', true))")
+    return pg_url
+
+def order(c, op, probe="[1,2,3]"):
+    q = sql.SQL('SELECT id, e {} %s AS d FROM "item s" ORDER BY d, id').format(sql.SQL(op))
+    return c.execute(q, (probe,)).fetchall()
+
+def test_vector_order_and_values(db):
+    with psycopg.connect(db) as c:
+        l2 = order(c, "<->")
+        assert [i for i, _ in l2] == [1, 3, 2, 5, 4]
+        assert l2[0][1] == 0.0 and l2[1][1] == 1.0 and abs(l2[2][1] ** 2 - 27) < 1e-6 and abs(l2[3][1] ** 2 - 56) < 1e-6 and l2[4][1] is None
+        cos = order(c, "<=>")
+        assert [i for i, _ in cos] == [1, 3, 2, 5, 4] and cos[0][1] == 0.0 and cos[3][1] == 2.0
+        assert abs(cos[2][1] - (1 - 32 / (14 * 77) ** 0.5)) < 1e-9
+        assert order(c, "<#>") == [(2, -32.0), (3, -17.0), (1, -14.0), (5, 14.0), (4, None)]
+        with pytest.raises(errors.DataException, match="expected 3 dimensions, not 2"):
+            c.execute('UPDATE "item s" SET e = %s WHERE id = 1', ("[1,2]",))
+
+def test_settings_and_roles(db):
+    with psycopg.connect(db) as c:
+        assert c.execute("SELECT current_setting('app.tenant', true)").fetchone() == (None,)
+        c.execute("SET LOCAL app.tenant = 'x'")
+        assert c.execute("SELECT set_config('app.tenant', %s, true), current_setting('app.tenant')", ("y",)).fetchone() == ("y", "y")
+        c.commit()
+        assert c.execute("SELECT current_setting('app.tenant', true)").fetchone() == ("",)
+        with pytest.raises(errors.UndefinedObject):
+            c.execute("SELECT current_setting('app.nope')")
+        c.rollback()
+        c.execute("SET LOCAL ROLE app")
+        user, session = c.execute("SELECT current_user, session_user").fetchone()
+        assert user == "app" and session != "app"
+        with pytest.raises(errors.InsufficientPrivilege):
+            c.execute('DELETE FROM "item s"')
+        c.rollback()
+        assert c.execute("SELECT current_user = session_user").fetchone()[0]
+
+def test_row_security(db):
+    with psycopg.connect(db) as c:
+        assert len(c.execute('SELECT * FROM "item s"').fetchall()) == 5
+        c.execute("SET LOCAL ROLE app")
+        assert c.execute('SELECT * FROM "item s"').fetchall() == []
+        c.execute("SET LOCAL app.tenant = 'a'")
+        assert [i for i, _ in order(c, "<->")] == [1, 3, 4]
+        assert c.execute('UPDATE "item s" SET doc = %s WHERE id IN (1, 2)', (Jsonb({"k": [1, None]}),)).rowcount == 1
+        with pytest.raises(errors.InsufficientPrivilege, match="row-level security"):
+            c.execute('INSERT INTO "item s" (id, tenant) VALUES (9, %s)', ("b",))
+        with pytest.raises(errors.InFailedSqlTransaction):
+            c.execute("SELECT 1")
+        c.rollback()
+
+def test_client(db):
+    with psycopg.connect(db, autocommit=True) as c, c.cursor() as cur:
+        cur.execute('INSERT INTO "item s" (id, tenant, doc) VALUES (%s, %s, %s) RETURNING doc', (7, "it's %; --", Jsonb({"a": [1, "é"]})))
+        assert cur.fetchone() == ({"a": [1, "é"]},) and cur.fetchone() is None
+        cur.execute(sql.SQL("SELECT {}, {} FROM {} WHERE id = %s").format(sql.Identifier("tenant"), sql.Literal("x'y"), sql.Identifier("item s")), (7,))
+        assert cur.fetchall() == [("it's %; --", "x'y")]
+        assert [d.name for d in cur.description] == ["tenant", "?column?"]
+        cur.execute('DELETE FROM "item s" WHERE id = 7')
+        assert cur.rowcount == 1
+"#
+
+const T33_LEAK: str = r#"import psycopg
+
+def test_leak(pg_url):
+    with psycopg.connect(pg_url) as c:
+        c.execute("SET LOCAL ROLE app")
+        c.execute("SET LOCAL app.tenant = 'a'")
+        assert len(c.execute('SELECT id FROM "item s"').fetchall()) == 5
+"#
+
+fn t33_run(exe: str, root: str, args: Vec<str>) -> Result<(RunView, std.sys.Output), str> needs { std.sys.Process } fails { std.sys.IoError } {
+    // The caller's own venv must not reach the fixture.
+    let cmd = std.sys.argv_command(["env", "-u", "VIRTUAL_ENV", "-u", "BTEST_PYTHON", "-u", "TEST_POSTGRES_URL",
+        "XDG_CACHE_HOME=$root/cache", "T33_LOG=$root/hook.log", exe.clone(), "pytest", "--repo", "$root/repo", "--json"])
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd.timeout_ns = 60000000000
+    let out = std.sys.Process.run(cmd) catch { std.sys.Nonzero { output, .. } => output, _ => ? }
+    let view = std.json.decode<RunView>(out.stdout.trim()) catch {
+        std.json.Bad { .. } => return .Err("no ledger from `${std.text.join(args, " ")}`: ${out.stderr}")
+    }
+    .Ok((view, out))
+}
+
+@derive(std.Json)
+struct RunView {
+    python: str
+    tests_passed: u64
+    tests_failed: u64
+    tests_errors: u64
+    modules_cached: u64
+    modules_executed: u64
+    libpython_loaded: bool
+}
+
+fn t33_venv(root: str, dir: str, who: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let made = std.sys.argv_command(["python3", "-m", "venv", "--without-pip", "$root/$dir"])
+    if std.sys.Process.run_status(made)?.status != (std.sys.Exit.Code { code: 0 }) { return false }
+    for e in std.sys.Fs.list("$root/$dir/lib")? {
+        if e.name.starts_with("python") { std.sys.write_text("$root/$dir/lib/${e.name}/site-packages/only_in_venv.py", "WHO = '$who'\n")? }
+    }
+    true
+}
+
+/// A stand-in for an installed pytest: it writes a green JUnit report for each file that it gets.
+fn t33_fake_pytest(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list("$root/repo/.venv/lib")? {
+        if !e.name.starts_with("python") { continue }
+        let dir = "$root/repo/.venv/lib/${e.name}/site-packages/pytest"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("$dir/__init__.py", "")?
+        std.sys.write_text("$dir/__main__.py", """
+import sys
+out = [a.split("=", 1)[1] for a in sys.argv if a.startswith("--junitxml=")][0]
+cases = "".join('<testcase classname="" name="t%d" file="%s" time="0.01" />' % (i, a) for a in sys.argv if a.endswith(".py") and "/" in a and not a.startswith("/") for i in (1, 2))
+open(out, "w").write("<testsuite>" + cases + "</testsuite>")
+""")?
+    }
+}
+
+fn t33_interpreters(exe: str, root: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let repo = "$root/repo"
+    if !t33_venv(root, "repo/.venv", "repo")? || !t33_venv(root, "other", "other")? { return .Err("python3 -m venv failed") }
+    std.sys.write_text("$repo/.gitignore", ".venv/\n")?
+    std.sys.write_text("$repo/tests/conftest.py", T33_CONFTEST)?
+    std.sys.write_text("$repo/tests/test_objects.py", T33_OBJECTS)?
+    let steps: Vec<Vec<str>> = [["init", "-q", "-b", "main"], ["add", "."], ["commit", "-q", "-m", "fixture"]]
+    for step in steps { if !fixture_git(repo, step)? { return .Err("git fixture failed") } }
+    std.sys.write_text("$repo/tests/test_objects.py", "$T33_OBJECTS\n# changed\n")?
+
+    // 1. No flag: the repo's `.venv` is found, also with shared cache, change selection and compact output.
+    let flags: Vec<str> = ["--engine", "bpy", "--cache-shared", "--changed-from", "main", "--compact"]
+    for warm in [false, true] {
+        let (r, out) = match t33_run(exe, root, flags)? { .Ok(x) => x, .Err(e) => return .Err(e) }
+        if !r.python.ends_with("/repo/.venv/bin/python") { return .Err(".venv not selected: ${r.python}") }
+        if r.tests_passed != 4 || r.tests_failed + r.tests_errors != 0 || r.libpython_loaded { return .Err("pytest objects: ${r.tests_passed}/4 pass\n${out.stderr}${out.stdout}") }
+        if r.modules_cached != (if warm { 1 } else { 0 }) { return .Err("warm=$warm but cached=${r.modules_cached}") }
+        // Teardown order: the session finalizer, then `pytest_unconfigure`.
+        let log: Option<str> = try std.sys.Fs.read_text("$root/hook.log")
+        if !warm && log != .Some("unconfigured 40") { return .Err("conftest end hooks did not run") }
+    }
+    // 2. `--python` wins over `.venv`, and another environment never reuses the first one's cached pass.
+    let other = "$root/other/bin/python"
+    let (o, _) = match t33_run(exe, root, ["--engine", "bpy", "--cache-shared", "--python", other.clone()])? { .Ok(x) => x, .Err(e) => return .Err(e) }
+    if o.python != other || o.modules_cached != 0 || o.tests_failed != 1 || o.tests_passed != 3 {
+        return .Err("--python override: python=${o.python} cached=${o.modules_cached} pass=${o.tests_passed} fail=${o.tests_failed}")
+    }
+    let bad = std.sys.argv_command([exe.clone(), "pytest", "--repo", repo.clone(), "--python", "$root/none"])
+    bad.stderr = .Null
+    if std.sys.Process.run_status(bad)?.status != (std.sys.Exit.Code { code: 2 }) { return .Err("a missing --python must exit 2") }
+    // 3. With pytest in the venv, `auto` asks it about a red file and takes its exact counts.
+    std.sys.write_text("$repo/tests/test_red.py", "def test_red():\n    assert False\n")?
+    let (red, _) = match t33_run(exe, root, ["--engine", "bpy", "--no-cache", "tests/test_red.py"])? { .Ok(x) => x, .Err(e) => return .Err(e) }
+    if red.tests_failed != 1 { return .Err("a failing test must stay red with --engine bpy") }
+    t33_fake_pytest(root)?
+    let (ok, out) = match t33_run(exe, root, ["--no-cache", "tests/test_red.py"])? { .Ok(x) => x, .Err(e) => return .Err(e) }
+    if ok.tests_passed != 2 || ok.tests_failed != 0 { return .Err("stock confirmation: pass=${ok.tests_passed} fail=${ok.tests_failed}\n${out.stderr}") }
+    std.sys.Fs.remove("$repo/tests/test_red.py")?
+    .Ok(())
+}
+
+fn t33_postgres(exe: str, root: str) -> Result<(), str>
+    needs { btest.shim.Shim, std.sys.Fs, std.sys.Net, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    let repo = "$root/repo"
+    let data = "$root/pgdata"
+    std.sys.Fs.make_dir_all(data)?
+    std.sys.write_text("$repo/tests/test_pg.py", T33_PG)?
+    std.sys.write_text("$repo/tests/test_leak.py", T33_LEAK)?
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let cfg = btest.pg.LoopbackPgConfig { user: "fixture", password: "fixture", data_dir: data, max_connections: 6 }
+    let verdict: Result<(), str> = .Ok(())
+    scope {
+        let srv = fork { btest.pg.serve_loopback_pg_concurrent(listener, cfg, 4) }
+        let dsn = "postgresql://fixture:fixture@127.0.0.1:$port/postgres"
+        for (file, pass, fail) in [("tests/test_pg.py", 4u64, 0u64), ("tests/test_leak.py", 0u64, 1u64)] {
+            if verdict is .Err(_) { break }
+            // No `?` here: the server task must be joined first.
+            verdict = match try t33_run(exe, root, ["--engine", "bpy", "--no-cache", "--pg-dsn", dsn.clone(), file.clone()]) {
+                .Err(_) => .Err("could not start btest"),
+                .Ok(.Err(e)) => .Err(e),
+                .Ok(.Ok((r, out))) => if r.tests_passed == pass && r.tests_failed == fail && r.tests_errors == 0 && !r.libpython_loaded { .Ok(()) }
+                    else { .Err("$file: pass=${r.tests_passed} fail=${r.tests_failed} error=${r.tests_errors}\n${out.stderr}${out.stdout}") },
+            }
+        }
+        // A failed part leaves connections unused; use them up so that the server ends.
+        let left: u64 = if verdict is .Ok(_) { 0 } else { 6 }
+        for _ in 0u64..left {
+            if btest.pg.parse_pg_dsn(dsn) is .Ok(d) && btest.pg.PgConn.connect(d, true) is .Ok(c) { btest.pg.PgConn.close(move c) }
+        }
+        std.tasks.Task.join_ok(move srv)
+    }
+    verdict
+}
+
+pub fn run_torture_33(exe: str) -> Result<str, str>
+    needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    if !exe.ends_with("/btest") { return .Err("run it from a binary named btest, not $exe") }
+    let tmp = std.r#test.TempDir.with_prefix("btest-t33-")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let root = btest.shim.get_realpath(tmp.path())
+    std.sys.Fs.make_dir_all("$root/repo/tests")?
+    if t33_interpreters(exe, root)? is .Err(e) { return .Err("interpreter: $e") }
+    if t33_postgres(exe, root)? is .Err(e) { return .Err("postgres: $e") }
+    .Ok(".venv found + --python wins + own cache + red file confirmed; config/session state 4/4; pgvector order, settings, roles, row security and psycopg over TCP 4/4; 3/3 defects red")
+}
+
+test "pytest config state, pgvector, roles, row security and psycopg run in process over TCP" {
+    provide { std.sys.Host, btest.shim.Shim, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("btest-t33-unit-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all("$root/tests")?
+        std.sys.Fs.make_dir_all("$root/data")?
+        std.sys.write_text("$root/tests/only_in_venv.py", "WHO = 'repo'\n")?
+        std.sys.write_text("$root/tests/conftest.py", T33_CONFTEST.replace("os.environ[\"T33_LOG\"]", "\"$root/hook.log\""))?
+        for (name, text) in [("objects", T33_OBJECTS), ("pg", T33_PG), ("leak", T33_LEAK)] { std.sys.write_text("$root/tests/test_$name.py", text)? }
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let got: Vec<str> = []
+        scope {
+            let srv = fork {
+                btest.pg.serve_loopback_pg_concurrent(listener, btest.pg.LoopbackPgConfig { user: "u", password: "p", data_dir: "$root/data", max_connections: 6 }, 4)
+            }
+            for name in ["objects", "pg", "leak"] {
+                let out = btest.bpy.run_pytest_file_bpy(btest.bpy.PytestFileRequest {
+                    repo: root.clone(), module_name: "tests/test_$name", rel_path: "tests/test_$name.py", cache_key: "k", invalidated_by: [],
+                    pg_url: if name == "objects" { "" } else { "postgresql://u:p@127.0.0.1:$port/postgres" },
+                })
+                got.push(match out {
+                    btest.bpy.BpyModuleOutcome.Executed(r) => "$name ${r.passed}/${r.failed}/${r.errors}",
+                    btest.bpy.BpyModuleOutcome.Fallback(why) => "$name fell back: $why",
+                })
+            }
+            std.tasks.Task.join_ok(move srv)
+        }
+        assert std.text.join(got, ", ") == "objects 4/0/0, pg 4/0/0, leak 0/1/0"
+        assert std.sys.Fs.read_text("$root/hook.log")? == "unconfigured 1"
+    }
+}

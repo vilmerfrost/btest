@@ -1,0 +1,485 @@
+namespace btest.pg
+
+// Schema and role statements of the loopback Postgres simulator, and its entry point `srv_exec_sql`.
+
+fn sim_need_table(mut db: bsqlite.Database, x: SimCtx, table: str, owner: bool) -> Result<(), SimErr> needs { std.sys.Fs } {
+    if !sim_table_exists(mut db, table)? { return .Err(sim_err("42P01", "relation \"$table\" does not exist")) }
+    if owner && !sim_is_owner(x, table) { return .Err(sim_err("42501", "must be owner of table $table")) }
+    .Ok(())
+}
+
+fn sim_extension(mut db: bsqlite.Database, x: SimCtx, mut c: SimCur, create: bool) -> Result<SimOut, SimErr> needs { std.sys.Fs } {
+    let soft = c.eat(if create { "if not exists" } else { "if exists" })
+    let name = c.name()?
+    while c.eat_op("-") { name = "$name-${c.name()?}" }
+    let there = x.cat.exts.contains(name)
+    if create {
+        if !one_of(name, ["vector", "pgcrypto", "uuid-ossp", "citext", "pg_trgm", "btree_gin", "btree_gist", "plpgsql"]) {
+            return .Err(sim_err("0A000", "extension \"$name\" is not available"))
+        }
+        if there && !soft { return .Err(sim_err("42710", "extension \"$name\" already exists")) }
+        if !x.sup { return .Err(sim_err("42501", "permission denied to create extension \"$name\"")) }
+        if !there { sim_meta_add(mut db, "ext", [name])? }
+        return .Ok(sim_done("CREATE EXTENSION"))
+    }
+    if !there && !soft { return .Err(sim_err("42704", "extension \"$name\" does not exist")) }
+    sim_meta_del(mut db, "kind = 'ext' AND a = ${sim_quote(name)}")?
+    .Ok(sim_done("DROP EXTENSION"))
+}
+
+fn sim_role_stmt(mut db: bsqlite.Database, s: SimSession, x: SimCtx, mut c: SimCur, verb: str) -> Result<SimOut, SimErr> needs { std.sys.Fs } {
+    if !x.sup { return .Err(sim_err("42501", "permission denied to $verb role")) }
+    if verb == "drop" {
+        let soft = c.eat("if exists")
+        for name in c.names()? {
+            if sim_find_role(x.cat, name).is_none() {
+                if soft { continue }
+                return .Err(sim_err("42704", "role \"$name\" does not exist"))
+            }
+            let q = sim_quote(name)
+            for t in x.cat.owners.keys() { if x.cat.owners.lookup(t) is .Some(o) && o == name { return .Err(sim_err("2BP01", "role \"$name\" cannot be dropped because some objects depend on it")) } }
+            for (r, _, _) in x.cat.grants { if r == name { return .Err(sim_err("2BP01", "role \"$name\" cannot be dropped because some objects depend on it")) } }
+            sim_meta_del(mut db, "kind = 'role' AND a = $q OR kind = 'member' AND (a = $q OR b = $q)")?
+        }
+        return .Ok(sim_done("DROP ROLE"))
+    }
+    let user = sim_is(c.toks, c.i - 1, "user")
+    let name = c.name()?
+    let old = sim_find_role(x.cat, name)
+    if verb == "create" && (old.is_some() || name == s.superuser) { return .Err(sim_err("42710", "role \"$name\" already exists")) }
+    if verb == "alter" && old.is_none() { return .Err(sim_err("42704", "role \"$name\" does not exist")) }
+    let role = old ?? SimRole { name: name.clone(), sup: false, bypass: false, login: user, password: "" }
+    let groups: Vec<str> = []
+    let _ = c.eat("with")
+    while !c.done() {
+        if c.eat("superuser") { role.sup = true } else if c.eat("nosuperuser") { role.sup = false }
+        else if c.eat("bypassrls") { role.bypass = true } else if c.eat("nobypassrls") { role.bypass = false }
+        else if c.eat("login") { role.login = true } else if c.eat("nologin") { role.login = false }
+        else if c.eat("password") || c.eat("encrypted password") {
+            if c.done() { return .Err(c.syntax()) }
+            role.password = if sim_is(c.toks, c.i, "null") { "" } else { c.toks[c.i].val.clone() }
+            c.i += 1
+        } else if c.eat("in role") || c.eat("in group") { groups = c.names()? }
+        else if c.eat("connection limit") || c.eat("valid until") { let _ = c.eat_op("-"); c.i += 1 }
+        else if c.eat("inherit") || c.eat("createdb") || c.eat("nocreatedb") || c.eat("createrole") || c.eat("nocreaterole") || c.eat("replication") || c.eat("noreplication") {}
+        else if verb == "alter" && (c.eat("set") || c.eat("in database") || c.eat("reset") || c.eat("rename")) { return .Err(sim_unsupported("ALTER ROLE ... SET or RENAME")) }
+        else if c.eat("noinherit") { return .Err(sim_unsupported("NOINHERIT roles")) }
+        else { return .Err(c.syntax()) }
+    }
+    sim_meta_del(mut db, "kind = 'role' AND a = ${sim_quote(name)}")?
+    let flags = "${if role.sup { "s" } else { "" }}${if role.bypass { "b" } else { "" }}${if role.login { "l" } else { "" }}"
+    sim_meta_add(mut db, "role", [name.clone(), flags, role.password.clone()])?
+    for g in groups {
+        sim_need_role(x, s, g)?
+        sim_meta_add(mut db, "member", [g.clone(), name.clone()])?
+    }
+    .Ok(sim_done(if verb == "create" { "CREATE ROLE" } else { "ALTER ROLE" }))
+}
+
+fn sim_grant(mut db: bsqlite.Database, s: SimSession, x: SimCtx, mut c: SimCur, give: bool) -> Result<SimOut, SimErr> needs { std.sys.Fs } {
+    let tag = if give { "GRANT" } else { "REVOKE" }
+    if !give { let _ = c.eat("grant option for") }
+    let privs: Vec<str> = []
+    loop {
+        if sim_is_op(c.toks, c.i, "(") { return .Err(sim_unsupported("column privileges")) }
+        privs.push(c.name()?)
+        let _ = c.eat("privileges")
+        if !c.eat_op(",") { break }
+    }
+    let word = if give { "to" } else { "from" }
+    if c.eat(word) {
+        // Role membership: GRANT group TO member.
+        let members = c.names()?
+        if !x.sup { return .Err(sim_err("42501", "permission denied to grant role \"${privs[0]}\"")) }
+        for g in privs { for m in members {
+            sim_need_role(x, s, g)?
+            sim_need_role(x, s, m)?
+            sim_meta_del(mut db, "kind = 'member' AND a = ${sim_quote(g)} AND b = ${sim_quote(m)}")?
+            if give { sim_meta_add(mut db, "member", [g.clone(), m.clone()])? }
+        } }
+        return .Ok(sim_done("$tag ROLE"))
+    }
+    if !c.eat("on") { return .Err(c.syntax()) }
+    let objects: Vec<str> = []
+    if c.eat("all tables in schema") {
+        let _ = c.names()?
+        for row in sim_query_text(mut db, "SELECT name FROM sqlite_master WHERE type IN ('table','view') AND name <> '$SIM_META' AND name NOT LIKE 'sqlite_%'")? { objects.push(row[0].clone() ?? "") }
+    } else if c.eat("schema") {
+        for n in c.names()? { objects.push("schema:$n") }
+    } else if c.eat("all sequences in schema") || c.eat("all functions in schema") || c.eat("all routines in schema") {
+        let _ = c.names()?
+    } else if sim_is_any(c.toks, c.i, ["function", "sequence", "database", "type", "language", "procedure"]) {
+        // The simulator has none of these objects to protect.
+        while !c.done() && !sim_is(c.toks, c.i, word) { c.i += 1 }
+    } else {
+        let _ = c.eat("table")
+        objects = c.names()?
+        for t in objects {
+            if !sim_table_exists(mut db, t)? { return .Err(sim_err("42P01", "relation \"$t\" does not exist")) }
+            if !sim_is_owner(x, t) { return .Err(sim_denied(t)) }
+        }
+    }
+    if !c.eat(word) { return .Err(c.syntax()) }
+    let roles = c.names()?
+    for r in roles { sim_need_role(x, s, r)? }
+    for o in objects {
+        let list: Vec<str> = if privs[0] != "all" { privs.clone() } else if o.starts_with("schema:") { ["usage", "create"] }
+            else { ["select", "insert", "update", "delete", "truncate", "references", "trigger"] }
+        for r in roles { for p in list {
+            sim_meta_del(mut db, "kind = 'grant' AND a = ${sim_quote(r)} AND b = ${sim_quote(o)} AND c = ${sim_quote(p)}")?
+            if give { sim_meta_add(mut db, "grant", [r.clone(), o.clone(), p.clone()])? }
+        } }
+    }
+    .Ok(sim_done(tag))
+}
+
+fn sim_policy_stmt(mut db: bsqlite.Database, s: SimSession, x: SimCtx, mut c: SimCur, create: bool) -> Result<SimOut, SimErr> needs { std.sys.Fs } {
+    let soft = !create && c.eat("if exists")
+    let name = c.name()?
+    if !c.eat("on") { return .Err(c.syntax()) }
+    let table = c.name()?
+    sim_need_table(mut db, x, table, true)?
+    let there = for p in x.cat.policies { if p.name == name && p.table == table { break true } } else { false }
+    if !create {
+        if !there && !soft { return .Err(sim_err("42704", "policy \"$name\" for table \"$table\" does not exist")) }
+        sim_meta_del(mut db, "kind = 'policy' AND a = ${sim_quote(name)} AND b = ${sim_quote(table)}")?
+        return .Ok(sim_done("DROP POLICY"))
+    }
+    if there { return .Err(sim_err("42710", "policy \"$name\" for table \"$table\" already exists")) }
+    let mode = if c.eat("as restrictive") { "r" } else { let _ = c.eat("as permissive"); "p" }
+    let cmd = "all"
+    if c.eat("for") {
+        cmd = c.name()?
+        if !one_of(cmd, ["all", "select", "insert", "update", "delete"]) { return .Err(c.syntax()) }
+    }
+    let roles: Vec<str> = if c.eat("to") { c.names()? } else { ["public"] }
+    for i in 0u64..roles.len() {
+        if roles[i] == "current_user" || roles[i] == "session_user" { roles[i] = x.role.clone() }
+        sim_need_role(x, s, roles[i])?
+    }
+    let using = if c.eat("using") { c.group()? } else { "" }
+    let check = if c.eat("with check") { c.group()? } else { "" }
+    if !c.done() { return .Err(c.syntax()) }
+    if cmd == "insert" && !using.is_empty() { return .Err(sim_err("42601", "only WITH CHECK expression allowed for INSERT")) }
+    if (cmd == "select" || cmd == "delete") && !check.is_empty() { return .Err(sim_err("42601", "WITH CHECK cannot be applied to SELECT or DELETE")) }
+    sim_meta_add(mut db, "policy", [name, table, "$cmd/$mode", std.text.join(roles, ","), using, check])?
+    .Ok(sim_done("CREATE POLICY"))
+}
+
+// ---------- Tables ----------
+
+/// Rewrites one column definition for `bsqlite` and records the declared type.
+fn sim_column_def(mut db: bsqlite.Database, x: SimCtx, table: str, def: Vec<SqlTok>) -> Result<Vec<SqlTok>, SimErr> needs { std.sys.Fs } {
+    if def.len() < 2 || sim_is_any(def, 0, ["constraint", "primary", "unique", "check", "foreign", "exclude", "like"]) { return .Ok(def.clone()) }
+    let .Some((ty, dim, end)) = sim_type_at(def, 1) else { return .Ok(def.clone()) }
+    if ty.ends_with("[]") { return .Err(sim_unsupported("array columns")) }
+    sim_dim_err(x, ty)?
+    if ty == "vector" && dim is .Some(d) {
+        if d < 1 { return .Err(sim_err("22023", "dimensions for type vector must be at least 1")) }
+        if d > 16000 { return .Err(sim_err("22023", "dimensions for type vector cannot exceed 16000")) }
+    }
+    sim_meta_add(mut db, "col", [table.clone(), def[0].val.clone(), ty.clone(), if ty == "vector" && dim is .Some(d) { "$d" } else { "" }])?
+    let out: Vec<SqlTok> = [def[0].clone(), sim_raw(sim_storage(ty))]
+    let i = end
+    while i < def.len() {
+        if sim_is(def, i, "generated") {
+            let k = i
+            while k < def.len() && !sim_is(def, k, "identity") && !sim_is_op(def, k, "(") { k += 1 }
+            if !sim_is(def, k, "identity") { return .Err(sim_unsupported("generated columns")) }
+            i = k + 1
+            if sim_is_op(def, i, "(") { i = sim_close(def, i) + 1 }
+            continue
+        }
+        if sim_is(def, i, "default") && i + 1 < def.len() {
+            if sim_is(def, i + 1, "nextval") { return .Err(sim_unsupported("nextval defaults")) }
+            let e = sim_right_operand(def, i + 1)
+            if sim_is_op(def, e, "::") && sim_type_at(def, e + 1) is .Some((_, _, after)) { e = after }
+            out.push(def[i].clone())
+            out.push(sim_raw("("))
+            for t in sim_slice(def, i + 1, e) { out.push(t.clone()) }
+            out.push(sim_raw(")"))
+            i = e
+            continue
+        }
+        out.push(def[i].clone())
+        i += 1
+    }
+    .Ok(out)
+}
+
+fn sim_ddl_sql(mut db: bsqlite.Database, mut s: SimSession, x: SimCtx, toks: Vec<SqlTok>) -> Result<(), SimErr> needs { std.sys.Fs } {
+    for i in 0u64..toks.len() {
+        if sim_is_any(toks, i, ["current_setting", "current_user", "session_user"]) { return .Err(sim_unsupported("${toks[i].val} in a table definition")) }
+    }
+    sim_exec(mut db, sim_render(sim_casts(x, sim_session_funcs(mut s, toks, [])?, [])?))
+}
+
+fn sim_create_table(mut db: bsqlite.Database, mut s: SimSession, x: SimCtx, input: Vec<SqlTok>, mut c: SimCur) -> Result<SimOut, SimErr> needs { std.sys.Fs } {
+    if !sim_may(x, "schema:public", "create") { return .Err(sim_err("42501", "permission denied for schema public")) }
+    let soft = c.eat("if not exists")
+    let table = c.name()?
+    if table == SIM_META { return .Err(c.syntax()) }
+    if sim_table_exists(mut db, table)? {
+        if soft { return .Ok(sim_done("CREATE TABLE")) }
+        return .Err(sim_err("42P07", "relation \"$table\" already exists"))
+    }
+    let toks: Vec<SqlTok> = sim_slice(input, 0, c.i)
+    if sim_is_op(input, c.i, "(") {
+        let end = sim_close(input, c.i)
+        toks.push(input[c.i].clone())
+        let defs = sim_args(input, c.i)
+        for i in 0u64..defs.len() {
+            if i > 0 { toks.push(sim_op(",")) }
+            for t in sim_column_def(mut db, x, table, defs[i])? { toks.push(t.clone()) }
+        }
+        for t in sim_slice(input, end, input.len()) { toks.push(t.clone()) }
+    } else { toks = input.clone() }
+    sim_ddl_sql(mut db, mut s, x, toks)?
+    sim_meta_add(mut db, "owner", [table, x.role.clone()])?
+    .Ok(sim_done("CREATE TABLE"))
+}
+
+fn sim_alter_table(mut db: bsqlite.Database, mut s: SimSession, x: SimCtx, input: Vec<SqlTok>, mut c: SimCur) -> Result<SimOut, SimErr> needs { std.sys.Fs } {
+    let soft = c.eat("if exists")
+    let _ = c.eat("only")
+    let table = c.name()?
+    let q = sim_quote(table)
+    if soft && !sim_table_exists(mut db, table)? { return .Ok(sim_done("ALTER TABLE")) }
+    sim_need_table(mut db, x, table, true)?
+    let level = x.cat.rls.lookup(table) ?? 0
+    let force = c.eat("force row level security")
+    let on = c.eat("enable row level security")
+    if force || on || c.eat("no force row level security") || c.eat("disable row level security") {
+        // PostgreSQL keeps ENABLE and FORCE apart. Level 0 with a "forced" row means forced but not enabled.
+        let disable = !force && !on && sim_is(c.toks, c.i - 4, "disable")
+        let was_forced = level == 2 || !sim_query_text(mut db, "SELECT 1 FROM $SIM_META WHERE kind = 'rlsforce' AND a = $q")?.is_empty()
+        let enabled = on || !disable && level > 0
+        let forced = force || (on || disable) && was_forced
+        sim_meta_del(mut db, "kind IN ('rls', 'rlsforce') AND a = $q")?
+        if enabled { sim_meta_add(mut db, "rls", [table.clone(), if forced { "force" } else { "" }])? }
+        if forced { sim_meta_add(mut db, "rlsforce", [table])? }
+        return .Ok(sim_done("ALTER TABLE"))
+    }
+    if c.eat("owner to") {
+        let role = c.name()?
+        sim_need_role(x, s, role)?
+        sim_meta_del(mut db, "kind = 'owner' AND a = $q")?
+        sim_meta_add(mut db, "owner", [table, role])?
+        return .Ok(sim_done("ALTER TABLE"))
+    }
+    let at = c.i
+    if c.eat("add") && !sim_is_any(c.toks, c.i, ["constraint", "primary", "unique", "check", "foreign"]) {
+        let _ = c.eat("column")
+        let missing = c.eat("if not exists")
+        for i in c.i..c.toks.len() { if sim_is_op(c.toks, i, ",") && sim_close_depth(c.toks, i) == 0 { return .Err(sim_unsupported("ALTER TABLE with several actions")) } }
+        let col = c.toks[std.num.min(c.i, c.toks.len() - 1)].val.clone()
+        for (t, n, _, _) in x.cat.cols { if missing && t == table && n == col { return .Ok(sim_done("ALTER TABLE")) } }
+        let toks = sim_slice(input, 0, at + 1)
+        for t in sim_column_def(mut db, x, table, sim_slice(input, c.i, input.len()))? { toks.push(t.clone()) }
+        sim_ddl_sql(mut db, mut s, x, toks)?
+        return .Ok(sim_done("ALTER TABLE"))
+    }
+    c.i = at
+    sim_ddl_sql(mut db, mut s, x, input)?
+    if c.eat("rename to") {
+        let to = sim_quote(c.name()?)
+        sim_meta_del(mut db, "kind = 'none'")?
+        sim_exec(mut db, "UPDATE $SIM_META SET a = $to WHERE kind IN ('owner', 'rls', 'rlsforce', 'col') AND a = $q")?
+        sim_exec(mut db, "UPDATE $SIM_META SET b = $to WHERE kind IN ('policy', 'grant') AND b = $q")?
+    } else if c.eat("rename") {
+        let _ = c.eat("column")
+        let from = sim_quote(c.name()?)
+        if c.eat("to") { sim_exec(mut db, "UPDATE $SIM_META SET b = ${sim_quote(c.name()?)} WHERE kind = 'col' AND a = $q AND b = $from")? }
+    } else if c.eat("drop") {
+        let _ = c.eat("column")
+        let _ = c.eat("if exists")
+        sim_meta_del(mut db, "kind = 'col' AND a = $q AND b = ${sim_quote(c.name()?)}")?
+    }
+    .Ok(sim_done("ALTER TABLE"))
+}
+
+fn sim_drop_tables(mut db: bsqlite.Database, x: SimCtx, mut c: SimCur, truncate: bool) -> Result<SimOut, SimErr> needs { std.sys.Fs } {
+    let _ = c.eat("table")
+    let soft = !truncate && c.eat("if exists")
+    for t in c.names()? {
+        if !sim_table_exists(mut db, t)? {
+            if soft { continue }
+            return .Err(sim_err("42P01", if truncate { "relation \"$t\" does not exist" } else { "table \"$t\" does not exist" }))
+        }
+        if truncate {
+            if !sim_may(x, t, "truncate") { return .Err(sim_denied(t)) }
+            sim_exec(mut db, "DELETE FROM ${sim_ident(t)}")?
+            continue
+        }
+        sim_need_table(mut db, x, t, true)?
+        sim_exec(mut db, "DROP TABLE ${sim_ident(t)}")?
+        let q = sim_quote(t)
+        sim_meta_del(mut db, "kind IN ('owner', 'rls', 'rlsforce', 'col') AND a = $q OR kind IN ('policy', 'grant') AND b = $q")?
+    }
+    .Ok(sim_done(if truncate { "TRUNCATE TABLE" } else { "DROP TABLE" }))
+}
+
+fn sim_create_index(mut db: bsqlite.Database, x: SimCtx, toks: Vec<SqlTok>) -> Result<SimOut, SimErr> needs { std.sys.Fs } {
+    let out: Vec<SqlTok> = []
+    let i: u64 = 0
+    let method = "btree"
+    let table = ""
+    while i < toks.len() {
+        if sim_is(toks, i, "concurrently") { i += 1; continue }
+        if sim_is(toks, i, "on") && table.is_empty() && sim_is_name(toks, i + 1) { table = toks[i + 1].val.clone() }
+        if sim_is(toks, i, "using") && i + 1 < toks.len() { method = toks[i + 1].val.clone(); i += 2; continue }
+        out.push(toks[i].clone())
+        i += 1
+    }
+    sim_need_table(mut db, x, table, true)?
+    if method == "hnsw" || method == "ivfflat" {
+        if !x.cat.exts.contains("vector") { return .Err(sim_err("42704", "access method \"$method\" does not exist")) }
+        return .Ok(sim_done("CREATE INDEX"))
+    }
+    // GIN, GiST and the like only make a query faster.
+    if method == "btree" || method == "hash" { sim_exec(mut db, sim_render(out))? }
+    .Ok(sim_done("CREATE INDEX"))
+}
+
+/// Statements that change the schema or the catalog. `.None` means: run it as a query.
+fn sim_ddl(mut db: bsqlite.Database, mut s: SimSession, toks: Vec<SqlTok>) -> Result<Option<SimOut>, SimErr> needs { std.sys.Fs } {
+    if !sim_is_any(toks, 0, ["create", "drop", "alter", "grant", "revoke", "truncate", "comment"]) { return .Ok(.None) }
+    let c = SimCur { toks: toks.clone(), i: 1 }
+    let verb = toks[0].val.clone()
+    if verb == "comment" { return .Ok(.Some(sim_done("COMMENT"))) }
+    let x = sim_ctx(mut db, s)?
+    if verb == "grant" || verb == "revoke" { return .Ok(.Some(sim_grant(mut db, s, x, mut c, verb == "grant")?)) }
+    if verb == "truncate" { return .Ok(.Some(sim_drop_tables(mut db, x, mut c, true)?)) }
+    if c.eat("role") || c.eat("user") || c.eat("group") { return .Ok(.Some(sim_role_stmt(mut db, s, x, mut c, verb)?)) }
+    if verb != "alter" && c.eat("extension") { return .Ok(.Some(sim_extension(mut db, x, mut c, verb == "create")?)) }
+    if verb != "alter" && c.eat("policy") { return .Ok(.Some(sim_policy_stmt(mut db, s, x, mut c, verb == "create")?)) }
+    if verb == "alter" {
+        if c.eat("table") { return .Ok(.Some(sim_alter_table(mut db, mut s, x, toks, mut c)?)) }
+        return .Err(sim_unsupported("ALTER ${if toks.len() > 1 { toks[1].val.upper() } else { "" }}"))
+    }
+    if verb == "drop" {
+        if c.eat("table") { return .Ok(.Some(sim_drop_tables(mut db, x, mut c, false)?)) }
+        sim_exec(mut db, sim_render(sim_strip(toks)))?
+        return .Ok(.Some(sim_done("DROP ${if toks.len() > 1 { toks[1].val.upper() } else { "" }}")))
+    }
+    if c.eat("schema") {
+        let _ = c.eat("if not exists")
+        if c.name()? == "public" { return .Ok(.Some(sim_done("CREATE SCHEMA"))) }
+        return .Err(sim_unsupported("schemas other than public"))
+    }
+    if c.eat("unlogged") || c.eat("temporary") || c.eat("temp") || c.eat("table") {
+        let _ = c.eat("table")
+        return .Ok(.Some(sim_create_table(mut db, mut s, x, toks, mut c)?))
+    }
+    if c.eat("index") || c.eat("unique index") { return .Ok(.Some(sim_create_index(mut db, x, toks)?)) }
+    sim_ddl_sql(mut db, mut s, x, toks)?
+    .Ok(.Some(sim_done("CREATE ${if toks.len() > 1 { toks[1].val.upper() } else { "" }}")))
+}
+
+// ---------- Databases ----------
+
+fn sim_databases(data_dir: str, toks: Vec<SqlTok>, params: Vec<SimParam>) -> Result<Option<SimOut>, SimErr> needs { std.sys.Fs } {
+    let c = SimCur { toks: toks.clone(), i: 0 }
+    if c.eat("comment on database") {
+        let name = c.name()?
+        if !c.eat("is") || c.done() { return .Err(c.syntax()) }
+        if (try std.sys.write_text(srv_db_comment_file(data_dir, name), toks[c.i].val)) is .Err(_) { return .Err(sim_err("58030", "failed to persist database comment")) }
+        return .Ok(.Some(sim_done("COMMENT")))
+    }
+    if c.eat("create database") {
+        let name = c.name()?
+        let dst = srv_db_file(data_dir, name)
+        let _ = c.eat("with")
+        if c.eat("template") {
+            let _ = c.eat_op("=")
+            let tpl = c.name()?
+            let data = std.sys.Fs.read(srv_db_file(data_dir, tpl)) catch {
+                std.sys.IoError { .. } => return .Err(sim_err("3D000", "template database \"$tpl\" does not exist"))
+            }
+            if (try std.sys.Fs.write(dst, data)) is .Err(_) { return .Err(sim_err("58030", "failed to clone template database")) }
+        } else {
+            let created = bsqlite.Database.open_rw(dst) catch {
+                e => return .Err(sim_err("58030", "failed to create database: ${bsqlite.error_text(e)}"))
+            }
+            bsqlite.Database.close(move created)
+        }
+        return .Ok(.Some(sim_done("CREATE DATABASE")))
+    }
+    if c.eat("drop database") {
+        let _ = c.eat("if exists")
+        let name = c.name()?
+        for f in [srv_db_file(data_dir, name), srv_db_comment_file(data_dir, name)] {
+            // Either file can be missing: IF EXISTS, or a database without a comment.
+            if (std.sys.Fs.exists(f) catch { std.sys.IoError { .. } => false }) && (try std.sys.Fs.remove(f)) is .Err(_) {
+                return .Err(sim_err("58030", "could not remove database \"$name\""))
+            }
+        }
+        return .Ok(.Some(sim_done("DROP DATABASE")))
+    }
+    if c.eat("alter database") { return .Ok(.Some(sim_done("ALTER DATABASE"))) }
+    let on_catalog = sim_is(toks, 0, "select") && (for i in 0u64..toks.len() { if sim_is(toks, i, "pg_database") && !(toks[i - 1].kind == SqlKind.Text) { break true } } else { false })
+    if !on_catalog { return .Ok(.None) }
+    let name = if !params.is_empty() { params[0].text.clone() ?? "" } else { "" }
+    if params.is_empty() {
+        for i in 1u64..toks.len() { if toks[i].kind == SqlKind.Text && sim_is_op(toks, i - 1, "=") { name = toks[i].val.clone() } }
+    }
+    if (for i in 0u64..toks.len() { if sim_is(toks, i, "shobj_description") { break true } } else { false }) {
+        let text: Option<str> = try std.sys.Fs.read_text(srv_db_comment_file(data_dir, name))
+        return .Ok(.Some(sim_single("shobj_description", if text is .Some(t) && t.is_empty() { .None } else { text })))
+    }
+    let there = !name.is_empty() && (std.sys.Fs.exists(srv_db_file(data_dir, name)) catch { std.sys.IoError { .. } => false })
+    .Ok(.Some(SimOut {
+        cols: [("?column?", 23)], rows: if there { [[.Some("1")]] } else { [] }, tag: if there { "SELECT 1" } else { "SELECT 0" }, has_rows: true,
+    }))
+}
+
+// ---------- Entry point ----------
+
+fn sim_statement(mut db: bsqlite.Database, data_dir: str, mut s: SimSession, toks: Vec<SqlTok>, params: Vec<SimParam>, mut tx: u8)
+    -> Result<SimOut, SimErr> needs { std.sys.Fs } {
+    if tx == 'E' && !sim_is_any(toks, 0, ["rollback", "commit", "abort", "end"]) {
+        return .Err(sim_err("25P02", "current transaction is aborted, commands ignored until end of transaction block"))
+    }
+    if sim_tx(mut db, mut s, toks, mut tx)? is .Some(out) { return .Ok(out) }
+    if sim_is_any(toks, 0, ["set", "reset", "show", "discard"]) { return sim_set_stmt(mut db, mut s, toks) }
+    // The connection keeps prepared statements; a stale name does no harm in a test server.
+    if sim_is(toks, 0, "deallocate") { return .Ok(sim_done(if toks.len() > 1 && sim_is(toks, toks.len() - 1, "all") { "DEALLOCATE ALL" } else { "DEALLOCATE" })) }
+    if sim_databases(data_dir, toks, params)? is .Some(out) { return .Ok(out) }
+    if sim_ddl(mut db, mut s, toks)? is .Some(out) { return .Ok(out) }
+    sim_query(mut db, mut s, toks, params)
+}
+
+/// Runs one message. Several statements in a simple query share one implicit transaction, as in PostgreSQL.
+fn srv_exec_sql(
+    fd: std.os.Fd, mut db: bsqlite.Database, data_dir: str, mut s: SimSession, sql: str, params: Vec<SimParam>, mut tx: u8
+) -> bool needs { std.sys.Fs, std.sys.Net } {
+    let stmts = match sim_lex(sql) {
+        .Ok(t) => sim_split(t),
+        .Err(e) => { if tx == 'T' { tx = 'E' }; return srv_send_error(fd, e.code, e.msg) }
+    }
+    if stmts.is_empty() { return srv_send_msg(fd, 'I', []) }
+    let implicit = tx == 'I' && stmts.len() > 1 && (for st in stmts { if sim_is_any(st, 0, ["begin", "start", "commit", "end", "rollback", "abort"]) { break false } } else { true })
+    if implicit && sim_exec(mut db, "BEGIN") is .Err(e) { return srv_send_error(fd, e.code, e.msg) }
+    if implicit { s.begin = .Some(s.sess.clone()) }
+    for st in stmts {
+        match sim_statement(mut db, data_dir, mut s, st, params, mut tx) {
+            .Ok(out) => {
+                let sent = if out.has_rows { srv_send_rows(fd, out.cols, out.rows, out.tag) } else { srv_send_cmd_complete(fd, out.tag) }
+                if !sent { return false }
+            }
+            .Err(e) => {
+                if implicit {
+                    let _ = sim_exec(mut db, "ROLLBACK")
+                    sim_end_tx(mut s, false)
+                }
+                if tx == 'T' { tx = 'E' }
+                return srv_send_error(fd, e.code, e.msg)
+            }
+        }
+    }
+    if implicit {
+        if sim_exec(mut db, "COMMIT") is .Err(e) { return srv_send_error(fd, e.code, e.msg) }
+        sim_end_tx(mut s, true)
+    }
+    true
+}

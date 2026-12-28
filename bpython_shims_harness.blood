@@ -693,11 +693,17 @@ class _FakeNode:
         self.keywords[marker.name] = marker
 
 
+class _SessionObj:
+    def __init__(self, config):
+        self.config = config
+
+
 class _RequestObj:
     def __init__(self, runner, node, config, cls=None, instance=None, func=None, mod=None, param=None, has_param=False):
         self._runner = runner
         self.node = node
         self.config = config
+        self.session = runner.session
         self.cls = cls
         self.instance = instance
         self.function = func
@@ -792,6 +798,7 @@ class _PytestModuleRunner:
         self.no_conftest = no_conftest
         self.tx_rollback = tx_rollback
         self.config = pytest.Config(repo)
+        self.session = _SessionObj(self.config)
         self.tmp_factory = _TempPathFactory()
         self.fixtures = {}
         self.autouse_fixtures = []
@@ -847,12 +854,19 @@ class _PytestModuleRunner:
                     sys.modules["conftest"] = mod
                 self.conftest_mods.append(mod)
                 self.register_fixtures_from_mod(mod)
-                cfg_hook = getattr(mod, "pytest_configure", None)
-                if callable(cfg_hook):
-                    try:
-                        cfg_hook(self.config)
-                    except Exception:
-                        pass
+        self.run_hook("pytest_configure", config=self.config)
+        self.run_hook("pytest_sessionstart", session=self.session)
+
+    def run_hook(self, name, **have):
+        """Runs one conftest hook. Its failure is this file's error, not a silent skip."""
+        for mod in self.conftest_mods:
+            hook = getattr(mod, name, None)
+            if callable(hook):
+                try:
+                    hook(**{p: have[p] for p in inspect.signature(hook).parameters})
+                except BaseException:
+                    self.teardown_errors.append({"id": f"{self.filepath}::{name}", "status": "error",
+                                                 "duration_us": 0, "detail": traceback.format_exc()})
 
     def finalize(self, item, scope):
         try:
@@ -1286,6 +1300,18 @@ def _with_case_fixtures(case, runner, mod, marks, tests_out):
     return case
 
 
+def _inject_dsn_env(url):
+    from urllib.parse import unquote, urlsplit
+    os.environ["TEST_POSTGRES_URL"] = os.environ["DATABASE_URL"] = url
+    u = urlsplit(url)
+    if u.scheme not in ("postgres", "postgresql"):
+        return
+    for key, val in (("PGHOST", u.hostname), ("PGPORT", str(u.port or 5432)), ("PGUSER", unquote(u.username or "")),
+                     ("PGPASSWORD", unquote(u.password or "")), ("PGDATABASE", unquote(u.path.lstrip("/")))):
+        if val:
+            os.environ[key] = val
+
+
 def _run_pytest_full(req, mod_name):
     filepath = req["file"]
     repo = req.get("repo") or "."
@@ -1293,6 +1319,8 @@ def _run_pytest_full(req, mod_name):
     no_conftest = bool(req.get("no_conftest", False))
     tx_rollback = bool(req.get("tx_rollback", False))
 
+    if pg_url:
+        _inject_dsn_env(pg_url)
     runner = _PytestModuleRunner(repo, filepath, mod_name, pg_url, no_conftest, tx_rollback)
     tests_out = []
     fallback_reason = ""
@@ -1386,6 +1414,10 @@ def _run_pytest_full(req, mod_name):
         if module_ready:
             runner.finalize(lambda: _call_hook(mod, "teardown_module"), "module")
         runner.teardown_scope("session")
+        # `pytest_unconfigure` cleans up what `pytest_configure` made, so it runs after every file.
+        failed = any(t["status"] in ("fail", "error") for t in tests_out) or bool(runner.teardown_errors)
+        runner.run_hook("pytest_sessionfinish", session=runner.session, exitstatus=int(failed))
+        runner.run_hook("pytest_unconfigure", config=runner.config)
         tests_out.extend(runner.teardown_errors)
         runner.tmp_factory.cleanup()
         if tx_rollback and pg_url:
@@ -1447,8 +1479,10 @@ def handle_request(req, seq):
         new_paths = []
         if _shim_dir and _shim_dir not in new_paths:
             new_paths.append(_shim_dir)
+        # The venv's packages come after the repo, as in a real interpreter.
+        late = [p for p in extra_paths if isinstance(p, str) and p.rstrip("/").endswith("site-packages")]
         for p in extra_paths:
-            if isinstance(p, str) and p and p not in new_paths:
+            if isinstance(p, str) and p and p not in new_paths and p not in late:
                 new_paths.append(p)
         if repo and repo not in new_paths:
             new_paths.append(repo)
@@ -1456,7 +1490,10 @@ def handle_request(req, seq):
             fdir = os.path.dirname(os.path.abspath(filepath))
             if fdir and fdir not in new_paths:
                 new_paths.append(fdir)
-        for p in orig_path:
+        if late:
+            # .../venv/lib/pythonX.Y/site-packages -> .../venv
+            sys.prefix = sys.exec_prefix = os.path.dirname(os.path.dirname(os.path.dirname(late[0].rstrip("/"))))
+        for p in orig_path + late:
             if p not in new_paths:
                 new_paths.append(p)
         sys.path[:] = new_paths

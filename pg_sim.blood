@@ -1,0 +1,412 @@
+namespace btest.pg
+
+// Session, catalog and row security of the loopback Postgres simulator. Roles, grants, policies,
+// extensions and column types live in one table of each database file, so they follow transactions
+// and `CREATE DATABASE ... TEMPLATE`. Roles are per database here; PostgreSQL shares them in a cluster.
+
+const SIM_META: str = "__btest_pg_meta"
+
+struct SimGucs {
+    role: str
+    vars: Map<str, str>
+}
+
+struct SimSave {
+    name: str
+    sess: SimGucs
+    local: SimGucs
+}
+
+/// Settings of one connection. `local` holds `SET LOCAL` values and wins over `sess` until the
+/// transaction ends. An empty role means the login user.
+struct SimSession {
+    login: str
+    database: str
+    superuser: str
+    sess: SimGucs
+    local: SimGucs
+    begin: Option<SimGucs>
+    saves: Vec<SimSave>
+    now: str
+}
+
+struct SimOut {
+    cols: Vec<(str, u32)>
+    rows: Vec<Vec<Option<str>>>
+    tag: str
+    has_rows: bool
+}
+
+struct SimRole { name: str, sup: bool, bypass: bool, login: bool, password: str }
+
+struct SimPolicy { name: str, table: str, cmd: str, permissive: bool, roles: Vec<str>, using: str, check: str }
+
+struct SimCat {
+    exts: Vec<str>
+    roles: Vec<SimRole>
+    members: Vec<(str, str)>
+    owners: Map<str, str>
+    /// 1 = enabled, 2 = also forced on the owner.
+    rls: Map<str, u8>
+    policies: Vec<SimPolicy>
+    /// (role, object, privilege)
+    grants: Vec<(str, str, str)>
+    /// (table, column, type, dimension)
+    cols: Vec<(str, str, str, Option<u64>)>
+}
+
+struct SimCtx {
+    cat: SimCat
+    role: str
+    /// The current role and every role that it inherits from.
+    who: Vec<str>
+    sup: bool
+}
+
+fn sim_session_new(login: str, database: str, superuser: str) -> SimSession {
+    let empty = SimGucs { role: "", vars: Map.new<str, str>() }
+    SimSession {
+        login: login.clone(), database: database.clone(), superuser: superuser.clone(),
+        sess: empty.clone(), local: empty, begin: .None, saves: [], now: "",
+    }
+}
+
+fn sim_role(s: SimSession) -> str {
+    if !s.local.role.is_empty() { s.local.role.clone() } else if !s.sess.role.is_empty() { s.sess.role.clone() } else { s.login.clone() }
+}
+
+/// Ends the transaction's `SET LOCAL` values. PostgreSQL keeps a custom setting that a `SET LOCAL` made, with the value ''.
+fn sim_end_tx(mut s: SimSession, commit: bool) {
+    if !commit && s.begin.clone() is .Some(b) { s.sess = b }
+    for k in s.local.vars.keys() {
+        if k.contains(".") && s.sess.vars.lookup(k) is .None { s.sess.vars.insert(k.clone(), "") }
+    }
+    s.local = SimGucs { role: "", vars: Map.new<str, str>() }
+    s.begin = .None
+    s.saves = []
+}
+
+const SIM_SETTINGS: [(str, str); 30] = [
+    ("server_version", "16.0"), ("server_version_num", "160000"), ("search_path", "\"$$user\", public"), ("timezone", "UTC"),
+    ("application_name", ""), ("client_encoding", "UTF8"), ("client_min_messages", "notice"), ("datestyle", "ISO, MDY"),
+    ("statement_timeout", "0"), ("lock_timeout", "0"), ("idle_in_transaction_session_timeout", "0"), ("work_mem", "4MB"),
+    ("maintenance_work_mem", "64MB"), ("standard_conforming_strings", "on"), ("row_security", "on"), ("jit", "on"),
+    ("default_transaction_isolation", "read committed"), ("transaction_isolation", "read committed"),
+    ("default_transaction_read_only", "off"), ("transaction_read_only", "off"), ("extra_float_digits", "1"),
+    ("enable_seqscan", "on"), ("enable_indexscan", "on"), ("enable_bitmapscan", "on"), ("intervalstyle", "postgres"),
+    ("bytea_output", "hex"), ("synchronous_commit", "on"), ("check_function_bodies", "on"),
+    ("session_replication_role", "origin"), ("default_text_search_config", "pg_catalog.english"),
+]
+
+fn sim_default_setting(name: str) -> Option<str> {
+    for (k, v) in SIM_SETTINGS { if k == name { return .Some(v.clone()) } } else { .None }
+}
+
+fn sim_unknown_setting(name: str) -> SimErr { sim_err("42704", "unrecognized configuration parameter \"$name\"") }
+
+fn sim_get(s: SimSession, name: str) -> Option<str> {
+    if name == "role" { return .Some(if s.local.role.is_empty() && s.sess.role.is_empty() { "none" } else { sim_role(s) }) }
+    if s.local.vars.lookup(name) is .Some(v) { return .Some(v) }
+    if s.sess.vars.lookup(name) is .Some(v) { return .Some(v) }
+    sim_default_setting(name)
+}
+
+fn sim_set(mut s: SimSession, name: str, val: str, is_local: bool) -> Result<(), SimErr> {
+    if !name.contains(".") && !name.starts_with("hnsw") && !name.starts_with("ivfflat") && sim_default_setting(name) is .None {
+        return .Err(sim_unknown_setting(name))
+    }
+    if is_local {
+        if s.begin.is_some() { s.local.vars.insert(name.clone(), val.clone()) }
+    } else {
+        s.sess.vars.insert(name.clone(), val.clone())
+        let _ = s.local.vars.remove(name)
+    }
+    .Ok(())
+}
+
+// ---------- Database access ----------
+
+fn sim_db_err(db: bsqlite.Database, e: bsqlite.Error) -> SimErr {
+    let msg = bsqlite.error_text(e)
+    // The table names were checked before, so a name that is not found is a column.
+    if msg == "not found" { return sim_err("42703", "column does not exist") }
+    SimErr { code: srv_bsqlite_err_sqlstate(db, msg), msg }
+}
+
+fn sim_exec(mut db: bsqlite.Database, sql: str) -> Result<(), SimErr> needs { std.sys.Fs } {
+    match try db.exec(sql) { .Ok(_) => .Ok(()), .Err(e) => .Err(sim_db_err(db, e)) }
+}
+
+fn sim_cell(rs: bsqlite.RowSet, r: u64, c: u64) -> Option<str> {
+    match rs.cell(r, c) {
+        .Some(bsqlite.OwnedVal.Null) | .None => .None,
+        .Some(bsqlite.OwnedVal.Int(n)) => .Some("$n"),
+        .Some(bsqlite.OwnedVal.Real(f)) => {
+            let t = std.text.show(f)
+            .Some(if t.ends_with(".0") { t[0..(t.len() - 2)].clone() } else if t == "inf" { "Infinity" } else if t == "-inf" { "-Infinity" } else { t })
+        }
+        .Some(bsqlite.OwnedVal.Text(bs)) => .Some(btest.discover.decode_utf8_ascii_fallback(bs.view_of())),
+        .Some(bsqlite.OwnedVal.Blob(bs)) => .Some("\\x${std.enc.hex_str(bs.view_of())}"),
+    }
+}
+
+fn sim_query_text(mut db: bsqlite.Database, sql: str) -> Result<Vec<Vec<Option<str>>>, SimErr> needs { std.sys.Fs } {
+    let rs = match try db.query(sql) { .Ok(r) => r, .Err(e) => return .Err(sim_db_err(db, e)) }
+    let out: Vec<Vec<Option<str>>> = []
+    for r in 0u64..rs.len() {
+        let row: Vec<Option<str>> = []
+        for c in 0u64..rs.columns.len() { row.push(sim_cell(rs, r, c)) }
+        out.push(row)
+    }
+    .Ok(out)
+}
+
+/// Adds one catalog row. The columns after `kind` have a meaning per kind; see `sim_load`.
+fn sim_meta_add(mut db: bsqlite.Database, kind: str, vals: Vec<str>) -> Result<(), SimErr> needs { std.sys.Fs } {
+    sim_exec(mut db, "CREATE TABLE IF NOT EXISTS $SIM_META (kind TEXT, a TEXT, b TEXT, c TEXT, d TEXT, e TEXT, f TEXT)")?
+    let q: Vec<str> = [sim_quote(kind)]
+    for i in 0u64..6 { q.push(if i < vals.len() { sim_quote(vals[i]) } else { "''" }) }
+    sim_exec(mut db, "INSERT INTO $SIM_META VALUES (${std.text.join(q, ",")})")
+}
+
+fn sim_meta_del(mut db: bsqlite.Database, cond: str) -> Result<(), SimErr> needs { std.sys.Fs } {
+    if sim_table_exists(mut db, SIM_META)? { sim_exec(mut db, "DELETE FROM $SIM_META WHERE $cond") } else { .Ok(()) }
+}
+
+fn sim_table_exists(mut db: bsqlite.Database, t: str) -> Result<bool, SimErr> needs { std.sys.Fs } {
+    .Ok(!sim_query_text(mut db, "SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND lower(name) = lower(${sim_quote(t)})")?.is_empty())
+}
+
+fn sim_load(mut db: bsqlite.Database) -> Result<SimCat, SimErr> needs { std.sys.Fs } {
+    let cat = SimCat {
+        exts: [], roles: [], members: [], owners: Map.new<str, str>(), rls: Map.new<str, u8>(), policies: [], grants: [], cols: [],
+    }
+    if !sim_table_exists(mut db, SIM_META)? { return .Ok(cat) }
+    for row in sim_query_text(mut db, "SELECT kind, a, b, c, d, e, f FROM $SIM_META ORDER BY rowid")? {
+        let v: Vec<str> = []
+        for x in row { v.push(x.clone() ?? "") }
+        match v[0] {
+            "ext" => cat.exts.push(v[1].clone()),
+            "role" => cat.roles.push(SimRole { name: v[1].clone(), sup: v[2].contains("s"), bypass: v[2].contains("b"), login: v[2].contains("l"), password: v[3].clone() }),
+            "member" => cat.members.push((v[1].clone(), v[2].clone())),
+            "owner" => cat.owners.insert(v[1].clone(), v[2].clone()),
+            "rls" => cat.rls.insert(v[1].clone(), if v[2] == "force" { 2 } else { 1 }),
+            "policy" => cat.policies.push(SimPolicy {
+                name: v[1].clone(), table: v[2].clone(), cmd: v[3].split("/")[0].clone(), permissive: v[3].ends_with("/p"),
+                roles: v[4].split(","), using: v[5].clone(), check: v[6].clone(),
+            }),
+            "grant" => cat.grants.push((v[1].clone(), v[2].clone(), v[3].clone())),
+            "col" => cat.cols.push((v[1].clone(), v[2].clone(), v[3].clone(), try std.num.parse_u64(v[4]))),
+            _ => (),
+        }
+    }
+    .Ok(cat)
+}
+
+fn sim_find_role(cat: SimCat, name: str) -> Option<SimRole> {
+    for r in cat.roles { if r.name == name { return .Some(r.clone()) } } else { .None }
+}
+
+fn sim_inherited(cat: SimCat, role: str) -> Vec<str> {
+    let who: Vec<str> = [role.clone()]
+    let i: u64 = 0
+    while i < who.len() {
+        for (group, member) in cat.members { if member == who[i] && !who.contains(group) { who.push(group.clone()) } }
+        i += 1
+    }
+    who
+}
+
+fn sim_ctx(mut db: bsqlite.Database, s: SimSession) -> Result<SimCtx, SimErr> needs { std.sys.Fs } {
+    let cat = sim_load(mut db)?
+    let role = sim_role(s)
+    let sup = role == s.superuser || (match sim_find_role(cat, role) { .Some(r) => r.sup, .None => false })
+    let who = sim_inherited(cat, role)
+    .Ok(SimCtx { cat, role, who, sup })
+}
+
+fn sim_is_owner(x: SimCtx, table: str) -> bool { x.sup || x.cat.owners.lookup(table) is .Some(o) && x.who.contains(o) }
+
+fn sim_may(x: SimCtx, object: str, priv_name: str) -> bool {
+    if sim_is_owner(x, object) { return true }
+    for (role, obj, p) in x.cat.grants {
+        if obj == object && p == priv_name && (role == "public" || x.who.contains(role)) { return true }
+    } else { false }
+}
+
+fn sim_need_role(x: SimCtx, s: SimSession, name: str) -> Result<(), SimErr> {
+    if name == "public" || name == s.superuser || sim_find_role(x.cat, name).is_some() { .Ok(()) }
+    else { .Err(sim_err("42704", "role \"$name\" does not exist")) }
+}
+
+fn sim_done(tag: str) -> SimOut { SimOut { cols: [], rows: [], tag: tag.clone(), has_rows: false } }
+
+fn sim_single(name: str, val: Option<str>) -> SimOut {
+    SimOut { cols: [(name.clone(), 25)], rows: [[val.clone()]], tag: "SELECT 1", has_rows: true }
+}
+
+// ---------- Token cursor for DDL ----------
+
+struct SimCur { toks: Vec<SqlTok>, i: u64 }
+
+fn SimCur.eat(mut c: SimCur, words: str) -> bool {
+    let j = c.i
+    for w in words.split(" ") { if !sim_is(c.toks, j, w) { return false }; j += 1 }
+    c.i = j
+    true
+}
+
+fn SimCur.eat_op(mut c: SimCur, op: str) -> bool {
+    if !sim_is_op(c.toks, c.i, op) { return false }
+    c.i += 1
+    true
+}
+
+fn SimCur.done(c: SimCur) -> bool { c.i >= c.toks.len() }
+
+fn SimCur.syntax(c: SimCur) -> SimErr {
+    if c.done() { sim_err("42601", "syntax error at end of input") } else { sim_err("42601", "syntax error at or near \"${c.toks[c.i].text}\"") }
+}
+
+/// A name without its `public.` prefix.
+fn SimCur.name(mut c: SimCur) -> Result<str, SimErr> {
+    if sim_is_op(c.toks, c.i + 1, ".") && c.toks[c.i].val == "public" { c.i += 2 }
+    if !sim_is_name(c.toks, c.i) { return .Err(c.syntax()) }
+    c.i += 1
+    .Ok(c.toks[c.i - 1].val.clone())
+}
+
+fn SimCur.names(mut c: SimCur) -> Result<Vec<str>, SimErr> {
+    let out: Vec<str> = [c.name()?]
+    while c.eat_op(",") { out.push(c.name()?) }
+    .Ok(out)
+}
+
+/// The text inside the parentheses at the cursor.
+fn SimCur.group(mut c: SimCur) -> Result<str, SimErr> {
+    if !sim_is_op(c.toks, c.i, "(") { return .Err(c.syntax()) }
+    let end = sim_close(c.toks, c.i)
+    let text = sim_render(sim_slice(c.toks, c.i + 1, end))
+    c.i = end + 1
+    .Ok(text)
+}
+
+// ---------- SET, RESET, SHOW ----------
+
+fn sim_set_role(x: SimCtx, mut s: SimSession, name: str, is_local: bool) -> Result<(), SimErr> {
+    let role = if name == "none" { s.login.clone() } else { name.clone() }
+    if role != s.login {
+        if sim_find_role(x.cat, role) is .None && role != s.superuser { return .Err(sim_err("22023", "role \"$role\" does not exist")) }
+        let login_sup = s.login == s.superuser || (match sim_find_role(x.cat, s.login) { .Some(r) => r.sup, .None => false })
+        if !login_sup && !sim_inherited(x.cat, s.login).contains(role) { return .Err(sim_err("42501", "permission denied to set role \"$role\"")) }
+    }
+    if !is_local { s.sess.role = role; s.local.role = "" } else if s.begin.is_some() { s.local.role = role }
+    .Ok(())
+}
+
+fn sim_set_stmt(mut db: bsqlite.Database, mut s: SimSession, toks: Vec<SqlTok>) -> Result<SimOut, SimErr> needs { std.sys.Fs } {
+    let c = SimCur { toks: toks.clone(), i: 1 }
+    if sim_is(toks, 0, "show") {
+        let name = c.name()?
+        while c.eat_op(".") { name = "$name.${c.name()?}" }
+        return match sim_get(s, name) { .Some(v) => .Ok(SimOut { cols: [(name, 25)], rows: [[.Some(v)]], tag: "SHOW", has_rows: true }), .None => .Err(sim_unknown_setting(name)) }
+    }
+    if sim_is_any(toks, 0, ["reset", "discard"]) {
+        if c.eat("all") { s.sess.vars = Map.new<str, str>(); if sim_is(toks, 0, "reset") { return .Ok(sim_done("RESET")) } }
+        else if c.eat("role") {}
+        else {
+            let name = c.name()?
+            while c.eat_op(".") { name = "$name.${c.name()?}" }
+            let _ = s.local.vars.remove(name)
+            if s.sess.vars.lookup(name).is_some() && name.contains(".") { s.sess.vars.insert(name, "") } else { let _ = s.sess.vars.remove(name) }
+            return .Ok(sim_done("RESET"))
+        }
+        s.sess.role = ""
+        s.local.role = ""
+        return .Ok(sim_done(if sim_is(toks, 0, "reset") { "RESET" } else { "DISCARD ALL" }))
+    }
+    let is_local = c.eat("local")
+    if !is_local { let _ = c.eat("session") }
+    if c.eat("authorization") || c.eat("session authorization") { return .Err(sim_unsupported("SET SESSION AUTHORIZATION")) }
+    if c.eat("transaction") || c.eat("characteristics") || c.eat("constraints") { return .Ok(sim_done("SET")) }
+    if c.eat("time zone") {
+        if c.done() { return .Err(c.syntax()) }
+        sim_set(mut s, "timezone", c.toks[c.i].val, is_local)?
+        return .Ok(sim_done("SET"))
+    }
+    let name = c.name()?
+    while c.eat_op(".") { name = "$name.${c.name()?}" }
+    if name != "role" && !c.eat_op("=") && !c.eat("to") { return .Err(c.syntax()) }
+    if name == "role" { let _ = c.eat_op("=") || c.eat("to") }
+    if c.done() { return .Err(c.syntax()) }
+    let parts: Vec<str> = []
+    while !c.done() {
+        if !c.eat_op(",") {
+            if c.eat_op("-") && !c.done() { parts.push("-${c.toks[c.i].val}") } else { parts.push(c.toks[c.i].val.clone()) }
+            c.i += 1
+        }
+    }
+    let val = std.text.join(parts, ", ")
+    if name == "role" {
+        let x = sim_ctx(mut db, s)?
+        sim_set_role(x, mut s, val, is_local)?
+    } else if val == "default" {
+        let _ = s.sess.vars.remove(name)
+    } else { sim_set(mut s, name, val, is_local)? }
+    .Ok(sim_done("SET"))
+}
+
+// ---------- Transactions ----------
+
+fn sim_tx(mut db: bsqlite.Database, mut s: SimSession, toks: Vec<SqlTok>, mut tx: u8) -> Result<Option<SimOut>, SimErr> needs { std.sys.Fs } {
+    let c = SimCur { toks: toks.clone(), i: 0 }
+    if c.eat("begin") || c.eat("start transaction") {
+        if tx == 'I' {
+            sim_exec(mut db, "BEGIN")?
+            s.begin = .Some(s.sess.clone())
+            tx = 'T'
+        }
+        return .Ok(.Some(sim_done("BEGIN")))
+    }
+    let commit = c.eat("commit") || c.eat("end")
+    if commit || c.eat("rollback") || c.eat("abort") {
+        let _ = c.eat("work") || c.eat("transaction")
+        if !commit && c.eat("to") {
+            let _ = c.eat("savepoint")
+            let name = c.name()?
+            let k = s.saves.len()
+            while k > 0 && s.saves[k - 1].name != name { k -= 1 }
+            if k == 0 { return .Err(if tx == 'I' { sim_err("25P01", "ROLLBACK TO SAVEPOINT can only be used in transaction blocks") } else { sim_err("3B001", "savepoint \"$name\" does not exist") }) }
+            sim_exec(mut db, "ROLLBACK TO SAVEPOINT ${sim_ident(name)}")?
+            s.sess = s.saves[k - 1].sess.clone()
+            s.local = s.saves[k - 1].local.clone()
+            s.saves.truncate(k)
+            tx = 'T'
+            return .Ok(.Some(sim_done("ROLLBACK")))
+        }
+        let keep = commit && tx == 'T'
+        if tx != 'I' { sim_exec(mut db, if keep { "COMMIT" } else { "ROLLBACK" })? }
+        sim_end_tx(mut s, keep)
+        let tag = if keep || commit && tx == 'I' { "COMMIT" } else { "ROLLBACK" }
+        tx = 'I'
+        return .Ok(.Some(sim_done(tag)))
+    }
+    if c.eat("savepoint") {
+        let name = c.name()?
+        if tx == 'I' { return .Err(sim_err("25P01", "SAVEPOINT can only be used in transaction blocks")) }
+        sim_exec(mut db, "SAVEPOINT ${sim_ident(name)}")?
+        s.saves.push(SimSave { name, sess: s.sess.clone(), local: s.local.clone() })
+        return .Ok(.Some(sim_done("SAVEPOINT")))
+    }
+    if c.eat("release") {
+        let _ = c.eat("savepoint")
+        let name = c.name()?
+        let k = s.saves.len()
+        while k > 0 && s.saves[k - 1].name != name { k -= 1 }
+        if k == 0 { return .Err(sim_err("3B001", "savepoint \"$name\" does not exist")) }
+        sim_exec(mut db, "RELEASE SAVEPOINT ${sim_ident(name)}")?
+        s.saves.truncate(k - 1)
+        return .Ok(.Some(sim_done("RELEASE")))
+    }
+    .Ok(.None)
+}

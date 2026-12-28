@@ -1,0 +1,185 @@
+namespace btest.bpy
+
+// Exact `decimal.Decimal` addition, subtraction and multiplication, for Postgres `numeric` results.
+// Division, exponents and results past the default 28-digit context go to the fallback engine.
+
+struct DecParts {
+    neg: bool
+    digits: Vec<u8>
+    scale: u64
+}
+
+fn dec_parse(text: str) -> Option<DecParts> {
+    let s = text.trim()
+    let neg = s.starts_with("-")
+    if neg || s.starts_with("+") { s = s[1..s.len()].clone() }
+    let digits: Vec<u8> = []
+    let scale: u64 = 0
+    let seen_dot = false
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c == '.' && !seen_dot { seen_dot = true; continue }
+        if c < '0' || c > '9' { return .None }
+        digits.push(c - '0')
+        if seen_dot { scale += 1 }
+    }
+    if digits.is_empty() { .None } else { .Some(DecParts { neg, digits, scale }) }
+}
+
+fn dec_strip(digits: Vec<u8>) -> Vec<u8> {
+    let i: u64 = 0
+    while i + 1 < digits.len() && digits[i] == 0 { i += 1 }
+    digits.slice(i, digits.len())
+}
+
+fn dec_text(d: DecParts) -> Option<str> {
+    let digits = dec_strip(d.digits)
+    if digits.len() > 28 { return .None }
+    while digits.len() <= d.scale {
+        let padded: Vec<u8> = [0]
+        for x in digits { padded.push(x) }
+        digits = padded
+    }
+    let out = std.bytes.Bytes.new()
+    if d.neg { out.push_byte('-') }
+    for i in 0u64..digits.len() {
+        if d.scale > 0 && i == digits.len() - d.scale { out.push_byte('.') }
+        out.push_byte('0' + digits[i])
+    }
+    .Some(btest.discover.decode_utf8_ascii_fallback(out.view_of()))
+}
+
+fn dec_align(d: DecParts, scale: u64, len: u64) -> Vec<u8> {
+    let tail = d.digits.clone()
+    for _ in d.scale..scale { tail.push(0) }
+    let out: Vec<u8> = []
+    for _ in tail.len()..len { out.push(0) }
+    for x in tail { out.push(x) }
+    out
+}
+
+fn dec_add(a: DecParts, b: DecParts) -> DecParts {
+    let scale = std.num.max(a.scale, b.scale)
+    let len = std.num.max(a.digits.len() + scale - a.scale, b.digits.len() + scale - b.scale) + 1
+    let x = dec_align(a, scale, len)
+    let y = dec_align(b, scale, len)
+    let neg = a.neg
+    let out = Vec.filled<u8>(len, 0)
+    if a.neg == b.neg {
+        let carry: u8 = 0
+        for k in 0u64..len {
+            let i = len - 1 - k
+            let sum = x[i] + y[i] + carry
+            out[i] = sum % 10
+            carry = sum / 10
+        }
+    } else {
+        let y_bigger = false
+        for i in 0u64..len { if x[i] != y[i] { y_bigger = y[i] > x[i]; break } }
+        let (hi, lo) = if y_bigger { (y, x) } else { (x, y) }
+        if y_bigger { neg = b.neg }
+        let borrow: u8 = 0
+        for k in 0u64..len {
+            let i = len - 1 - k
+            let need = lo[i] + borrow
+            borrow = if hi[i] < need { 1 } else { 0 }
+            out[i] = hi[i] + borrow * 10 - need
+        }
+        let zero = true
+        for q in out { if q != 0 { zero = false } }
+        if zero { neg = false }
+    }
+    DecParts { neg, digits: out, scale }
+}
+
+fn dec_mul(a: DecParts, b: DecParts) -> DecParts {
+    let n = a.digits.len() + b.digits.len()
+    let acc = Vec.filled<u64>(n, 0)
+    for i in 0u64..a.digits.len() {
+        for j in 0u64..b.digits.len() { acc[i + j + 1] = acc[i + j + 1] + a.digits[i].to_u64() * b.digits[j].to_u64() }
+    }
+    let out = Vec.filled<u8>(n, 0)
+    let carry: u64 = 0
+    for k in 0u64..n {
+        let i = n - 1 - k
+        let v = acc[i] + carry
+        out[i] = (v % 10).to_u8()
+        carry = v / 10
+    }
+    DecParts { neg: a.neg != b.neg, digits: out, scale: a.scale + b.scale }
+}
+
+fn dec_is(vm: Vm, v: PyVal) -> bool {
+    v is PyVal.Obj(id) && id < vm.heap.len() && vm.heap[id] is HeapObj.Instance(i) && i.native_kind == "Decimal"
+}
+
+fn dec_operand(vm: Vm, v: PyVal) -> Option<DecParts> {
+    if v is PyVal.Obj(id) && id < vm.heap.len() && vm.heap[id] is HeapObj.Instance(i) && i.native_kind == "Decimal" {
+        return dec_parse(py_str(vm, attrs_get(i.attrs.view_of(), "_str") ?? PyVal.Str("0")))
+    }
+    if v is PyVal.Int(_) || py_is_bigint_obj(vm, v) { return dec_parse(py_str(vm, v)) }
+    if v is PyVal.Bool(b) { return dec_parse(if b { "1" } else { "0" }) }
+    .None
+}
+
+/// Numeric equality when one side is a Decimal. `.None` means neither side is.
+pub fn dec_eq(vm: Vm, a: PyVal, b: PyVal) -> Option<bool> {
+    if !dec_is(vm, a) && !dec_is(vm, b) { return .None }
+    if dec_operand(vm, a) is .Some(x) && dec_operand(vm, b) is .Some(y) {
+        y.neg = !y.neg
+        for d in dec_add(x, y).digits { if d != 0 { return .Some(false) } }
+        return .Some(true)
+    }
+    if a is PyVal.Float(f) { return .Some(dec_eq_float(vm, b, f)) }
+    if b is PyVal.Float(f) { return .Some(dec_eq_float(vm, a, f)) }
+    .Some(false)
+}
+
+/// Python compares exact values, so `Decimal("0.5") == 0.5` holds and `Decimal("1.1") == 1.1` does not.
+fn dec_eq_float(vm: Vm, d: PyVal, f: f64) -> bool {
+    let .Some(parts) = dec_operand(vm, d) else { return false }
+    let same = if py_as_f64_vm(vm, d) is .Some(df) { df == f } else { false }
+    let scaled = f
+    for _ in 0u64..std.num.min(parts.scale, 60) { scaled = scaled * 2.0 }
+    same && (scaled > 9.0e15 || scaled < -9.0e15 || scaled.to_i64().to_f64() == scaled)
+}
+
+pub fn vm_make_decimal(mut vm: Vm, text: str) -> Result<PyVal, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let mid = vm_import_module(mut vm, "decimal", 0, 0, true)?
+    let cls: Option<PyVal> = if mid is PyVal.Obj(m) && m < vm.heap.len() && vm.heap[m] is HeapObj.Module(dm) { attrs_get(dm.attrs.view_of(), "Decimal") } else { .None }
+    vm_call(mut vm, cls ?? PyVal.NoneVal, [PyVal.Str(text.clone())], [])
+}
+
+/// `+`, `-` and `*` when one side is a Decimal and the other a Decimal or int.
+pub fn vm_decimal_binop(mut vm: Vm, op: Op, a: PyVal, b: PyVal) -> Result<Option<PyVal>, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    if !dec_is(vm, a) && !dec_is(vm, b) { return .Ok(.None) }
+    let add = op == Op.BinAdd || op == Op.InplaceAdd
+    let sub = op == Op.BinSub || op == Op.InplaceSub
+    let mul = op == Op.BinMul || op == Op.InplaceMul
+    if a is PyVal.Float(_) || b is PyVal.Float(_) || a is PyVal.Str(_) || b is PyVal.Str(_) || a is PyVal.NoneVal || b is PyVal.NoneVal { return .Ok(.None) }
+    if add || sub || mul {
+        if dec_operand(vm, a) is .Some(x) && dec_operand(vm, b) is .Some(y) {
+            if sub { y.neg = !y.neg }
+            let text = dec_text(if mul { dec_mul(x, y) } else { dec_add(x, y) })
+            if text is .Some(t) { return .Ok(.Some(vm_make_decimal(mut vm, t)?)) }
+        }
+    }
+    .Err(VmErr.Unsupported("decimal.Decimal arithmetic outside exact + - *"))
+}
+
+pub fn vm_decimal_neg(mut vm: Vm, v: PyVal) -> Result<Option<PyVal>, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    if !dec_is(vm, v) { return .Ok(.None) }
+    vm_decimal_binop(mut vm, Op.BinSub, PyVal.Int(0), v)
+}
+
+test "decimal arithmetic is exact and keeps the scale" {
+    let calc = [("1.10", "0.05", false, "1.15"), ("1.10", "-1.10", false, "0.00"), ("0.1", "0.2", false, "0.3"), ("-5", "2.5", false, "-2.5"),
+        ("1.10", "3", true, "3.30"), ("-0.5", "0.25", true, "-0.125"), ("99999999999999999999", "1", false, "100000000000000000000")]
+    for (x, y, mul, want) in calc {
+        if dec_parse(x) is .Some(a) && dec_parse(y) is .Some(b) {
+            let got = dec_text(if mul { dec_mul(a, b) } else { dec_add(a, b) }) ?? "none"
+            assert got == want
+        } else { assert false }
+    }
+    assert dec_parse("1E+3").is_none() && dec_parse("NaN").is_none()
+}

@@ -76,6 +76,7 @@ struct RunLedger {
     engine: str
     darwin_only: bool
     jobs: u64
+    python: str = ""
     python_version: str
     os_fingerprint: str
     discover_us: u64
@@ -127,7 +128,7 @@ btest — zero-subprocess Blood test, E2B runner, bpython worker pool, pytest, P
 
 Usage:
   btest run --repo PATH [--blood-pkg PATH] [--engine auto|bpython|bpy|aot|embed]
-            [--bpython-bin PATH] [--no-fallback | --strict-blood]
+            [--bpython-bin PATH] [--python PATH] [--no-fallback | --strict-blood]
             [--compact] [--flake-check] [--flake-strict] [--flake-only]
             [--platform darwin|linux] [--darwin-only] [--include-selftests]
             [--chaos] [--chaos-runs N] [--chaos-seed 0x...] [--replay 0x...]
@@ -136,7 +137,7 @@ Usage:
             [--no-cache] [--cache-dir DIR] [--no-vexec] [--no-network]
             [--isolate-home] [--verify-parity] [--ledger PATH] [--verbose] [--json]
   btest pytest [PATHS...] [--repo PATH] [--engine bpy|bpython|auto|embed]
-            [--bpython-bin PATH] [--no-fallback | --strict-blood]
+            [--bpython-bin PATH] [--python PATH] [--no-fallback | --strict-blood]
             [--compact] [--flake-check] [--flake-strict] [--flake-only]
             [--pg-pool] [--pg-tx-rollback | --no-pg-tx-rollback]
             [--pg-dsn|--pg-url DSN_OR_ENV] [--migrations-dir DIR]
@@ -175,6 +176,17 @@ Selection:
   Relative paths use --repo or the current working directory.
   Exit 2 for unsupported selectors, 4 for missing paths, 5 for no tests.
 
+Python interpreter (run, pytest, shard, watch):
+  --python PATH, else BTEST_PYTHON, <repo>/.venv/bin/python, <cwd>/.venv/bin/python,
+  $$VIRTUAL_ENV/bin/python, python3. Installed packages and the Python version are part of the cache key.
+  btest pytest defaults to --engine auto when that venv has pytest, else to --engine bpy.
+  With auto and pytest in the venv, a red file runs again with that pytest, and that result counts.
+
+Postgres (pytest):
+  --pg-dsn takes a URL, a conninfo string or the name of a set variable. The active DSN reaches tests as
+  the pg_url fixture, TEST_POSTGRES_URL, DATABASE_URL and PGHOST, PGPORT, PGUSER, PGPASSWORD, PGDATABASE.
+  --pg-pool without --pg-dsn uses TEST_POSTGRES_URL. DATABASE_URL is never used as a server by itself.
+
 Environment:
   BTEST_OFF=1         Inherit stock output and status (run: python3, pytest: pytest, selftests: bash)
                       Exit 78 for shard, canary, or an unavailable stock runner
@@ -187,7 +199,7 @@ Environment:
   GATE_FIRST_SELFTESTS Comma-separated priority units to launch first in `btest selftests`
   E2B_SANDBOX_ID      E2B sandbox identifier for cgroup auto-sizing & `doctor --e2b`
   BTEST_LIBPYTHON     Override libpython shared library path
-  BTEST_PYTHON        Override python3 executable path
+  BTEST_PYTHON        Python executable when --python is absent (overrides .venv detection)
   BTEST_BLOOD         Override blood compiler executable path for --engine aot
 """
 }
@@ -728,8 +740,12 @@ priv fn spawn_worker_child(
     self_exe: str,
     repo: str,
     opts: WorkerOpts,
-) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+) -> std.sys.IoChild needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
     let w_args: Vec<str> = [self_exe.clone(), "_worker", "--repo", repo.clone()]
+    if std.sys.Env.var("BTEST_PYTHON") is .Some(py) && !py.is_empty() {
+        w_args.push("--python")
+        w_args.push(py)
+    }
     if opts.no_vexec { w_args.push("--no-vexec") }
     if opts.no_network { w_args.push("--no-network") }
     if opts.isolate_home { w_args.push("--isolate-home") }
@@ -745,7 +761,7 @@ priv fn run_parallel_worker_task(
     units: [WorkUnit],
     order: [u64],
     next_slot: std.sync.Atomic<u64>
-) -> WorkerCollected needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+) -> WorkerCollected needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
     let collected: Vec<(u64, btest.py_embed.ModuleRunResult)> = []
     let crashed_uidxs: Vec<u64> = []
     let max_rss: u64 = 0
@@ -1139,16 +1155,19 @@ priv fn exit_status_u8(status: std.sys.Exit) -> u8 {
     }
 }
 
-priv fn resolve_stock_pytest_prefix(repo: str) -> Option<Vec<str>> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn resolve_stock_pytest_prefix(repo: str, explicit_python: bool) -> Option<Vec<str>> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if std.sys.Env.var("BTEST_PYTEST_BIN") is .Some(custom) {
         if custom.is_empty() { return .None }
         let ok = std.sys.Fs.exists(custom) catch { std.sys.IoError { .. } => false }
         return if ok { .Some([custom]) } else { .None }
     }
+    let chosen = std.sys.Env.var("BTEST_PYTHON") ?? ""
+    if explicit_python { return .Some([chosen, "-m", "pytest"]) }
     let venv_pt = std.path.join(repo, ".venv/bin/pytest")
     if (std.sys.Fs.exists(venv_pt) catch { std.sys.IoError { .. } => false }) {
         return .Some([venv_pt])
     }
+    if btest.python_env.venv_has_pytest(chosen) { return .Some([chosen, "-m", "pytest"]) }
     if std.sys.which("pytest", .BinaryOnly) is .Some(found) {
         return .Some([found])
     }
@@ -1168,7 +1187,7 @@ priv fn run_btest_off_pytest(
     repo: str,
     args: Vec<str>
 ) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
-    let .Some(prefix) = resolve_stock_pytest_prefix(repo) else {
+    let .Some(prefix) = resolve_stock_pytest_prefix(repo, has_flag(args, "--python")) else {
         std.sys.Stdio.eprintln("btest pytest: BTEST_OFF=1 stock pytest fallback unavailable (no pytest or python3 -m pytest found)")
         return 78
     }
@@ -1178,7 +1197,7 @@ priv fn run_btest_off_pytest(
     while i < args.len() {
         let a = args[i]
         if a == "--changed-from" || a == "--progress-jsonl" || a == "--repo" || a == "--engine" || a == "--pg-dsn" || a == "--pg-url"
-            || a == "--migrations-dir" || a == "--bpython-bin"
+            || a == "--migrations-dir" || a == "--bpython-bin" || a == "--python"
             || a == "--pg-image-digest" || a == "--pg-template-name" || a == "--pg-init-sql"
             || a == "--jobs" || a == "-j" || a == "--cache-dir"
             || a == "--ledger" || a == "--platform" || a == "--shard" || a == "--timings"
@@ -2271,6 +2290,7 @@ fn cmd_run(args: Vec<str>) -> u8 needs { std.sys.Clock, btest.shim.Shim, std.sys
         engine: reported_engine,
         darwin_only,
         jobs: effective_jobs,
+        python: std.sys.Env.var("BTEST_PYTHON") ?? "",
         python_version: py_ver,
         os_fingerprint: os_fp,
         discover_us,
@@ -3063,12 +3083,26 @@ fn cmd_cache(args: Vec<str>) -> u8 needs { std.sys.Clock, btest.shim.Shim, std.s
     2
 }
 
-fn resolve_pg_dsn_arg(raw: str) -> str needs { std.sys.Env } {
-    if raw.is_empty() { return "" }
-    if raw.starts_with("postgresql://") || raw.starts_with("postgres://") || raw.contains("=") {
-        return raw.clone()
+/// The DSN for `btest pytest`: the flag's URL or conninfo, or the value of the variable that it names.
+/// `--pg-pool` alone uses `TEST_POSTGRES_URL`. It never picks up `DATABASE_URL`: the pool makes databases.
+fn resolve_pg_dsn_args(args: Vec<str>, pg_pool: bool) -> Result<str, str> needs { std.sys.Env } {
+    let raw = find_flag(args, "--pg-dsn") ?? (find_flag(args, "--pg-url") ?? "")
+    if raw.is_empty() {
+        if !pg_pool { return .Ok("") }
+        raw = "TEST_POSTGRES_URL"
+        if (std.sys.Env.var(raw) ?? "").is_empty() { return .Ok("") }
     }
-    std.sys.Env.var(raw) ?? raw.clone()
+    let dsn = raw.clone()
+    if !raw.contains("://") && !raw.contains("=") {
+        dsn = std.sys.Env.var(raw) ?? ""
+        if dsn.is_empty() {
+            return .Err("--pg-dsn: '$raw' is not a DSN and no environment variable has that name")
+        }
+    }
+    match btest.pg.parse_pg_dsn(dsn) {
+        .Ok(_) => .Ok(dsn),
+        .Err(why) => .Err("--pg-dsn: $why"),
+    }
 }
 
 fn collect_pytest_paths_from_args(args: Vec<str>) -> Vec<str> {
@@ -3077,7 +3111,7 @@ fn collect_pytest_paths_from_args(args: Vec<str>) -> Vec<str> {
     while i < args.len() {
         let a = args[i]
         if a == "--changed-from" || a == "--progress-jsonl" || a == "--repo" || a == "--engine" || a == "--pg-dsn" || a == "--pg-url"
-            || a == "--migrations-dir" || a == "--bpython-bin"
+            || a == "--migrations-dir" || a == "--bpython-bin" || a == "--python"
             || a == "--pg-image-digest" || a == "--pg-template-name" || a == "--pg-init-sql"
             || a == "--jobs" || a == "-j" || a == "--cache-dir"
             || a == "--ledger" || a == "--platform" || a == "--shard" || a == "--timings"
@@ -3115,88 +3149,14 @@ fn collect_py_files_in_dir(repo: str, rel_dir: str, depth: u64, mut out: Vec<str
     }
 }
 
-struct StockPytestTarget {
-    repo: str
-    rel_path: str
-    module_name: str
-    pg_url: str
-    cache_key: str
-    invalidated_by: Vec<str>
-}
-
-priv fn run_stock_pytest_single(
-    target: StockPytestTarget
-) -> btest.py_embed.ModuleRunResult needs { btest.shim.Shim, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
-    let t0 = btest.shim.Shim.now_ns()
-    let py = std.sys.Env.var("BTEST_PYTHON") ?? "python3"
-    let selector = btest.bpy.node_selector(target.module_name)
-    let target_path = if selector.is_empty() { target.rel_path.clone() } else { "${target.rel_path}::$selector" }
-    let cmd_argv: Vec<str> = if !target.pg_url.is_empty() {
-        ["env", "PYTHONDONTWRITEBYTECODE=1", "TEST_POSTGRES_URL=${target.pg_url}", py, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--tb=short", target_path]
-    } else {
-        ["env", "PYTHONDONTWRITEBYTECODE=1", py, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--tb=short", target_path]
-    }
-    let cmd = std.sys.argv_command(cmd_argv)
-    cmd.cwd = target.repo.clone()
-    cmd.stdout = .Capture
-    cmd.stderr = .Capture
-    let ok = true
-    let out_txt = ""
-    let run_out = std.sys.Process.run(cmd) catch {
-        std.sys.Nonzero { output, .. } => {
-            ok = false
-            out_txt = "${output.stdout}\n${output.stderr}"
-            output
-        }
-        _ => ?
-    }
-    if ok {
-        out_txt = run_out.stdout.clone()
-    }
-    let dur_us: u64 = if btest.shim.Shim.now_ns() > t0 { ((btest.shim.Shim.now_ns() - t0) / 1000).to_u64() } else { 0 }
-    btest.py_embed.ModuleRunResult {
-        module: target.module_name.clone(),
-        ok,
-        passed: if ok { 1 } else { 0 },
-        failed: if ok { 0 } else { 1 },
-        errors: 0,
-        skipped: 0,
-        duration_us: dur_us,
-        path_mutated: false,
-        sigaction_leaked: false,
-        vexec_inproc: 0,
-        vexec_real: 1,
-        vexec_python_real: 1,
-        vexec_sandbox_pool_hits: 0,
-        cached_pass: false,
-        cache_key: target.cache_key.clone(),
-        invalidated_by: target.invalidated_by.clone(),
-        tests: [btest.py_embed.TestCaseOutcome {
-            id: "${target.module_name}::stock_pytest",
-            status: if ok { "pass" } else { "fail" },
-            duration_us: dur_us,
-            detail: if ok { "" } else { out_txt },
-        }],
-    }
-}
-
 struct PytestPgConfig {
     pool_flag: bool
     tx_rollback: bool
-    dsn_raw: str
+    dsn: str
     migrations_dir: str
     image_digest: str
     template_name: str
     init_sql: str
-}
-
-struct PytestWorkItem {
-    orig_idx: u64
-    label: str
-    rel_path: str
-    cache_key: str
-    invalidated_by: Vec<str>
-    deps: Vec<btest.graph.DepEntry>
 }
 
 struct PytestWorkerResult {
@@ -3217,7 +3177,12 @@ struct PytestWorkerCfg {
     pg_dsn: str
 }
 
-priv fn pytest_strict_fallback_err(item: PytestWorkItem, why: str) -> btest.py_embed.ModuleRunResult {
+priv fn run_stock_pytest_one(repo: str, item: btest.stock_pytest.Item, pg_url: str) -> btest.py_embed.ModuleRunResult
+    needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    btest.stock_pytest.run(repo, [item.clone()], pg_url)?[0].clone()
+}
+
+priv fn pytest_strict_fallback_err(item: btest.stock_pytest.Item, why: str) -> btest.py_embed.ModuleRunResult {
     btest.py_embed.ModuleRunResult {
         module: item.label.clone(),
         ok: false,
@@ -3275,7 +3240,7 @@ priv fn pytest_drop_db_locked(
 
 priv fn pytest_run_unit_isolated(
     cfg: PytestWorkerCfg,
-    item: PytestWorkItem,
+    item: btest.stock_pytest.Item,
     pool_mtx: std.sync.Mutex<Option<btest.pg.PgTemplatePool>>,
     suffix: str
 ) -> (btest.py_embed.ModuleRunResult, bool, bool) needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } fails { std.sys.IoError } {
@@ -3293,14 +3258,7 @@ priv fn pytest_run_unit_isolated(
         }
     }
     let out_res: (btest.py_embed.ModuleRunResult, bool, bool) = if cfg.requested_engine == btest.engine.EngineKind.Embed {
-        let r = run_stock_pytest_single(StockPytestTarget {
-            repo: cfg.repo.clone(),
-            rel_path: item.rel_path.clone(),
-            module_name: item.label.clone(),
-            pg_url: active_pg_url.clone(),
-            cache_key: item.cache_key.clone(),
-            invalidated_by: item.invalidated_by.clone(),
-        })?
+        let r = run_stock_pytest_one(cfg.repo, item, active_pg_url)?
         (r, false, true)
     } else {
         let outcome = btest.engine.bpy_run_pytest_file(btest.bpy.PytestFileRequest {
@@ -3319,14 +3277,7 @@ priv fn pytest_run_unit_isolated(
                 if cfg.requested_engine == btest.engine.EngineKind.Bpy {
                     (pytest_strict_fallback_err(item, why), false, false)
                 } else {
-                    let r = run_stock_pytest_single(StockPytestTarget {
-                        repo: cfg.repo.clone(),
-                        rel_path: item.rel_path.clone(),
-                        module_name: item.label.clone(),
-                        pg_url: active_pg_url.clone(),
-                        cache_key: item.cache_key.clone(),
-                        invalidated_by: item.invalidated_by.clone(),
-                    })?
+                    let r = run_stock_pytest_one(cfg.repo, item, active_pg_url)?
                     (r, false, true)
                 }
             }
@@ -3340,7 +3291,7 @@ priv fn pytest_worker_loop(
     worker_idx: u64,
     worker_dsn: str,
     cfg: PytestWorkerCfg,
-    items: [PytestWorkItem],
+    items: [btest.stock_pytest.Item],
     next_slot: std.sync.Atomic<u64>,
     pool_mtx: std.sync.Mutex<Option<btest.pg.PgTemplatePool>>
 ) -> Vec<PytestWorkerResult> needs { std.sys.Stdio, btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } fails { std.sys.IoError } {
@@ -3437,7 +3388,52 @@ priv fn pytest_worker_loop(
     out
 }
 
+/// The Blood engines cover much of pytest, not all of it. In a repo whose venv has pytest, a red file
+/// is therefore run again there, and that result counts. A green file keeps its fast result.
+priv fn confirm_red_files(
+    repo: str,
+    items: Vec<btest.stock_pytest.Item>,
+    pool_dsn: str,
+    pg_dsn: str,
+    pool_mtx: std.sync.Mutex<Option<btest.pg.PgTemplatePool>>,
+    progress: str,
+    mut exec_map: Map<u64, PytestWorkerResult>
+) needs { std.sys.Stdio, btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } fails { std.sys.IoError } {
+    let red: Vec<btest.stock_pytest.Item> = []
+    for it in items {
+        if exec_map.lookup(it.orig_idx) is .Some(wr) && !wr.result.ok {
+            if wr.fallback_ran { btest.progress.module(progress, wr.result) } else { red.push(it.clone()) }
+        }
+    }
+    if red.is_empty() { return }
+    // One pytest process for all files, unless each file needs its own cloned database.
+    let batches: Vec<Vec<btest.stock_pytest.Item>> = []
+    if pool_dsn.is_empty() { batches.push(red.clone()) } else { for it in red { batches.push([it.clone()]) } }
+    let green: u64 = 0
+    let n: u64 = 0
+    for batch in batches {
+        n += 1
+        let db = ""
+        let dsn = pg_dsn.clone()
+        if !pool_dsn.is_empty() {
+            if pytest_clone_db_locked(pool_mtx, "confirm_$n") is .Ok((dbn, iso)) { db = dbn; dsn = iso }
+        }
+        let results = btest.stock_pytest.run(repo, batch, dsn)?
+        pytest_drop_db_locked(pool_mtx, db)
+        for k in 0u64..batch.len() {
+            if results[k].ok { green += 1 }
+            btest.progress.module(progress, results[k])
+            let idx = batch[k].orig_idx
+            let was_clone = if exec_map.lookup(idx) is .Some(wr) { wr.clone_fallback_ran } else { false }
+            exec_map.insert(idx, PytestWorkerResult { orig_idx: idx, result: results[k].clone(), bpy_ran: false, fallback_ran: true, clone_fallback_ran: was_clone })
+        }
+    }
+    std.sys.Stdio.eprintln("btest pytest: ${red.len()} red file(s) run again with the venv's pytest: $green pass, ${red.len() - green} fail")
+}
+
 struct PytestExtraOpts {
+    /// Run a red file again with the venv's own pytest before it is reported.
+    confirm_red: bool = false
     reference: str
     progress: str
     bpython_bin_flag: str
@@ -3451,7 +3447,7 @@ priv fn execute_pytest_bpython_pool(
     bpython_bin: str,
     repo: str,
     cache_dir: str,
-    uncached_items: Vec<PytestWorkItem>,
+    uncached_items: Vec<btest.stock_pytest.Item>,
     pg: PytestPgConfig,
     pg_dsn: str,
     worker_dsns: Vec<str>,
@@ -3467,7 +3463,7 @@ priv fn execute_pytest_bpython_pool(
 ) -> Result<(), str> needs { std.sys.Stdio, btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
     let abs_repo = btest.shim.get_realpath(repo)
     let bp_items: Vec<btest.bpython_worker.BpythonWorkItem> = []
-    let item_by_idx = Map.new<u64, PytestWorkItem>()
+    let item_by_idx = Map.new<u64, btest.stock_pytest.Item>()
     for it in uncached_items {
         let full = if it.rel_path.starts_with("/") { it.rel_path.clone() } else { std.path.join(abs_repo, it.rel_path) }
         bp_items.push(btest.bpython_worker.BpythonWorkItem {
@@ -3510,14 +3506,7 @@ priv fn execute_pytest_bpython_pool(
                             active_pg = dsn_iso
                         }
                     }
-                    let r = run_stock_pytest_single(StockPytestTarget {
-                        repo: repo.clone(),
-                        rel_path: it.rel_path.clone(),
-                        module_name: it.label.clone(),
-                        pg_url: active_pg,
-                        cache_key: it.cache_key.clone(),
-                        invalidated_by: it.invalidated_by.clone(),
-                    })?
+                    let r = run_stock_pytest_one(repo, it, active_pg)?
                     pytest_drop_db_locked(pool_mtx, cloned_db)
                     btest.progress.module(progress, r)
                     exec_map.insert(oc.orig_idx, PytestWorkerResult {
@@ -3626,7 +3615,7 @@ priv fn execute_pytest_units(
     defer btest.graph.CacheDb.close(move cache_db)
 
     let cached_map = Map.new<u64, btest.py_embed.ModuleRunResult>()
-    let uncached_items: Vec<PytestWorkItem> = []
+    let uncached_items: Vec<btest.stock_pytest.Item> = []
     let uidx: u64 = 0
     for (label, rel_path) in units {
         let (key, deps) = btest.graph.compute_module_deps(graph, rel_path, env_contract, os_fp)
@@ -3648,7 +3637,7 @@ priv fn execute_pytest_units(
                 vexec_sandbox_pool_hits: 0, cached_pass: true, cache_key: proof.cache_key, invalidated_by: [], tests: [],
             })
         } else {
-            uncached_items.push(PytestWorkItem {
+            uncached_items.push(btest.stock_pytest.Item {
                 orig_idx: uidx, label: label.clone(), rel_path: rel_path.clone(),
                 cache_key: proof.cache_key, invalidated_by: proof.invalidated_by, deps: proof.deps,
             })
@@ -3656,7 +3645,7 @@ priv fn execute_pytest_units(
         uidx += 1
     }
 
-    let pg_dsn = resolve_pg_dsn_arg(pg.dsn_raw)
+    let pg_dsn = pg.dsn.clone()
     let t_exec0 = btest.shim.Shim.now_ns()
     let exec_map = Map.new<u64, PytestWorkerResult>()
     let n_workers: u64 = if uncached_items.is_empty() { 0 } else { std.num.min(if jobs == 0 { 1 } else { jobs }, uncached_items.len()) }
@@ -3705,11 +3694,12 @@ priv fn execute_pytest_units(
         let pool_mtx = std.sync.Mutex.new(pg_pool_init)
         defer { let _ = std.sync.Mutex.into_inner(move pool_mtx) }
 
+        let progress = if extra.confirm_red { btest.progress.hold_red(extra.progress) } else { extra.progress.clone() }
         if use_bpython {
             let bp_bin = bpython_bin_opt ?? ""
             let bp_res = execute_pytest_bpython_pool(
                 bp_bin, repo, cache_dir, uncached_items, pg, pg_dsn, worker_dsns,
-                pool_mtx, requested_engine, extra.strict_blood, no_conftest, n_workers, extra.progress,
+                pool_mtx, requested_engine, extra.strict_blood, no_conftest, n_workers, progress,
                 mut exec_map, mut bpython_executed, mut bpython_fallback
             )?
             if bp_res is .Err(msg) {
@@ -3719,7 +3709,7 @@ priv fn execute_pytest_units(
             }
         } else {
             let wcfg = PytestWorkerCfg {
-                progress: extra.progress.clone(),
+                progress: progress.clone(),
                 repo: repo.clone(),
                 requested_engine,
                 no_conftest,
@@ -3763,6 +3753,10 @@ priv fn execute_pytest_units(
                     std.Vec.drain_with(move batch) { move wr => exec_map.insert(wr.orig_idx, move wr) }
                 }
             }
+        }
+
+        if extra.confirm_red {
+            confirm_red_files(repo, uncached_items, if pg.pool_flag { pg_dsn } else { "" }, pg_dsn, pool_mtx, extra.progress, mut exec_map)?
         }
 
         // Drop persistent worker DBs cleanly after all workers have closed their pooled PgConns
@@ -3849,6 +3843,7 @@ priv fn execute_pytest_units(
         engine: eng_label,
         darwin_only: false,
         jobs: if n_workers > 0 { n_workers } else { jobs },
+        python: std.sys.Env.var("BTEST_PYTHON") ?? "",
         python_version: py_tag_lbl,
         os_fingerprint: os_fp,
         discover_us: 0,
@@ -4062,7 +4057,7 @@ fn cmd_shard(args: Vec<str>) -> u8 needs { std.sys.Clock, btest.shim.Shim, std.s
         PytestPgConfig {
             pool_flag: false,
             tx_rollback: false,
-            dsn_raw: "",
+            dsn: "",
             migrations_dir: "",
             image_digest: "",
             template_name: "",
@@ -4088,7 +4083,9 @@ fn cmd_shard(args: Vec<str>) -> u8 needs { std.sys.Clock, btest.shim.Shim, std.s
 
 fn cmd_pytest(args: Vec<str>) -> u8 needs { std.sys.Clock, btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let repo_flag = find_flag(args, "--repo") ?? ""
-    let engine_raw = find_flag(args, "--engine") ?? "bpy"
+    // A venv with pytest gives btest a correct stock fallback, so the default engine may use it.
+    let has_venv_pytest = btest.python_env.venv_has_pytest(std.sys.Env.var("BTEST_PYTHON") ?? "")
+    let engine_raw = find_flag(args, "--engine") ?? (if has_venv_pytest { "auto" } else { "bpy" })
     let platform = find_flag(args, "--platform") ?? "darwin"
     let pg_pool = has_flag(args, "--pg-pool")
     let pg_tx_rollback = if has_flag(args, "--no-pg-tx-rollback") {
@@ -4098,7 +4095,6 @@ fn cmd_pytest(args: Vec<str>) -> u8 needs { std.sys.Clock, btest.shim.Shim, std.
     } else {
         pg_pool
     }
-    let pg_dsn = find_flag(args, "--pg-dsn") ?? (find_flag(args, "--pg-url") ?? "")
     let migrations_dir = find_flag(args, "--migrations-dir") ?? ""
     let pg_image_digest = find_flag(args, "--pg-image-digest") ?? ""
     let pg_template_name = find_flag(args, "--pg-template-name") ?? ""
@@ -4154,6 +4150,16 @@ fn cmd_pytest(args: Vec<str>) -> u8 needs { std.sys.Clock, btest.shim.Shim, std.
     if repo_flag.is_empty() {
         let start = if paths.is_empty() { base.clone() } else { paths[0].0.clone() }
         repo = btest.bpy.detect_python_project_root(start) ?? (if start.ends_with(".py") { btest.bpy.path_parent_str(start) } else { start })
+    }
+
+    let pg_dsn = match resolve_pg_dsn_args(args, pg_pool) {
+        .Ok(d) => d,
+        .Err(why) => { std.sys.Stdio.eprintln("btest pytest: $why"); return 2 }
+    }
+    if pg_pool && pg_dsn.is_empty() {
+        std.sys.Stdio.eprintln("btest pytest: --pg-pool has no server (give --pg-dsn or set TEST_POSTGRES_URL): running without the pool")
+        pg_pool = false
+        pg_tx_rollback = false
     }
 
     // Auto-detect common SQL migration directories when --pg-pool is active and --migrations-dir was omitted
@@ -4212,7 +4218,7 @@ fn cmd_pytest(args: Vec<str>) -> u8 needs { std.sys.Clock, btest.shim.Shim, std.
         PytestPgConfig {
             pool_flag: pg_pool,
             tx_rollback: pg_tx_rollback,
-            dsn_raw: pg_dsn,
+            dsn: pg_dsn,
             migrations_dir,
             image_digest: pg_image_digest,
             template_name: pg_template_name,
@@ -4227,6 +4233,7 @@ fn cmd_pytest(args: Vec<str>) -> u8 needs { std.sys.Clock, btest.shim.Shim, std.
         PytestExtraOpts {
             reference: find_flag(args, "--changed-from") ?? "",
             progress: progress_arg(args),
+            confirm_red: has_venv_pytest && requested_engine == btest.engine.EngineKind.Auto && !strict_blood,
             bpython_bin_flag,
             strict_blood,
             compact,
@@ -4400,19 +4407,20 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
     // Keep _worker 100% single-threaded (no PoolTasks threads) so POSIX process signals stay 1:1 with stock python3.
     if sub == "_worker" {
         provide { btest.shim.Shim, btest.sandbox_pool.PoolShim } {
-            return cmd_worker(args)?
+            let .Some(env) = python_env_map(args, ".") else { return 2 }
+            provide { std.sys.Env.Fixed(move env) } { return cmd_worker(args)? }
         }
     }
     provide { std.os.Libc, btest.shim.Shim, btest.sandbox_pool.PoolShim, std.tasks.PoolTasks } {
         if !prepare_options(mut args)? { return 2 }
-        if sub == "run" {
-            return cmd_run(args)?
-        }
-        if sub == "pytest" {
-            return cmd_pytest(args)?
-        }
-        if sub == "shard" {
-            return cmd_shard(args)?
+        if sub == "run" || sub == "pytest" || sub == "shard" || sub == "watch" {
+            let .Some(env) = python_env_map(args, python_repo(args)) else { return 2 }
+            provide { std.sys.Env.Fixed(move env) } {
+                if sub == "run" { return cmd_run(args)? }
+                if sub == "pytest" { return cmd_pytest(args)? }
+                if sub == "shard" { return cmd_shard(args)? }
+                return cmd_watch(args)?
+            }
         }
         if sub == "selftests" {
             return cmd_selftests(args)?
@@ -4425,9 +4433,6 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
         }
         if sub == "doctor" {
             return cmd_doctor(args)?
-        }
-        if sub == "watch" {
-            return cmd_watch(args)?
         }
         if sub == "discover" {
             return cmd_discover(args)?
