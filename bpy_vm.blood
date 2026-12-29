@@ -3517,12 +3517,28 @@ fn vm_exec_op_part_8(mut vm: Vm, mut frame: ExecFrame, co: CodeObj, ins: Instr, 
         Op.BuildClass => {
             let keywords = frame_pop(mut frame)
             let abc_meta = false
+            let custom_meta = false
             if keywords is .Obj(kid) && vm.heap[kid] is HeapObj.Dict(pairs) {
                 for (key, value) in pairs {
                     if key is .Str("metaclass") && value is .Obj(meta) && vm.heap[meta] is HeapObj.Class(c) {
-                        abc_meta = c.name == "ABCMeta" && c.module == "abc"
+                        // The MRO includes c. Only empty subclasses inherit the
+                        // stock behavior safely: bpy does not run metaclass hooks.
+                        for mid in c.mro {
+                            let HeapObj.Class(base) = vm.heap[mid] else { continue }
+                            if base.name == "ABCMeta" && base.module == "abc" { abc_meta = true; continue }
+                            if base.module == "builtins" && (base.name == "type" || base.name == "object") { continue }
+                            for (name, _) in base.attrs {
+                                if name != "__module__" && name != "__qualname__" && name != "__annotations__" {
+                                    custom_meta = true
+                                }
+                            }
+                        }
                     }
                 }
+            }
+            if custom_meta {
+                step_err = .Some(vm_unsupported(mut vm, "custom metaclass attributes"))
+                return FrameStep.Next
             }
             let bases_val = frame_pop(mut frame)
             let name_val = frame_pop(mut frame)
@@ -4908,6 +4924,24 @@ test "bpy_vm_stdlib_json_re_sqlite_pathlib_mock" {
             }
         }
         assert(btest.shim.Shim.py_is_loaded() == 0)
+    }
+}
+
+test "bpy enforces inherited ABCMeta and defers inherited metaclass hooks" {
+    provide { std.sys.Host, btest.shim.Shim } {
+        let td = std.r#test.TempDir.with_prefix("btest-meta-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let req = BpyRunRequest { repo: td.path().clone(), module_name: "test_meta", rel_path: "test_meta.py", cache_key: "meta", invalidated_by: [] }
+        let path = td.join("test_meta.py")?
+        let header = "import unittest\nfrom abc import ABCMeta, abstractmethod\n"
+        let body = "class SubMeta(Parent): pass\nclass A(metaclass=SubMeta):\n    @abstractmethod\n    def draw(self): pass\nclass B(A): pass\nclass T(unittest.TestCase):\n    def test_abstract(self): B()\n"
+        std.sys.write_text(path, "${header}class Parent(ABCMeta): pass\n$body")?
+        let .Executed(res) = run_python_module_bpy(req) else { assert(false); return () }
+        assert res.errors == 1 && res.passed == 0
+        for hook in ["__new__", "__init__", "__call__", "__prepare__"] {
+            std.sys.write_text(path, "${header}class Parent(ABCMeta):\n    def ${hook}(*args): pass\n$body")?
+            assert run_python_module_bpy(req) is .Fallback("custom metaclass attributes")
+        }
     }
 }
 
