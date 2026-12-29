@@ -1294,6 +1294,62 @@ fn call_core_builtin_part_3(mut vm: Vm,
     .Ok(.None)
 }
 
+test "VM round breaks ties toward even and groups digits after signs and prefixes" {
+    provide { std.sys.Host, btest.shim.Shim } {
+        let vm = vm_create(".", "__main__")
+        defer Vm.close(move vm)
+        assert round_number(mut vm, [.Float(2.5)], [])? is .Int(2)
+        assert round_number(mut vm, [.Float(-3.5)], [])? is .Int(-4)
+        assert round_number(mut vm, [.Int(25), .Int(-1)], [])? is .Int(20)
+        assert py_as_f64(round_number(mut vm, [.Float(2.675), .Int(2)], [])?) == .Some(2.67)
+        assert py_format_with_spec(vm, .Int(-12345), ",d") == "-12,345"
+        assert py_format_with_spec(vm, .Int(1234), "08_d") == "0_001_234"
+        assert py_format_with_spec(vm, .Int(65536), "#_x") == "0x1_0000"
+        assert py_format_with_spec(vm, .Float(1234.5), ",.2f") == "1,234.50"
+    }
+}
+
+// Work on magnitudes. Scaling a binary float can manufacture an exact
+// half (2.675 * 100). Check the product's low bits before breaking a tie.
+fn nearest_even(x: f64, scale: f64, divide: bool) -> i64 {
+    let n = if divide { x / scale } else { x * scale }
+    let whole = n.to_i64()
+    let frac = n - whole.to_f64()
+    if frac < 0.5 { return whole }
+    if frac > 0.5 { return whole + 1 }
+    let split = x * 134217729.0
+    let high = split - (split - x)
+    let remainder = if divide { x - n * scale } else { (high * scale - n) + (x - high) * scale }
+    if remainder > 0.0 || (remainder == 0.0 && whole % 2 != 0) { whole + 1 } else { whole }
+}
+
+fn round_number(mut vm: Vm, args: Vec<PyVal>, kwargs: Vec<(str, PyVal)>) -> Result<PyVal, VmErr> {
+    if args.is_empty() || args.len() > 2 || !kwargs.is_empty() {
+        return .Err(vm_unsupported(mut vm, "round argument binding"))
+    }
+    let number = args[0]
+    let integral = args.len() == 1 || args[1] is .NoneVal
+    let digits = if integral { 0i64 } else {
+        let .Some(d) = py_as_i64(args[1]) else { return .Err(vm_unsupported(mut vm, "round ndigits")) }
+        d
+    }
+    if py_as_i64(number) is .Some(i) && digits >= 0 { return .Ok(.Int(i)) }
+    let .Some(f) = py_as_f64(number) else { return .Err(vm_unsupported(mut vm, "custom __round__")) }
+    let x = if f < 0.0 { -f } else { f }
+    if std.f64.is_nan(x) || std.f64.is_infinite(x) || x >= 9007199254740992.0 || digits < -15 || digits > 15 {
+        return .Err(vm_unsupported(mut vm, "round outside exact numeric range"))
+    }
+    let scale: f64 = 1.0
+    let places = if digits < 0 { -digits } else { digits }
+    for _ in 0i64..places { scale = scale * 10.0 }
+    if digits > 0 && x * scale >= 4503599627370496.0 { return .Err(vm_unsupported(mut vm, "round precision")) }
+    let n = nearest_even(x, scale, digits < 0)
+    if integral { return .Ok(.Int(if f < 0.0 { -n } else { n })) }
+    let magnitude = if digits < 0 { n.to_f64() * scale } else { n.to_f64() / scale }
+    if number is .Float(_) { return .Ok(.Float(if f < 0.0 { -magnitude } else { magnitude })) }
+    .Ok(.Int(if f < 0.0 { -magnitude.to_i64() } else { magnitude.to_i64() }))
+}
+
 fn call_core_builtin_part_4(mut vm: Vm,
     id: str,
     pos_args: Vec<PyVal>,
@@ -1349,22 +1405,7 @@ fn call_core_builtin_part_4(mut vm: Vm,
         return .Err(vm_exc_err(mut vm, "TypeError", "bad operand type for abs()"))
     }
     if id == "builtin.round" {
-        let v = pos_args[0]
-        if pos_args.len() == 1 {
-            if py_as_i64(v) is .Some(n) { return .Ok(.Some(PyVal.Int(n))) }
-            let f = py_as_f64(v) ?? 0.0
-            let r: i64 = if f >= 0.0 { (f + 0.5).to_i64() } else { (f - 0.5).to_i64() }
-            return .Ok(.Some(PyVal.Int(r)))
-        }
-        let ndigits = py_as_i64(pos_args[1]) ?? 0
-        let f = py_as_f64(v) ?? 0.0
-        if ndigits >= 0 {
-            let scale: f64 = 1.0
-            for _ in 0u64..ndigits.to_u64() { scale = scale * 10.0 }
-            let r = if f >= 0.0 { (f * scale + 0.5).to_i64().to_f64() / scale } else { (f * scale - 0.5).to_i64().to_f64() / scale }
-            return .Ok(.Some(PyVal.Float(r)))
-        }
-        return .Ok(.Some(PyVal.Float(f)))
+        return .Ok(.Some(round_number(mut vm, pos_args, kw_args)?))
     }
     if id == "builtin.divmod" {
         let q = vm_binop(mut vm, Op.BinFloorDiv, pos_args[0], pos_args[1])?
@@ -1384,16 +1425,17 @@ fn call_core_builtin_part_4(mut vm: Vm,
     if id == "builtin.issubclass" {
         return .Ok(.Some(PyVal.Bool(py_issubclass(vm, pos_args[0], pos_args[1]))))
     }
-    if id == "builtin.hasattr" {
+    if id == "builtin.hasattr" || id == "builtin.getattr" {
         let attr = py_str(vm, pos_args[1])
-        return .Ok(.Some(PyVal.Bool(vm_getattr(mut vm, pos_args[0], attr).is_ok())))
-    }
-    if id == "builtin.getattr" {
-        let attr = py_str(vm, pos_args[1])
+        let probe = id == "builtin.hasattr"
         match vm_getattr(mut vm, pos_args[0], attr) {
-            .Ok(v) => return .Ok(.Some(v)),
+            .Ok(v) => return .Ok(.Some(if probe { PyVal.Bool(true) } else { v })),
             .Err(e) => {
-                if pos_args.len() >= 3 { return .Ok(.Some(pos_args[2].clone())) }
+                // A missing VM implementation is not evidence that an attribute is absent.
+                if e is .PyExc(ex) && py_exc_matches(vm, ex, PyVal.Str("AttributeError")) {
+                    if probe { return .Ok(.Some(PyVal.Bool(false))) }
+                    if pos_args.len() >= 3 { return .Ok(.Some(pos_args[2].clone())) }
+                }
                 return .Err(e)
             }
         }
@@ -1441,6 +1483,7 @@ fn call_core_builtin_part_5(mut vm: Vm,
             }
             let cid = vm.heap.len()
             let mro = py_compute_mro(vm, cid, bids.view_of())
+            if mro.is_empty() { return .Err(vm_exc_err(mut vm, "TypeError", "Inconsistent method resolution order")) }
             let _ = vm_alloc(mut vm, move HeapObj.Class(PyClass { id: cid, name: cname, bases: bids, mro, attrs, module: "__main__" }))
             return .Ok(.Some(PyVal.Obj(cid)))
         }

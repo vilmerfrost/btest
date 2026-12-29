@@ -678,6 +678,42 @@ pub fn path_parent_str(p: str) -> str {
 // Module Import Engine (Blood-Native Stdlib + Local Repo .py + C-Ext Fallback)
 // ============================================================================
 
+// Top-level CPython names across supported versions. Check only after local
+// sources so a repository can provide a module with the same name.
+const STDLIB_NAMES: str = " __future__ _abc _ast _asyncio _bisect _blake2 _bz2 _codecs _codecs_cn _codecs_hk _codecs_iso2022 _codecs_jp _codecs_kr _codecs_tw _collections _collections_abc _colorize _compat_pickle _compression _contextvars _csv _ctypes _curses _curses_panel _datetime _dbm _decimal _elementtree _frozen_importlib _frozen_importlib_external _functools _gdbm _hashlib _heapq _hmac _imp _interpchannels _interpqueues _interpreters _io _ios_support _json _locale _lsprof _lzma _markupbase _md5 _multibytecodec _multiprocessing _opcode _opcode_metadata _operator _osx_support _overlapped _pickle _posixshmem _posixsubprocess _py_abc _pydatetime _pydecimal _pyio _pylong _pyrepl _queue _random _remote_debugging _scproxy _sha1 _sha2 _sha256 _sha3 _sha512 _signal _sitebuiltins _socket _sqlite3 _sre _ssl _stat _statistics _string _strptime _struct _suggestions _symtable _sysconfig _thread _threading_local _tkinter _tokenize _tracemalloc _types _typing _uuid _warnings _weakref _weakrefset _winapi _wmi _zoneinfo abc aifc annotationlib antigravity argparse array ast asynchat asyncio asyncore atexit audioop base64 bdb binascii bisect builtins bz2 cProfile calendar cgi cgitb chunk cmath cmd code codecs codeop collections colorsys compileall compression concurrent configparser contextlib contextvars copy copyreg crypt csv ctypes curses dataclasses datetime dbm decimal difflib dis doctest email encodings ensurepip enum errno faulthandler fcntl filecmp fileinput fnmatch fractions ftplib functools gc genericpath getopt getpass gettext glob graphlib grp gzip hashlib heapq hmac html http idlelib imaplib imghdr importlib inspect io ipaddress itertools json keyword lib2to3 linecache locale logging lzma mailbox mailcap marshal math mimetypes mmap modulefinder msilib msvcrt multiprocessing netrc nis nntplib nt ntpath nturl2path numbers opcode operator optparse os ossaudiodev pathlib pdb pickle pickletools pipes pkgutil platform plistlib poplib posix posixpath pprint profile pstats pty pwd py_compile pyclbr pydoc pydoc_data pyexpat queue quopri random re readline reprlib resource rlcompleter runpy sched secrets select selectors shelve shlex shutil signal site smtpd smtplib sndhdr socket socketserver spwd sqlite3 sre_compile sre_constants sre_parse ssl stat statistics string stringprep struct subprocess sunau symtable sys sysconfig syslog tabnanny tarfile telnetlib tempfile termios textwrap this threading time timeit tkinter token tokenize tomllib trace traceback tracemalloc tty turtle turtledemo types typing unicodedata unittest urllib uu uuid venv warnings wave weakref webbrowser winreg winsound wsgiref xdrlib xml xmlrpc zipapp zipfile zipimport zlib zoneinfo "
+
+test "stdlib misses fall back and source paths precede extension scans" {
+    provide { std.sys.Host, btest.shim.Shim } {
+        let tmp = std.r#test.TempDir.with_prefix("btest-import-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all("$root/tests")?
+        std.sys.write_text("$root/tests/example.abi3.so", "")?
+        std.sys.write_text("$root/example.py", "answer = 42\n")?
+        let vm = vm_create(root, "__main__")
+        defer Vm.close(move vm)
+        let m = vm_import_module(mut vm, "example", 0, 0, true)?
+        assert vm_getattr(mut vm, m, "answer")? is .Int(42)
+        assert vm_getattr(mut vm, m, "missing") is .Err(VmErr.PyExc(_))
+        assert vm_import_module(mut vm, "no_such_local_package", 0, 0, true) is .Err(VmErr.PyExc(_))
+        assert vm_import_module(mut vm, "calendar", 0, 0, true) is .Err(VmErr.Unsupported(_))
+        let sys = vm_import_module(mut vm, "sys", 0, 0, true)?
+        assert vm_getattr(mut vm, sys, "missing_api") is .Err(VmErr.Unsupported(_))
+        assert is_stdlib_import("email.parser") && !is_stdlib_import("email_client")
+    }
+}
+
+fn is_stdlib_import(name: str) -> bool {
+    let root = if (try name.find(".")) is .Ok(i) { name[0..i].clone() } else { name.clone() }
+    !root.is_empty() && STDLIB_NAMES.contains(" $root ")
+}
+
+fn stdlib_names() -> Vec<PyVal> {
+    let names: Vec<PyVal> = []
+    for name in STDLIB_NAMES.trim().split(" ") { names.push(PyVal.Str(name.clone())) }
+    names
+}
+
 fn is_c_ext_or_unsupported_module(name: str) -> bool {
     let root = if (try name.find(".")) is .Ok(d) { name[0..d].clone() } else { name.clone() }
     root == "multiprocessing"
@@ -792,8 +828,11 @@ pub fn vm_import_module(
                 found_file = .Some((cand_pkg, true))
                 break
             }
-            // Detect compiled C/Rust extension shared libraries (e.g. `_rust.abi3.so`, `foo.cpython-314-darwin.so`, `foo.so`)
-            // so `--engine auto` cleanly falls back to Stage 1 embed instead of raising ModuleNotFoundError!
+        }
+    }
+    // Scan for platform-specific extension suffixes only after every source miss.
+    if found_file is .None {
+        for base in paths_snapshot {
             let cand_so = std.path.join(base, "$rel_slashes.so")
             if (std.sys.Fs.exists(cand_so) catch { std.sys.IoError { .. } => false }) {
                 found_cext = .Some(cand_so)
@@ -816,6 +855,9 @@ pub fn vm_import_module(
     }
 
     let .Some((fpath, is_pkg)) = found_file else {
+        if is_stdlib_import(full_name) {
+            return .Err(vm_unsupported(mut vm, "stdlib module '$full_name' requires CPython"))
+        }
         return .Err(vm_exc_err(mut vm, "ModuleNotFoundError", "No module named '$full_name'"))
     }
 
@@ -1186,25 +1228,7 @@ fn vm_build_stdlib_module_part_3(mut vm: Vm, name: str) -> Option<u64> {
             ("dont_write_bytecode", PyVal.Bool(true)),
             ("meta_path", vm_make_list(mut vm, [])),
             ("stdlib_module_names", vm_alloc_val(mut vm, move HeapObj.Set {
-                items: [
-                    PyVal.Str("abc"), PyVal.Str("argparse"), PyVal.Str("ast"), PyVal.Str("asyncio"),
-                    PyVal.Str("atexit"), PyVal.Str("base64"), PyVal.Str("collections"), PyVal.Str("concurrent"),
-                    PyVal.Str("contextlib"), PyVal.Str("copy"), PyVal.Str("csv"), PyVal.Str("ctypes"),
-                    PyVal.Str("dataclasses"), PyVal.Str("datetime"), PyVal.Str("difflib"), PyVal.Str("enum"),
-                    PyVal.Str("errno"), PyVal.Str("fcntl"), PyVal.Str("fnmatch"), PyVal.Str("functools"),
-                    PyVal.Str("glob"), PyVal.Str("hashlib"), PyVal.Str("hmac"), PyVal.Str("html"),
-                    PyVal.Str("http"), PyVal.Str("importlib"), PyVal.Str("inspect"), PyVal.Str("io"),
-                    PyVal.Str("ipaddress"), PyVal.Str("itertools"), PyVal.Str("json"), PyVal.Str("keyword"),
-                    PyVal.Str("logging"), PyVal.Str("math"), PyVal.Str("os"), PyVal.Str("pathlib"),
-                    PyVal.Str("plistlib"), PyVal.Str("posixpath"), PyVal.Str("random"), PyVal.Str("re"),
-                    PyVal.Str("resource"), PyVal.Str("secrets"), PyVal.Str("shlex"), PyVal.Str("shutil"),
-                    PyVal.Str("signal"), PyVal.Str("socket"), PyVal.Str("sqlite3"), PyVal.Str("ssl"),
-                    PyVal.Str("stat"), PyVal.Str("string"), PyVal.Str("struct"), PyVal.Str("subprocess"),
-                    PyVal.Str("sys"), PyVal.Str("tempfile"), PyVal.Str("textwrap"), PyVal.Str("threading"),
-                    PyVal.Str("time"), PyVal.Str("tomllib"), PyVal.Str("traceback"), PyVal.Str("types"),
-                    PyVal.Str("typing"), PyVal.Str("unittest"), PyVal.Str("urllib"), PyVal.Str("uuid"),
-                    PyVal.Str("warnings"), PyVal.Str("weakref"), PyVal.Str("zlib"),
-                ],
+                items: stdlib_names(),
                 frozen: true,
             })),
         ]))

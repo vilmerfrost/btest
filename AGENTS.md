@@ -26,7 +26,7 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 - `bloodtools doctor` to verify toolchain and installed suite health
 
 ## Repo-Specific Notes (`btest`)
-- **Version:** `btest 1.5.7`. Keep `BTEST_VERSION` in `cli.blood` equal to `package.blood`. It is part of the cache key, so raise it when an engine can judge a test differently.
+- **Version:** `btest 1.5.8`. Keep `BTEST_VERSION` in `cli.blood` equal to `package.blood`. It is part of the cache key, so raise it when an engine can judge a test differently.
 - **Key commands:**
   - `btest test_a test_b --jobs auto --compact` (send all modules in one call, never loop per module)
   - `btest run --changed-from main --jobs auto --compact`
@@ -37,7 +37,7 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
   - `btest watch --repo . --once --json`
   - `btest doctor --e2b`
 - **Interpreter:** `--python` > `BTEST_PYTHON` > repo `.venv` > cwd `.venv` > `$VIRTUAL_ENV` > `python3`, resolved once in `python_env.blood` and handed on as `BTEST_PYTHON`. Never resolve the symlink of a venv's `python`: that leaves the venv.
-- **Red results in `auto`:** with pytest in the venv, `stock_pytest.blood` repeats the entire ordered sequence or just the red files in an isolated run and its result counts. `--engine bpy|bpython` and `--strict-blood` stay pure.
+- **Red results in `auto`:** `run` confirms red VM modules in `embed` and replays the full sequence in ordered mode. With pytest in the venv, `stock_pytest.blood` repeats the entire ordered sequence or just the red files in an isolated run and its result counts. `--engine bpy|bpython` and `--strict-blood` stay pure.
 - **Unsupported pytest or psycopg features:** return `VmErr.Unsupported` with a reason. Do not ignore a hook, option or argument that can change a result.
 - **Postgres files:** `bpy_pg.blood` (wire client, pool, loopback server), `bpy_psycopg.blood` (the `psycopg` API), `pg_errors.blood` (SQLSTATE names), `pg_sim*.blood` (the loopback server's SQL, roles, pgvector and row security). Compare simulator changes with a real PostgreSQL before you trust them.
 - **Flag hygiene:** Unknown, repeated or incomplete flags, invalid `--repo` and `--blood-pkg` targets and missing modules exit `2` and are named. Keep exit `4` for missing pytest paths. Explicit modules disable automatic Blood package selection and conflict with `--blood-pkg`. The flag tables in `cli.blood` drive both `--help` and the check: add a new flag there first, or it is refused.
@@ -45,7 +45,7 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 - **File writes in `bpy`:** use `py_write_file` (`bpy_stdlib_io.blood`), not `std.sys.Fs.write`. The latter replaces the file, sets mode `0600` and flushes the disk; CPython does none of these.
 - **Kill switch (`BTEST_OFF=1`):** Falls back to stock runners (`run` -> `python3`, `pytest` -> stock `pytest`, `selftests` -> stock `bash`) with inherited output and the real exit status. Missing runners, `shard` and `canary` exit `78`. It is read before any engine check. A flag that the stock runner lacks is dropped through the flag tables, never passed on.
 - **Strict Blood & flake radar:** Use `--strict-blood` / `--no-fallback` to forbid engine fallback and `--flake-check` / `--flake-strict` / `--flake-only` for parallel-flake detection.
-- **Mechanical size & torture gates:** Keep top-level `fn`/`pub fn` `<= 450` lines (torture check `#27` mechanically enforces `<= 500` lines for top-level `fn`/`pub fn`). Run `./btest torture-check --all` (`43/43`, from a binary named `btest`) and `./btest mutate-check` (`50/50`) after behavioral changes.
+- **Mechanical size & torture gates:** Keep top-level `fn`/`pub fn` `<= 450` lines (torture check `#27` mechanically enforces `<= 500` lines for top-level `fn`/`pub fn`). Run `./btest torture-check --all` (`44/44`, from a binary named `btest`) and `./btest mutate-check` (`50/50`) after behavioral changes.
 - Never touch `logo/` or `LICENSE`. Stay 100% public-repo safe: zero personal local paths, private IPs, private client/repo names, or secrets.
 
 Torture #32 covers four-way cold starts and upgrades, concurrent shared WAL writes, fixture and dynamic import invalidation, cold `--changed-from` selection, progress events and cache pack pruning. Preserve normal exits 4 and 5. Only an explicit comparison with no affected candidates may return 0 for an empty selection.
@@ -70,6 +70,8 @@ Torture #40 (`torture_v154.blood`, `sharding.blood`, `vexec.blood`) covers opt-i
 
 Torture #41 (`torture_v155.blood`, `discover.blood`, `agent_output.blood`, `main.blood`) covers nested `**/tests` discovery when no top-level `tests/` directory exists (skipping `.git`, `node_modules`, `.venv`, `target`, `dist`, `build`, `__pycache__`, and dot-dirs), clean exit `0` on empty repos for `graph` and `discover`, bounded default `btest graph --json` output (`--verbose` for full edges, `--module` filter), and bounded non-verbose huge failure tracebacks/JSON details while preserving the full output contract.
 
-Torture #42 (`torture_v156.blood`) checks literal dotted and hyphenated Python paths, sibling imports, `--python` before the path, selection, cache invalidation, reruns and stock fallback. Keep file labels distinct from import names. Preserve the original filename in the graph and use the shared loader in every CPython unittest runner. Keep automatic discovery patterns unchanged.
+Torture #42 (`torture_v156.blood`) checks literal dotted and hyphenated Python paths, sibling imports, `--python` before the path, selection, cache invalidation, reruns and stock fallback. Keep file labels distinct from import names. Preserve the original filename in the graph and use the shared loader in every CPython unittest runner. Discover both `test_*.py` and `*_test.py` recursively.
 
 Torture #43 (`torture_v157.blood`) checks `--in-order` and multiple explicit targets with `--jobs 1` or `-j 1`. Keep CLI order and one interpreter across modules or node IDs. Bypass the pass cache, disable splitting, and rerun the full sequence on fallback or failure. A load-based choice of one worker keeps normal isolation.
+
+Torture #44 (`torture_v158.blood`) checks VM results, standard library fallback, parallel module execution, nested discovery, dependency edits, cache separation, skip counts and CLI output. Keep `run` and `pytest` totals intact with `--json --compact`. Only failing modules belong in the stdout results array. Keep `--ledger` complete.

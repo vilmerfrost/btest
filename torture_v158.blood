@@ -1,0 +1,103 @@
+namespace btest.torture
+
+fn audit_run(exe: str, root: str, args: Vec<str>, code: u8, want: str) -> Result<str, str>
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.argv_command(["env", "BTEST_OFF=0", exe.clone()])
+    cmd.cwd = root.clone()
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    if !args.contains("--cache-dir") {
+        std.sys.arg(mut cmd, "--cache-dir")
+        std.sys.arg(mut cmd, "$root/.cache")
+    }
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd.timeout_ns = 60000000000
+    let out = std.sys.Process.run_status(cmd)?
+    if out.status != (std.sys.Exit.Code { code }) || (!out.stdout.contains(want) && !out.stderr.contains(want)) {
+        return .Err("expected exit $code and '$want' from ${std.text.join(args, " ")}\n${out.stdout}\n${out.stderr}")
+    }
+    .Ok(out.stdout)
+}
+
+fn audit_deps(exe: str, root: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/tests/unit")?
+    std.sys.Fs.make_dir_all("$root/templates")?
+    std.sys.write_text("$root/tests/conftest.py", "import pytest, helpers_x\n@pytest.fixture\ndef n():\n    return helpers_x.n()\n")?
+    std.sys.write_text("$root/a.py", "import b\n")?
+    std.sys.write_text("$root/tests/unit/test_dep.py", "import a\ndef test_dep(n):\n    assert n == 1 and a.b.g() == 1 and open('$root/templates/mail.j2').read() == 'ok'\n")?
+    let inputs: Vec<(str, str, str)> = [
+        ("helpers_x.py", "def n(): return 1\n", "def n(): return 2\n"),
+        ("b.py", "def g(): return 1\n", "def g(): return 2\n"),
+        ("templates/mail.j2", "ok", "no"),
+    ]
+    for (path, good, _) in inputs { std.sys.write_text("$root/$path", good)? }
+    if !fixture_git(root, ["init", "-b", "main"])? || !fixture_git(root, ["add", "."])? || !fixture_git(root, ["commit", "-m", "base"])? {
+        return .Err("dependency fixture")
+    }
+    let base: Vec<str> = ["pytest", "tests/unit/test_dep.py", "--engine", "bpy", "--cache-dir", "$root-cache"]
+    for (path, good, bad) in inputs {
+        if audit_run(exe, root, base, 0, "pass=1")? is .Err(m) { return .Err(m) }
+        if audit_run(exe, root, base, 0, "(from cache)")? is .Err(m) { return .Err(m) }
+        std.sys.write_text("$root/$path", bad)?
+        let diff = base.clone()
+        diff.push("--changed-from")
+        diff.push("HEAD")
+        for args in [base.clone(), diff] {
+            if audit_run(exe, root, args, 1, "fail=1")? is .Err(m) { return .Err("$path: $m") }
+        }
+        std.sys.write_text("$root/$path", good)?
+    }
+    .Ok("dependencies")
+}
+
+fn run_torture_44(exe: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("btest-parity-")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let root = std.path.resolve(tmp.path())?
+    if audit_deps(exe, "$root/deps")? is .Err(m) { return .Err(m) }
+    let repo = "$root/sample"
+    std.sys.Fs.make_dir_all("$repo/tests/unit")?
+    let setup = "import unittest\nfrom abc import ABC, abstractmethod\nclass A(ABC):\n    @abstractmethod\n    def draw(self): pass\nclass B(A): pass\nclass X:\n    def f(self): return 'x'\nclass L(X):\n    def f(self): return 'l' + super().f()\nclass R(X):\n    def f(self): return 'r' + super().f()\nclass D(L, R): pass\nclass T(unittest.TestCase):\n"
+    let red = "    def test_round(self): self.assertEqual(round(2.5), 3)\n    def test_mro(self): self.assertEqual(D().f(), 'lx')\n    def test_abc(self): B()\n    def test_group(self): self.assertEqual(format(12345, ','), '12345')\n"
+    std.sys.write_text("$repo/tests/unit/test_red.py", "$setup$red")?
+    let mixed = "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertEqual(round(2.5), 2)\n    @unittest.skip('offline')\n    def test_a(self): pass\n    @unittest.skip('offline')\n    def test_b(self): pass\n"
+    std.sys.write_text("$repo/tests/mixed_test.py", mixed)?
+    for sub in ["run", "pytest"] {
+        for engine in ["bpy", "auto"] {
+            if audit_run(exe, repo, [sub.clone(), "--engine", engine.clone(), "--jobs", "4", "--no-cache"], 1, "pass=1  fail=3  error=1  skip=2")? is .Err(m) { return .Err(m) }
+        }
+        let args: Vec<str> = [sub.clone(), "tests/mixed_test.py", "--engine", "bpy"]
+        if audit_run(exe, repo, args, 0, "skipped: \"offline\" x2")? is .Err(m) { return .Err(m) }
+        if audit_run(exe, repo, args, 0, "pass=1  fail=0  error=0  skip=2  (from cache)")? is .Err(m) { return .Err(m) }
+        match audit_run(exe, repo, [sub.clone(), "--json", "--compact"], 1, "\"tests_skipped\":2")? {
+            .Err(m) => return .Err(m),
+            .Ok(s) => if s.contains("mixed_test") || !s.contains("test_red") { return .Err("compact JSON: $s") },
+        }
+    }
+    let file = "tests/mixed_test.py"
+    if audit_run(exe, repo, ["run", file.clone(), "--no-cache", "--cache-dir", file.clone()], 0, "pass=1")? is .Err(m) { return .Err(m) }
+    if audit_run(exe, repo, ["run", file.clone(), "--cache-dir", file.clone()], 1, file)? is .Err(m) { return .Err(m) }
+    if audit_run(exe, repo, ["run", "tests/mixed_test.py::T::test_ok"], 2, "btest pytest tests/mixed_test.py::T::test_ok")? is .Err(m) { return .Err(m) }
+    let deep = "$root/deep"
+    let dir = "$deep/src/a/b/c/d/e/f/tests"
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text("$dir/test_calendar.py", "import unittest\nclass T(unittest.TestCase):\n    def test_calendar(self):\n        try: import calendar\n        except ImportError: self.skipTest('no calendar')\n        self.assertFalse(calendar.isleap(2024))\n")?
+    for sub in ["run", "pytest"] {
+        if audit_run(exe, deep, [sub.clone(), "--engine", "auto"], 1, "fail=1")? is .Err(m) { return .Err(m) }
+    }
+    std.sys.write_text("$dir/test_calendar.py", "import unittest, sys\nclass T(unittest.TestCase):\n    def test_present(self): self.assertFalse(hasattr(sys, 'getrecursionlimit'))\n    def test_default(self): self.assertIsNone(getattr(sys, 'getrecursionlimit', None))\n")?
+    for sub in ["run", "pytest"] {
+        if audit_run(exe, deep, [sub.clone(), "--engine", "auto"], 1, "fail=2")? is .Err(m) { return .Err(m) }
+    }
+    std.sys.write_text("$dir/test_calendar.py", "import unittest, sys\nclass T(unittest.TestCase):\n    def test_major(self): self.assertEqual(sys.version_info.major, 3)\n")?
+    if audit_run(exe, deep, ["run", "--engine", "auto", "--no-cache"], 0, "pass=1")? is .Err(m) { return .Err(m) }
+    if audit_run(exe, deep, ["run", "--strict-blood", "--engine", "bpy"], 1, "pass=0")? is .Err(m) { return .Err(m) }
+    std.sys.write_text("$repo/test_pg.py", "def test_pg(pg_url):\n    assert pg_url.endswith('/dba')\n")?
+    for db in ["dba", "dbb"] {
+        if audit_run(exe, repo, ["pytest", "test_pg.py", "--engine", "bpy", "--pg-dsn", "postgresql://localhost/$db"], if db == "dba" { 0 } else { 1 }, if db == "dba" { "pass=1" } else { "fail=1" })? is .Err(m) { return .Err(m) }
+    }
+    std.sys.write_text("$repo/conftest.py", "raise RuntimeError('fixture failure')\n")?
+    if audit_run(exe, repo, ["pytest", file.clone(), "--no-conftest"], 0, "pass=1")? is .Err(m) { return .Err(m) }
+    if audit_run(exe, repo, ["pytest", file.clone()], 1, "fixture failure")? is .Err(m) { return .Err(m) }
+    .Ok("red and green VM controls, discovery, dependency edits, cache counts and CLI")
+}

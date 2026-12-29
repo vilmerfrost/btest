@@ -12,6 +12,7 @@ pub struct CacheProof {
     pub cache_key: str
     pub hit: bool
     pub test_count: u64
+    pub skip_count: u64 = 0
     pub invalidated_by: Vec<str>
     pub dep_count: u64
     pub deps: Vec<DepEntry>
@@ -47,6 +48,7 @@ pub struct CacheRow {
     pub cache_key: str
     pub deps_json: str
     pub test_count: u64
+    pub skip_count: u64 = 0
     pub duration_us: u64
     pub passed_at_ns: i64
 }
@@ -95,6 +97,16 @@ pub fn is_runtime_input_file(rel: str, name: str) -> bool {
     if global_config(rel, name) || name == "uv.lock"
         || is_script_path(rel, name)
         || name.ends_with(".csv")
+        || name.ends_with(".j2")
+        || name.ends_with(".jinja")
+        || name.ends_with(".jinja2")
+        || name.ends_with(".tmpl")
+        || name.ends_with(".tsv")
+        || name.ends_with(".jsonl")
+        || name.ends_with(".js")
+        || name.ends_with(".css")
+        || name.ends_with(".graphql")
+        || name.ends_with(".proto")
         || name.ends_with(".html")
         || name.ends_with(".xml")
         || name.ends_with(".txt")
@@ -296,6 +308,15 @@ pub fn build_dep_graph(repo: str) -> DepGraph needs { std.sys.Fs, std.tasks.Task
     build_selected_graph(repo, [])?
 }
 
+// Include fixtures from the repository root through the test's own directory.
+fn fixture_paths(path: str) -> Vec<str> {
+    let paths: Vec<str> = ["conftest.py"]
+    for i in 0u64..path.len() {
+        if path.byte(i) == '/' { paths.push("${path[0..i]}/conftest.py") }
+    }
+    paths
+}
+
 // Index filenames to preserve ambiguous aliases, but only read reachable source files.
 // Dynamic imports and subprocesses require the full sources digest for cache safety.
 fn scan_reachable(repo: str, rels: Vec<str>, roots: Vec<str>) -> Option<Vec<LocalPyFile>> needs { std.sys.Fs } {
@@ -305,6 +326,11 @@ fn scan_reachable(repo: str, rels: Vec<str>, roots: Vec<str>) -> Option<Vec<Loca
     let queue: Vec<str> = []
     for root in roots {
         if rels.contains(root) && seen.insert(root.clone()) { queue.push(root.clone()) }
+        for path in fixture_paths(root) {
+            if rels.contains(path) && seen.insert(path.clone()) {
+                queue.push(path.clone())
+            }
+        }
     }
     let out: Vec<LocalPyFile> = []
     let i: u64 = 0
@@ -529,8 +555,15 @@ pub fn compute_module_deps(
         let _ = visited.insert(entry_rel_path.clone())
         let _ = force_full.insert(entry_rel_path.clone())
         queue.push(entry_rel_path.clone())
+        for path in fixture_paths(entry_rel_path) {
+            if graph.files.contains(path) && visited.insert(path.clone()) {
+                let _ = force_full.insert(path.clone())
+                queue.push(path.clone())
+            }
+        }
     }
 
+    let identifiers = Map.new<str, u64>()
     let subprocess = false
     let q_idx: u64 = 0
     while q_idx < queue.len() {
@@ -539,6 +572,10 @@ pub fn compute_module_deps(
 
         if graph.files.get_view(cur_path) is .Some(file_info) {
             subprocess = subprocess || file_info.uses_subprocess
+            for name in file_info.symbols.all_idents.items_view() {
+                let count = identifiers.lookup(name) ?? 0
+                identifiers.insert(name.clone(), count + 1)
+            }
             let cur_is_dynamic = file_info.symbols.has_dynamic_access
 
             // 1. Record explicit `from mod import sym1, sym2` references
@@ -577,18 +614,6 @@ pub fn compute_module_deps(
                             if dep_path == cur_path { continue }
                             if cur_is_dynamic {
                                 let _ = force_full.insert(dep_path.clone())
-                            } else if !force_full.contains(dep_path) {
-                                // For plain `import mod`, check which top-level symbols of dep_path
-                                // appear as identifiers in cur_path (conservative lexical scan!)
-                                if graph.files.get_view(dep_path) is .Some(dep_fi) {
-                                    let existing = used_syms.lookup(dep_path) ?? []
-                                    for sym_k in dep_fi.symbols.symbol_hashes.keys_view() {
-                                        if file_info.symbols.all_idents.contains(sym_k) && !existing.contains(sym_k) {
-                                            existing.push(sym_k.clone())
-                                        }
-                                    }
-                                    used_syms.insert(dep_path.clone(), existing)
-                                }
                             }
                         }
                     }
@@ -620,6 +645,12 @@ pub fn compute_module_deps(
                 fsha = fi.sha256.clone()
             } else {
                 let syms = used_syms.lookup(p) ?? []
+                // A caller can use a.b.g even when a only imports b.
+                for name in fi.symbols.symbol_hashes.keys_view() {
+                    // A declaration in the defining file alone is not a use.
+                    let own = if fi.symbols.all_idents.contains(name) { 1u64 } else { 0u64 }
+                    if (identifiers.lookup(name) ?? 0) > own && !syms.contains(name) { syms.push(name.clone()) }
+                }
                 if syms.is_empty() {
                     // Only module-level body / constants used (no def/class symbol referenced)
                     fsha = fi.symbols.module_body_sha256.clone()
@@ -753,9 +784,9 @@ fn open_cache_once(path: str, deadline: u64) -> CacheDb needs { std.sys.Clock, s
         if (v.as_str() ?? "") != "wal" { fail bsqlite.Error.Unsupported }
     } else { fail bsqlite.Error.Unsupported }
     db.set_busy_timeout(std.time.Duration { ns: remaining(deadline)?.to_i64() })
-    // A new table isolates legacy single-key rows with monotonic timestamps.
+    // A new table isolates older rows that combined skips and passes.
     let _ = db.exec(
-        "CREATE TABLE IF NOT EXISTS btest_cache_v2 (module TEXT NOT NULL, cache_key TEXT NOT NULL, deps_json TEXT NOT NULL, test_count INTEGER NOT NULL, duration_us INTEGER NOT NULL, passed_at_ns INTEGER NOT NULL, PRIMARY KEY(module, cache_key))"
+        "CREATE TABLE IF NOT EXISTS btest_cache_v3 (module TEXT NOT NULL, cache_key TEXT NOT NULL, deps_json TEXT NOT NULL, test_count INTEGER NOT NULL, skip_count INTEGER NOT NULL, duration_us INTEGER NOT NULL, passed_at_ns INTEGER NOT NULL, PRIMARY KEY(module, cache_key))"
     )?
     db.set_busy_timeout(std.time.Duration { ns: 5000000000 })
     CacheDb { db: move db }
@@ -831,12 +862,12 @@ pub fn CacheDb.lookup(
     current_deps: Vec<DepEntry>
 ) -> CacheProof needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let rows = cache_read(mut c,
-        "SELECT cache_key, deps_json, test_count FROM btest_cache_v2 WHERE module = ? AND cache_key = ?",
+        "SELECT cache_key, deps_json, test_count, skip_count FROM btest_cache_v3 WHERE module = ? AND cache_key = ?",
         [bsqlite.OwnedVal.text(module), bsqlite.OwnedVal.text(current_key)]
     )?
     if rows.is_empty() {
         rows = cache_read(mut c,
-            "SELECT cache_key, deps_json, test_count FROM btest_cache_v2 WHERE module = ? ORDER BY passed_at_ns DESC LIMIT 1",
+            "SELECT cache_key, deps_json, test_count, skip_count FROM btest_cache_v3 WHERE module = ? ORDER BY passed_at_ns DESC LIMIT 1",
             [bsqlite.OwnedVal.text(module)]
         )?
     }
@@ -855,12 +886,14 @@ pub fn CacheDb.lookup(
     let stored_key = if rows.cell(0, 0) is .Some(v) { v.as_str() ?? "" } else { "" }
     // A module with no outcomes cannot serve as evidence of a passing suite.
     let count = if rows.cell(0, 2) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
-    if stored_key == current_key && count > 0 {
+    let skips = if rows.cell(0, 3) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+    if stored_key == current_key && count > 0 && skips >= 0 && skips <= count {
         return CacheProof {
             module: module.clone(),
             cache_key: current_key.clone(),
             hit: true,
             test_count: count.to_u64(),
+            skip_count: skips.to_u64(),
             invalidated_by: [],
             dep_count: current_deps.len(),
             deps: current_deps.clone(),
@@ -917,8 +950,15 @@ pub fn CacheDb.record_pass_for_run(
     duration_us: u64,
     now_ns: i64
 ) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+    c.record_counts_for_run(module, cache_key, deps, test_count, 0, duration_us, now_ns)?
+}
+
+pub fn CacheDb.record_counts_for_run(
+    mut c: CacheDb, module: str, cache_key: str, deps: Vec<DepEntry>,
+    test_count: u64, skip_count: u64, duration_us: u64, now_ns: i64
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
     if c.disabled || cache_key.is_empty() { return () }
-    c.record_pass(module, cache_key, deps, test_count, duration_us, now_ns) catch {
+    c.record_counts(module, cache_key, deps, test_count, skip_count, duration_us, now_ns) catch {
         bsqlite.Error.Busy => disable_cache(mut c)
         e => fail e
     }
@@ -933,9 +973,16 @@ pub fn CacheDb.record_pass(
     duration_us: u64,
     now_ns: i64
 ) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    c.record_counts(module, cache_key, deps, test_count, 0, duration_us, now_ns)?
+}
+
+fn CacheDb.record_counts(
+    mut c: CacheDb, module: str, cache_key: str, deps: Vec<DepEntry>,
+    test_count: u64, skip_count: u64, duration_us: u64, now_ns: i64
+) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let deps_json = std.json.encode(deps)
     let _ = cache_write(mut c,
-        "INSERT OR REPLACE INTO btest_cache_v2 (module, cache_key, deps_json, test_count, duration_us, passed_at_ns) VALUES (?, ?, ?, ?, ?, ?)",
+        "INSERT OR REPLACE INTO btest_cache_v3 (module, cache_key, deps_json, test_count, duration_us, passed_at_ns, skip_count) VALUES (?, ?, ?, ?, ?, ?, ?)",
         [
             bsqlite.OwnedVal.text(module),
             bsqlite.OwnedVal.text(cache_key),
@@ -943,6 +990,7 @@ pub fn CacheDb.record_pass(
             bsqlite.OwnedVal.Int(test_count.to_i64()),
             bsqlite.OwnedVal.Int(duration_us.to_i64()),
             bsqlite.OwnedVal.Int(now_ns),
+            bsqlite.OwnedVal.Int(skip_count.to_i64()),
         ]
     )?
 }
@@ -950,7 +998,7 @@ pub fn CacheDb.record_pass(
 pub fn CacheDb.invalidate(mut c: CacheDb, module: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
     if c.disabled { return () }
     let _ = cache_write(mut c,
-        "DELETE FROM btest_cache_v2 WHERE module = ?",
+        "DELETE FROM btest_cache_v3 WHERE module = ?",
         [bsqlite.OwnedVal.text(module)]
     ) catch {
         bsqlite.Error.Busy => { disable_cache(mut c); return () }
@@ -960,7 +1008,7 @@ pub fn CacheDb.invalidate(mut c: CacheDb, module: str) needs { std.sys.Clock, st
 
 pub fn CacheDb.export_all_rows(mut c: CacheDb) -> Vec<CacheRow> needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let rows = cache_read(mut c,
-        "SELECT module, cache_key, deps_json, test_count, duration_us, passed_at_ns FROM btest_cache_v2 ORDER BY module ASC, cache_key ASC", []
+        "SELECT module, cache_key, deps_json, test_count, duration_us, passed_at_ns, skip_count FROM btest_cache_v3 ORDER BY module ASC, cache_key ASC", []
     )?
     let out: Vec<CacheRow> = []
     let i: u64 = 0
@@ -983,6 +1031,7 @@ pub fn CacheDb.export_all_rows(mut c: CacheDb) -> Vec<CacheRow> needs { std.sys.
                 cache_key,
                 deps_json,
                 test_count,
+                skip_count: if rows.cell(i, 6) is .Some(v) { std.num.max(0i64, v.as_i64() ?? 0).to_u64() } else { 0 },
                 duration_us,
                 passed_at_ns,
             })
@@ -994,7 +1043,7 @@ pub fn CacheDb.export_all_rows(mut c: CacheDb) -> Vec<CacheRow> needs { std.sys.
 
 pub fn CacheDb.import_row(mut c: CacheDb, row: CacheRow) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let _ = cache_write(mut c,
-        "INSERT OR REPLACE INTO btest_cache_v2 (module, cache_key, deps_json, test_count, duration_us, passed_at_ns) VALUES (?, ?, ?, ?, ?, ?)",
+        "INSERT OR REPLACE INTO btest_cache_v3 (module, cache_key, deps_json, test_count, duration_us, passed_at_ns, skip_count) VALUES (?, ?, ?, ?, ?, ?, ?)",
         [
             bsqlite.OwnedVal.text(row.module),
             bsqlite.OwnedVal.text(row.cache_key),
@@ -1002,8 +1051,31 @@ pub fn CacheDb.import_row(mut c: CacheDb, row: CacheRow) needs { std.sys.Clock, 
             bsqlite.OwnedVal.Int(row.test_count.to_i64()),
             bsqlite.OwnedVal.Int(row.duration_us.to_i64()),
             bsqlite.OwnedVal.Int(row.passed_at_ns),
+            bsqlite.OwnedVal.Int(row.skip_count.to_i64()),
         ]
     )?
+}
+
+test "runtime inputs and plugins participate in partial and full dependency keys" {
+    for ext in ["j2", "jinja", "jinja2", "tmpl", "tsv", "jsonl", "js", "css", "graphql", "proto"] {
+        assert is_runtime_input_file("templates/item.$ext", "item.$ext")
+        assert !is_runtime_input_file(".env.$ext", ".env.$ext")
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("btest-plugin-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let path = "tests/unit/test_value.py"
+        std.sys.Fs.make_dir_all("$root/tests/unit")?
+        std.sys.write_text("$root/$path", "def test_value(): pass\n")?
+        std.sys.write_text("$root/conftest.py", "pytest_plugins = ['plugin']\n")?
+        std.sys.write_text("$root/plugin.py", "VALUE = 1\n")?
+        let before = compute_module_deps(build_selected_graph(root, [path.clone()])?, path, "", "").0
+        assert !before.is_empty()
+        assert before == compute_module_deps(build_dep_graph(root)?, path, "", "").0
+        std.sys.write_text("$root/plugin.py", "VALUE = 2\n")?
+        assert before != compute_module_deps(build_selected_graph(root, [path.clone()])?, path, "", "").0
+    }
 }
 
 test "selected graph skips unrelated sources but preserves full keys through transitive and dynamic imports" {

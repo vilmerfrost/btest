@@ -22,7 +22,7 @@ btest run --help                                    # each command has its own h
 
 `run` checks every requested name before starting. If one name does not exist, no test runs and the exit code is `2`. The message lists close matches or names the nearest available module. Directories in `PYTHONPATH` count for imports and for `--module`.
 
-Pass standalone files such as `sub/tool.test.py` or `my-tool.py` explicitly. `run` loads their `unittest` cases from the file and keeps the path in cache keys and rerun commands. An empty unittest suite exits `5` even with `BTEST_OFF=1` for these paths. Use `pytest` for function tests. Stock pytest uses importlib mode for these paths unless you select another import mode. Automatic discovery patterns stay the same.
+Pass standalone files such as `sub/tool.test.py` or `my-tool.py` explicitly. `run` loads their `unittest` cases from the file and keeps the path in cache keys and rerun commands. An empty unittest suite exits `5` even with `BTEST_OFF=1` for these paths. Use `pytest` for function tests. Stock pytest uses importlib mode for these paths unless you select another import mode. For a node ID passed to `run`, the error includes a `btest pytest` command with the original arguments.
 
 ### Reproduce a failure that depends on test order
 
@@ -39,7 +39,7 @@ Ordered runs bypass the per-file pass cache and keep the full sequence in `rerun
 
 The default `--jobs auto` subtracts the one-minute load average from the online CPU count and rounds down. It keeps at least one worker and respects container and memory limits. Ten CPUs at load 1.5 leave eight workers. At load 8 they leave two. Use `--jobs N` for a fixed positive limit.
 
-Explicit module names go directly to their files. Missing names trigger a directory lookup for suggestions. When no top-level `tests/` directory exists, `btest graph` and `btest discover` automatically find nested `**/tests` subdirectories (skipping `.git`, `node_modules`, `.venv`, `target`, `dist`, `build`, `__pycache__`, and dot-directories) and exit `0` cleanly when no test files exist anywhere. `btest graph --json` bounds per-module dependency lists by default (`deps_truncated: true` when trimmed, keeping exact `dep_count` and `cache_key`); pass `--verbose`/`-v` for full edges or `--module NAME` to inspect specific modules. The dependency graph indexes filenames and reads reachable Python sources and runtime inputs. Dynamic imports and subprocesses still require the full source digest. Full runs and `--changed-from` retain complete discovery.
+Explicit module names go directly to their files. Missing names trigger a directory lookup for suggestions. `run`, `discover` and `graph` find `test_*.py` and `*_test.py` recursively under `tests/`. Without that directory they search nested `**/tests` directories (skipping `.git`, `node_modules`, `.venv`, `target`, `dist`, `build`, `__pycache__`, and dot-directories) through depth 16. Discovery warns on stderr when it skips a deeper directory. Empty `discover` and `graph` exit `0`. Empty `run` exits `5`. `btest graph --json` bounds per-module dependency lists by default (`deps_truncated: true` when trimmed, keeping exact `dep_count` and `cache_key`); pass `--verbose`/`-v` for full edges or `--module NAME` to inspect specific modules. The dependency graph indexes filenames and reads reachable Python sources and runtime inputs. Dynamic imports and subprocesses still require the full source digest. Full runs and `--changed-from` retain complete discovery.
 
 With spare workers, `run` in `embed` or `auto` can divide 24 or more independent, ordinary `unittest.TestCase` methods among up to four workers. A file splits only if btest can prove from its source that no test sees another test's state. It must import nothing but `unittest` and a short list of standard modules that hold no process state (`PURE_MODULES` in `sharding.blood`). Fixtures, module or class state, other base classes, repeated names, assignments to imported modules, `open`, `type(self)`, `subTest` and non-ASCII names all keep the file in one worker. So does a repository file that replaces one of those modules. Each worker imports the module. Very short tests can finish sooner with `--jobs 1`. Results, failures and progress merge into one module.
 
@@ -96,6 +96,8 @@ The second line ends with `(from cache)` when nothing had to run, and with `(1 o
 
 Failures go to stderr. Tests with the same root cause share one block with a count, runner frames are hidden, huge tracebacks and failure details are bounded cleanly while keeping top frames and trailing exceptions, and a list of all failed tests comes last. `--compact` prints one line per cause (file, line, exception, test names) and a `rerun:` command that keeps your other flags. `--summary-only` prints the result lines and the failed test names. `--verbose` adds full untouched tracebacks and full JSON details.
 
+`run` and `pytest` group skip reasons from executed tests, for example `skipped: "offline" x2`. Cached results keep separate pass and skip counts. A fully skipped module also reports `skip` in cached progress events. `--json --compact` keeps all totals and only failing modules in `results`. Use `--ledger PATH` for the full results alongside compact stdout.
+
 | Exit code | Meaning |
 |---:|---|
 | `0` | all tests passed |
@@ -127,7 +129,7 @@ Both `run` and `pytest` accept `-k EXPR` and `-x` (alias `--exitfirst`). Keyword
 
 For example, select one test with `btest pytest FILE.py::LoginTests::testLogin` or `btest pytest FILE.py::testLogin`. Paths are relative to `--repo` when supplied, otherwise to the process working directory. The `run` command rejects node IDs with exit `2`, as does `btest pytest` for individual parameter IDs. Missing pytest test paths exit `4`. Ordinary empty selections exit `5`. Use `BTEST_GATE_UNITS` for the comma-separated shard and selftest filter.
 
-`btest pytest --no-cache` skips opening the results database on a passing run. A failure still invalidates earlier passes in an existing database.
+`btest run --no-cache` and `btest pytest --no-cache` skip pass lookups and writes. You can run with an unwritable cache directory. A failing test still invalidates an earlier pass if the database exists and is writable. Cache errors include the path.
 
 Torture check #31 uses stock pytest, Python 3 and bpython to compare failing fixtures, passing controls, node IDs, relative paths and bypass behavior. It checks which engine ran and validates error details and warm cache counts. The virtual clock, watch and doctor checks allow five seconds of wall time to detect hangs. Their measured timings and the AOT speedup are diagnostic. The AOT check requires correct cold and warm outcomes, binary reuse and detection of a deliberate defect.
 
@@ -144,9 +146,9 @@ btest cache merge --out warm.pack --max-age-days 7 first.pack second.pack
 btest cache unpack --cache-shared --in warm.pack
 ```
 
-With `--cache-shared`, worktrees use one `btest-cache.sqlite` under `$XDG_CACHE_HOME/btest/<id>` or `$HOME/.cache/btest/<id>`. The ID hashes Git's absolute common directory. `--cache-dir` overrides the location. WAL setup and cache operations retry contention with jittered sleeps for up to 5000 ms per operation. If the cache stays busy, test runners warn and continue uncached. Rows keep distinct module and content key pairs. The new table starts cold when upgrading from a single-key database. Unchanged tests with the same environment, engine and platform can report zero execution time. Discovery and hashing still take time.
+With `--cache-shared`, worktrees use one `btest-cache.sqlite` under `$XDG_CACHE_HOME/btest/<id>` or `$HOME/.cache/btest/<id>`. The ID hashes Git's absolute common directory. `--cache-dir` overrides the location. WAL setup and cache operations retry contention with jittered sleeps for up to 5000 ms per operation. If the cache stays busy, test runners warn and continue uncached. Rows keep distinct module and content key pairs. The new table starts cold when upgrading from older rows that combined skips and passes. Unchanged tests with the same environment, engine and platform can report zero execution time. Discovery and hashing still take time.
 
-An explicit `--repo` directory can itself end in `.py`. For Python suites, `run`, `pytest` and `shard` accept `--changed-from REF`. The selection uses the merge base with HEAD plus staged, unstaged and untracked paths. It compares transitive imports and function hashes even on a cold machine. Tests that use subprocesses or dynamic Python imports or read Python sources and full-gate selftests conservatively depend on all source files. Any non-Python change or global runtime change, including `conftest.py`, requirements files, locks and project configuration, runs the full requested selection. CSV, HTML, XML and TXT files contribute to warm cache keys. Files named `.env*` are never read for hashing. A failed Git comparison exits 2. A valid comparison that removes every candidate exits 0 and reports `changed_from`, `impacted_count: 0` and `fallback_full: false`. Missing paths and originally empty suites retain their usual errors.
+An explicit `--repo` directory can itself end in `.py`. For Python suites, `run`, `pytest` and `shard` accept `--changed-from REF`. The selection uses the merge base with HEAD plus staged, unstaged and untracked paths. It compares transitive imports and function hashes even on a cold machine. Tests that use subprocesses or dynamic Python imports or read Python sources and full-gate selftests conservatively depend on all source files. Any non-Python change or global runtime change, including `conftest.py`, requirements files, locks and project configuration, runs the full requested selection. When a pytest path is inside the working directory and has no project marker, that directory is the project root. The graph follows helpers imported by ancestor `conftest.py` files and references such as `a.b.g()`. `pytest_plugins` triggers a full source digest. Runtime inputs include CSV, HTML, XML, TXT, J2, Jinja, Jinja2, TMPL, TSV, JSONL, JS, CSS, GraphQL and proto files. Pytest keys include `--no-conftest`, pool and rollback modes, and a SHA-256 digest of the DSN. Files named `.env*` are never read for hashing. A failed Git comparison exits 2. A valid comparison that removes every candidate exits 0 and reports `changed_from`, `impacted_count: 0` and `fallback_full: false`. Missing paths and originally empty suites retain their usual errors.
 
 Use `--progress-jsonl FILE` for one event per completed module or selftest. Each line has `module`, `status` (pass, fail, skip or error), `duration_us` and `cached`. A file starts fresh per invocation. Use `-` for events alone on stdout and `--ledger PATH` for the summary. Cache merge keeps the newest UTC `passed_at_ns` per module and content key. Omit `--max-age-days` to keep entries of any age. Older packs with monotonic timestamps can expire immediately when pruning is enabled.
 
@@ -160,6 +162,8 @@ btest pytest --python ../other-env/bin/python tests
 ```
 
 Imports come from the selected environment. The cache key holds its Python version, installed packages and loose modules, but no absolute path, so worktrees with equal environments share warm results. When that environment has pytest, `btest pytest` defaults to `--engine auto`; otherwise it defaults to `--engine bpy`. In `auto`, a file that is red in a Blood engine runs again with the environment's own pytest, and that result counts. `--engine bpy`, `--engine bpython` and `--strict-blood` never do this. A green result from a Blood engine is not checked again.
+
+`btest run --jobs N` runs independent VM modules in up to N workers. In `auto`, `embed` confirms a red VM result when CPython is available. An ordered run repeats the entire sequence. The VM uses C3 method resolution, enforces abstract methods, rounds ties to even and groups numeric digits with `,` or `_`. Missing standard library modules and unknown standard library attributes request fallback. Local source lookup checks all search paths before listing native extensions.
 
 ### pytest objects and Postgres
 
@@ -236,7 +240,7 @@ blood check && blood lint && blood test   # needs Blood 0.0.26 and a C compiler 
 blood build --release -o btest            # builds the native release binary (22.5 s cold, 2.59 GiB peak footprint)
 ./btest doctor --e2b                      # <10 ms E2B / container cgroup & pure-Blood readiness check
 ./btest mutate-check                      # 50/50 mutation gauntlet (0 false greens)
-./btest torture-check --all               # 43/43 adversarial torture suite
+./btest torture-check --all               # 44/44 adversarial torture suite
 ```
 
 Run `btest --help` for engines, exit codes and environment variables, and `btest COMMAND --help` for the flags of one command (`run`, `pytest`, `shard`, `selftests`, `canary`, `cache`, `doctor`, `watch`, `discover`, `graph`, `verify-parity`, `mutate-check`, `torture-check`, `probe-darwin`, `sandbox-pool-bench`, `clone-bench`, `sig-check`).
