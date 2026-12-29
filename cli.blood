@@ -3,7 +3,7 @@ namespace btest
 // Command line contract: one flag table per subcommand. `--help` prints the table and `check_args`
 // checks against the same table, so a flag cannot exist without help or be ignored in silence.
 
-pub const BTEST_VERSION: str = "1.5.1"
+pub const BTEST_VERSION: str = "1.5.2"
 
 const COMMANDS: str = "run pytest shard selftests canary cache doctor watch discover graph verify-parity mutate-check torture-check probe-darwin sandbox-pool-bench clone-bench sig-check"
 
@@ -52,7 +52,9 @@ fn flag_table(sub: str) -> str {
 --module NAME* | run this module; repeat for more. Test files, tests.NAME and PYTHONPATH modules work
 --filter TEXT | modules whose name contains TEXT
 --changed-from REF | only tests affected since REF, dirty files included
---jobs, -j N | parallel workers
+--jobs, -j N | workers (default auto uses available CPUs, N fixes the count)
+-k EXPR | case-insensitive test ID substrings with and, or, not, parentheses
+-x, --exitfirst | stop after the first failure or error
 --shard K/M | part K of M
 --offset N | skip the first N modules
 --limit N | stop after N modules
@@ -79,7 +81,9 @@ ${FLAGS_FLAKE.trim_start()}
         return """
 --repo DIR | repository (default: found from the first path)
 --changed-from REF | only tests affected since REF, dirty files included
---jobs, -j N | parallel workers
+--jobs, -j N | workers (default auto uses available CPUs, N fixes the count)
+-k EXPR | case-insensitive test ID substrings with and, or, not, parentheses
+-x, --exitfirst | stop after the first failure or error
 --noconftest, --no-conftest | do not load conftest.py
 --flake-only | only the hazard scan, no tests
 --platform darwin|linux | platform rules to apply
@@ -100,7 +104,7 @@ ${FLAGS_PG.trim_start()}
 --timings PATH | JSON timings for balance
 --units-filter CSV | only these units
 --changed-from REF | only tests affected since REF
---jobs N | parallel workers
+--jobs N | workers (default auto uses available CPUs, N fixes the count)
 --platform darwin|linux | platform rules to apply
 ${FLAGS_ENGINE.trim_start()}
 ${FLAGS_OUTPUT.trim_start()}
@@ -117,7 +121,7 @@ ${FLAGS_FLAKE.trim_start()}
 --only CSV | only these units
 --exclude CSV | not these units
 --first CSV | start these first
---jobs N | parallel workers
+--jobs N | workers (default auto uses available CPUs, N fixes the count)
 --fail-fast | stop at the first failure
 --engine NAME | bpy, auto or embed
 --platform darwin|linux | platform rules to apply
@@ -133,7 +137,7 @@ ${FLAGS_CACHE.trim_start()}
 --repo DIR | same as the REPO argument
 --parts CSV | only these parts
 --list | list the parts
---jobs N | parallel workers
+--jobs N | workers (default auto uses available CPUs, N fixes the count)
 --engine NAME | bpy, auto or embed
 --json | one JSON ledger on stdout
 --ledger PATH | write the JSON ledger to a file
@@ -234,12 +238,16 @@ Exit codes: 0 all passed · 1 a test failed · 2 bad flag, value, repository or 
 Off switch: BTEST_OFF=1 runs stock python3, pytest or bash instead.
 """
 
+const MODULE_EXAMPLES: str = """
+  btest test_a test_b --jobs auto --compact        pass multiple modules in ONE call, never loop per module
+  btest run --changed-from main --jobs auto --compact
+"""
+
 fn usage() -> str {
     """
 btest — use this instead of `python3 -m unittest` and `pytest`. Cached, parallel, one native binary.
 
-  btest test_login test_cart                       short form, from the repository root
-  btest run --repo . --module test_login --compact
+${MODULE_EXAMPLES.trim_end()}
   btest pytest tests/test_login.py::test_ok
 
 Commands (`btest COMMAND --help` lists the flags of each):
@@ -277,7 +285,8 @@ Environment:
 
 fn command_help(sub: str) -> str {
     let (intro, example, positional) = command_intro(sub)
-    let out = "btest $sub — $intro\n\nExample:\n  $example\n\nUsage: btest $sub"
+    let quick = if sub == "run" { "${MODULE_EXAMPLES.trim_end()}\n\n" } else { "" }
+    let out = "btest $sub — $intro\n\n${quick}Example:\n  $example\n\nUsage: btest $sub"
     if !positional.is_empty() { out.push(" $positional") }
     let table = flag_table(sub)
     if table.is_empty() { return "$out\n" }
@@ -437,6 +446,10 @@ fn check_args(args: Vec<str>) -> Result<Vec<str>, str> {
         }
         let arg = specs[at].1.clone()
         if arg.is_empty() {
+            if specs[at].0.contains("--exitfirst") {
+                if seen.contains("-x") { return .Err("btest $sub: $a given more than once (-x / --exitfirst). $hint") }
+                seen.push("-x")
+            }
             if inline is .Some(_) { return .Err("btest $sub: $a takes no value. $hint") }
             out.push(a)
             continue
@@ -445,11 +458,11 @@ fn check_args(args: Vec<str>) -> Result<Vec<str>, str> {
         if !specs[at].2 && seen.contains(label) {
             return .Err("btest $sub: $a given more than once. $hint")
         }
-        seen.push(label)
+        seen.push(label.clone())
         let value = match inline {
             .Some(v) => v.clone(),
             .None => {
-                if i >= args.len() || args[i].starts_with("--") {
+                if i >= args.len() || args[i].starts_with("--") || (a == "-k" && known.contains(args[i])) {
                     return .Err("btest $sub: missing value for $a ($arg). $hint")
                 }
                 i += 1
@@ -457,7 +470,18 @@ fn check_args(args: Vec<str>) -> Result<Vec<str>, str> {
             }
         }
         if value.is_empty() && a != "--python" { return .Err("btest $sub: missing value for $a ($arg). $hint") }
+        if a == "-k" && keyword_program(value) is .Err(why) {
+            return .Err("btest $sub: invalid -k expression: $why. $hint")
+        }
         let number: Option<u64> = try std.num.parse_u64(value)
+        if label == "--jobs" && value == "auto" {
+            out.push(a)
+            out.push(value)
+            continue
+        }
+        if label == "--jobs" && number is .Some(n) && n == 0 {
+            return .Err("btest $sub: $a needs a number >= 1 or auto. $hint")
+        }
         if arg == "N" && number.is_none() {
             return .Err("btest $sub: $a needs a number, got '$value'. $hint")
         }
@@ -559,7 +583,10 @@ test "every command has help with an example and a complete flag table" {
     }
     let main_help = usage()
     assert main_help.contains("use this instead of")
-    assert main_help.contains("btest test_login test_cart")
+    for h in [main_help.clone(), command_help("run")] {
+        assert h.contains("btest test_a test_b --jobs auto --compact")
+        assert h.contains("btest run --changed-from main --jobs auto --compact")
+    }
     for f in ["--no-cache", "--flake-check", "--compact", "--strict-blood"] {
         for sub in ["run", "pytest", "shard"] { assert check_args([sub.clone(), f.clone()]).is_ok() }
     }
@@ -584,7 +611,15 @@ test "unknown, repeated and incomplete flags are named" {
     assert refused(["run", "--platform", "beos"], "--platform must be darwin or linux")
     assert refused(["run", "--json=1"], "--json takes no value")
     assert refused(["discover", "extra"], "unexpected argument 'extra'")
-    assert refused(["pytest", "-k", "x"], "unknown flag '-k'")
+    for sub in ["pytest", "run"] {
+        assert check_args([sub.clone(), "-k", "x", "--exitfirst", "--jobs", "auto"]).is_ok()
+        assert refused([sub.clone(), "-k"], "-k")
+        assert refused([sub.clone(), "-k", "a", "-k", "b"], "-k given more than once")
+        assert refused([sub.clone(), "-x", "--exitfirst"], "given more than once")
+        for bad in ["", " ", "(", "x)", "(x", "not", "x or", "x and", "a b", "a and ()"] {
+            assert refused([sub.clone(), "-k", bad.clone()], "-k")
+        }
+    }
     match check_args(["run", "--module=test_a", "--module", "test_b", "test_c", "--no-cache", "-j", "2"]) {
         .Ok(got) => {
             assert find_flags(got, "--module") == ["test_a", "test_b", "test_c"]

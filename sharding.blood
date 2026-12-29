@@ -1,0 +1,65 @@
+namespace btest
+
+// Only plain TestCase classes with independent methods qualify. Never split a
+// custom loader, shared setup, dynamic class, isolated subprocess or fixture file.
+fn shard_safe(src: str) -> bool {
+    for unsafe in ["setUpModule", "tearDownModule", "setUpClass", "tearDownClass", "setup_module",
+        "teardown_module", "fixture", "load_tests", "addModuleCleanup", "addClassCleanup", "global ",
+        "globals(", "setattr(", "exec(", "subTest(", "sys.modules", "os.environ", "self.__class__",
+        "pthread_sigmask", "os.kill(", "os.fork(", "resource.setrlimit", "multiprocessing", "ctypes",
+        "'''", "\"\"\"", "\t", "\\", ";"] {
+        if src.contains(unsafe) { return false }
+    }
+    let in_class = false
+    for line in src.lines() {
+        let t = line.trim()
+        if t.is_empty() || t.starts_with("#") { continue }
+        if line.starts_with("        ") { continue }
+        if line.starts_with("    ") && in_class {
+            if t.starts_with("def test_") || t.starts_with("@unittest.skip") || t == "@unittest.expectedFailure" { continue }
+            return false
+        }
+        if t.starts_with("class ") && (t.ends_with("(unittest.TestCase):") || t.ends_with("(TestCase):")) {
+            in_class = true
+            continue
+        }
+        if !in_class && (t.starts_with("import ") || t == "from unittest import TestCase" || t == "from time import sleep") { continue }
+        return false
+    }
+    in_class
+}
+
+fn plan_shards(mut units: Vec<WorkUnit>, indices: Vec<u64>, jobs: u64) -> u64 needs { std.sys.Fs } {
+    if units.len() >= jobs { return 0 }
+    let spare = jobs - units.len()
+    let extra: u64 = 0
+    for idx in indices {
+        let u = units[idx]
+        if extra == spare { break }
+        if u.kind != "module" || u.external || u.test_count < 24 || !u.filter.selection.expr.is_empty() { continue }
+        let source: Option<str> = try std.sys.Fs.read_text(u.full_path)
+        let .Some(src) = source else { continue }
+        if !shard_safe(src) { continue }
+        let add = std.num.min(3u64, spare - extra)
+        units[idx].filter.parts = 1 + add
+        extra += add
+    }
+    extra
+}
+
+@derive(Copy)
+struct EmbedSlot {
+    index: u64
+    part: u64
+}
+
+test "shared module, class and fixture lifetimes always veto splitting" {
+    let src = "import unittest\nclass Case(unittest.TestCase):\n    def test_one(self): pass\n"
+    assert shard_safe(src)
+    for prefix in ["def setUpModule (): pass", "def tearDownModule(): pass", "def load_tests(*args): pass",
+        "@pytest.fixture( scope = 'module' )", "@pytest.fixture(\n scope=\"session\")", "from pytest import fixture as shared"] {
+        assert !shard_safe("$prefix\n$src")
+    }
+    assert !shard_safe("${src}    def setUpClass(cls): pass\n")
+    assert !shard_safe("${src}    def test_state(self): global shared\n")
+}

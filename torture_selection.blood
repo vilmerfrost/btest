@@ -1,0 +1,99 @@
+namespace btest.torture
+
+fn selection_probe(exe: str, root: str, args: Vec<str>, code: u8, want: Vec<str>) -> str
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.argv_command(["env", "-u", "VIRTUAL_ENV", "-u", "BTEST_PYTHON", "PYTHONDONTWRITEBYTECODE=1", exe.clone()])
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    std.sys.arg(mut cmd, "--cache-dir")
+    std.sys.arg(mut cmd, "$root/cache")
+    cmd.cwd = root.clone()
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd.timeout_ns = 30000000000
+    let r = std.sys.Process.run_status(cmd)?
+    let output = "${r.stdout}\n${r.stderr}"
+    let wrong = r.status != (std.sys.Exit.Code { code })
+    for needle in want { if !output.contains(needle) { wrong = true } }
+    if wrong { return "expected exit $code and ${std.text.join(want, ", ")} from ${std.text.join(args, " ")}: $output" }
+    ""
+}
+
+fn run_torture_35(exe: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("btest-selection-")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let root = std.path.resolve(tmp.path())?
+    std.sys.Fs.make_dir_all("$root/tests")?
+    let head = "import unittest\nclass Case(unittest.TestCase):\n"
+    let giant = head.clone()
+    for i in 100u64..220 { giant.push("    def test_$i(self): pass\n") }
+    std.sys.write_text("$root/tests/test_giant.py", giant)?
+    let probe = selection_probe(exe, root, ["test_giant", "--engine", "embed", "-j", "4", "--no-cache"], 0,
+        ["jobs=4", "ran 1 of 1 requested modules", "pass=120  fail=0  error=0  skip=0"])?
+    if !probe.is_empty() { return .Err(probe) }
+    let defect = giant.replace("test_162(self): pass", "test_162(self): self.fail('third shard')")
+    std.sys.write_text("$root/tests/test_giant.py", defect)?
+    for jobs in ["1", "4"] {
+        probe = selection_probe(exe, root, ["test_giant", "--engine", "embed", "--jobs", jobs.clone(), "--compact"], 1,
+            ["jobs=$jobs", "ran 1 of 1 requested modules", "pass=119  fail=1  error=0  skip=0", "test_giant.Case.test_162", "third shard"])?
+        if !probe.is_empty() { return .Err(probe) }
+    }
+    let mixed = defect.replace("test_112(self): pass", "test_112(self): self.skipTest('skip')").replace("test_111(self): pass", "test_111(self): raise ValueError('bad')")
+    std.sys.write_text("$root/tests/test_giant.py", mixed)?
+    probe = selection_probe(exe, root, ["test_giant", "--engine", "auto", "-j", "4", "--compact"], 1,
+        ["jobs=4", "pass=117  fail=1  error=1  skip=1", "test_111", "test_162"])?
+    if !probe.is_empty() { return .Err(probe) }
+    std.sys.write_text("$root/tests/test_giant.py", "def setUpModule(): pass\n$giant")?
+    probe = selection_probe(exe, root, ["test_giant", "--engine", "embed", "-j", "4", "--no-cache"], 0, ["jobs=1", "pass=120"])?
+    if !probe.is_empty() { return .Err(probe) }
+
+    let red = "${head}    def test_a(self): self.fail('one')\n    def test_b(self): pass\n    def test_c(self): self.fail('two')\n"
+    std.sys.write_text("$root/tests/test_red.py", red)?
+    for engine in ["bpy", "embed", "auto"] {
+        let run: Vec<str> = ["run", "--engine", engine.clone(), "--module", "test_red", "--jobs", "auto"]
+        let args = run.clone()
+        args.push("-k")
+        args.push("CASE and (test_B or absent) and not test_c")
+        probe = selection_probe(exe, root, args, 0, ["pass=1  fail=0"])?
+        if !probe.is_empty() { return .Err(probe) }
+        args = run.clone()
+        args.push("--exitfirst")
+        probe = selection_probe(exe, root, args, 1, ["pass=0  fail=1  error=0", "--exitfirst"])?
+        if !probe.is_empty() { return .Err(probe) }
+        probe = selection_probe(exe, root, run, 1, ["pass=1  fail=2"])?
+        if !probe.is_empty() { return .Err(probe) }
+    }
+    std.sys.write_text("$root/tests/test_items.py", "import pytest\n@pytest.mark.parametrize('n', [10, 20])\ndef test_number(n):\n    assert n == 10\ndef test_tail():\n    assert False\n")?
+    let cases: Vec<(Vec<str>, u8, Vec<str>)> = [
+        (["-k", "NUMBER and 10"], 0, ["pass=1  fail=0"]),
+        (["-k", "absent"], 5, ["no tests collected"]),
+        (["-k", "number or tail", "-x"], 1, ["pass=1  fail=1", "-k", "-x"]),
+        ([], 1, ["pass=1  fail=2"]),
+        (["-k", "x and ("], 2, ["invalid -k"]),
+        (["-x", "--exitfirst"], 2, ["given more than once"]),
+    ]
+    for (flags, code, want) in cases {
+        let args: Vec<str> = ["pytest", "tests/test_items.py", "--engine", "bpy"]
+        for flag in flags { args.push(flag.clone()) }
+        probe = selection_probe(exe, root, args, code, want)?
+        if !probe.is_empty() { return .Err(probe) }
+    }
+    std.sys.write_text("$root/tests/test_custom.py", "import pytest\nclass TestGroup:\n    @pytest.mark.parametrize('n', [1, 2], ids=['violet', 'gold'])\n    def test_choice(self, n):\n        assert n == 1\nclass TestOther:\n    def setup_class(self): raise ValueError('unselected')\n    def test_bad(self): assert False\n")?
+    probe = selection_probe(exe, root, ["pytest", "tests/test_custom.py", "--engine", "bpy", "-k", "GROUP and Violet"], 0, ["pass=1  fail=0"])?
+    if !probe.is_empty() { return .Err(probe) }
+    for i in 0u64..6 { std.sys.write_text("$root/tests/test_queue_$i.py", red)? }
+    for sub in ["pytest", "run"] {
+        let args: Vec<str> = [sub.clone(), "--engine", if sub == "run" { "embed" } else { "bpy" }, "--jobs", "2", "-x", "--json"]
+        for i in 0u64..6 { args.push("tests/test_queue_$i.py") }
+        let cmd = std.sys.argv_command([exe.clone()])
+        for a in args { std.sys.arg(mut cmd, a) }
+        cmd.cwd = root.clone()
+        cmd.stdout = .Capture
+        cmd.stderr = .Capture
+        cmd.timeout_ns = 30000000000
+        let r = std.sys.Process.run_status(cmd)?
+        let view = std.json.decode<RunView>(r.stdout.trim()) catch { std.json.Bad { .. } => return .Err("$sub parallel: ${r.stderr}") }
+        if r.status != (std.sys.Exit.Code { code: 1 }) || view.modules_executed == 0 || view.modules_executed > 2
+            || view.tests_passed != 0 || view.tests_failed != view.modules_executed { return .Err("$sub failed to stop the queue: ${r.stdout}") }
+    }
+    .Ok("120 tests, shard three defect, shared setup, -k, -x, cache and parallel stop")
+}

@@ -10,19 +10,28 @@ btest runs Python and Blood test suites in a single native [Blood](https://blood
 Use `btest` instead of `python3 -m unittest` and `pytest`:
 
 ```sh
-btest test_login test_cart                          # short form of `btest run --module ... --module ...`
-btest run --repo . --module test_login --compact    # one line per different failure
+btest test_a test_b --jobs auto --compact           # pass all modules in one call, never loop per module
+btest run --changed-from main --jobs auto --compact
+btest pytest tests/ -k 'login and (valid or expired)' -x
 btest pytest tests/test_login.py::test_ok
 btest run --help                                    # each command has its own help page
 ```
 
-`run` executes every requested module. If one name does not exist, no test runs and the exit code is `2`. The message lists close matches or names the nearest available module. Directories in `PYTHONPATH` count for imports and for `--module`.
+`run` checks every requested name before starting. If one name does not exist, no test runs and the exit code is `2`. The message lists close matches or names the nearest available module. Directories in `PYTHONPATH` count for imports and for `--module`.
+
+### Worker count and discovery
+
+The default `--jobs auto` subtracts the one-minute load average from the online CPU count and rounds down. It keeps at least one worker and respects container and memory limits. Ten CPUs at load 1.5 leave eight workers. At load 8 they leave two. Use `--jobs N` for a fixed positive limit.
+
+Explicit module names go directly to their files. Missing names trigger a directory lookup for suggestions. The dependency graph indexes filenames and reads reachable Python sources and runtime inputs. Dynamic imports and subprocesses still require the full source digest. Full runs and `--changed-from` retain complete discovery.
+
+With spare workers, `run` in `embed` or `auto` can divide 24 or more independent, ordinary `unittest.TestCase` methods among up to four workers. Shared setup, fixtures, custom loaders and uncertain class layouts keep the file together. Each worker imports the module. Use `--jobs 1` if tests rely on execution order or shared external state. Results, failures and progress merge into one module.
 
 An explicit module selects Python even in a Blood package with no `tests/` directory. Run `btest run --blood-pkg .` separately to test the Blood package.
 
 | Engine | Python | Use it for | Limits |
 |---|---|---|---|
-| `auto` (default of `run`) | as below | everyday runs | tries `bpython`, else `bpy`; a file that needs more runs again in `embed`, with a one-line notice |
+| `auto` (default of `run`) | as below | everyday runs | tries `bpython`, else `bpy`, with a notice on fallback to `embed`. Filtered or sharded unittest runs use `embed` unless strict mode applies |
 | `bpython` | 3.12, VM in Blood | whole standard library, `conftest.py` | no native `ctypes` calls, no C extensions |
 | `embed` | your own CPython | any version, any package | slowest start |
 | `bpy` | small Python 3 VM | fastest start, least memory | a subset of the standard library |
@@ -51,6 +60,10 @@ Failures go to stderr. Tests with the same root cause share one block with a cou
 `BTEST_BPY_MAX_STEPS` sets the step limit of the `bpy` engine per file (`0`: no limit). Tests in `bpy` write files as CPython does: in place, through symlinks, with the normal file mode and the same error classes.
 
 ### Python test selection
+
+Both `run` and `pytest` accept `-k EXPR` and `-x` (alias `--exitfirst`). Keywords match case-insensitive substrings in paths, module names, classes, test names and parameter IDs. Quote expressions containing spaces. Parentheses group terms. Precedence is `not`, then `and`, then `or`. Invalid expressions exit `2`. No matches exit `5`.
+
+`-x` stops a failing file and closes the work queue. Workers already running finish their current work. Both flags bypass the pass cache and stay in the rerun command. Use `auto`, `embed` or `bpy`. For pytest, `auto` uses `bpy` with these flags and passes the same selection to stock pytest on fallback or confirmation. For unittest, `auto` uses `embed` with these flags or `bpy` under `--strict-blood`.
 
 `btest pytest tests`, `btest shard` and `btest run --engine bpython` collect functions and methods starting with `test`, inherited methods, nested `Test*` classes and `unittest.TestCase` subclasses of any name. Plain test classes with custom constructors are excluded. Module and class hooks, fixture teardown, subtests, unexpected successes and failing cleanups affect the exit status. A new collection version invalidates older cached results. Empty modules cannot produce cached passes.
 
@@ -100,7 +113,7 @@ In `--engine bpy`, `import psycopg` is a Postgres Wire v3 client in Blood. It co
 
 The loopback Postgres server in `btest`'s own tests also knows `CREATE EXTENSION vector`, `vector(N)` columns, `<->`, `<=>`, `<#>` and `<+>`, roles, `GRANT`/`REVOKE`, `SET LOCAL ROLE`, `set_config`/`current_setting`, and row security with permissive and restrictive policies. It stores rows in `bsqlite` and is a test server, not PostgreSQL: roles belong to one database, and policies with subqueries, column privileges, arrays and functions return SQLSTATE `0A000`.
 
-All execution stages (Stages 1–3 + Stage 4A/4B/4C + Stage 5 + Stage 6 + Stage 7B) are live in `btest` `1.5.1` on Blood `0.0.26` (`0` lint findings, `96/96` Blood tests, `50/50` mutation detection, `34/34` adversarial torture checks):
+All execution stages (Stages 1–3 + Stage 4A/4B/4C + Stage 5 + Stage 6 + Stage 7B) are live in `btest` `1.5.2` on Blood `0.0.26` (`0` lint findings, `103/103` Blood tests, `50/50` mutation detection, `35/35` adversarial torture checks):
 
 - **Stage 1 (`--engine embed`):** Single embedded `libpython` with `VExec` in-process subprocess virtualization, persistent macOS Seatbelt micro-child pool (`~17–75 µs/probe`), APFS `clonefile` / Linux reflink CoW fixtures, parallel AST discovery, transitive `bsqlite` skip cache, and native `--blood-pkg` passthrough. Verified at **100% parity across 1,271 real modules (`22,494` test/subtest outcomes)** with **0 false greens, 0 false reds** and **3.8x** aggregate cold speedup (**141.6x** warm).
 - **Stage 2 (`--engine bpy`, default via `--engine auto`):** Pure-Blood Python `.py` compiler, CPython `.pyc` `marshal` v4 decoder, zero-GC bytecode VM, and Blood-native stdlib (`unittest`/`mock`, `json`, `re`->`regex`, `sqlite3`->`bsqlite`, `os`/`pathlib`/`tempfile`/`io`, `hashlib`/`base64`/`collections`/`itertools`/`functools`/`dataclasses`/`datetime`). Runs pure-Python suites with **`libpython_loaded=false`**, `0` `python3` spawns, and **`9–10 MB` RSS** (`3.1x` batch / up to `8.1x` per-module speedup), falling back transparently to Stage 1 only on C extensions.
@@ -149,7 +162,7 @@ Measured on Apple Silicon macOS (Blood `0.0.23`–`0.0.25` release builds) again
 - **E2B-native runner, pure-Blood `pytest` & Postgres Wire v3:** `btest doctor --e2b` runs in **11.5 ms** at **2.7 MB** RSS (`libpython_loaded=false`); portable SHA-256 shard packs (`2,958 B`, 0 host paths) wake fresh ephemeral VMs at **0.00 ms exec**; pure-Blood `btest pytest` + `bpy_pg` (`SCRAM-SHA-256`, Extended Query, `--pg-pool`) runs at **7–8 MB** RSS with **0** `python3` spawns and **10.9x** single-module / **27.0x** warm speedup on real `pytest` modules.
 - **Pure-Blood `selftests`, Linux `bwrap_pool` & `canary`:** Read-only `132`-unit `selftests --units` discovery finishes in **7.46 ms** at **4.05 MB** RSS (**315.4x** faster than Bash); warm `bsqlite` hits execute in **0.00 ms** for both `selftests` (**21.8x**) and 8-part `canary` (**11.3x**) with `libpython_loaded=false` and `BTEST_OFF=1` stock output and exit status for `pytest` and `selftests`, with exit `78` for `shard` and `canary`.
 - **Turbo cold Docker Postgres (`--pg-tx-rollback` + `--jobs N`):** Transparent `BEGIN`/`SAVEPOINT`/`ROLLBACK` isolation + migration-hashed persistent warm templates + pre-authenticated TCP workers run a 160-test real unmodified `pgvector/pgvector:pg17` SQL suite **`10.0x–12.4x`** faster cold on disk PG17 (`0.671 s` vs `8.332 s` stock `pytest -n 0`) and **`13.4x–18.5x`** faster cold on stock `tmpfs` PG17 (`0.263 s` vs `4.857 s` `-n 0` / `10.4x` vs `-n 8`, `8.2 MB` footprint, `libpython_loaded=false`).
-- **Zero false greens:** `1,271/1,271` monorepo modules (`22,494` outcomes), **`238/270` (`88.1%`)** real Docker `pgvector:pg17` full-`conftest.py` pure-Blood `bpython` + `bpy_pg` green modules (`636/636` 1:1 stock `pytest` parity on 40-module real DB+unit+crypto+pydantic slice, `libpython_loaded=false`, `0` `python3` spawns, `1,069x` warm speedup), `50/50` `mutate-check`, and `34/34` `torture-check --all`. [All measurements](BENCHMARKS.md)
+- **Zero false greens:** `1,271/1,271` monorepo modules (`22,494` outcomes), **`238/270` (`88.1%`)** real Docker `pgvector:pg17` full-`conftest.py` pure-Blood `bpython` + `bpy_pg` green modules (`636/636` 1:1 stock `pytest` parity on 40-module real DB+unit+crypto+pydantic slice, `libpython_loaded=false`, `0` `python3` spawns, `1,069x` warm speedup), `50/50` `mutate-check`, and `35/35` `torture-check --all`. [All measurements](BENCHMARKS.md)
 
 ## Build & Verify
 
@@ -165,7 +178,7 @@ blood check && blood lint && blood test   # needs Blood 0.0.26 and a C compiler 
 blood build --release -o btest            # builds the native release binary (22.5 s cold, 2.59 GiB peak footprint)
 ./btest doctor --e2b                      # <10 ms E2B / container cgroup & pure-Blood readiness check
 ./btest mutate-check                      # 50/50 mutation gauntlet (0 false greens)
-./btest torture-check --all               # 34/34 adversarial torture suite
+./btest torture-check --all               # 35/35 adversarial torture suite
 ```
 
 Run `btest --help` for engines, exit codes and environment variables, and `btest COMMAND --help` for the flags of one command (`run`, `pytest`, `shard`, `selftests`, `canary`, `cache`, `doctor`, `watch`, `discover`, `graph`, `verify-parity`, `mutate-check`, `torture-check`, `probe-darwin`, `sandbox-pool-bench`, `clone-bench`, `sig-check`).

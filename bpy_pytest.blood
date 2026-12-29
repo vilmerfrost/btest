@@ -15,6 +15,7 @@ pub enum PooledPytestOutcome {
 }
 
 pub struct PytestFileRequest {
+    pub selection: btest.TestSelection = btest.TestSelection {}
     pub repo: str
     pub module_name: str
     pub rel_path: str
@@ -2093,6 +2094,14 @@ fn expand_parametrize(mut vm: Vm, fn_val: PyVal) -> Result<Vec<ParamCase>, VmErr
         let names = parse_parametrize_argnames(vm, parts[0])
         if names.is_empty() { continue }
         let argvalues = vm_to_vec(mut vm, parts[1])?
+        let ids: Vec<PyVal> = []
+        if parts.len() > 2 && !(parts[2] is PyVal.NoneVal) {
+            if !(parts[2] is PyVal.Obj(obj) && (vm.heap[obj] is HeapObj.List(_) || vm.heap[obj] is HeapObj.Tuple(_))) {
+                return .Err(VmErr.Unsupported("parametrize ids must be a list or tuple"))
+            }
+            ids = vm_to_vec(mut vm, parts[2])?
+            if !ids.is_empty() && ids.len() != argvalues.len() { return .Err(VmErr.Unsupported("parametrize ids length mismatch")) }
+        }
 
         let next_cases: Vec<ParamCase> = []
         let vi: u64 = 0
@@ -2112,6 +2121,7 @@ fn expand_parametrize(mut vm: Vm, fn_val: PyVal) -> Result<Vec<ParamCase>, VmErr
                 row_vals = vm_to_vec(mut vm, av)?
             }
 
+            if custom_id.is_empty() && vi < ids.len() && !(ids[vi] is PyVal.NoneVal) { custom_id = py_str(vm, ids[vi]) }
             let label = if !custom_id.is_empty() {
                 custom_id
             } else {
@@ -2267,7 +2277,77 @@ pub fn vm_populate_sys_path(
     vm.sys_path = new_sp
 }
 
+// Collect keyword-selected cases before setup hooks. Save expanded rows so
+// parameter generators are consumed exactly once, even when no row matches.
+fn select_cases(mut vm: Vm, req: PytestFileRequest, name: str, func: PyVal, mut cnt: PytestRunCounters) -> Result<bool, VmErr>
+    needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let cases = expand_parametrize(mut vm, func)?
+    cases.retain(|pc| {
+        let id = if pc.id_suffix.is_empty() { name.clone() } else { "$name[${pc.id_suffix}]" }
+        req.selection.matches(req.rel_path, id)
+    })
+    let found = !cases.is_empty()
+    cnt.selected.insert(name.clone(), move cases)
+    .Ok(found)
+}
+
+fn selected_cases(mut vm: Vm, name: str, func: PyVal, mut cnt: PytestRunCounters) -> Result<Vec<ParamCase>, VmErr>
+    needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    if cnt.selected.remove(name) is .Some(rows) { return .Ok(rows) }
+    expand_parametrize(mut vm, func)
+}
+
+fn filter_collected(mut vm: Vm, req: PytestFileRequest, mut funcs: Vec<(str, PyVal)>, mut classes: Vec<(str, u64)>, mut cnt: PytestRunCounters)
+    -> Result<(), VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let keep = Set.new<str>()
+    for (name, f) in funcs {
+        if select_cases(mut vm, req, "${req.module_name}::$name", f, mut cnt)? { let _ = keep.insert(name.clone()) }
+    }
+    funcs.retain(|p| keep.contains(p.0))
+    let selector = node_selector(req.module_name)
+    for (name, cid) in classes {
+        for method in selected_methods(vm, cid, name, selector) {
+            if is_test_case(vm, cid) {
+                if req.selection.matches(req.rel_path, "${req.module_name}.$name.$method") { let _ = keep.insert(name.clone()) }
+                continue
+            }
+            let .Some(raw) = py_class_lookup_attr(vm, cid, method) else { continue }
+            let func = raw.clone()
+            if raw is PyVal.Obj(id) && id < vm.heap.len() {
+                match vm.heap[id] {
+                    HeapObj.StaticMethod(f) => func = f.clone(),
+                    HeapObj.ClassMethod(f) => func = f.clone(),
+                    _ => ()
+                }
+            }
+            if select_cases(mut vm, req, "${req.module_name}::$name::$method", func, mut cnt)? { let _ = keep.insert(name.clone()) }
+        }
+    }
+    classes.retain(|p| keep.contains(p.0))
+    .Ok(())
+}
+
+test "exitfirst stops on errors and failures and lets skips pass" {
+    let cnt = PytestRunCounters { selection: btest.TestSelection { exitfirst: true }, path: "", passed: 0, failed: 0, errors: 0, skipped: 0, outcomes: [] }
+    pytest_record_outcome(mut cnt, "skip", "skip", 0, "")
+    assert !stopped(cnt)
+    pytest_record_outcome(mut cnt, "error", "error", 0, "")
+    assert stopped(cnt)
+    cnt.errors = 0
+    pytest_record_outcome(mut cnt, "failure", "fail", 0, "")
+    assert stopped(cnt)
+    cnt.selection.exitfirst = false
+    assert !stopped(cnt)
+}
+
+fn stopped(cnt: PytestRunCounters) -> bool {
+    cnt.selection.exitfirst && (cnt.failed > 0 || cnt.errors > 0)
+}
+
 struct PytestRunCounters {
+    selected: Map<str, Vec<ParamCase>> = Map.new<str, Vec<ParamCase>>()
+    selection: btest.TestSelection
+    path: str
     passed: u64
     failed: u64
     errors: u64
@@ -2424,7 +2504,8 @@ fn pytest_run_top_funcs(
     mut cnt: PytestRunCounters
 ) -> Option<str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
     for (fname, fval) in top_funcs {
-        let cases = match expand_parametrize(mut vm, fval) {
+        if stopped(cnt) { break }
+        let cases = match selected_cases(mut vm, "${req.module_name}::$fname", fval, mut cnt) {
             .Ok(cs) => cs,
             .Err(VmErr.Unsupported(u)) => return .Some(u),
             .Err(VmErr.PyExc(ex)) => {
@@ -2440,6 +2521,7 @@ fn pytest_run_top_funcs(
 
         for pc in cases {
             let tid = if pc.id_suffix.is_empty() { "${req.module_name}::$fname" } else { "${req.module_name}::$fname[${pc.id_suffix}]" }
+            if stopped(cnt) { break }
             if is_skip {
                 pytest_record_outcome(mut cnt, tid, "skip", 0, skip_reason)
                 continue
@@ -2597,6 +2679,7 @@ fn pytest_run_test_classes(
     let mod_label = req.module_name.clone()
     let selector = node_selector(mod_label)
     for (cls_name, cid) in test_classes {
+        if stopped(cnt) { break }
         let label = "$mod_label::$cls_name"
         if !pytest_hook(mut vm, PyVal.Obj(cid), "setup_class", label, mut cnt) { continue }
         if is_test_case(vm, cid) {
@@ -2609,6 +2692,7 @@ fn pytest_run_test_classes(
         let cls_skip = py_truthy(vm, get_func_or_obj_attr(vm, PyVal.Obj(cid), "_pytest_skip") ?? PyVal.Bool(false))
         let cls_skip_reason = py_str(vm, get_func_or_obj_attr(vm, PyVal.Obj(cid), "_pytest_skip_reason") ?? PyVal.Str("skipped"))
         for mname in selected_methods(vm, cid, cls_name, selector) {
+            if stopped(cnt) { break }
             let .Some(raw) = py_class_lookup_attr(vm, cid, mname) else { continue }
             let mval = raw.clone()
             let is_static = false
@@ -2620,7 +2704,7 @@ fn pytest_run_test_classes(
                     _ => ()
                 }
             }
-            let cases = match expand_parametrize(mut vm, mval) {
+            let cases = match selected_cases(mut vm, "$mod_label::$cls_name::$mname", mval, mut cnt) {
                 .Ok(cs) => cs,
                 .Err(VmErr.Unsupported(u)) => return .Some(u),
                 .Err(VmErr.PyExc(ex)) => {
@@ -2635,6 +2719,7 @@ fn pytest_run_test_classes(
 
             for pc in cases {
                 let tid = if pc.id_suffix.is_empty() { "$mod_label::$cls_name::$mname" } else { "$mod_label::$cls_name::$mname[${pc.id_suffix}]" }
+                if stopped(cnt) { break }
                 if m_skip {
                     pytest_record_outcome(mut cnt, tid, "skip", 0, m_skip_reason)
                     continue
@@ -2840,9 +2925,16 @@ fn pytest_run_module(
 
     let mod_scope = scope_state_new_at(vm.pg_conns.len())
     let ses_scope = scope_state_new_at(vm.pg_conns.len())
-    let cnt = PytestRunCounters { passed: 0, failed: 0, errors: 0, skipped: 0, outcomes: [] }
+    let cnt = PytestRunCounters { selection: req.selection.clone(), path: req.rel_path.clone(), passed: 0, failed: 0, errors: 0, skipped: 0, outcomes: [] }
 
     let fallback: Option<str> = .None
+    if !req.selection.expr.is_empty() {
+        match filter_collected(mut vm, req, mut top_funcs, mut test_classes, mut cnt) {
+            .Ok(_) => ()
+            .Err(VmErr.Unsupported(reason)) => return BpyModuleOutcome.Fallback(reason)
+            .Err(VmErr.PyExc(ex)) => return pytest_make_import_err(req, t0, "collection", format_py_exception(vm, ex))
+        }
+    }
     if (!top_funcs.is_empty() || !test_classes.is_empty()) && pytest_hook(mut vm, PyVal.Obj(mod_id), "setup_module", req.module_name, mut cnt) {
         fallback = pytest_run_top_funcs(mut vm, req, top_funcs, fixtures, mut mod_scope, mut ses_scope, mut cnt)
         if fallback.is_none() {

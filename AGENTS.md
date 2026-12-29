@@ -26,10 +26,11 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 - `bloodtools doctor` to verify toolchain and installed suite health
 
 ## Repo-Specific Notes (`btest`)
-- **Version:** `btest 1.5.1`. Keep `BTEST_VERSION` in `cli.blood` equal to `package.blood`. It is part of the cache key, so raise it when an engine can judge a test differently.
+- **Version:** `btest 1.5.2`. Keep `BTEST_VERSION` in `cli.blood` equal to `package.blood`. It is part of the cache key, so raise it when an engine can judge a test differently.
 - **Key commands:**
-  - `btest test_x test_y` (short form of `run --module`)
-  - `btest run --repo . --engine embed --module test_x --compact`
+  - `btest test_a test_b --jobs auto --compact` (send all modules in one call, never loop per module)
+  - `btest run --changed-from main --jobs auto --compact`
+  - `btest pytest tests/ -k "login and not slow" -x`
   - `btest run --repo .`
   - `btest run --blood-pkg .`
   - `btest pytest tests/ --pg-pool --jobs 8 --compact`
@@ -44,11 +45,15 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 - **File writes in `bpy`:** use `py_write_file` (`bpy_stdlib_io.blood`), not `std.sys.Fs.write`. The latter replaces the file, sets mode `0600` and flushes the disk; CPython does none of these.
 - **Kill switch (`BTEST_OFF=1`):** Falls back to stock runners (`run` -> `python3`, `pytest` -> stock `pytest`, `selftests` -> stock `bash`) with inherited output and the real exit status. Missing runners, `shard` and `canary` exit `78`.
 - **Strict Blood & flake radar:** Use `--strict-blood` / `--no-fallback` to forbid engine fallback and `--flake-check` / `--flake-strict` / `--flake-only` for parallel-flake detection.
-- **Mechanical size & torture gates:** Keep top-level `fn`/`pub fn` `<= 450` lines (torture check `#27` mechanically enforces `<= 500` lines for top-level `fn`/`pub fn`). Run `./btest torture-check --all` (`34/34`, from a binary named `btest`) and `./btest mutate-check` (`50/50`) after behavioral changes.
+- **Mechanical size & torture gates:** Keep top-level `fn`/`pub fn` `<= 450` lines (torture check `#27` mechanically enforces `<= 500` lines for top-level `fn`/`pub fn`). Run `./btest torture-check --all` (`35/35`, from a binary named `btest`) and `./btest mutate-check` (`50/50`) after behavioral changes.
 - Never touch `logo/` or `LICENSE`. Stay 100% public-repo safe: zero personal local paths, private IPs, private client/repo names, or secrets.
 
 Torture #32 covers four-way cold starts and upgrades, concurrent shared WAL writes, fixture and dynamic import invalidation, cold `--changed-from` selection, progress events and cache pack pruning. Preserve normal exits 4 and 5. Only an explicit comparison with no affected candidates may return 0 for an empty selection.
 
 Torture #33 (`torture_venv_pg.blood`) covers `.venv` detection, `--python`, the cache per environment, stock confirmation of a red file, attributes on `config` and `session`, conftest end hooks, pgvector order and values, settings, roles, row security and `psycopg` over TCP. Each part has a defect that must stay red.
 
-Torture #34 (`torture_cli.blood`) covers the contract for agents: every requested module runs, a missing module or an unknown, repeated or incomplete flag exits 2 and is named, every command has help, `(from cache)` is shown, red output is short but names every test, `rerun:` keeps every flag, and `ctypes` files fall back to `embed` with a notice.
+Torture #34 (`torture_cli.blood`) covers the contract for agents: every requested module runs by default, a missing module or an unknown, repeated or incomplete flag exits 2 and is named, every command has help, `(from cache)` is shown, red output is short but names every test, `rerun:` keeps every flag, and `ctypes` files fall back to `embed` with a notice.
+
+Torture #35 (`torture_selection.blood`) checks the 120-test split, a defect in shard three, mixed results, shared setup, keyword expressions, cache isolation and parallel fail-fast. Keep one result per module. Only independent `unittest` methods may split. Use `--jobs 1` for order-dependent tests.
+
+`--jobs auto` is the load-aware default. Explicit positive counts override it. Direct module discovery must preserve platform exclusions, transitive cache keys and full comparison graphs. For `run` and `pytest`, `-k` and `-x` bypass the pass cache. Keep both in reruns and stock confirmation. Reject malformed expressions and duplicate fail-fast aliases with exit 2. A keyword selection with no tests exits 5.

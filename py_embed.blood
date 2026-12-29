@@ -140,8 +140,16 @@ print(json.dumps({"lib": lib_path, "exe": sys.executable, "version": sys.version
 }
 
 fn call_python_raw(req_json: str) -> Option<str> needs { btest.shim.Shim } {
+    call_selected(req_json, "", false)
+}
+
+fn call_selected(req_json: str, filter: str, first: bool) -> Option<str> needs { btest.shim.Shim } {
     let out_len: u64 = 0
-    let rc = btest.shim.Shim.py_call(std.bytes.of_str(req_json).view_of(), mut out_len)
+    let rc = if filter.is_empty() && !first {
+        btest.shim.Shim.py_call(std.bytes.of_str(req_json).view_of(), mut out_len)
+    } else {
+        btest.shim.Shim.py_selected(std.bytes.of_str(req_json).view_of(), std.bytes.of_str(filter).view_of(), if first { 1 } else { 0 }, mut out_len)
+    }
     if rc != 0 {
         return .None
     }
@@ -166,7 +174,28 @@ pub struct EmbedConfig {
     pub no_network: bool
 }
 
+@derive(std.Json)
+pub struct SuiteFilter {
+    pub selection: btest.TestSelection = btest.TestSelection {}
+    pub path: str = ""
+    pub part: u64 = 0
+    pub parts: u64 = 1
+}
+
+// The loader owns collection, including inherited tests. Apply selection to actual IDs.
+@export("btest_match_id")
+pub fn match_id(filter: [u8], name: [u8], index: u64) -> i32 {
+    let raw = std.text.from_utf8_slice(filter) catch { std.Malformed { .. } => return -1 }
+    let id = std.text.from_utf8_slice(name) catch { std.Malformed { .. } => return -1 }
+    let plan = std.json.decode<SuiteFilter>(raw) catch { std.json.Bad { .. } => return -1 }
+    if id.contains("._FailedTest.") { return 1 }
+    if plan.parts == 0 { return -1 }
+    if index % plan.parts != plan.part { return 0 }
+    if plan.selection.matches(plan.path, id) { 1 } else { 0 }
+}
+
 pub struct RunTarget {
+    pub filter: SuiteFilter = SuiteFilter {}
     pub repo: str
     pub module_name: str
     pub script_path: str
@@ -302,7 +331,8 @@ pub fn run_module_inproc(target: RunTarget) -> ModuleRunResult needs { btest.shi
         cow_dir: target.cow_dir.clone(),
     }
     let req_s = std.json.encode(req)
-    let resp_opt = call_python_raw(req_s)
+    let filter = if target.filter.parts == 1 && target.filter.selection.expr.is_empty() { "" } else { std.json.encode(target.filter) }
+    let resp_opt = call_selected(req_s, filter, target.filter.selection.exitfirst)
     let sig_after = btest.shim.Shim.sigaction_hash()
     decode_module_response(target.module_name, resp_opt, sig_before != sig_after, target.cache_key, target.invalidated_by)
 }
@@ -321,6 +351,36 @@ pub fn run_selftest_inproc(target: RunTarget) -> ModuleRunResult needs { btest.s
     let resp_opt = call_python_raw(req_s)
     let sig_after = btest.shim.Shim.sigaction_hash()
     decode_module_response(target.module_name, resp_opt, sig_before != sig_after, target.cache_key, target.invalidated_by)
+}
+
+// Preserve one cache key, progress event and result per module.
+pub fn merge_part(mut dst: ModuleRunResult, move part: ModuleRunResult) {
+    dst.ok = dst.ok && part.ok
+    dst.passed += part.passed
+    dst.failed += part.failed
+    dst.errors += part.errors
+    dst.skipped += part.skipped
+    dst.duration_us = std.num.max(dst.duration_us, part.duration_us)
+    dst.path_mutated = dst.path_mutated || part.path_mutated
+    dst.sigaction_leaked = dst.sigaction_leaked || part.sigaction_leaked
+    dst.vexec_inproc += part.vexec_inproc
+    dst.vexec_real += part.vexec_real
+    dst.vexec_python_real += part.vexec_python_real
+    dst.vexec_sandbox_pool_hits += part.vexec_sandbox_pool_hits
+    for t in move part.tests { dst.tests.push(move t) }
+}
+
+pub fn check_parts(mut res: ModuleRunResult, expected: u64) {
+    res.tests.sort_by(|a, b| std.Ord.cmp(a.id, b.id))
+    if !res.ok { return }
+    let ids = Set.new<str>()
+    for t in res.tests { let _ = ids.insert(t.id.clone()) }
+    if ids.len() != expected || res.tests.len() != expected {
+        res.ok = false
+        res.errors += 1
+        res.tests.push(TestCaseOutcome { id: res.module.clone(), status: "error", duration_us: 0,
+            detail: "incomplete shard results: expected $expected distinct tests, received ${ids.len()}" })
+    }
 }
 
 pub fn shutdown_embedded_python() needs { btest.shim.Shim } {
