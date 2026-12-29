@@ -2893,6 +2893,14 @@ fn pytest_finish_pooled(
     }
 }
 
+fn pytest_attach_pool(mut vm: Vm, move pc: btest.pg.PgConn) {
+    vm.pg_conns.push(move pc)
+    vm.pg_closed.push(true)
+    vm.pg_row_mode.push(PG_ROW_TUPLE)
+    vm.pg_has_pooled = true
+    vm.pg_pooled_in_use = false
+}
+
 pub fn run_pytest_file_bpy_pooled(
     req: PytestFileRequest,
     tx_rollback: bool,
@@ -2921,13 +2929,7 @@ pub fn run_pytest_file_bpy_pooled(
         }
     }
     match move pooled_conn {
-        .Some(pc) => {
-            vm.pg_conns.push(move pc)
-            vm.pg_closed.push(true)
-            vm.pg_row_mode.push(PG_ROW_TUPLE)
-            vm.pg_has_pooled = true
-            vm.pg_pooled_in_use = false
-        }
+        .Some(pc) => pytest_attach_pool(mut vm, move pc),
         .None => ()
     }
     vm_populate_sys_path(mut vm, req.repo, full_path)
@@ -2937,9 +2939,11 @@ pub fn run_pytest_file_bpy_pooled(
         return pytest_finish_pooled(move vm, early)
     }
     // A hook that fails ends the run, but the end hooks still run: they clean up what `pytest_configure` made.
+    let session = scope_state_new_at(vm.pg_conns.len())
+    let module_scope = scope_state_new_at(vm.pg_conns.len())
     let outcome = match pytest_start_hooks(mut vm) {
         .Some(why) => BpyModuleOutcome.Fallback(why),
-        .None => pytest_run_module(mut vm, req, src, full_path, t0, mut fixtures),
+        .None => pytest_run_module(mut vm, req, src, full_path, t0, mut fixtures, mut session, mut module_scope, PytestBoundary {}),
     }
     let exit: i64 = match outcome { BpyModuleOutcome.Executed(r) => if r.ok { 0 } else { 1 }, BpyModuleOutcome.Fallback(_) => 3 }
     if pytest_end_hooks(mut vm, exit) is .Some(why) && outcome is BpyModuleOutcome.Executed(_) {
@@ -2948,29 +2952,42 @@ pub fn run_pytest_file_bpy_pooled(
     pytest_finish_pooled(move vm, outcome)
 }
 
-fn pytest_run_module(
-    mut vm: Vm, req: PytestFileRequest, src: str, full_path: str, t0: i64, mut fixtures: Map<str, FixtureDef>
-) -> BpyModuleOutcome needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
-    let mod_id = vm_alloc(mut vm, move HeapObj.Module(PyModule {
-        name: req.module_name.clone(),
-        file: full_path.clone(),
-        attrs: [
-            ("__name__", PyVal.Str(req.module_name.clone())),
-            ("__file__", PyVal.Str(full_path.clone())),
-            ("__package__", PyVal.Str("")),
-        ],
-    }))
-    vm.modules.insert(req.module_name.clone(), mod_id)
+@derive(Copy)
+struct PytestBoundary {
+    start_module: bool = true
+    end_module: bool = true
+    end_session: bool = true
+}
 
-    match vm_exec_source_in_module(mut vm, src, full_path, mod_id) {
-        .Ok(_) => ()
-        .Err(VmErr.Unsupported(u)) => return BpyModuleOutcome.Fallback(u),
-        .Err(VmErr.PyExc(ex)) => {
-            if vm.unsupported_reason.clone() is .Some(ur) {
-                return BpyModuleOutcome.Fallback(ur)
+priv fn pytest_run_module(
+    mut vm: Vm, req: PytestFileRequest, src: str, full_path: str, t0: i64, mut fixtures: Map<str, FixtureDef>,
+    mut ses_scope: PytestScopeState, mut mod_scope: PytestScopeState, boundary: PytestBoundary
+) -> BpyModuleOutcome needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    // Selectors label results. They must never create a second instance of the same file.
+    let name = req.module_name.split("::")[0].clone()
+    let mod_id = if vm.modules.get_view(name) is .Some(mid) && vm.heap[mid] is HeapObj.Module(m) && m.file == full_path {
+        mid
+    } else {
+        let id = vm_alloc(mut vm, move HeapObj.Module(PyModule {
+            name: name.clone(),
+            file: full_path.clone(),
+            attrs: [
+                ("__name__", PyVal.Str(name.clone())),
+                ("__file__", PyVal.Str(full_path.clone())),
+                ("__package__", PyVal.Str("")),
+            ],
+        }))
+        vm.modules.insert(name.clone(), id)
+        match vm_exec_source_in_module(mut vm, src, full_path, id) {
+            .Ok(_) => ()
+            .Err(VmErr.Unsupported(u)) => return BpyModuleOutcome.Fallback(u),
+            .Err(VmErr.PyExc(ex)) => {
+                let _ = vm.modules.remove(name)
+                if vm.unsupported_reason.clone() is .Some(ur) { return BpyModuleOutcome.Fallback(ur) }
+                return pytest_make_import_err(req, t0, "import", format_py_exception(vm, ex))
             }
-            return pytest_make_import_err(req, t0, "import", format_py_exception(vm, ex))
         }
+        id
     }
 
     collect_fixtures_from_module(vm, mod_id, mut fixtures)
@@ -2992,8 +3009,6 @@ fn pytest_run_module(
 
     if pytest_modifyitems(mut vm, top_funcs.len() + test_classes.len()) is .Some(why) { return BpyModuleOutcome.Fallback(why) }
 
-    let mod_scope = scope_state_new_at(vm.pg_conns.len())
-    let ses_scope = scope_state_new_at(vm.pg_conns.len())
     let cnt = PytestRunCounters { selection: req.selection.clone(), passed: 0, failed: 0, errors: 0, skipped: 0, outcomes: [] }
 
     let fallback: Option<str> = .None
@@ -3005,15 +3020,22 @@ fn pytest_run_module(
             .Err(VmErr.PyExc(ex)) => return pytest_make_import_err(req, t0, "collection", format_py_exception(vm, ex))
         }
     }
-    if (!top_funcs.is_empty() || !test_classes.is_empty()) && pytest_hook(mut vm, PyVal.Obj(mod_id), "setup_module", req.module_name, mut cnt) {
+    let selected = !top_funcs.is_empty() || !test_classes.is_empty()
+    let started = selected && (!boundary.start_module || pytest_hook(mut vm, PyVal.Obj(mod_id), "setup_module", req.module_name, mut cnt))
+    if started {
         fallback = pytest_run_top_funcs(mut vm, req, top_funcs, fixtures, mut mod_scope, mut ses_scope, mut cnt)
         if fallback.is_none() {
             fallback = pytest_run_test_classes(mut vm, req, test_classes, fixtures, mut mod_scope, mut ses_scope, mut cnt)
         }
-        teardown_scope(mut vm, mut mod_scope, mut cnt, req.module_name)
-        let _ = pytest_hook(mut vm, PyVal.Obj(mod_id), "teardown_module", req.module_name, mut cnt)
     }
-    teardown_scope(mut vm, mut ses_scope, mut cnt, req.module_name)
+    let stop = fallback.is_some() || (req.selection.exitfirst && cnt.failed + cnt.errors > 0)
+    if boundary.end_module || stop {
+        teardown_scope(mut vm, mut mod_scope, mut cnt, req.module_name)
+        if started {
+            let _ = pytest_hook(mut vm, PyVal.Obj(mod_id), "teardown_module", req.module_name, mut cnt)
+        }
+    }
+    if boundary.end_session || stop { teardown_scope(mut vm, mut ses_scope, mut cnt, req.module_name) }
     if fallback is .Some(fb) { return BpyModuleOutcome.Fallback(fb) }
     let dur_us: u64 = if btest.shim.Shim.now_ns() > t0 { ((btest.shim.Shim.now_ns() - t0) / 1000).to_u64() } else { 0 }
     let res = btest.py_embed.ModuleRunResult {

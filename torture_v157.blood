@@ -1,0 +1,73 @@
+namespace btest.torture
+
+// These guest files share only an in-memory object. File order alone cannot
+// make them pass when the runner starts a fresh interpreter for each test.
+fn run_torture_43_order(exe: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("btest-order-")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let root = dir.path()
+    std.sys.write_text("$root/state.py", "ready = False\n")?
+    std.sys.write_text("$root/test_z_first.py", "import state\ndef test_sets_state():\n    state.ready = True\ndef test_reads_state():\n    assert state.ready\n")?
+    std.sys.write_text("$root/test_a_second.py", "import state\ndef test_needs_prior_state():\n    assert state.ready\ndef test_clean():\n    assert not state.ready\n")?
+    std.sys.write_text("$root/test_z_unit.py", "import state, unittest\nclass T(unittest.TestCase):\n    def test_set(self):\n        state.ready = True\n")?
+    std.sys.write_text("$root/test_a_unit.py", "import state, unittest\nclass T(unittest.TestCase):\n    def test_read(self):\n        self.assertTrue(state.ready)\n")?
+    let z = "test_z_first.py::test_sets_state"
+    let a = "test_a_second.py::test_needs_prior_state"
+    let clean = "test_a_second.py::test_clean"
+    let checks: u64 = 0
+    for engine in ["auto", "embed", "bpy", "off"] {
+        let cases: Vec<(Vec<str>, u8)> = [
+            (["pytest", z.clone(), a.clone(), "--in-order"], 0),
+            (["pytest", z.clone(), a.clone(), "--jobs", "1"], 0),
+            (["pytest", a.clone(), z.clone(), "--in-order"], 1),
+            (["pytest", a.clone(), z.clone(), "-j", "1"], 1),
+            (["pytest", z.clone(), "test_z_first.py::test_reads_state", "--in-order"], 0),
+            (["run", "test_z_unit.py", "test_a_unit.py", "--in-order"], 0),
+            (["run", "test_z_unit", "test_a_unit", "--jobs", "1"], 0),
+            (["run", "test_a_unit", "test_z_unit", "--in-order"], 1),
+        ]
+        if engine != "off" {
+            // Ordered successes must not populate the isolated cache, either.
+            cases.push((["pytest", a.clone()], 1))
+            cases.push((["pytest", z.clone()], 0))
+            cases.push((["pytest", clean.clone()], 0))
+            cases.push((["pytest", z.clone(), clean.clone(), "--in-order"], 1))
+            cases.push((["pytest", z.clone(), clean.clone(), "--jobs", "1"], 1))
+            cases.push((["pytest", z.clone(), a.clone(), "--in-order", "--jobs", "4"], 2))
+            cases.push((["run", "test_z_unit", "--in-order", "--in-order"], 2))
+            cases.push((["run", "test_z_unit", "test_a_unit", "--in-order", "--split-tests"], 0))
+        }
+        for (args, code) in cases {
+            let off = engine == "off"
+            let cmd = std.sys.argv_command(["env", if off { "BTEST_OFF=1" } else { "BTEST_OFF=0" }, exe.clone()])
+            cmd.cwd = root.clone()
+            for arg in args { std.sys.arg(mut cmd, arg) }
+            for flag in ["--cache-dir", "$root/cache-$engine", "--compact"] { std.sys.arg(mut cmd, flag) }
+            if !off {
+                std.sys.arg(mut cmd, "--engine")
+                std.sys.arg(mut cmd, engine)
+            }
+            cmd.stdout = .Capture
+            cmd.stderr = .Capture
+            cmd.timeout_ns = 60000000000
+            let out = std.sys.Process.run_status(cmd)?
+            let ok = out.status == (std.sys.Exit.Code { code })
+            if !off && code < 2 && args.len() > 2 {
+                let counts = if code == 0 { "pass=2  fail=0" } else { "pass=1  fail=1" }
+                ok = ok && out.stdout.contains("tests: $counts  error=0") && out.stdout.contains("cached=0")
+                if code == 1 && args.contains("--in-order") {
+                    let rerun = for line in out.stderr.lines() {
+                        if line.contains("rerun:") && line.contains("--in-order") {
+                            if args[0] == "run" { break line.contains("--module test_a_unit --module test_z_unit") }
+                            break line.contains("${args[1]} ${args[2]}")
+                        }
+                    } else { false }
+                    ok = ok && rerun
+                }
+            }
+            if !ok { return .Err("$engine ${std.text.join(args, " ")} expected exit $code\n${out.stdout}\n${out.stderr}") }
+            checks += 1
+        }
+    }
+    .Ok("$checks checks across auto, embed, bpy and stock, including reversed order and warm caches")
+}

@@ -1,0 +1,129 @@
+namespace btest
+
+/// Apply the caller's order before offset and limit. Discovery still checks
+/// platform exclusions and resolves each unique name only once.
+fn ordered_indices(disc: btest.discover.DiscoverReport, names: Vec<str>) -> Vec<u64> {
+    let order: Vec<u64> = []
+    if names.is_empty() {
+        for i in 0u64..disc.modules.len() { order.push(i) }
+    } else {
+        let by_name = Map.new<str, u64>()
+        for i in 0u64..disc.modules.len() { by_name.insert(disc.modules[i].name.clone(), i) }
+        for name in names {
+            if by_name.get_view(name) is .Some(i) { order.push(i) }
+        }
+    }
+    order
+}
+
+priv fn ordered_run(
+    repo: str, units: Vec<WorkUnit>, indices: Vec<u64>, engine: btest.engine.EngineKind,
+    strict: bool, opts: WorkerOpts, mut host: Option<btest.py_embed.PythonHostInfo>, mut version: str,
+    mut rss: u64, mut used_embed: bool, mut acc: CmdRunExecAcc
+) -> bool needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let requests: Vec<btest.bpy.BpyRunRequest> = []
+    let embed = engine == .Embed
+    for i in indices {
+        let u = units[i]
+        if engine == .Auto && !strict && u.prefers_embed { embed = true }
+        requests.push(btest.bpy.BpyRunRequest {
+            repo: repo.clone(), selection: u.filter.selection.clone(), module_name: u.name.clone(),
+            rel_path: u.rel_path.clone(), cache_key: u.cache_key.clone(), invalidated_by: u.invalidated_by.clone(),
+        })
+    }
+    if !embed {
+        match btest.bpy.run_ordered_modules(requests) {
+            .Ok(results) => {
+                let pos: u64 = 0
+                for r in results {
+                    emit_live_failure(r, acc.out)
+                    emit_unit_done(r, acc.out)
+                    btest.progress.module(acc.progress, r)
+                    acc.executed_map.insert(indices[pos], r.clone())
+                    pos += 1
+                }
+                acc.bpy_executed = pos
+                return true
+            }
+            .Err(why) => {
+                if strict || engine == .Bpy {
+                    fill_missing_results(units, indices, why, acc.out, mut acc.executed_map)
+                    return true
+                }
+                acc.fallbacks.push(("ordered sequence", why))
+                acc.bpy_fallback_to_embed = indices.len()
+                emit_fallback_notice("btest run", "embed", acc.fallbacks, opts.out)
+            }
+        }
+    }
+    used_embed = true
+    embed_batch(repo, acc.progress, units, indices, false, 1, opts, 0, mut host, mut version, mut rss, mut acc.executed_map)?
+}
+
+/// Publish only the final attempt. Confirming a red file alone can turn
+/// a genuine failure caused by the preceding target into a false green.
+fn ordered_pytest(
+    job: PytestJob, items: Vec<btest.stock_pytest.Item>, pool: std.sync.Mutex<Option<btest.pg.PgTemplatePool>>,
+    mut executed: Map<u64, PytestWorkerResult>
+) -> Option<str> needs { std.sys.Stdio, btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } fails { std.sys.IoError } {
+    let dsn = job.pg_dsn.clone()
+    let db = ""
+    if job.pg.pool_flag {
+        if !job.worker_dsns.is_empty() { dsn = job.worker_dsns[0].clone() }
+        else {
+            match pytest_clone_db_locked(pool, "ordered") {
+                .Ok(pair) => { db = pair.0; dsn = pair.1 }
+                .Err(msg) => return .Some(msg),
+            }
+        }
+    }
+    defer pytest_drop_db_locked(pool, db)
+    let stock = job.requested_engine == .Embed
+    let reason = ""
+    let results: Vec<btest.py_embed.ModuleRunResult> = []
+    if !stock {
+        let requests: Vec<btest.bpy.PytestFileRequest> = []
+        for it in items {
+            requests.push(btest.bpy.PytestFileRequest {
+                selection: it.selection.clone(), repo: job.repo.clone(), module_name: it.label.clone(),
+                rel_path: it.rel_path.clone(), cache_key: it.cache_key.clone(), invalidated_by: it.invalidated_by.clone(),
+                pg_url: dsn.clone(), no_conftest: job.no_conftest,
+            })
+        }
+        match btest.bpy.run_ordered_pytest(requests, !job.worker_dsns.is_empty()) {
+            .Ok(batch) => {
+                results = batch
+                if job.confirm_red {
+                    for r in results { if !r.ok { stock = true; break } }
+                }
+            }
+            .Err(why) => {
+                if job.strict_blood || job.requested_engine == .Bpy {
+                    results.push(pytest_strict_fallback_err(items[0], why))
+                } else { stock = true; reason = why }
+            }
+        }
+    }
+    if stock {
+        let fresh = ""
+        if job.pg.pool_flag && job.requested_engine != .Embed {
+            match pytest_clone_db_locked(pool, "ordered_confirm") {
+                .Ok(pair) => { fresh = pair.0; dsn = pair.1 }
+                .Err(msg) => return .Some(msg),
+            }
+        }
+        defer pytest_drop_db_locked(pool, fresh)
+        results = btest.stock_pytest.run_session(job.repo, items, dsn, job.no_conftest)?
+    }
+    for i in 0u64..results.len() {
+        let idx = items[i].orig_idx
+        let r = results[i]
+        btest.progress.module(job.progress, r)
+        executed.insert(idx, PytestWorkerResult {
+            orig_idx: idx, result: r.clone(), bpy_ran: !stock, fallback_ran: stock, clone_fallback_ran: false,
+            why: if i == 0 { reason.clone() } else { "" },
+        })
+        if job.exitfirst && !r.ok { break }
+    }
+    .None
+}

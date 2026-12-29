@@ -1,9 +1,11 @@
 # btest Status
 
-- **Version:** `1.5.6`
+- **Version:** `1.5.7`
 - **Toolchain:** Blood `0.0.26` + `bsqlite 0.1.0` + `regex 0.1.0` + `watch 0.1.0` + `btelemetry 0.1.0`
 - **Checks & lint:** `blood check` passed, `blood lint` reported zero findings and `blood build --release` succeeded on macOS arm64 and Linux x86_64.
-- **Unit tests:** `114/114` passed on both hosts, including the `bpython` tests.
+- **Unit tests:** `116/116` passed on both hosts, including the `bpython` tests.
+- **v1.5.7** keeps explicit modules and pytest node IDs in argument order in one interpreter with `--in-order` or explicit `--jobs 1`. Torture #43 checks forward and reverse order, shared state, reruns, invalid flags, stock passthrough and cache isolation.
+  - Both hosts passed `43/43` torture checks and caught `50/50` mutations. The ordered suite includes a reverse-order defect and a failure after isolated cache hits.
 - **v1.5.6** loads explicit dotted and hyphenated Python filenames by path. Torture #42 checks a package with a similar name, sibling imports, interpreter selection, isolated homes, cache invalidation, filters, fail-fast, reruns and stock fallbacks.
   - Both hosts passed `42/42` torture checks and caught `50/50` mutations with zero false greens. Linux used `blood-linux-v1` with `bpython` built in the sandbox.
 - **v1.5.5** fixes nested monorepo test-root discovery (`btest graph` / `btest discover` crash without top-level `tests/`) and trims excessive stdout/diagnostic volume while preserving 100% of the output contract:

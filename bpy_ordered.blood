@@ -1,0 +1,72 @@
+namespace btest.bpy
+
+/// One VM, import table and pytest session for the entire argument list.
+/// A different conftest chain needs stock collection, never per-file fallback.
+pub fn run_ordered_pytest(requests: Vec<PytestFileRequest>, rollback: bool) -> Result<Vec<btest.py_embed.ModuleRunResult>, str>
+    needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let first = requests[0]
+    let vm = vm_create(first.repo, first.module_name)
+    defer Vm.close(move vm)
+    vm_apply_step_limit(mut vm)
+    pytest_inject_dsn(mut vm, first.pg_url)
+    if rollback {
+        let .Ok(d) = btest.pg.parse_pg_dsn(first.pg_url) else { return .Err("invalid worker DSN") }
+        let .Ok(conn) = btest.pg.PgConn.connect(d, false) else { return .Err("cannot connect to worker database") }
+        vm.pg_tx_rollback = true
+        vm.pg_worker_db = d.database.clone()
+        pytest_attach_pool(mut vm, move conn)
+    }
+    let chain: Vec<str> = if first.no_conftest { [] } else { find_conftest_chain(first.repo, first.rel_path) }
+    for req in requests {
+        if !req.no_conftest && find_conftest_chain(req.repo, req.rel_path) != chain {
+            return .Err("ordered targets have different conftest chains")
+        }
+    }
+    let fixtures = Map.new<str, FixtureDef>()
+    let results: Vec<btest.py_embed.ModuleRunResult> = []
+    let session = scope_state_new_at(0)
+    let module_scope = scope_state_new_at(0)
+    let failure = false
+    let reason: Option<str> = .None
+    for i in 0u64..requests.len() {
+        let req = requests[i]
+        let t0 = btest.shim.Shim.now_ns()
+        let path = if req.rel_path.starts_with("/") { req.rel_path.clone() } else { std.path.join(req.repo, req.rel_path) }
+        let raw = std.sys.Fs.read(path) catch {
+            std.sys.IoError { .. } => { reason = .Some("cannot read $path"); break }
+        }
+        let src = btest.discover.decode_utf8_ascii_fallback(raw.view_of())
+        vm_populate_sys_path(mut vm, req.repo, path)
+        vm.pytest.rel_path = req.rel_path.clone()
+        if i == 0 {
+            if pytest_load_conftests(mut vm, req, t0, mut fixtures) is .Some(early) {
+                match early {
+                    .Fallback(msg) => return .Err(msg),
+                    .Executed(r) => return .Ok([r]),
+                }
+            }
+            reason = pytest_start_hooks(mut vm)
+            if reason.is_some() { break }
+        }
+        let start = i == 0 || requests[i-1].rel_path != req.rel_path
+        let last = i+1 == requests.len()
+        let finish = last || requests[i+1].rel_path != req.rel_path
+        if start { module_scope = scope_state_new_at(vm.pg_conns.len()) }
+        let local = fixtures.clone()
+        let boundary = PytestBoundary { start_module: start, end_module: finish, end_session: last }
+        match pytest_run_module(mut vm, req, src, path, t0, mut local, mut session, mut module_scope, boundary) {
+            .Executed(r) => {
+                if !r.ok { failure = true }
+                results.push(r)
+                if failure && req.selection.exitfirst { break }
+            }
+            .Fallback(msg) => { reason = .Some("${req.module_name}: $msg"); break }
+        }
+    }
+    let exit: i64 = if reason.is_some() { 3 } else if failure { 1 } else { 0 }
+    let end = pytest_end_hooks(mut vm, exit)
+    if vm.pg_tx_fallback_reason is .Some(why) { return .Err(why.clone()) }
+    if reason is .Some(why) { return .Err(why) }
+    if end is .Some(why) { return .Err(why) }
+    .Ok(results)
+}

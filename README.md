@@ -24,6 +24,17 @@ btest run --help                                    # each command has its own h
 
 Pass standalone files such as `sub/tool.test.py` or `my-tool.py` explicitly. `run` loads their `unittest` cases from the file and keeps the path in cache keys and rerun commands. An empty unittest suite exits `5` even with `BTEST_OFF=1` for these paths. Use `pytest` for function tests. Stock pytest uses importlib mode for these paths unless you select another import mode. Automatic discovery patterns stay the same.
 
+### Reproduce a failure that depends on test order
+
+```sh
+btest pytest test_z_first.py::test_sets_state test_a_second.py::test_needs_prior_state --in-order
+btest run test_z_first test_a_second --jobs 1
+```
+
+`--in-order` runs the targets from left to right in one interpreter. It implies one worker. Repeating it or combining it with `--jobs 4`, any other count above one, or `--shard` exits `2`. `--in-order` disables `--split-tests`. Multiple explicit targets with `--jobs 1` or `-j 1` get the same behavior unless you request sharding or splitting. Automatic worker selection keeps its usual isolation even when only one CPU is free.
+
+Ordered runs bypass the per-file pass cache and keep the full sequence in `rerun:`. Use `auto`, `bpy` or `embed`. A fallback or stock confirmation repeats the sequence in one interpreter. `BTEST_OFF=1` drops the btest flags and forwards the targets in order. Ordered runs use real time so a retry cannot replay only part of the sequence. Some stock pytest versions combine identical node IDs. If a repeat has no separate result, btest reports the missing execution as an error.
+
 ### Worker count and discovery
 
 The default `--jobs auto` subtracts the one-minute load average from the online CPU count and rounds down. It keeps at least one worker and respects container and memory limits. Ten CPUs at load 1.5 leave eight workers. At load 8 they leave two. Use `--jobs N` for a fixed positive limit.
@@ -70,7 +81,7 @@ An explicit module selects Python even in a Blood package with no `tests/` direc
 |---|---|---|---|
 | `auto` (default of `run`) | as below | everyday runs | plain Python runs in `bpy`; modules that use processes, threads, `asyncio`, signals, `datetime.now()`, kernel APIs or heavy stdlib, and filtered or sharded modules, go straight to warm-zygote `embed`. Text in comments and strings does not count. Unsupported `bpy` files fall back to `embed` with a notice. Without a CPython, `run` uses `bpython` or `bpy`; without stock pytest, `pytest --engine auto` uses `bpython`. Under `--strict-blood`, uses `bpython` (else `bpy`) with no CPython fallback |
 | `bpython` | 3.12, VM in Blood | whole standard library, `conftest.py` | no native `ctypes` calls, no C extensions |
-| `embed` | your own CPython | any version, any package | warm `os.fork()` zygote pool for `>= 2` modules/shards (each in its own process and process group, ~0.3 ms CoW fork). A crash, a `BaseException`, `os.killpg` or a leftover process of one module cannot change or delay another. Ctrl-C, SIGTERM, SIGHUP and SIGKILL of `btest` end every test process. Without fork, or with a thread running before it, separate workers run the modules and a notice says so |
+| `embed` | your own CPython | any version, any package | Ordered targets share a single worker. Other runs use a warm `os.fork()` zygote pool for `>= 2` modules/shards (each in its own process and process group, ~0.3 ms CoW fork). A crash, a `BaseException`, `os.killpg` or a leftover process of one module cannot change or delay another. Ctrl-C, SIGTERM, SIGHUP and SIGKILL of `btest` end every test process. Without fork, or with a thread running before it, separate workers run the modules and a notice says so |
 | `bpy` | small Python 3 VM | fastest start, least memory | a subset of the standard library |
 | `aot` | native code | heavy computation in simple `unittest` files | else `bpy` |
 
@@ -94,7 +105,7 @@ Failures go to stderr. Tests with the same root cause share one block with a cou
 | `5` | no tests collected |
 | `78` | no stock runner for `BTEST_OFF=1` |
 
-`BTEST_BPY_MAX_STEPS` sets the step limit of the `bpy` engine per file (`0`: no limit). Tests in `bpy` write files as CPython does: in place, through symlinks, with the normal file mode and the same error classes.
+`BTEST_BPY_MAX_STEPS` sets the step limit of the `bpy` engine per file or per shared ordered VM (`0`: no limit). Tests in `bpy` write files as CPython does: in place, through symlinks, with the normal file mode and the same error classes.
 
 ### Virtual time dilation (`--time-scale`)
 
@@ -110,7 +121,7 @@ Failures go to stderr. Tests with the same root cause share one block with a cou
 
 Both `run` and `pytest` accept `-k EXPR` and `-x` (alias `--exitfirst`). Keywords follow pytest: each one is a case-insensitive substring of a single name. The names are the directories below the root, the file, the classes, the test with its parameter ID, its marks and its function attributes. A keyword never spans two names, so `Case.test_a` and `unit/test_x` match nothing. `not slow` leaves out tests marked `slow` on the test, class or module. Quote expressions containing spaces. Parentheses group terms. Precedence is `not`, then `and`, then `or`. Invalid expressions and characters that pytest refuses exit `2`. An empty expression also exits `2`, although pytest then runs everything. No matches exit `5`.
 
-`-x` stops a failing file and closes the work queue. Workers already running finish their current work. Both flags bypass the pass cache and stay in the rerun command. Use `auto`, `embed` or `bpy`. For pytest, `auto` uses `bpy` with these flags and passes the same selection to stock pytest on fallback or confirmation. For unittest, `auto` uses `embed` with these flags or `bpy` under `--strict-blood`.
+`-x` stops a failing file and closes the work queue. Workers already running finish their current work. Both flags bypass the pass cache and stay in the rerun command. Use `auto`, `embed` or `bpy`. For pytest, `auto` uses `bpy` with these flags and passes the same selection to stock pytest on fallback or confirmation. For unordered unittest runs, `auto` uses `embed` with these flags or `bpy` under `--strict-blood`.
 
 `btest pytest tests`, `btest shard` and `btest run --engine bpython` collect functions and methods starting with `test`, inherited methods, nested `Test*` classes and `unittest.TestCase` subclasses of any name. Plain test classes with custom constructors are excluded. Module and class hooks, fixture teardown, subtests, unexpected successes and failing cleanups affect the exit status. A new collection version invalidates older cached results. Empty modules cannot produce cached passes.
 
@@ -152,7 +163,7 @@ Imports come from the selected environment. The cache key holds its Python versi
 
 ### pytest objects and Postgres
 
-`request.config`, `request.session` and `request.node` keep any attribute that a hook, fixture or test sets on them. `request.getfixturevalue`, `request.addfinalizer`, `pytestconfig`, `pytest_addoption`, `pytest_configure`, `pytest_sessionstart`, `pytest_sessionfinish` and `pytest_unconfigure` work in the Blood engines. Each test file has its own config and session, so these hooks run once per file. `--engine bpy` refuses hooks that can change which tests run, such as `pytest_runtest_setup`, and refuses `fixture(params=...)`.
+`request.config`, `request.session` and `request.node` keep any attribute that a hook, fixture or test sets on them. `request.getfixturevalue`, `request.addfinalizer`, `pytestconfig`, `pytest_addoption`, `pytest_configure`, `pytest_sessionstart`, `pytest_sessionfinish` and `pytest_unconfigure` work in the Blood engines. Ordered targets share the config, session and session fixtures. Other runs create a session per file. Ordered `bpy` targets need the same conftest chain. `auto` can retry the sequence with stock pytest when the chains differ. `--engine bpy` refuses hooks that can change which tests run, such as `pytest_runtest_setup`, and refuses `fixture(params=...)`.
 
 `--pg-dsn` takes a URL, a conninfo string or the name of a set variable. The active DSN reaches tests as the `pg_url` fixture and as `TEST_POSTGRES_URL`, `DATABASE_URL` and the `PG*` variables. `--pg-pool` without `--pg-dsn` uses `TEST_POSTGRES_URL`, never `DATABASE_URL`. Processes that need the same migrated template take turns, and a template whose migrations failed is built again.
 
@@ -225,7 +236,7 @@ blood check && blood lint && blood test   # needs Blood 0.0.26 and a C compiler 
 blood build --release -o btest            # builds the native release binary (22.5 s cold, 2.59 GiB peak footprint)
 ./btest doctor --e2b                      # <10 ms E2B / container cgroup & pure-Blood readiness check
 ./btest mutate-check                      # 50/50 mutation gauntlet (0 false greens)
-./btest torture-check --all               # 42/42 adversarial torture suite
+./btest torture-check --all               # 43/43 adversarial torture suite
 ```
 
 Run `btest --help` for engines, exit codes and environment variables, and `btest COMMAND --help` for the flags of one command (`run`, `pytest`, `shard`, `selftests`, `canary`, `cache`, `doctor`, `watch`, `discover`, `graph`, `verify-parity`, `mutate-check`, `torture-check`, `probe-darwin`, `sandbox-pool-bench`, `clone-bench`, `sig-check`).

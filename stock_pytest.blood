@@ -66,6 +66,14 @@ fn parse_junit(xml: str) -> Vec<Case> {
     out
 }
 
+fn matches_selector(item: Item, c: Case) -> bool {
+    let selector = btest.bpy.node_selector(item.label)
+    if selector.is_empty() { return true }
+    let method = c.name.split("[")[0].clone()
+    let node = selector.replace("::", ".")
+    method == node || c.cls.ends_with(".$node") || "${c.cls}.$method".ends_with(".$node")
+}
+
 fn owns(item: Item, c: Case) -> bool {
     if !c.file.is_empty() {
         return c.file == item.rel_path || item.rel_path.ends_with("/${c.file}") || c.file.ends_with("/${item.rel_path}")
@@ -83,7 +91,7 @@ fn collect(item: Item, cases: Vec<Case>, only: bool) -> btest.py_embed.ModuleRun
         cached_pass: false, cache_key: item.cache_key.clone(), invalidated_by: item.invalidated_by.clone(), tests: [],
     }
     for c in cases {
-        if !only && !owns(item, c) { continue }
+        if !only && (!owns(item, c) || !matches_selector(item, c)) { continue }
         match c.status {
             "pass" => r.passed += 1,
             // The Blood engines count an expected failure as a pass; see `pytest_record_outcome`.
@@ -131,14 +139,52 @@ pub fn file_imports(repo: str, mut argv: Vec<str>) -> Option<str> needs { std.sy
     .Some(std.text.join(parents, ":"))
 }
 
+// A JUnit row proves only one execution. Stock pytest can coalesce repeated
+// node IDs or overlapping file and node arguments. Never credit the row twice.
+fn session_results(items: Vec<Item>, cases: Vec<Case>) -> Vec<btest.py_embed.ModuleRunResult> {
+    let results: Vec<btest.py_embed.ModuleRunResult> = []
+    let used = Set.new<u64>()
+    for it in items {
+        let own: Vec<Case> = []
+        let names = Set.new<str>()
+        for i in 0u64..cases.len() {
+            if used.contains(i) { continue }
+            let c = cases[i]
+            if items.len() > 1 && (!owns(it, c) || !matches_selector(it, c)) { continue }
+            let key = "${c.cls}::${c.name}"
+            if !names.insert(key) && items.len() > 1 && c.status != "error" { continue }
+            let _ = used.insert(i)
+            own.push(c.clone())
+        }
+        let r = collect(it, own, true)
+        if own.is_empty() && items[0].selection.expr.is_empty() &&
+            (for prev in results { if prev.module == it.label { break true } } else { false }) {
+            r.ok = false
+            r.errors = 1
+            r.tests.push(btest.py_embed.TestCaseOutcome {
+                id: it.label.clone(), status: "error", duration_us: 0,
+                detail: "stock pytest did not run this repeated target",
+            })
+        }
+        results.push(r)
+    }
+    results
+}
+
 /// Runs `items` in one pytest process. The result has one entry per item, in the same order.
 pub fn run(repo: str, items: Vec<Item>, pg_url: str) -> Vec<btest.py_embed.ModuleRunResult>
+    needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    run_session(repo, items, pg_url, false)?
+}
+
+pub fn run_session(repo: str, items: Vec<Item>, pg_url: str, no_conftest: bool) -> Vec<btest.py_embed.ModuleRunResult>
     needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let report = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "btest-junit-${btest.shim.Shim.now_ns()}-${items[0].orig_idx}.xml")
     let argv: Vec<str> = [
         std.sys.Env.var("BTEST_PYTHON") ?? "python3", "-m", "pytest", "-q", "-p", "no:cacheprovider", "--tb=short",
         "-o", "junit_family=xunit1", "--junitxml=$report",
     ]
+    if no_conftest { argv.push("--noconftest") }
     append_selection(mut argv, items[0].selection)
     for it in items {
         let selector = btest.bpy.node_selector(it.label)
@@ -169,15 +215,11 @@ pub fn run(repo: str, items: Vec<Item>, pg_url: str) -> Vec<btest.py_embed.Modul
     let xml: Option<str> = try std.sys.Fs.read_text(report)
     if xml.is_some() { std.sys.Fs.remove(report)? }
     let cases = parse_junit(xml ?? "")
-    let results: Vec<btest.py_embed.ModuleRunResult> = []
+    let results = session_results(items, cases)
     let explained = clean
-    for it in items {
-        let r = collect(it, cases, items.len() == 1)
-        if !r.ok { explained = true }
-        results.push(r)
-    }
+    for r in results { if !r.ok { explained = true } }
     // pytest exits 5 when it finds no test; any other failure without a red test is an error of the run itself.
-    if !explained && !(cases.is_empty() && out.stdout.contains("no tests ran")) {
+    if !explained || (clean && xml.is_none()) {
         for i in 0u64..results.len() {
             results[i].ok = false
             results[i].errors += 1
@@ -187,6 +229,14 @@ pub fn run(repo: str, items: Vec<Item>, pg_url: str) -> Vec<btest.py_embed.Modul
         }
     }
     results
+}
+
+test "stock pytest never credits one JUnit row to two ordered targets" {
+    let a = Item { orig_idx: 0, label: "test_a::test_ok", rel_path: "test_a.py", cache_key: "", invalidated_by: [], deps: [] }
+    let cases = parse_junit(r#"<testcase classname="test_a" name="test_ok" file="test_a.py" time="0" />"#)
+    let results = session_results([a.clone(), a], cases)
+    assert results[0].passed == 1
+    assert !results[1].ok && results[1].passed == 0
 }
 
 test "stock pytest JUnit report gives exact results per file" {
