@@ -36,6 +36,7 @@ pub struct SelftestUnitResult {
     pub runner: str
     pub ok: bool
     pub status: str
+    pub exit_code: u8 = 0
     pub cached_pass: bool
     pub duration_us: u64
     pub start_ns: i64
@@ -74,6 +75,10 @@ pub struct SelftestLedger {
 
 pub struct SelftestOpts {
     pub progress: str = ""
+    pub shard_raw: str = ""
+    pub timings_paths: Vec<str> = []
+    pub shard_skip_csv: str = ""
+    pub shard_protocol: str = ""
     pub dir: str
     pub jobs: u64
     pub units_only: bool
@@ -89,6 +94,94 @@ pub struct SelftestOpts {
     pub ledger_path: str
     pub verbose: bool
     pub as_json: bool
+}
+
+fn apply_selftest_shard(
+    opts: SelftestOpts,
+    mut plan: PlannedSelection
+) -> Result<(Option<btest.shard_proto.ShardPlanResult>, bool), str> needs { std.sys.Fs } {
+    let active = !opts.shard_raw.is_empty() || !opts.timings_paths.is_empty()
+        || !opts.shard_skip_csv.is_empty() || !opts.shard_protocol.is_empty()
+    if !active {
+        return .Ok((.None, false))
+    }
+    let (sh_k, sh_m) = if opts.shard_raw.is_empty() {
+        (1u64, 1u64)
+    } else {
+        btest.e2b.parse_shard_spec(opts.shard_raw)?
+    }
+    let has_timings = !opts.timings_paths.is_empty()
+    let timings = btest.shard_proto.load_timings_paths(opts.timings_paths)?
+    let items: Vec<btest.shard_proto.LptItem> = []
+    for u in plan.alone {
+        let w = btest.shard_proto.lookup_weight(timings, u.label, u.rel_path, has_timings, 20.0, btest.shard_proto.file_size_or_zero(u.full_path))
+        items.push(btest.shard_proto.LptItem { name: u.label.clone(), count: 1, weight: w })
+    }
+    for u in plan.parallel {
+        let w = btest.shard_proto.lookup_weight(timings, u.label, u.rel_path, has_timings, 20.0, btest.shard_proto.file_size_or_zero(u.full_path))
+        items.push(btest.shard_proto.LptItem { name: u.label.clone(), count: 1, weight: w })
+    }
+    for u in plan.quiet {
+        let w = btest.shard_proto.lookup_weight(timings, u.label, u.rel_path, has_timings, 20.0, btest.shard_proto.file_size_or_zero(u.full_path))
+        items.push(btest.shard_proto.LptItem { name: u.label.clone(), count: 1, weight: w })
+    }
+    let sp = btest.shard_proto.build_lpt_shard_plan(items, sh_k, sh_m, opts.shard_skip_csv)?
+    let empty_shard = sp.mine.is_empty()
+    plan.alone.retain(|u| sp.active_names.contains(u.label))
+    plan.parallel.retain(|u| sp.active_names.contains(u.label))
+    plan.quiet.retain(|u| sp.active_names.contains(u.label))
+    if sh_m > 1 { plan.platform_skipped = [] }
+    .Ok((.Some(sp), empty_shard))
+}
+
+priv fn empty_selftest_ledger(
+    opts: SelftestOpts,
+    engine_str: str,
+    os_fp: str,
+    t_disc0: i64,
+    t_total0: i64
+) -> SelftestLedger needs { btest.shim.Shim } {
+    let now = btest.shim.Shim.now_ns()
+    SelftestLedger {
+        schema: "btest.dod_ledger_detail.v1",
+        dir: opts.dir.clone(),
+        platform: opts.platform.clone(),
+        engine: engine_str.clone(),
+        jobs: opts.jobs,
+        fail_fast: opts.fail_fast,
+        os_fingerprint: os_fp.clone(),
+        discover_us: if now > t_disc0 { ((now - t_disc0) / 1000).to_u64() } else { 0 },
+        exec_us: 0,
+        total_us: if now > t_total0 { ((now - t_total0) / 1000).to_u64() } else { 0 },
+        peak_rss_kb: btest.shim.Shim.peak_rss_kb(),
+        libpython_loaded: btest.shim.Shim.py_is_loaded() != 0,
+        modules_total: 0,
+        modules_cached: 0,
+        modules_executed: 0,
+        bpy_executed: 0,
+        os_process_executed: 0,
+        not_run: 0,
+        tests_passed: 0,
+        tests_failed: 0,
+        tests_errors: 0,
+        tests_skipped: 0,
+        units: [],
+    }
+}
+
+priv fn emit_selftest_protocol_unit(
+    protocol: str,
+    as_json: bool,
+    ok: bool,
+    label: str,
+    exit_code: u8
+) needs { std.sys.Clock, std.sys.Stdio } {
+    if protocol.is_empty() || as_json { return () }
+    let ts = btest.shard_proto.utc_now_iso8601()
+    let line = btest.shard_proto.format_selftest_unit_line(ts, ok, label, exit_code)
+    std.sys.Stdio.write_out("$line\n") catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("btest selftests: protocol output write failed")
+    }
 }
 
 pub fn parse_csv_list(raw: str) -> Vec<str> {
@@ -533,16 +626,19 @@ fn exec_selftest_os_process(
     cmd.stderr = .Capture
 
     let ok = true
+    let exit_code: u8 = 0
     let detail = ""
     let run_res = std.sys.Process.run(cmd) catch {
         std.sys.Nonzero { output, .. } => {
             ok = false
+            exit_code = selftest_exit_u8(output.status)
             let combined = "${output.stdout}\n${output.stderr}".trim()
             detail = if combined.is_empty() { "exited nonzero" } else { combined }
             output
         }
         std.sys.IoError { .. } => {
             ok = false
+            exit_code = 1
             detail = "failed to spawn process for ${unit.label}"
             std.sys.Output { stdout: "", stderr: "", status: std.sys.Exit.Code { code: 1 } }
         }
@@ -558,6 +654,7 @@ fn exec_selftest_os_process(
         runner: runner_tag,
         ok,
         status: if ok { "pass" } else { "fail" },
+        exit_code,
         cached_pass: false,
         duration_us: dur_us,
         start_ns,
@@ -641,6 +738,7 @@ fn execute_one_selftest(
                     runner: "bpy",
                     ok: res.ok,
                     status: if res.ok { "pass" } else { "fail" },
+                    exit_code: if res.ok { 0u8 } else { 1u8 },
                     cached_pass: false,
                     duration_us: dur_us,
                     start_ns,
@@ -669,6 +767,32 @@ priv struct RunItem {
     cached_hit: bool
 }
 
+priv fn build_phase_run_items(
+    units: Vec<SelftestUnit>,
+    phase: str,
+    opts: SelftestOpts,
+    os_fp: str,
+    engine_str: str,
+    mut cache_db: btest.graph.CacheDb
+) -> Result<Vec<RunItem>, str> needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let out: Vec<RunItem> = []
+    let use_cache = !opts.no_cache
+    for u in units {
+        let (ck, deps) = compute_selftest_cache_key(opts.dir, u, os_fp, opts.platform, engine_str)
+        let hit = false
+        let inv: Vec<str> = ["no_cache"]
+        if use_cache {
+            let proof = cache_db.lookup_for_run("selftest:${u.label}", ck, deps) catch {
+                e => return .Err("cache lookup failed (${u.label}): ${bsqlite.error_text(e)}")
+            }
+            hit = proof.hit
+            inv = proof.invalidated_by
+        }
+        out.push(RunItem { unit: u.clone(), phase: phase.clone(), cache_key: ck, deps, invalidated_by: inv, cached_hit: hit })
+    }
+    .Ok(out)
+}
+
 pub fn run_selftests(
     opts: SelftestOpts
 ) -> Result<SelftestLedger, str> needs { std.sys.Clock, btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
@@ -684,6 +808,15 @@ pub fn run_selftests(
         first_csv: opts.first_csv.clone(),
         platform: opts.platform.clone(),
     })?
+    let (shard_plan_opt, _) = apply_selftest_shard(opts, mut plan)?
+    if shard_plan_opt is .Some(sp) {
+        if !opts.shard_protocol.is_empty() && !opts.as_json {
+            std.sys.Stdio.write_out("${btest.shard_proto.format_plan_line(opts.shard_protocol, sp)}\n")?
+        }
+        if sp.mine.is_empty() || sp.active_names.is_empty() {
+            return .Ok(empty_selftest_ledger(opts, engine_str, os_fp, t_disc0, t_total0))
+        }
+    }
     let discover_us: u64 = if btest.shim.Shim.now_ns() > t_disc0 {
         ((btest.shim.Shim.now_ns() - t_disc0) / 1000).to_u64()
     } else { 0 }
@@ -704,52 +837,9 @@ pub fn run_selftests(
     defer btest.graph.CacheDb.close(move cache_db)
 
     // Precompute cache keys and classify cached hits vs cache misses across all 3 phases.
-    let alone_items: Vec<RunItem> = []
-    let parallel_items: Vec<RunItem> = []
-    let quiet_items: Vec<RunItem> = []
-
-    for u in plan.alone {
-        let (ck, deps) = compute_selftest_cache_key(opts.dir, u, os_fp, opts.platform, engine_str)
-        let mod_k = "selftest:${u.label}"
-        let hit = false
-        let inv: Vec<str> = ["no_cache"]
-        if use_cache {
-            let proof = cache_db.lookup_for_run(mod_k, ck, deps) catch {
-                e => return .Err("cache lookup failed (${u.label}): ${bsqlite.error_text(e)}")
-            }
-            hit = proof.hit
-            inv = proof.invalidated_by
-        }
-        alone_items.push(RunItem { unit: u.clone(), phase: "alone", cache_key: ck, deps, invalidated_by: inv, cached_hit: hit })
-    }
-    for u in plan.parallel {
-        let (ck, deps) = compute_selftest_cache_key(opts.dir, u, os_fp, opts.platform, engine_str)
-        let mod_k = "selftest:${u.label}"
-        let hit = false
-        let inv: Vec<str> = ["no_cache"]
-        if use_cache {
-            let proof = cache_db.lookup_for_run(mod_k, ck, deps) catch {
-                e => return .Err("cache lookup failed (${u.label}): ${bsqlite.error_text(e)}")
-            }
-            hit = proof.hit
-            inv = proof.invalidated_by
-        }
-        parallel_items.push(RunItem { unit: u.clone(), phase: "parallel", cache_key: ck, deps, invalidated_by: inv, cached_hit: hit })
-    }
-    for u in plan.quiet {
-        let (ck, deps) = compute_selftest_cache_key(opts.dir, u, os_fp, opts.platform, engine_str)
-        let mod_k = "selftest:${u.label}"
-        let hit = false
-        let inv: Vec<str> = ["no_cache"]
-        if use_cache {
-            let proof = cache_db.lookup_for_run(mod_k, ck, deps) catch {
-                e => return .Err("cache lookup failed (${u.label}): ${bsqlite.error_text(e)}")
-            }
-            hit = proof.hit
-            inv = proof.invalidated_by
-        }
-        quiet_items.push(RunItem { unit: u.clone(), phase: "quiet", cache_key: ck, deps, invalidated_by: inv, cached_hit: hit })
-    }
+    let alone_items = build_phase_run_items(plan.alone, "alone", opts, os_fp, engine_str, mut cache_db)?
+    let parallel_items = build_phase_run_items(plan.parallel, "parallel", opts, os_fp, engine_str, mut cache_db)?
+    let quiet_items = build_phase_run_items(plan.quiet, "quiet", opts, os_fp, engine_str, mut cache_db)?
 
     // Create isolated work root + APFS CoW home template only if we actually have cache misses to execute!
     let miss_count: u64 = 0
@@ -809,6 +899,7 @@ pub fn run_selftests(
         }
         if it.cached_hit {
             btest.progress.cached(opts.progress, it.unit.label)
+            emit_selftest_protocol_unit(opts.shard_protocol, opts.as_json, true, it.unit.label, 0)
             modules_cached += 1
             tests_passed += 1
             all_results.push(SelftestUnitResult {
@@ -833,6 +924,7 @@ pub fn run_selftests(
             opts.dir, it.unit, "alone", opts.engine, work_root, home_template, uid_counter, it.cache_key, it.invalidated_by
         )
         btest.progress.emit(opts.progress, btest.progress.Event { module: r.label.clone(), status: r.status.clone(), duration_us: r.duration_us, cached: false })
+        emit_selftest_protocol_unit(opts.shard_protocol, opts.as_json, r.ok, r.label, r.exit_code)
         modules_executed += 1
         if r.runner == "bpy" { bpy_executed += 1 } else { os_process_executed += 1 }
         if r.ok {
@@ -865,6 +957,7 @@ pub fn run_selftests(
         }
         if it.cached_hit {
             btest.progress.cached(opts.progress, it.unit.label)
+            emit_selftest_protocol_unit(opts.shard_protocol, opts.as_json, true, it.unit.label, 0)
             modules_cached += 1
             tests_passed += 1
             all_results.push(SelftestUnitResult {
@@ -982,6 +1075,7 @@ pub fn run_selftests(
             if a.0 < b.0 { std.Ordering.Less } else if a.0 > b.0 { std.Ordering.Greater } else { std.Ordering.Equal }
         })
         for (_, r, deps) in collected_par {
+            emit_selftest_protocol_unit(opts.shard_protocol, opts.as_json, r.ok, r.label, r.exit_code)
             modules_executed += 1
             if r.runner == "bpy" { bpy_executed += 1 } else { os_process_executed += 1 }
             if r.ok {
@@ -1012,6 +1106,7 @@ pub fn run_selftests(
         }
         if it.cached_hit {
             btest.progress.cached(opts.progress, it.unit.label)
+            emit_selftest_protocol_unit(opts.shard_protocol, opts.as_json, true, it.unit.label, 0)
             modules_cached += 1
             tests_passed += 1
             all_results.push(SelftestUnitResult {
@@ -1036,6 +1131,7 @@ pub fn run_selftests(
             opts.dir, it.unit, "quiet", opts.engine, work_root, home_template, uid_counter, it.cache_key, it.invalidated_by
         )
         btest.progress.emit(opts.progress, btest.progress.Event { module: r.label.clone(), status: r.status.clone(), duration_us: r.duration_us, cached: false })
+        emit_selftest_protocol_unit(opts.shard_protocol, opts.as_json, r.ok, r.label, r.exit_code)
         modules_executed += 1
         if r.runner == "bpy" { bpy_executed += 1 } else { os_process_executed += 1 }
         if r.ok {
@@ -1239,6 +1335,13 @@ pub fn cmd_selftests_exec(
             platform: opts.platform.clone(),
         }) {
             .Ok(p) => p,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("btest selftests: $msg")
+                return 2
+            }
+        }
+        let _ = match apply_selftest_shard(opts, mut plan) {
+            .Ok(x) => x,
             .Err(msg) => {
                 std.sys.Stdio.eprintln("btest selftests: $msg")
                 return 2

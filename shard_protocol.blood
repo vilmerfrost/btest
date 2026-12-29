@@ -1,0 +1,524 @@
+namespace btest.shard_proto
+
+// Universal deterministic LPT sharding, multi-shape --timings loader, --shard-skip
+// retry validation, and structured --shard-protocol output across `run`, `selftests`,
+// and `pytest`.
+
+pub struct LptItem {
+    pub name: str
+    pub count: u64
+    pub weight: f64
+}
+
+pub struct ShardPlanResult {
+    pub shard_k: u64
+    pub shard_m: u64
+    pub plan_sha256: str
+    pub total_count: u64
+    pub mine: Vec<(str, u64)>
+    pub skipped: Vec<(str, u64)>
+    pub mine_names: Set<str>
+    pub active_names: Set<str>
+}
+
+pub fn strip_tests_prefix(name: str) -> str {
+    if name.starts_with("tests.") {
+        name[6..name.len()].clone()
+    } else {
+        name.clone()
+    }
+}
+
+fn json_val_to_f64(v: std.json.Value) -> Option<f64> {
+    match v {
+        std.json.Value.Number { value } => {
+            let f_opt: Option<f64> = try std.num.parse_f64(value.text)
+            if f_opt is .Some(f) && f >= 0.0 && f == f {
+                .Some(f)
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+fn insert_unique_timing(
+    mut out: Map<str, f64>,
+    key: str,
+    val: f64,
+    src_path: str
+) -> Result<(), str> {
+    let norm = strip_tests_prefix(key)
+    if norm.is_empty() {
+        return .Err("--timings empty key in '$src_path'")
+    }
+    if out.contains(norm) {
+        return .Err("--timings duplicate key '$norm' (while reading '$src_path')")
+    }
+    out.insert(norm, val)
+    .Ok(())
+}
+
+fn load_timings_json_file(path: str, mut out: Map<str, f64>) -> Result<(), str> needs { std.sys.Fs } {
+    let txt = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .Err("--timings cannot read file '$path'")
+        std.Malformed { .. } => return .Err("--timings non-UTF-8 file '$path'")
+    }
+    let val = std.json.decode<std.json.Value>(txt) catch {
+        std.json.Bad { .. } => return .Err("--timings malformed JSON in '$path'")
+    }
+    let std.json.Value.Object { keys, values } = val else {
+        return .Err("--timings expected JSON object in '$path'")
+    }
+    let n = std.num.min(keys.len(), values.len())
+
+    // Detect Shape 1: {"modules": [{"module": ..., "seconds": ...}], "tests": ..., "slowest_tests": ...}
+    let modules_idx: Option<u64> = .None
+    let tests_idx: Option<u64> = .None
+    let units_idx: Option<u64> = .None
+    let seen_top = Set.new<str>()
+    for i in 0u64..n {
+        let k = keys[i]
+        if !seen_top.insert(k.clone()) {
+            return .Err("--timings duplicate key '$k' (while reading '$path')")
+        }
+        if k == "modules" && values[i] is std.json.Value.List { .. } {
+            modules_idx = .Some(i)
+        } else if k == "tests" && values[i] is std.json.Value.Object { .. } {
+            tests_idx = .Some(i)
+        } else if (k == "units" || k == "timings") && values[i] is std.json.Value.Object { .. } {
+            units_idx = .Some(i)
+        }
+    }
+
+    if modules_idx is .Some(mi) {
+        if values[mi] is std.json.Value.List { items } {
+            for idx in 0u64..items.len() {
+                let elem = items[idx]
+                let std.json.Value.Object { keys: ekeys, values: evals } = elem else {
+                    return .Err("--timings 'modules' entry must be an object in '$path'")
+                }
+                let mod_name = ""
+                let secs: Option<f64> = .None
+                let en = std.num.min(ekeys.len(), evals.len())
+                for j in 0u64..en {
+                    if ekeys[j] == "module" {
+                        if evals[j] is std.json.Value.Str { value: s } { mod_name = s.clone() }
+                    } else if ekeys[j] == "seconds" {
+                        secs = json_val_to_f64(evals[j])
+                    }
+                }
+                if mod_name.is_empty() {
+                    return .Err("--timings 'modules' entry missing 'module' string in '$path'")
+                }
+                let .Some(w) = secs else {
+                    return .Err("--timings 'modules' entry '$mod_name' missing numeric 'seconds' in '$path'")
+                }
+                insert_unique_timing(mut out, mod_name, w, path)?
+            }
+        }
+        return .Ok(())
+    }
+
+    if tests_idx is .Some(ti) {
+        if values[ti] is std.json.Value.Object { keys: tkeys, values: tvals } {
+            let tn = std.num.min(tkeys.len(), tvals.len())
+            let seen_tests = Set.new<str>()
+            let mod_sums = Map.new<str, f64>()
+            for j in 0u64..tn {
+                let raw_k = strip_tests_prefix(tkeys[j])
+                if !seen_tests.insert(raw_k.clone()) {
+                    return .Err("--timings duplicate key '$raw_k' (while reading '$path')")
+                }
+                let .Some(w) = json_val_to_f64(tvals[j]) else {
+                    return .Err("--timings non-numeric weight for '$raw_k' in '$path'")
+                }
+                let mod_k = raw_k.split(".")[0].clone()
+                let prev = match mod_sums.get_view(mod_k) { .Some(v) => v, .None => 0.0 }
+                mod_sums.insert(mod_k, prev + w)
+            }
+            for mk in mod_sums.keys_view() {
+                let sum = match mod_sums.get_view(mk) { .Some(v) => v, .None => 0.0 }
+                insert_unique_timing(mut out, mk, sum, path)?
+            }
+        }
+        return .Ok(())
+    }
+
+    if units_idx is .Some(ui) {
+        if values[ui] is std.json.Value.Object { keys: ukeys, values: uvals } {
+            let un = std.num.min(ukeys.len(), uvals.len())
+            for j in 0u64..un {
+                let .Some(w) = json_val_to_f64(uvals[j]) else {
+                    return .Err("--timings non-numeric weight for '${ukeys[j]}' in '$path'")
+                }
+                insert_unique_timing(mut out, ukeys[j].clone(), w, path)?
+            }
+        }
+        return .Ok(())
+    }
+
+    // Shape 3: flat {"name": 12.5}
+    for i in 0u64..n {
+        let .Some(w) = json_val_to_f64(values[i]) else {
+            return .Err("--timings non-numeric weight for '${keys[i]}' in '$path'")
+        }
+        insert_unique_timing(mut out, keys[i].clone(), w, path)?
+    }
+    .Ok(())
+}
+
+pub fn load_timings_paths(paths: Vec<str>) -> Result<Map<str, f64>, str> needs { std.sys.Fs } {
+    let out = Map.new<str, f64>()
+    for p in paths {
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p)) catch {
+            std.sys.IoError { .. } => return .Err("--timings path not found: '$p'")
+        }
+        if st.kind == .Dir {
+            let entries = std.sys.Fs.list(p) catch {
+                std.sys.IoError { .. } => return .Err("--timings cannot list directory '$p'")
+            }
+            let files: Vec<str> = []
+            for e in entries {
+                if e.name == ".gitkeep" || !e.name.ends_with(".json") { continue }
+                let full = std.path.join(p, e.name)
+                let fst = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(full)) catch {
+                    std.sys.IoError { .. } => continue
+                }
+                if fst.kind == .File {
+                    files.push(e.name.clone())
+                }
+            }
+            files.sort()
+            for fname in files {
+                load_timings_json_file(std.path.join(p, fname), mut out)?
+            }
+        } else if st.kind == .File {
+            load_timings_json_file(p, mut out)?
+        } else {
+            return .Err("--timings expected a JSON file or directory: '$p'")
+        }
+    }
+    .Ok(out)
+}
+
+pub fn lookup_weight(
+    timings: Map<str, f64>,
+    name: str,
+    rel_path: str,
+    has_timings: bool,
+    fallback_sec: f64,
+    file_size_bytes: u64
+) -> f64 {
+    if !has_timings {
+        return if file_size_bytes == 0 { 1.0 } else { file_size_bytes.to_f64() }
+    }
+    let norm = strip_tests_prefix(name)
+    if timings.get_view(norm) is .Some(v) { return v }
+    if timings.get_view(name) is .Some(v) { return v }
+    if !rel_path.is_empty() {
+        if timings.get_view(rel_path) is .Some(v) { return v }
+        if rel_path.ends_with(".py") {
+            let no_ext = rel_path[0..(rel_path.len() - 3)].clone()
+            if timings.get_view(no_ext) is .Some(v) { return v }
+            if no_ext.starts_with("tests/") {
+                let stem = no_ext[6..no_ext.len()].clone()
+                if timings.get_view(stem) is .Some(v) { return v }
+            }
+        }
+    }
+    fallback_sec
+}
+
+pub fn file_size_or_zero(path: str) -> u64 needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { .. } => return 0
+    }
+    st.len
+}
+
+pub fn compute_plan_digest(items: Vec<LptItem>) -> (str, u64) {
+    let pairs: Vec<(str, u64)> = []
+    let total: u64 = 0
+    for it in items {
+        pairs.push((it.name.clone(), it.count))
+        total += it.count
+    }
+    pairs.sort_by(|a, b| {
+        let c = std.bytes.cmp(a.0, b.0)
+        if c != std.Ordering.Equal { c }
+        else if a.1 < b.1 { std.Ordering.Less }
+        else if a.1 > b.1 { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    })
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte('[')
+    for i in 0u64..pairs.len() {
+        if i > 0 { buf.push_byte(',') }
+        buf.push_byte('[')
+        buf.push_str(std.json.encode(pairs[i].0))
+        buf.push_byte(',')
+        buf.push_u64(pairs[i].1)
+        buf.push_byte(']')
+    }
+    buf.push_byte(']')
+    let hasher = std.crypto.Sha256.new()
+    hasher.update(buf.view_of())
+    (std.enc.hex_32(hasher.finish()), total)
+}
+
+pub fn parse_shard_skip(raw: str) -> Result<Vec<str>, str> {
+    if raw.is_empty() { return .Ok([]) }
+    let out: Vec<str> = []
+    let seen = Set.new<str>()
+    for part in raw.split(",") {
+        let t = part.trim()
+        if t.is_empty() || t != part {
+            return .Err("--shard-skip expects comma-separated bare item names without empty entries or spaces, got '$raw'")
+        }
+        if t.contains("/") || t.contains("\\") || t.contains(":") || t.contains(" ") || t.contains("\t")
+            || t.starts_with("tests.") || t.ends_with(".py") {
+            return .Err("--shard-skip expects bare item name, got '$t'")
+        }
+        if !seen.insert(t.clone()) {
+            return .Err("--shard-skip duplicate item '$t'")
+        }
+        out.push(t)
+    }
+    .Ok(out)
+}
+
+/// Deterministic LPT over the FULL item list:
+///   sort by (-weight, name)
+///   assign each to min(range(M), key=(load[i], i))
+///   append to bins[best], load[best] += weight
+pub fn build_lpt_shard_plan(
+    items: Vec<LptItem>,
+    shard_k: u64,
+    shard_m: u64,
+    skip_csv: str
+) -> Result<ShardPlanResult, str> {
+    if shard_m == 0 || shard_k == 0 || shard_k > shard_m {
+        return .Err("invalid --shard '$shard_k/$shard_m' (require 1 <= K <= M)")
+    }
+    let (plan_sha256, total_count) = compute_plan_digest(items)
+    let order: Vec<u64> = Vec.with_capacity<u64>(items.len())
+    for i in 0u64..items.len() { order.push(i) }
+    order.sort_by(|a, b| {
+        let wa = items[a].weight
+        let wb = items[b].weight
+        if wa > wb { std.Ordering.Less }
+        else if wa < wb { std.Ordering.Greater }
+        else { std.bytes.cmp(items[a].name, items[b].name) }
+    })
+
+    let loads = Vec.filled<f64>(shard_m, 0.0)
+    let owner = Map.new<str, u64>()
+    let counts = Map.new<str, u64>()
+    let mine: Vec<(str, u64)> = []
+    let mine_names = Set.new<str>()
+    for idx in order {
+        let best: u64 = 0
+        for s in 1u64..shard_m {
+            if loads[s] < loads[best] { best = s }
+        }
+        let it = items[idx]
+        loads[best] += it.weight
+        let shard_no = best + 1
+        owner.insert(it.name.clone(), shard_no)
+        counts.insert(it.name.clone(), it.count)
+        if shard_no == shard_k {
+            mine.push((it.name.clone(), it.count))
+            let _ = mine_names.insert(it.name.clone())
+        }
+    }
+    mine.sort_by(|a, b| std.bytes.cmp(a.0, b.0))
+
+    let skip_list = parse_shard_skip(skip_csv)?
+    let skipped: Vec<(str, u64)> = []
+    let skip_set = Set.new<str>()
+    for s in skip_list {
+        let .Some(sh) = owner.get_view(s) else {
+            return .Err("--shard-skip unknown item '$s'")
+        }
+        if sh != shard_k {
+            return .Err("--shard-skip item '$s' is assigned to shard $sh/$shard_m, not $shard_k/$shard_m")
+        }
+        let c = match counts.get_view(s) { .Some(v) => v, .None => 0u64 }
+        skipped.push((s.clone(), c))
+        let _ = skip_set.insert(s.clone())
+    }
+    skipped.sort_by(|a, b| std.bytes.cmp(a.0, b.0))
+
+    let active_names = Set.new<str>()
+    for (name, _) in mine {
+        if !skip_set.contains(name) {
+            let _ = active_names.insert(name.clone())
+        }
+    }
+
+    .Ok(ShardPlanResult {
+        shard_k,
+        shard_m,
+        plan_sha256,
+        total_count,
+        mine,
+        skipped,
+        mine_names,
+        active_names,
+    })
+}
+
+fn format_pairs(pairs: Vec<(str, u64)>) -> str {
+    let parts: Vec<str> = []
+    for (name, count) in pairs {
+        parts.push("$name:$count")
+    }
+    std.text.join(parts, ",")
+}
+
+pub fn format_plan_line(step: str, plan: ShardPlanResult) -> str {
+    if plan.mine.is_empty() {
+        return "gate-shard: $step ${plan.shard_k}/${plan.shard_m} empty"
+    }
+    let base = "gate-shard: $step ${plan.shard_k}/${plan.shard_m} plan=${plan.plan_sha256} total=${plan.total_count} items=${format_pairs(plan.mine)}"
+    if !plan.skipped.is_empty() {
+        "$base skipped=${format_pairs(plan.skipped)}"
+    } else {
+        base
+    }
+}
+
+pub fn format_run_unit_done(step: str, module: str, tests: u64) -> str {
+    "gate-shard: unit-done $step $module tests=$tests"
+}
+
+pub fn format_run_summary(found: u64, ran: u64, stopped: u64) -> str {
+    if stopped > 0 {
+        "root-parallel: discovered $found tests, ran $ran tests, $stopped stopped by a class or module fixture"
+    } else {
+        "root-parallel: discovered $found tests, ran $ran tests"
+    }
+}
+
+pub fn format_pytest_summary(files: u64, collected: u64, completed: u64, errors: u64) -> str {
+    "memory-shard: files=$files collected=$collected completed=$completed errors=$errors"
+}
+
+fn pad2(v: i64) -> str {
+    if v < 10 { "0$v" } else { "$v" }
+}
+
+fn pad4(v: i64) -> str {
+    if v < 10 { "000$v" }
+    else if v < 100 { "00$v" }
+    else if v < 1000 { "0$v" }
+    else { "$v" }
+}
+
+/// Pure-Blood UTC RFC3339 seconds timestamp from Unix seconds (Howard Hinnant's civil_from_days).
+pub fn format_utc_timestamp(unix_secs: i64) -> str {
+    let secs = if unix_secs < 0 { 0 } else { unix_secs }
+    let days = secs / 86400
+    let rem = secs % 86400
+    let hour = rem / 3600
+    let min = (rem % 3600) / 60
+    let sec = rem % 60
+
+    let z = days + 719468
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = mp + (if mp < 10 { 3 } else { -9 })
+    let year = y + (if m <= 2 { 1 } else { 0 })
+
+    "${pad4(year)}-${pad2(m)}-${pad2(d)}T${pad2(hour)}:${pad2(min)}:${pad2(sec)}Z"
+}
+
+pub fn utc_now_iso8601() -> str needs { std.sys.Clock } {
+    format_utc_timestamp(std.sys.Clock.wall().ns / 1000000000)
+}
+
+pub fn format_selftest_unit_line(ts: str, ok: bool, label: str, exit_code: u8) -> str {
+    if ok {
+        "[$ts] selftests PASS $label (exit 0)"
+    } else {
+        "[$ts] selftests FAIL $label (exit $exit_code)"
+    }
+}
+
+test "LPT shard plan, 3 timing shapes, duplicate rejection, skip invariance and UTC timestamp" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("btest-shardproto-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+
+        // 3 JSON shapes + directory ignoring .gitkeep
+        let d = std.path.join(dir, "tdir")
+        std.sys.Fs.make_dir_all(d)?
+        std.sys.write_text(std.path.join(d, ".gitkeep"), "")?
+        std.sys.write_text(
+            std.path.join(d, "a.json"),
+            "{\"tests\":{\"tests.test_big.C.t\":1.5},\"modules\":[{\"module\":\"tests.test_big\",\"seconds\":91.1,\"tests\":140}],\"slowest_tests\":[]}"
+        )?
+        std.sys.write_text(
+            std.path.join(d, "b.json"),
+            "{\"units\":{\"selftest-slow\":90.0}}"
+        )?
+        std.sys.write_text(
+            std.path.join(d, "c.json"),
+            "{\"test_mid\":12.5}"
+        )?
+        let loaded = load_timings_paths([d.clone()])
+        assert loaded.is_ok()
+        if loaded is .Ok(tm) {
+            assert (tm.get_view("test_big") ?? 0.0) > 91.0
+            assert (tm.get_view("selftest-slow") ?? 0.0) > 89.9
+            assert (tm.get_view("test_mid") ?? 0.0) > 12.4
+        }
+
+        // Duplicate key rejected
+        std.sys.write_text(std.path.join(d, "dup.json"), "{\"test_mid\":1.0}")?
+        assert load_timings_paths([d]).is_err()
+
+        // LPT exact balance + retry invariance with --shard-skip
+        let items: Vec<LptItem> = [
+            LptItem { name: "test_a", count: 5, weight: 90.0 },
+            LptItem { name: "test_b", count: 3, weight: 50.0 },
+            LptItem { name: "test_c", count: 2, weight: 40.0 },
+            LptItem { name: "test_d", count: 4, weight: 10.0 },
+        ]
+        // Sorted by (-weight, name): a(90)->s0, b(50)->s1, c(40)->s1(load 90), d(10)->s0(load 100)
+        // So shard 1/2 = [a, d], shard 2/2 = [b, c]
+        let .Ok(p1) = build_lpt_shard_plan(items, 1, 2, "") else { assert false; return () }
+        let .Ok(p1_skip) = build_lpt_shard_plan(items, 1, 2, "test_a") else { assert false; return () }
+        let .Ok(p2) = build_lpt_shard_plan(items, 2, 2, "") else { assert false; return () }
+        assert p1.plan_sha256 == p2.plan_sha256
+        assert p1.plan_sha256 == p1_skip.plan_sha256
+        assert p1.total_count == 14
+        assert p1.mine == p1_skip.mine
+        assert p1.mine.len() == 2 && p1.mine[0].0 == "test_a" && p1.mine[1].0 == "test_d"
+        assert p1_skip.active_names.len() == 1 && p1_skip.active_names.contains("test_d")
+        assert format_plan_line("unit", p1_skip).contains(" skipped=test_a:5")
+        assert format_plan_line("unit", p1_skip).starts_with(format_plan_line("unit", p1))
+
+        // Invalid skip rejected: wrong shard, unknown, duplicate, bare-name violation
+        assert build_lpt_shard_plan(items, 1, 2, "test_b").is_err()
+        assert build_lpt_shard_plan(items, 1, 2, "test_unknown").is_err()
+        assert build_lpt_shard_plan(items, 1, 2, "test_a,test_a").is_err()
+        assert build_lpt_shard_plan(items, 1, 2, "tests/test_a.py").is_err()
+
+        // Empty shard
+        let .Ok(p_empty) = build_lpt_shard_plan(items, 5, 5, "") else { assert false; return () }
+        assert format_plan_line("unit", p_empty) == "gate-shard: unit 5/5 empty"
+
+        // UTC timestamps
+        assert format_utc_timestamp(0) == "1970-01-01T00:00:00Z"
+        assert format_utc_timestamp(1798559035) == "2026-12-29T15:43:55Z"
+    }
+}

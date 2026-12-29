@@ -121,12 +121,12 @@ struct RunLedger {
 }
 
 /// How results reach the user. `quiet` is `--compact` or `--summary-only`: nothing is printed per failure.
-@derive(Copy)
 struct OutMode {
     as_json: bool
     verbose: bool
     compact: bool
     summary_only: bool
+    protocol_step: str = ""
 }
 
 fn out_mode(args: Vec<str>) -> OutMode {
@@ -135,14 +135,15 @@ fn out_mode(args: Vec<str>) -> OutMode {
         verbose: has_flag(args, "--verbose") || has_flag(args, "-v"),
         compact: has_flag(args, "--compact"),
         summary_only: has_flag(args, "--summary-only"),
+        protocol_step: find_flag(args, "--shard-protocol") ?? "",
     }
 }
 
-@derive(Copy)
 struct WorkerOpts {
     no_vexec: bool
     no_network: bool
     isolate_home: bool
+    child_zygote: bool = false
     as_json: bool
     verbose: bool
     out: OutMode
@@ -282,19 +283,39 @@ fn read_stdin_line(mut buf: std.bytes.Bytes) -> Option<str> needs { std.sys.Stdi
 /// One line per failed test while the run is live. The tracebacks follow at the end, folded by cause.
 /// `--verbose` prints them here at once and untouched.
 fn emit_live_failure(res: btest.py_embed.ModuleRunResult, out: OutMode) needs { std.sys.Stdio } {
-    if res.ok || out.as_json || (!out.verbose && (out.compact || out.summary_only)) { return () }
+    if res.ok || out.as_json { return () }
+    let has_proto = !out.protocol_step.is_empty()
+    if !has_proto && !out.verbose && (out.compact || out.summary_only) { return () }
+    let tag = if has_proto { out.protocol_step.clone() } else { res.module.clone() }
     for tc in res.tests {
         if tc.status == "fail" || tc.status == "error" {
-            std.sys.Stdio.eprintln("LIVE-FAIL ${res.module} ${tc.id}")
-            if tc.detail.is_empty() { continue }
+            std.sys.Stdio.eprintln("LIVE-FAIL $tag ${tc.id}")
+            if tc.detail.is_empty() || (has_proto && !out.verbose && (out.compact || out.summary_only)) { continue }
             std.sys.Stdio.eprintln(if out.verbose { tc.detail.clone() } else { "  ${btest.agent_output.one_line_reason(tc.detail)}" })
         }
     }
     if res.path_mutated {
-        std.sys.Stdio.eprintln("LIVE-FAIL ${res.module} PATH_MUTATED")
+        std.sys.Stdio.eprintln("LIVE-FAIL $tag PATH_MUTATED")
     }
     if res.sigaction_leaked {
-        std.sys.Stdio.eprintln("LIVE-FAIL ${res.module} SIGACTION_LEAKED")
+        std.sys.Stdio.eprintln("LIVE-FAIL $tag SIGACTION_LEAKED")
+    }
+}
+
+fn emit_unit_done(res: btest.py_embed.ModuleRunResult, out: OutMode) needs { std.sys.Stdio } {
+    if out.protocol_step.is_empty() || out.as_json { return () }
+    let n = res.passed + res.failed + res.errors + res.skipped
+    let line = btest.shard_proto.format_run_unit_done(out.protocol_step, res.module, n)
+    std.sys.Stdio.write_out("$line\n") catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("btest: protocol output write failed")
+    }
+}
+
+fn emit_unit_done_cached(module: str, count: u64, out: OutMode) needs { std.sys.Stdio } {
+    if out.protocol_step.is_empty() || out.as_json { return () }
+    let line = btest.shard_proto.format_run_unit_done(out.protocol_step, module, count)
+    std.sys.Stdio.write_out("$line\n") catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("btest: protocol output write failed")
     }
 }
 
@@ -848,7 +869,10 @@ priv fn run_parallel_worker_task(
                     }
                     let res = dec.result
                     if !res.ok && u.filter.selection.exitfirst { next_slot.store(total, .Release) }
-                    if u.filter.parts == 1 { emit_live_failure(res, opts.out) }
+                    if u.filter.parts == 1 {
+                        emit_live_failure(res, opts.out)
+                        emit_unit_done(res, opts.out)
+                    }
                     if !opts.as_json && opts.verbose && u.filter.parts == 1 {
                         let st_label = if res.ok { "PASS" } else { "FAIL" }
                         std.sys.Stdio.write_out(
@@ -1079,6 +1103,7 @@ fn cmd_run_chaos_phase(
                     )?
                 }
                 btest.progress.module(acc.progress, rep.result)
+                emit_unit_done(rep.result, acc.out)
                 acc.executed_map.insert(uidx, move rep.result)
             }
             btest.bpy.ChaosModuleOutcome.Fallback(reason) => {
@@ -1108,6 +1133,7 @@ fn cmd_run_chaos_phase(
                     }],
                 }
                 emit_live_failure(err_res, acc.out)
+                emit_unit_done(err_res, acc.out)
                 btest.progress.module(acc.progress, err_res)
                 acc.executed_map.insert(uidx, move err_res)
             }
@@ -1376,12 +1402,14 @@ priv fn cmd_run_bpython_phase(
                                     }],
                                 }
                                 emit_live_failure(er, acc.out)
+                                emit_unit_done(er, acc.out)
                                 btest.progress.module(acc.progress, er)
                                 acc.executed_map.insert(item_orig_idx, move er)
                             }
                         } else {
                             acc.bpython_executed += 1
                             emit_live_failure(item_result, acc.out)
+                            emit_unit_done(item_result, acc.out)
                             if !as_json && verbose {
                                 let st_lbl = if item_result.ok { "PASS" } else { "FAIL" }
                                 std.sys.Stdio.write_out(
@@ -1431,6 +1459,7 @@ priv fn cmd_run_aot_bpy_phase(
                     acc.aot_executed += 1
                     if compiled { acc.aot_compiled += 1 } else { acc.aot_cache_hits += 1 }
                     emit_live_failure(result, acc.out)
+                    emit_unit_done(result, acc.out)
                     if !as_json && verbose {
                         let st_label = if result.ok { "PASS" } else { "FAIL" }
                         let cache_lbl = if compiled { "compiled=${compile_us / 1000}ms" } else { "cached-bin" }
@@ -1504,6 +1533,7 @@ priv fn cmd_run_aot_bpy_phase(
             btest.bpy.BpyModuleOutcome.Executed(res) => {
                 acc.bpy_executed += 1
                 emit_live_failure(res, acc.out)
+                emit_unit_done(res, acc.out)
                 if !as_json && verbose {
                     let st_label = if res.ok { "PASS" } else { "FAIL" }
                     std.sys.Stdio.write_out(
@@ -1546,6 +1576,7 @@ priv fn cmd_run_aot_bpy_phase(
                         }],
                     }
                     emit_live_failure(err_res, acc.out)
+                    emit_unit_done(err_res, acc.out)
                     btest.progress.module(acc.progress, err_res)
                     acc.executed_map.insert(uidx, move err_res)
                     if u.filter.selection.exitfirst { break }
@@ -1622,11 +1653,15 @@ fn embed_batch(
     // or when a single module may call os._exit/os.exec so a forked child isolates the exit cleanly
     // instead of terminating the parent btest process before reporting error=1).
     let time_scale_active = is_dilated()
+    let child_zygote_on = !worker_opts.no_vexec && ((std.sys.Env.var("BTEST_NO_CHILD_ZYGOTE") ?? "") != "1")
     let single_may_exit = if slots.len() == 1 {
         let src: Option<str> = try std.sys.Fs.read_text(units[slots[0].index].full_path)
         if src is .Some(s) { s.contains("os._exit(") || s.contains("os.exec") } else { false }
     } else { false }
-    let use_zygote = time_scale_active || (!kernel && (slots.len() >= 2 || single_may_exit))
+    let single_wants_zygote = if slots.len() == 1 {
+        single_may_exit || (child_zygote_on && (worker_opts.child_zygote || units[slots[0].index].uses_subprocess))
+    } else { false }
+    let use_zygote = time_scale_active || (!kernel && (slots.len() >= 2 || single_wants_zygote))
     if use_zygote {
         slots.sort_by(|a, b| {
             let pa = units[a.index].priority
@@ -1690,7 +1725,7 @@ fn embed_batch(
                 version: host.version.clone(),
             },
             repo: repo.clone(),
-            vexec_enabled: !worker_opts.no_vexec,
+            vexec_enabled: !worker_opts.no_vexec && ((std.sys.Env.var("BTEST_NO_CHILD_ZYGOTE") ?? "") != "1"),
             no_network: worker_opts.no_network,
         })
         match booted {
@@ -1725,6 +1760,7 @@ fn embed_batch(
                 btest.py_embed.run_module_inproc(target)
             }
             emit_live_failure(res, worker_opts.out)
+            emit_unit_done(res, worker_opts.out)
             if !worker_opts.as_json && worker_opts.verbose {
                 let st_label = if res.ok { "PASS" } else { "FAIL" }
                 std.sys.Stdio.write_out(
@@ -1761,7 +1797,7 @@ fn embed_batch(
                     host,
                     repo.clone(),
                     progress.clone(),
-                    worker_opts,
+                    worker_opts.clone(),
                     units_view,
                     order_view,
                     next_slot
@@ -1784,11 +1820,14 @@ fn embed_batch(
     }
 
     let crashed_all: Vec<u64> = []
+    let parts_seen = Map.new<u64, u64>()
     std.Vec.drain_with(move worker_outputs) { move wc =>
         worker_rss_sum += wc.peak_rss_kb
         for cu in wc.crashed_uidxs { crashed_all.push(cu) }
         std.Vec.drain_with(move wc.items) { move pair =>
             let (uidx, res) = move pair
+            let prev_n = match parts_seen.get_view(uidx) { .Some(v) => v, .None => 0u64 }
+            parts_seen.insert(uidx, prev_n + 1)
             if executed_map.remove(uidx) is .Some(prev) {
                 let merged = prev
                 btest.py_embed.merge_part(mut merged, move res)
@@ -1802,8 +1841,10 @@ fn embed_batch(
         if units[uidx].filter.parts <= 1 { continue }
         if executed_map.remove(uidx) is .Some(part) {
             let res = part
-            btest.py_embed.check_parts(mut res, units[uidx].test_count)
+            let seen_n = match parts_seen.get_view(uidx) { .Some(v) => v, .None => 0u64 }
+            btest.py_embed.check_parts_mode(mut res, units[uidx].test_count, units[uidx].filter.split_mode, seen_n, units[uidx].filter.parts)
             emit_live_failure(res, worker_opts.out)
+            emit_unit_done(res, worker_opts.out)
             btest.progress.module(progress, res)
             executed_map.insert(uidx, move res)
         }
@@ -1817,6 +1858,7 @@ fn embed_batch(
         }
         let iso_res = run_single_isolated_fallback(host.exe_path, repo, u)?
         emit_live_failure(iso_res, worker_opts.out)
+        emit_unit_done(iso_res, worker_opts.out)
         if !worker_opts.as_json && worker_opts.verbose {
             let st_label = if iso_res.ok { "PASS" } else { "FAIL" }
             std.sys.Stdio.write_out(
@@ -1949,9 +1991,6 @@ priv fn cmd_run_select_units(
         if !opts.filter.is_empty() && !m.name.contains(opts.filter) { continue }
         let cur_idx = matched_idx
         matched_idx += 1
-        if opts.shard_opt is .Some((sh_k, sh_m)) {
-            if (cur_idx % sh_m) + 1 != sh_k { continue }
-        }
         if cur_idx < opts.offset { continue }
         let external = m.path.starts_with("/")
         let (key, deps) = btest.graph.compute_module_deps(graph, m.path, opts.env_contract, opts.os_fp)
@@ -2174,6 +2213,83 @@ fn fill_missing_results(units: Vec<WorkUnit>, uncached: Vec<u64>, why: str, out:
     }
 }
 
+priv fn cmd_run_apply_lpt_shard(
+    mut units: Vec<WorkUnit>,
+    shard_opt: Option<(u64, u64)>,
+    timings: Map<str, f64>,
+    has_timings: bool,
+    shard_skip_csv: str,
+    shard_protocol: str,
+    as_json: bool
+) -> Result<Option<u8>, str> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let active = shard_opt.is_some() || !shard_skip_csv.is_empty() || !shard_protocol.is_empty()
+    if !active { return .Ok(.None) }
+    let (sh_k, sh_m) = shard_opt ?? (1u64, 1u64)
+    let items: Vec<btest.shard_proto.LptItem> = []
+    for u in units {
+        let w = btest.shard_proto.lookup_weight(
+            timings, u.name, u.rel_path, has_timings, 1.0, btest.shard_proto.file_size_or_zero(u.full_path)
+        )
+        items.push(btest.shard_proto.LptItem { name: u.name.clone(), count: u.test_count, weight: w })
+    }
+    let sp = btest.shard_proto.build_lpt_shard_plan(items, sh_k, sh_m, shard_skip_csv)?
+    if !shard_protocol.is_empty() && !as_json {
+        std.sys.Stdio.write_out("${btest.shard_proto.format_plan_line(shard_protocol, sp)}\n")?
+    }
+    if sp.mine.is_empty() {
+        return .Ok(.Some(if !shard_protocol.is_empty() { 0u8 } else { no_tests() }))
+    }
+    units.retain(|u| sp.active_names.contains(u.name))
+    if units.is_empty() {
+        if !shard_protocol.is_empty() && !as_json {
+            std.sys.Stdio.write_out("${btest.shard_proto.format_run_summary(0, 0, 0)}\n")?
+        }
+        return .Ok(.Some(0u8))
+    }
+    .Ok(.None)
+}
+
+priv fn is_fixture_error_holder(tc: btest.py_embed.TestCaseOutcome) -> bool {
+    if tc.status != "error" { return false }
+    tc.id.contains("setUpClass") || tc.id.contains("setUpModule")
+        || tc.id.contains("tearDownClass") || tc.id.contains("tearDownModule")
+}
+
+priv fn cmd_run_emit_protocol_summary(
+    units: Vec<WorkUnit>,
+    results: Vec<btest.py_embed.ModuleRunResult>
+) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let found: u64 = 0
+    let disc_map = Map.new<str, u64>()
+    for u in units {
+        found += u.test_count
+        disc_map.insert(u.name.clone(), u.test_count)
+    }
+    let ran: u64 = 0
+    let stopped: u64 = 0
+    for res in results {
+        let mod_disc = match disc_map.get_view(res.module) { .Some(v) => v, .None => 0u64 }
+        if res.cached_pass {
+            ran += res.passed
+            continue
+        }
+        let real_ran: u64 = 0
+        let has_fix_err = false
+        for tc in res.tests {
+            if is_fixture_error_holder(tc) {
+                has_fix_err = true
+            } else {
+                real_ran += 1
+            }
+        }
+        ran += real_ran
+        if has_fix_err && mod_disc > real_ran {
+            stopped += mod_disc - real_ran
+        }
+    }
+    std.sys.Stdio.write_out("${btest.shard_proto.format_run_summary(found, ran, stopped)}\n")?
+}
+
 fn cmd_run(args: Vec<str>) -> u8 needs { std.sys.Clock, btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let .Some(repo) = checked_repo(find_flag(args, "--repo") ?? ".") else { return 4 }
     for arg in args {
@@ -2190,6 +2306,12 @@ fn cmd_run(args: Vec<str>) -> u8 needs { std.sys.Clock, btest.shim.Shim, std.sys
     let offset = if find_flag(args, "--offset") is .Some(os) { parse_u64_default(os, 0) } else { 0 }
     let limit = if find_flag(args, "--limit") is .Some(ls) { parse_u64_default(ls, 0) } else { 0 }
     let shard_raw = find_flag(args, "--shard") ?? ""
+    let timings_paths = find_flags_raw(args, "--timings")
+    let shard_skip_csv = find_flag(args, "--shard-skip") ?? ""
+    let shard_protocol = find_flag(args, "--shard-protocol") ?? ""
+    let child_zygote = has_flag(args, "--child-zygote")
+    let split_tests = has_flag(args, "--split-tests")
+    let split_threshold_raw = find_flag(args, "--split-threshold") ?? ""
     let filter = find_flag(args, "--filter") ?? ""
     let requested: Vec<str> = []
     for raw in find_flags(args, "--module") { requested.push(canonical_module(raw, repo)) }
@@ -2306,6 +2428,13 @@ fn cmd_run(args: Vec<str>) -> u8 needs { std.sys.Clock, btest.shim.Shim, std.sys
             }
         }
     }
+    let timings = match btest.shard_proto.load_timings_paths(timings_paths) {
+        .Ok(tm) => tm,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("btest run: $msg")
+            return 2
+        }
+    }
 
     let requested_jobs = job_count(args)
 
@@ -2379,7 +2508,7 @@ fn cmd_run(args: Vec<str>) -> u8 needs { std.sys.Clock, btest.shim.Shim, std.sys
         include_selftests,
         modules: modules.clone(),
         filter: filter.clone(),
-        shard_opt,
+        shard_opt: .None,
         offset,
         limit,
         use_cache,
@@ -2388,16 +2517,29 @@ fn cmd_run(args: Vec<str>) -> u8 needs { std.sys.Clock, btest.shim.Shim, std.sys
     }, disc, graph, mut cache_db)?
 
     if units.is_empty() {
+        if !shard_protocol.is_empty() && !as_json {
+            let (sk, sm) = shard_opt ?? (1u64, 1u64)
+            std.sys.Stdio.write_out("gate-shard: $shard_protocol $sk/$sm empty\n")?
+            return 0
+        }
         if !filter.is_empty() || !shard_raw.is_empty() || offset > 0 || darwin_only {
             std.sys.Stdio.eprintln("btest run: the selection flags match 0 of ${disc.modules.len()} modules")
         }
         return no_tests()
     }
-    let requested_count = units.len()
     if !change.reference.is_empty() {
         units.retain(|u| btest.graph.impacted(change, graph, u.rel_path, u.kind == "selftest"))
         if units.is_empty() { return empty_impact(change, ledger_path, as_json, progress_arg(args))? }
     }
+    match cmd_run_apply_lpt_shard(mut units, shard_opt, timings, !timings_paths.is_empty(), shard_skip_csv, shard_protocol, as_json)? {
+        .Ok(.Some(code)) => return code,
+        .Ok(.None) => (),
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("btest run: $msg")
+            return 2
+        }
+    }
+    let requested_count = units.len()
     let flake_rels: Vec<str> = []
     for u in units { flake_rels.push(u.rel_path.clone()) }
     if !run_flake_preflight(repo, flake_rels, flake_check, flake_strict, requested_jobs, as_json) {
@@ -2410,6 +2552,7 @@ fn cmd_run(args: Vec<str>) -> u8 needs { std.sys.Clock, btest.shim.Shim, std.sys
     while ui < units.len() {
         if units[ui].cache_hit {
             btest.progress.cached(progress_arg(args), units[ui].name)
+            emit_unit_done_cached(units[ui].name, units[ui].test_count, out)
         } else {
             uncached_indices.push(ui)
         }
@@ -2420,7 +2563,14 @@ fn cmd_run(args: Vec<str>) -> u8 needs { std.sys.Clock, btest.shim.Shim, std.sys
         units[idx].filter = btest.py_embed.SuiteFilter { selection: select.clone(), scope: select.scope(units[idx].rel_path) }
     }
     let extra_jobs = if !strict_blood && !chaos_mode && (requested_engine == btest.engine.EngineKind.Auto || requested_engine == btest.engine.EngineKind.Embed) {
-        plan_shards(repo, mut units, uncached_indices, requested_jobs)
+        if split_tests {
+            let has_th = !split_threshold_raw.is_empty()
+            let th_opt: Option<f64> = if has_th { try std.num.parse_f64(split_threshold_raw) } else { .None }
+            let th_sec = th_opt ?? 0.0
+            plan_split_tests(mut units, uncached_indices, requested_jobs, timings, has_th, th_sec)
+        } else {
+            plan_shards(repo, mut units, uncached_indices, requested_jobs)
+        }
     } else { 0u64 }
     let effective_jobs = std.num.max(1u64, std.num.min(requested_jobs, uncached_indices.len() + extra_jobs))
 
@@ -2433,7 +2583,7 @@ fn cmd_run(args: Vec<str>) -> u8 needs { std.sys.Clock, btest.shim.Shim, std.sys
     let t_exec0 = btest.shim.Shim.now_ns()
     let acc = CmdRunExecAcc {
         progress: progress_arg(args),
-        out,
+        out: out.clone(),
         fallbacks: [],
         isolated_indices: [],
         executed_map: Map.new<u64, btest.py_embed.ModuleRunResult>(),
@@ -2452,7 +2602,7 @@ fn cmd_run(args: Vec<str>) -> u8 needs { std.sys.Clock, btest.shim.Shim, std.sys
         chaos_first_summary: "",
         chaos_max_virt_ms: 0,
     }
-    let run_opts = WorkerOpts { no_vexec, no_network, isolate_home, as_json, verbose, out }
+    let run_opts = WorkerOpts { no_vexec, no_network, isolate_home, child_zygote, as_json, verbose, out: out.clone() }
     let phases_ok = if time_scale > 1 {
         cmd_run_dilated(
             repo, cache_dir, units, uncached_indices, select.exitfirst, requested_engine, active_engine, bpython_bin_opt,
@@ -2555,6 +2705,9 @@ fn cmd_run(args: Vec<str>) -> u8 needs { std.sys.Clock, btest.shim.Shim, std.sys
         verify_parity,
         as_json
     )?
+    if !shard_protocol.is_empty() && !as_json && progress_arg(args) != "-" {
+        cmd_run_emit_protocol_summary(units, ledger.results)?
+    }
 
     if any_fail || parity_failed { 1 } else if merged.tests_passed + merged.tests_skipped == 0 { no_tests() } else { 0 }
 }
@@ -3667,6 +3820,7 @@ struct PytestExtraOpts {
     dirs: Vec<str> = []
     /// Run a red file again with the venv's own pytest before it is reported.
     confirm_red: bool = false
+    shard_protocol: str = ""
     reference: str
     progress: str
     bpython_bin_flag: str
@@ -4224,6 +4378,13 @@ priv fn execute_pytest_units(
         if !extra.out.compact && !extra.out.summary_only { std.sys.Stdio.write_out(
             "  time:  graph=${graph_us / 1000}ms  exec=${exec_us / 1000}.${(exec_us % 1000) / 10}ms  total=${total_us / 1000}.${(total_us % 1000) / 10}ms  rss=${peak_rss / 1024}MB\n"
         )? }
+        if !extra.shard_protocol.is_empty() {
+            let collected = tests_passed + tests_failed + tests_errors + tests_skipped
+            let completed = tests_passed + tests_failed + tests_skipped
+            std.sys.Stdio.write_out(
+                "${btest.shard_proto.format_pytest_summary(ledger.results.len(), collected, completed, tests_errors)}\n"
+            )?
+        }
     }
     if any_fail { 1 } else if tests_passed + tests_skipped == 0 { no_tests() } else if unmatched_node { 4 } else { 0 }
 }
@@ -4293,7 +4454,8 @@ fn cmd_shard(args: Vec<str>) -> u8 needs { std.sys.Clock, btest.shim.Shim, std.s
     let platform = selected_platform(args)
     let shard_raw = find_flag(args, "--shard") ?? (std.sys.Env.var("GATE_SHARD") ?? "1/1")
     let units_only = has_flag(args, "--units")
-    let timings_path = find_flag(args, "--timings") ?? ""
+    let timings_paths = find_flags_raw(args, "--timings")
+    let shard_protocol = find_flag(args, "--shard-protocol") ?? ""
     let filter_raw = find_flag(args, "--units-filter") ?? (std.sys.Env.var("BTEST_GATE_UNITS") ?? "")
     let engine_raw = find_flag(args, "--engine") ?? "bpy"
     let no_cache = has_flag(args, "--no-cache")
@@ -4324,7 +4486,21 @@ fn cmd_shard(args: Vec<str>) -> u8 needs { std.sys.Clock, btest.shim.Shim, std.s
             return 2
         }
     }
-    let timings = btest.e2b.load_timings_map(timings_path)
+    let timings = Map.new<str, u64>()
+    if !timings_paths.is_empty() {
+        let ftimings = match btest.shard_proto.load_timings_paths(timings_paths) {
+            .Ok(m) => m,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("btest shard: $msg")
+                return 2
+            }
+        }
+        for k in ftimings.keys_view() {
+            let secs = match ftimings.get_view(k) { .Some(v) => v, .None => 0.0 }
+            let us = (secs * 1000000.0).to_u64()
+            timings.insert(k.clone(), if us == 0 { 1 } else { us })
+        }
+    }
     let ufilter = btest.e2b.parse_units_filter(filter_raw)
     let all_units = btest.e2b.discover_shard_units(repo_abs, platform, timings, ufilter)
     let plan = btest.e2b.partition_lpt(all_units, sh_i, sh_n)
@@ -4379,6 +4555,7 @@ fn cmd_shard(args: Vec<str>) -> u8 needs { std.sys.Clock, btest.shim.Shim, std.s
         false,
         jobs,
         PytestExtraOpts {
+            shard_protocol,
             reference: find_flag(args, "--changed-from") ?? "",
             progress: progress_arg(args),
             bpython_bin_flag: find_flag(args, "--bpython-bin") ?? "",
@@ -4424,6 +4601,9 @@ fn cmd_pytest(args: Vec<str>) -> u8 needs { std.sys.Clock, btest.shim.Shim, std.
     let ledger_path = find_flag(args, "--ledger") ?? ""
     let verbose = has_flag(args, "--verbose") || has_flag(args, "-v")
     let as_json = has_flag(args, "--json")
+    let shard_raw = find_flag(args, "--shard") ?? ""
+    let timings_paths = find_flags_raw(args, "--timings")
+    let shard_protocol = find_flag(args, "--shard-protocol") ?? ""
 
     let requested_engine = match btest.engine.parse_engine(engine_raw) {
         .Ok(ek) => ek,
@@ -4508,6 +4688,57 @@ fn cmd_pytest(args: Vec<str>) -> u8 needs { std.sys.Clock, btest.shim.Shim, std.
         pairs.push((label, path))
     }
 
+    let pt_timings = match btest.shard_proto.load_timings_paths(timings_paths) {
+        .Ok(m) => m,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("btest pytest: $msg")
+            return 2
+        }
+    }
+    if !shard_raw.is_empty() || !shard_protocol.is_empty() {
+        let (sh_k, sh_m) = if shard_raw.is_empty() {
+            (1u64, 1u64)
+        } else {
+            match btest.e2b.parse_shard_spec(shard_raw) {
+                .Ok(p) => p,
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln("btest pytest: $msg")
+                    return 2
+                }
+            }
+        }
+        let lpt_items: Vec<btest.shard_proto.LptItem> = []
+        for (lbl, rp) in pairs {
+            let full = if rp.starts_with("/") { rp.clone() } else { std.path.join(repo, rp) }
+            let item_name = if lbl.contains("::") { lbl.clone() } else { rp.clone() }
+            let w = btest.shard_proto.lookup_weight(
+                pt_timings, item_name, rp, !timings_paths.is_empty(), 1.0, btest.shard_proto.file_size_or_zero(full)
+            )
+            lpt_items.push(btest.shard_proto.LptItem { name: item_name, count: 1, weight: w })
+        }
+        let sp = match btest.shard_proto.build_lpt_shard_plan(lpt_items, sh_k, sh_m, "") {
+            .Ok(p) => p,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("btest pytest: $msg")
+                return 2
+            }
+        }
+        if !shard_protocol.is_empty() && !as_json {
+            std.sys.Stdio.write_out("${btest.shard_proto.format_plan_line(shard_protocol, sp)}\n")?
+        }
+        if sp.mine.is_empty() {
+            return if !shard_protocol.is_empty() { 0 } else { no_tests() }
+        }
+        let kept: Vec<(str, str)> = []
+        for (lbl, rp) in pairs {
+            let item_name = if lbl.contains("::") { lbl.clone() } else { rp.clone() }
+            if sp.active_names.contains(item_name) {
+                kept.push((lbl.clone(), rp.clone()))
+            }
+        }
+        pairs = kept
+    }
+
     let jobs = job_count(args)
 
     execute_pytest_units(
@@ -4533,6 +4764,7 @@ fn cmd_pytest(args: Vec<str>) -> u8 needs { std.sys.Clock, btest.shim.Shim, std.
         no_conftest,
         jobs,
         PytestExtraOpts {
+            shard_protocol,
             reference: find_flag(args, "--changed-from") ?? "",
             dirs: if repo.starts_with("$base/") { repo[(base.len() + 1)..repo.len()].clone().split("/") } else { [] },
             progress: progress_arg(args),
@@ -4601,7 +4833,8 @@ fn find_first_positional(args: Vec<str>, value_flags: Vec<str>) -> Option<str> {
 
 fn cmd_selftests(args: Vec<str>) -> u8 needs { std.sys.Clock, btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let val_flags: Vec<str> = [
-        "--jobs", "--only", "--exclude", "--first", "--engine", "--platform", "--cache-dir", "--ledger", "--dir", "--progress-jsonl", "--repo"
+        "--jobs", "--only", "--exclude", "--first", "--shard", "--timings", "--shard-skip", "--shard-protocol",
+        "--engine", "--platform", "--cache-dir", "--ledger", "--dir", "--progress-jsonl", "--repo"
     ]
     let pos_dir = find_flag(args, "--dir") ?? (find_first_positional(args, val_flags) ?? "")
     let dir = if !pos_dir.is_empty() {
@@ -4647,6 +4880,10 @@ fn cmd_selftests(args: Vec<str>) -> u8 needs { std.sys.Clock, btest.shim.Shim, s
         dir,
         jobs,
         progress: progress_arg(args),
+        shard_raw: find_flag(args, "--shard") ?? "",
+        timings_paths: find_flags_raw(args, "--timings"),
+        shard_skip_csv: find_flag(args, "--shard-skip") ?? "",
+        shard_protocol: find_flag(args, "--shard-protocol") ?? "",
         units_only: has_flag(args, "--units"),
         list_only: has_flag(args, "--list"),
         only_csv,

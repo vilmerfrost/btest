@@ -27,6 +27,20 @@ Explicit module names go directly to their files. Missing names trigger a direct
 
 With spare workers, `run` in `embed` or `auto` can divide 24 or more independent, ordinary `unittest.TestCase` methods among up to four workers. A file splits only if btest can prove from its source that no test sees another test's state. It must import nothing but `unittest` and a short list of standard modules that hold no process state (`PURE_MODULES` in `sharding.blood`). Fixtures, module or class state, other base classes, repeated names, assignments to imported modules, `open`, `type(self)`, `subTest` and non-ASCII names all keep the file in one worker. So does a repository file that replaces one of those modules. Each worker imports the module. Very short tests can finish sooner with `--jobs 1`. Results, failures and progress merge into one module.
 
+For large integration or subprocess-heavy `unittest` modules, pass opt-in `--split-tests` (and optional `--split-threshold SEC` with `--timings`) to `btest run`: modules with `setUpModule`/`tearDownModule` stay whole, `TestCase` subclasses with custom `setUpClass`/`tearDownClass`/`addClassCleanup`/`_class_cleanups` stay whole as one atomic unit, and fixture-free `TestCase` methods split across isolated OS processes in the warm `os.fork()` zygote pool (merging back into the single module contract and preserving `--split-tests` in `rerun:`).
+
+Inside the warm `embed` zygote pool (`--child-zygote`, enabled by default in `embed`; disable with `BTEST_NO_CHILD_ZYGOTE=1`, `--no-vexec`, `--strict-blood`, or `BTEST_OFF=1`), safe `[sys.executable, script.py | -c]` `subprocess.Popen`/`subprocess.run` calls fork directly from the warm zygote with real OS child PID, pipe, timeout, signal, and exit-code semantics (parent `atexit` handlers never run in the child). Non-Python binaries/wrappers (`sandbox-exec`, `bwrap`, `env`, `timeout`, `nice`, `sudo`, `systemd-run`), isolation/interpreter flags (`-I`, `-S`, `-E`, `-s`, `-O`, `-OO`, `-W`, `-X`, `-m`), Python environment overrides (`PYTHONHOME`, `PYTHONPATH`, `PYTHONSTARTUP`, `PYTHONNOUSERSITE`, `PYTHONSAFEPATH`, `PYTHONINSPECT`), and unsafe `Popen` options (`preexec_fn`, `pass_fds`, `close_fds=False`, `start_new_session=True`, `process_group`, `umask`, `user`/`group`/`extra_groups`, `shell=True`, non-pipe/interactive FDs) bypass immediately to real `subprocess.Popen`.
+
+### Universal sharding and CI shard protocol
+
+`run`, `selftests`, `pytest`, and `shard` all support deterministic LPT `--shard K/M` (`1 <= K <= M`), repeatable `--timings PATH` (accepting a JSON file or directory of `*.json`, ignoring `.gitkeep`, rejecting duplicate keys with exit `2`, auto-detecting `modules`/`tests`, `units`, and flat `{"name": seconds}` shapes, and falling back to file size `st_size` when omitted or `20.0` for unlisted selftest units), and opt-in `--shard-protocol STEP`. `run` and `selftests` also support `--shard-skip CSV` (comma-separated distinct bare item names from the current shard; LPT runs on the full item list first so `plan=<sha256>`, `total=<sum>`, and `items=<mine>` stay byte-identical across retries, with `skipped=...` appended).
+
+```sh
+btest run --repo . --shard 1/4 --timings timings/ --shard-protocol unit --split-tests --jobs auto
+btest selftests config/evals --shard 2/4 --timings st.json --shard-skip selftest-fast --shard-protocol evals
+btest pytest tests/ --shard 1/2 --shard-protocol mem
+```
+
 An explicit module selects Python even in a Blood package with no `tests/` directory. Run `btest run --blood-pkg .` separately to test the Blood package.
 
 | Engine | Python | Use it for | Limits |

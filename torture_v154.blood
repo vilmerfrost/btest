@@ -1,0 +1,553 @@
+namespace btest.torture
+
+// Torture #38, #39, #40 (v1.5.4):
+//   38. Universal --shard K/M, LPT --timings (3 shapes + dir), --shard-skip retry invariance,
+//       and --shard-protocol exact SHA-256 plan digest & structured output across run, selftests, pytest.
+//   39. Safe child [sys.executable, script/-c] zygote interception (>= 3x speedup, real PID/signal/timeout/
+//       atexit parity, and all 6 bypass rules with 0 false greens).
+//   40. Opt-in --split-tests & --split-threshold (fixture-free parallel splitting, setUpClass/tearDownClass/
+//       addClassCleanup/setUpModule preservation, sibling split, rerun preservation, default unchanged).
+
+const TORTURE_38_PY: str = r##"
+import hashlib, json, os, re, subprocess, sys, tempfile
+from pathlib import Path
+
+exe = sys.argv[1]
+env = {k: v for k, v in os.environ.items() if not k.startswith("BTEST_") and k not in ("PYTHONPATH", "GATE_SHARD", "VIRTUAL_ENV")}
+env["PYTHONDONTWRITEBYTECODE"] = "1"
+checks = 0
+
+def need(ok, msg):
+    global checks
+    checks += 1
+    if not ok:
+        raise SystemExit(f"T38 failed: {msg}")
+
+def run_cli(cwd, *args, code=0, extra=None):
+    r = subprocess.run([exe, *args], cwd=cwd, env=dict(env, **(extra or {})), capture_output=True, text=True, timeout=60)
+    need(r.returncode == code, f"{args}: expected exit {code}, got {r.returncode}\nSTDOUT:\n{r.stdout}\nSTDERR:\n{r.stderr}")
+    return r
+
+def py_plan_digest(pairs):
+    raw = json.dumps(sorted([[n, c] for n, c in pairs]), separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+def py_lpt(items, m):
+    bins = [[] for _ in range(m)]
+    loads = [0.0] * m
+    for name, count, weight in sorted(items, key=lambda x: (-x[2], x[0])):
+        best = min(range(m), key=lambda i: (loads[i], i))
+        bins[best].append((name, count))
+        loads[best] += weight
+    return [sorted(b, key=lambda x: x[0]) for b in bins]
+
+with tempfile.TemporaryDirectory(prefix="btest-t38-") as tmp:
+    root = Path(tmp).resolve()
+    tests = root / "tests"
+    evals = root / "evals"
+    tdir = root / "timings"
+    cache = root / "cache"
+    tests.mkdir()
+    evals.mkdir()
+    tdir.mkdir()
+
+    # Flag validation: invalid/repeated --shard exits 2 and names --shard on run, selftests, pytest
+    for sub in ("run", "selftests", "pytest"):
+        for bad in ("0/2", "3/2", "1/0", "bad"):
+            r = run_cli(root, sub, "--shard", bad, code=2)
+            need("--shard" in r.stderr, f"{sub} --shard {bad}: {r.stderr}")
+        r = run_cli(root, sub, "--shard", "1/2", "--shard", "2/2", code=2)
+        need("--shard" in r.stderr, f"{sub} repeated --shard: {r.stderr}")
+    # --shard-skip rejected on pytest with exit 2
+    r = run_cli(root, "pytest", "--shard", "1/2", "--shard-skip", "test_a", code=2)
+    need("--shard-skip" in r.stderr, f"pytest --shard-skip: {r.stderr}")
+
+    # Create 5 unittest modules (including 1 failure and 1 setUpClass fixture error)
+    (tests / "test_alpha.py").write_text("import unittest\nclass A(unittest.TestCase):\n    def test_1(self): pass\n    def test_2(self): pass\n    def test_3(self): pass\n")
+    (tests / "test_beta.py").write_text("import unittest\nclass B(unittest.TestCase):\n    def test_1(self): pass\n    def test_2(self): self.fail('beta-boom')\n")
+    (tests / "test_gamma.py").write_text("import unittest\nclass G(unittest.TestCase):\n    @classmethod\n    def setUpClass(cls): raise RuntimeError('cls-boom')\n    def test_1(self): pass\n    def test_2(self): pass\n    def test_3(self): pass\n")
+    (tests / "test_delta.py").write_text("import unittest\nclass D(unittest.TestCase):\n    def test_1(self): pass\n    def test_2(self): pass\n")
+    (tests / "test_epsilon.py").write_text("import unittest\nclass E(unittest.TestCase):\n    def test_1(self): pass\n")
+
+    # Shape 1 timings (with tests. prefix) inside directory containing .gitkeep
+    (tdir / ".gitkeep").write_text("")
+    (tdir / "01_run.json").write_text(json.dumps({
+        "tests": {"tests.test_alpha.A.test_1": 10.0},
+        "modules": [
+            {"module": "tests.test_alpha", "seconds": 91.1, "tests": 3},
+            {"module": "test_beta", "seconds": 55.0, "tests": 2},
+            {"module": "tests.test_gamma", "seconds": 40.0, "tests": 3},
+        ],
+        "slowest_tests": [],
+    }))
+    # Shape 3 flat timings for remaining modules
+    (tdir / "02_extra.json").write_text(json.dumps({"test_delta": 20.0, "test_epsilon": 5.0}))
+
+    # Duplicate key rejected with exit 2
+    dup_file = root / "dup.json"
+    dup_file.write_text(json.dumps({"test_alpha": 1.0}))
+    r = run_cli(root, "run", "--repo", str(root), "--shard", "1/2", "--timings", str(tdir), "--timings", str(dup_file), code=2)
+    need("duplicate key" in r.stderr, f"dup timings: {r.stderr}")
+
+    run_items = [
+        ("test_alpha", 3, 91.1),
+        ("test_beta", 2, 55.0),
+        ("test_gamma", 3, 40.0),
+        ("test_delta", 2, 20.0),
+        ("test_epsilon", 1, 5.0),
+    ]
+    want_sha = py_plan_digest([(n, c) for n, c, _ in run_items])
+    want_bins = py_lpt(run_items, 3)
+
+    plan_lines = {}
+    for k in (1, 2, 3):
+        b = want_bins[k - 1]
+        b_names = {n for n, _ in b}
+        exp_code = 1 if ("test_beta" in b_names or "test_gamma" in b_names) else 0
+        r = run_cli(root, "run", "--repo", str(root), "--engine", "embed", "--no-cache", "--cache-dir", str(cache),
+                    "--shard", f"{k}/3", "--timings", str(tdir), "--shard-protocol", "root-step", code=exp_code)
+        plines = [l for l in r.stdout.splitlines() if l.startswith("gate-shard: root-step ")]
+        need(len(plines) == 1, f"expected 1 plan line for shard {k}/3, got {plines}")
+        exp_items = ",".join(f"{n}:{c}" for n, c in b)
+        exp_plan = f"gate-shard: root-step {k}/3 plan={want_sha} total=11 items={exp_items}"
+        need(plines[0] == exp_plan, f"shard {k}/3 plan mismatch:\ngot:  {plines[0]}\nwant: {exp_plan}")
+        plan_lines[k] = plines[0]
+        for n, _ in b:
+            need(re.search(rf"^gate-shard: unit-done root-step {re.escape(n)} tests=\d+$", r.stdout, re.M), f"missing unit-done for {n}:\n{r.stdout}")
+        if "test_beta" in b_names:
+            need("LIVE-FAIL root-step test_beta.B.test_2" in r.stderr, f"missing LIVE-FAIL:\n{r.stderr}")
+        if "test_gamma" in b_names:
+            need("stopped by a class or module fixture" in r.stdout, f"missing stopped count:\n{r.stdout}")
+        need(re.search(r"^root-parallel: discovered \d+ tests, ran \d+ tests", r.stdout, re.M), f"missing root-parallel summary:\n{r.stdout}")
+
+    # Retry invariance with --shard-skip on shard containing >= 2 items
+    multi_k = next(k for k in (1, 2, 3) if len(want_bins[k - 1]) >= 2)
+    skip_name, skip_cnt = want_bins[multi_k - 1][0]
+    other_names = {n for n, _ in want_bins[multi_k - 1][1:]}
+    exp_code = 1 if ("test_beta" in other_names or "test_gamma" in other_names) else 0
+    r = run_cli(root, "run", "--repo", str(root), "--engine", "embed", "--no-cache", "--cache-dir", str(cache),
+                "--shard", f"{multi_k}/3", "--timings", str(tdir), "--shard-skip", skip_name, "--shard-protocol", "root-step", code=exp_code)
+    pl = next(l for l in r.stdout.splitlines() if l.startswith("gate-shard: root-step "))
+    need(pl == f"{plan_lines[multi_k]} skipped={skip_name}:{skip_cnt}", f"retry plan line mismatch:\ngot:  {pl}\nwant: {plan_lines[multi_k]} skipped={skip_name}:{skip_cnt}")
+    need(f"unit-done root-step {skip_name} " not in r.stdout, f"skipped module ran:\n{r.stdout}")
+
+    # Invalid --shard-skip rejected with exit 2: wrong shard, unknown, duplicate, non-bare
+    wrong_k = 1 if multi_k != 1 else 2
+    wrong_name = want_bins[wrong_k - 1][0][0]
+    for bad_skip in (wrong_name, "test_does_not_exist", f"{skip_name},{skip_name}", f"tests/{skip_name}.py", f"tests.{skip_name}"):
+        run_cli(root, "run", "--repo", str(root), "--shard", f"{multi_k}/3", "--timings", str(tdir), "--shard-skip", bad_skip, code=2)
+
+    # Empty shard on run
+    r = run_cli(root, "run", "--repo", str(root), "--shard", "6/6", "--timings", str(tdir), "--shard-protocol", "root-step", code=0)
+    need("gate-shard: root-step 6/6 empty" in r.stdout, f"empty shard run:\n{r.stdout}")
+
+    # Selftests with Shape 2 timings (fallback 20.0), --shard-skip, and --shard-protocol
+    (evals / "selftest-a").write_text("#!/usr/bin/env bash\nexit 0\n")
+    (evals / "selftest-b").write_text("#!/usr/bin/env bash\nexit 0\n")
+    (evals / "selftest-c").write_text("#!/usr/bin/env bash\nexit 3\n")
+    (evals / "selftest-d").write_text("#!/usr/bin/env bash\nexit 0\n")
+    st_timings = root / "st_timings.json"
+    st_timings.write_text(json.dumps({"units": {"selftest-a": 90.0, "selftest-c": 45.0}}))
+    st_items = [("selftest-a", 1, 90.0), ("selftest-b", 1, 20.0), ("selftest-c", 1, 45.0), ("selftest-d", 1, 20.0)]
+    st_sha = py_plan_digest([(n, c) for n, c, _ in st_items])
+    st_bins = py_lpt(st_items, 2)
+    for k in (1, 2):
+        b = st_bins[k - 1]
+        b_names = {n for n, _ in b}
+        exp_code = 1 if "selftest-c" in b_names else 0
+        r = run_cli(root, "selftests", str(evals), "--no-cache", "--cache-dir", str(cache),
+                    "--shard", f"{k}/2", "--timings", str(st_timings), "--shard-protocol", "st-step", code=exp_code)
+        exp_items = ",".join(f"{n}:1" for n, _ in b)
+        exp_plan = f"gate-shard: st-step {k}/2 plan={st_sha} total=4 items={exp_items}"
+        need(exp_plan in r.stdout.splitlines(), f"selftests shard {k}/2 plan:\n{r.stdout}\nwant: {exp_plan}")
+        for n, _ in b:
+            if n == "selftest-c":
+                need(re.search(r"^\[\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\] selftests FAIL selftest-c \(exit 3\)$", r.stdout, re.M), r.stdout)
+            else:
+                need(re.search(rf"^\[\d{{4}}-\d{{2}}-\d{{2}}T\d{{2}}:\d{{2}}:\d{{2}}Z\] selftests PASS {re.escape(n)} \(exit 0\)$", r.stdout, re.M), r.stdout)
+    # Selftests empty shard + skip retry
+    r = run_cli(root, "selftests", str(evals), "--shard", "5/5", "--timings", str(st_timings), "--shard-protocol", "st-step", code=0)
+    need("gate-shard: st-step 5/5 empty" in r.stdout, r.stdout)
+    # Skip selftest-c in its shard -> turns green!
+    c_shard = 1 if any(n == "selftest-c" for n, _ in st_bins[0]) else 2
+    r = run_cli(root, "selftests", str(evals), "--no-cache", "--cache-dir", str(cache),
+                "--shard", f"{c_shard}/2", "--timings", str(st_timings), "--shard-skip", "selftest-c", "--shard-protocol", "st-step", code=0)
+    need(" skipped=selftest-c:1" in r.stdout and "FAIL selftest-c" not in r.stdout, r.stdout)
+
+    # Pytest with omitted --timings (st_size fallback!) and --shard-protocol
+    pt_dir = root / "pt_repo"
+    (pt_dir / "tests").mkdir(parents=True)
+    (pt_dir / "pyproject.toml").write_text("[project]\nname = 'demo'\n")
+    (pt_dir / "tests" / "test_p1.py").write_text("# " + ("x" * 4000) + "\ndef test_a(): assert 1 == 1\ndef test_b(): assert 2 == 2\n")
+    (pt_dir / "tests" / "test_p2.py").write_text("# " + ("y" * 1800) + "\ndef test_c(): assert 3 == 3\n")
+    (pt_dir / "tests" / "test_p3.py").write_text("def test_d(): assert 4 == 4\n")
+    pt_items = [
+        (f"tests/test_p{i}.py", 1, float((pt_dir / "tests" / f"test_p{i}.py").stat().st_size))
+        for i in (1, 2, 3)
+    ]
+    pt_sha = py_plan_digest([(n, c) for n, c, _ in pt_items])
+    pt_bins = py_lpt(pt_items, 2)
+    for k in (1, 2):
+        b = pt_bins[k - 1]
+        r = run_cli(pt_dir, "pytest", "tests", "--engine", "bpy", "--no-cache", "--cache-dir", str(cache),
+                    "--shard", f"{k}/2", "--shard-protocol", "mem-step", code=0)
+        exp_items = ",".join(f"{n}:1" for n, _ in b)
+        exp_plan = f"gate-shard: mem-step {k}/2 plan={pt_sha} total=3 items={exp_items}"
+        need(exp_plan in r.stdout.splitlines(), f"pytest shard {k}/2 plan:\n{r.stdout}\nwant: {exp_plan}")
+        need(re.search(rf"^memory-shard: files={len(b)} collected=\d+ completed=\d+ errors=0$", r.stdout, re.M), r.stdout)
+    r = run_cli(pt_dir, "pytest", "tests", "--engine", "bpy", "--no-cache", "--cache-dir", str(cache),
+                "--shard", "4/4", "--shard-protocol", "mem-step", code=0)
+    need("gate-shard: mem-step 4/4 empty" in r.stdout and "memory-shard:" not in r.stdout, r.stdout)
+
+print(f"{checks} shard/protocol checks across run, selftests and pytest (exact SHA-256, 3 timing shapes, skip invariance, empty shards)")
+"##
+
+const TORTURE_39_PY: str = r##"
+import json, os, subprocess, sys, tempfile, time
+from pathlib import Path
+
+exe = sys.argv[1]
+env = {k: v for k, v in os.environ.items() if not k.startswith("BTEST_") and k not in ("PYTHONPATH", "GATE_SHARD", "VIRTUAL_ENV")}
+env["PYTHONDONTWRITEBYTECODE"] = "1"
+checks = 0
+
+def need(ok, msg):
+    global checks
+    checks += 1
+    if not ok:
+        raise SystemExit(f"T39 failed: {msg}")
+
+def run_btest(root, *args, code=0, extra=None):
+    r = subprocess.run([exe, *args], cwd=root, env=dict(env, **(extra or {})), capture_output=True, text=True, timeout=120)
+    need(r.returncode == code, f"{args}: expected exit {code}, got {r.returncode}\nSTDOUT:\n{r.stdout}\nSTDERR:\n{r.stderr}")
+    return r
+
+with tempfile.TemporaryDirectory(prefix="btest-t39-") as tmp:
+    root = Path(tmp).resolve()
+    tests = root / "tests"
+    scripts = root / "scripts"
+    cache = root / "cache"
+    tests.mkdir()
+    scripts.mkdir()
+
+    (scripts / "echo_arg.py").write_text(
+        "import os, sys\n"
+        "print(f'SCRIPT:{sys.argv[1]}:{os.environ.get(\"CZ_TAG\", \"\")}:{os.path.basename(os.getcwd())}')\n"
+    )
+
+    # 1. Benchmark module: 60 calls (30 -c + 30 script.py)
+    (tests / "test_cz_bench.py").write_text(f"""
+import os, subprocess, sys, unittest
+
+SCRIPT = {str(scripts / "echo_arg.py")!r}
+SCRIPTS_DIR = {str(scripts)!r}
+
+class Bench(unittest.TestCase):
+    def test_60_calls(self):
+        env = dict(os.environ, CZ_TAG="ok")
+        for i in range(30):
+            r1 = subprocess.run(
+                [sys.executable, "-c", "import sys; print('C:' + sys.argv[1] + ':' + sys.stdin.read().strip())", str(i)],
+                input=f"in{{i}}", capture_output=True, text=True, check=True, env=env,
+            )
+            self.assertEqual(r1.stdout.strip(), f"C:{{i}}:in{{i}}")
+            r2 = subprocess.run(
+                [sys.executable, "-B", SCRIPT, str(i)],
+                cwd=SCRIPTS_DIR, capture_output=True, text=True, check=True, env=env,
+            )
+            self.assertEqual(r2.stdout.strip(), f"SCRIPT:{{i}}:ok:scripts")
+""")
+
+    # Measure cold (BTEST_NO_CHILD_ZYGOTE=1) vs warm child-zygote (--child-zygote)
+    t0 = time.monotonic()
+    r_cold = run_btest(root, "run", "--repo", str(root), "--module", "test_cz_bench", "--engine", "embed", "--no-cache", "--json", "--cache-dir", str(cache),
+                       extra={"BTEST_NO_CHILD_ZYGOTE": "1"})
+    cold_s = time.monotonic() - t0
+    d_cold = json.loads(r_cold.stdout)
+    need(d_cold["tests_passed"] == 1 and d_cold["vexec_inproc"] == 0, f"cold run unexpected: {d_cold}")
+
+    t1 = time.monotonic()
+    r_warm = run_btest(root, "run", "--repo", str(root), "--module", "test_cz_bench", "--engine", "embed", "--child-zygote", "--no-cache", "--json", "--cache-dir", str(cache))
+    warm_s = time.monotonic() - t1
+    d_warm = json.loads(r_warm.stdout)
+    need(d_warm["tests_passed"] == 1 and d_warm["vexec_inproc"] >= 60, f"warm run unexpected: {d_warm}")
+    speedup = cold_s / max(warm_s, 0.001)
+    need(speedup >= 3.0, f"expected >= 3.0x speedup on 60 child calls, got {speedup:.2f}x (cold={cold_s:.3f}s, warm={warm_s:.3f}s)")
+
+    # 2. Real PID / signal / timeout / exit-code / atexit / all 6 bypass rules
+    (tests / "test_cz_semantics.py").write_text(f"""
+import atexit, os, pathlib, signal, subprocess, sys, tempfile, unittest
+
+class Semantics(unittest.TestCase):
+    def test_real_pid_terminate_timeout_exit_and_atexit(self):
+        with tempfile.TemporaryDirectory() as td:
+            parent_mark = pathlib.Path(td) / "parent_atexit"
+            child_mark = pathlib.Path(td) / "child_atexit"
+            atexit.register(parent_mark.write_text, "ran")
+            r = subprocess.run(
+                [sys.executable, "-u", "-c",
+                 f"import atexit, os, pathlib; atexit.register(pathlib.Path({{str(child_mark)!r}}).write_text, 'child'); print(os.getpid())"],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertNotEqual(int(r.stdout.strip()), os.getpid())
+            self.assertFalse(parent_mark.exists(), "parent atexit fired inside child!")
+            self.assertTrue(child_mark.exists(), "child own atexit did not fire!")
+
+            p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self.assertNotEqual(p.pid, os.getpid())
+            self.assertIsNone(p.poll())
+            p.terminate()
+            rc = p.wait(timeout=5)
+            self.assertEqual(rc, -signal.SIGTERM)
+            p.stdout.close(); p.stderr.close()
+
+            with self.assertRaises(subprocess.TimeoutExpired):
+                subprocess.run([sys.executable, "-c", "import time; time.sleep(10)"], timeout=0.15, capture_output=True)
+
+            self.assertEqual(subprocess.run([sys.executable, "-c", "import os; os._exit(9)"]).returncode, 9)
+            self.assertEqual(subprocess.run([sys.executable, "-c", "import sys; sys.exit(7)"]).returncode, 7)
+            self.assertEqual(subprocess.run([sys.executable, "-c", "import os, signal; os.kill(os.getpid(), signal.SIGKILL)"]).returncode, -signal.SIGKILL)
+
+    def test_all_bypass_rules(self):
+        # 1. Wrapper binary (/usr/bin/env)
+        r_wrap = subprocess.run(["/usr/bin/env", sys.executable, "-c", "print('wrap')"], capture_output=True, text=True, check=True)
+        self.assertEqual(r_wrap.stdout.strip(), "wrap")
+        # 2. Interpreter flags (-I, -O, -m)
+        with tempfile.TemporaryDirectory() as td:
+            evil = pathlib.Path(td) / "evil"
+            evil.mkdir()
+            (evil / "cz_shadow_mod.py").write_text("VAL = 99\\n")
+            env_pp = dict(os.environ, PYTHONPATH=str(evil))
+            r_iso = subprocess.run([sys.executable, "-I", "-c", "import sys; print('evil' in repr(sys.path))"], env=env_pp, capture_output=True, text=True, check=True)
+            self.assertEqual(r_iso.stdout.strip(), "False")
+            # 3. PYTHONPATH bypass imports module cleanly
+            r_pp = subprocess.run([sys.executable, "-c", "import cz_shadow_mod; print(cz_shadow_mod.VAL)"], env=env_pp, capture_output=True, text=True, check=True)
+            self.assertEqual(r_pp.stdout.strip(), "99")
+        r_opt = subprocess.run([sys.executable, "-O", "-c", "print(__debug__)"], capture_output=True, text=True, check=True)
+        self.assertEqual(r_opt.stdout.strip(), "False")
+        # 4. preexec_fn, shell=True, start_new_session=True, file-object stdout
+        r_pre = subprocess.run([sys.executable, "-c", "print('pre')"], preexec_fn=lambda: None, capture_output=True, text=True, check=True)
+        self.assertEqual(r_pre.stdout.strip(), "pre")
+        r_sh = subprocess.run("echo shell_ok", shell=True, capture_output=True, text=True, check=True)
+        self.assertEqual(r_sh.stdout.strip(), "shell_ok")
+        r_sns = subprocess.run([sys.executable, "-c", "import os; print(os.getsid(0) == os.getpid())"], start_new_session=True, capture_output=True, text=True, check=True)
+        self.assertEqual(r_sns.stdout.strip(), "True")
+        with tempfile.TemporaryFile("w+t") as tf:
+            subprocess.run([sys.executable, "-c", "print('file_fd')"], stdout=tf, check=True)
+            tf.seek(0)
+            self.assertEqual(tf.read().strip(), "file_fd")
+""")
+    r_sem = run_btest(root, "run", "--repo", str(root), "--module", "test_cz_semantics", "--engine", "embed", "--child-zygote", "--no-cache", "--json", "--cache-dir", str(cache))
+    d_sem = json.loads(r_sem.stdout)
+    need(d_sem["tests_passed"] == 2 and d_sem["tests_failed"] == 0 and d_sem["vexec_inproc"] >= 5 and d_sem["vexec_real"] >= 7,
+         f"semantics/bypass stats mismatch: {d_sem}")
+
+    # 3. Defects in isolated/-I, crashing child, PYTHONPATH, timeout MUST stay red (0 false greens)
+    (tests / "test_cz_red.py").write_text("""
+import os, subprocess, sys, unittest
+class Red(unittest.TestCase):
+    def test_iso_defect(self):
+        env = dict(os.environ, PYTHONPATH="/no_such_btest_dir")
+        r = subprocess.run([sys.executable, "-I", "-c", "import sys; print('/no_such_btest_dir' in sys.path)"], env=env, capture_output=True, text=True)
+        self.assertEqual(r.stdout.strip(), "True")
+    def test_crash_defect(self):
+        subprocess.run([sys.executable, "-c", "import os, signal; os.kill(os.getpid(), signal.SIGKILL)"], check=True)
+    def test_timeout_defect(self):
+        subprocess.run([sys.executable, "-c", "import time; time.sleep(5)"], timeout=0.1, capture_output=True)
+""")
+    r_red = run_btest(root, "run", "--repo", str(root), "--module", "test_cz_red", "--engine", "embed", "--child-zygote", "--no-cache", "--json", "--cache-dir", str(cache), code=1)
+    d_red = json.loads(r_red.stdout)
+    need(d_red["tests_passed"] == 0 and (d_red["tests_failed"] + d_red["tests_errors"]) == 3, f"red defects: {d_red}")
+
+print(f"{checks} child-zygote checks: 60 calls cold={cold_s*1000:.0f}ms -> warm={warm_s*1000:.0f}ms ({speedup:.2f}x), 6/6 bypasses, 0 false greens")
+"##
+
+const TORTURE_40_PY: str = r##"
+import json, os, shlex, subprocess, sys, tempfile, time
+from pathlib import Path
+
+exe = sys.argv[1]
+env = {k: v for k, v in os.environ.items() if not k.startswith("BTEST_") and k not in ("PYTHONPATH", "GATE_SHARD", "VIRTUAL_ENV")}
+env["PYTHONDONTWRITEBYTECODE"] = "1"
+checks = 0
+
+def need(ok, msg):
+    global checks
+    checks += 1
+    if not ok:
+        raise SystemExit(f"T40 failed: {msg}")
+
+def run_btest(root, *args, code=0, extra=None):
+    r = subprocess.run([exe, *args], cwd=root, env=dict(env, **(extra or {})), capture_output=True, text=True, timeout=60)
+    need(r.returncode == code, f"{args}: expected exit {code}, got {r.returncode}\nSTDOUT:\n{r.stdout}\nSTDERR:\n{r.stderr}")
+    return r
+
+with tempfile.TemporaryDirectory(prefix="btest-t40-") as tmp:
+    root = Path(tmp).resolve()
+    tests = root / "tests"
+    cache = root / "cache"
+    tests.mkdir()
+
+    # 1. Fixture-free integration module (imports os/subprocess so default auto-split keeps it whole)
+    pid_log = root / "free_pids.txt"
+    methods = "\n".join(
+        f"    def test_m{i:02d}(self):\n"
+        f"        time.sleep(0.15)\n"
+        f"        with open({str(pid_log)!r}, 'a') as fh: fh.write(f'{{os.getpid()}}\\n')\n"
+        for i in range(12)
+    )
+    (tests / "test_free.py").write_text(f"import os, subprocess, time, unittest\nclass Free(unittest.TestCase):\n{methods}")
+
+    # Default (no --split-tests): MUST remain unchanged (jobs=1, whole module)
+    r_def = run_btest(root, "run", "--repo", str(root), "--module", "test_free", "--engine", "embed", "--jobs", "4", "--no-cache", "--cache-dir", str(cache))
+    need("jobs=1" in r_def.stdout and "pass=12  fail=0  error=0  skip=0" in r_def.stdout, r_def.stdout)
+    pid_log.unlink()
+
+    # Opt-in --split-tests: splits across 4 OS processes and aggregates cleanly!
+    t0 = time.monotonic()
+    r_sp = run_btest(root, "run", "--repo", str(root), "--module", "test_free", "--engine", "embed", "--jobs", "4", "--split-tests", "--no-cache", "--cache-dir", str(cache))
+    sp_s = time.monotonic() - t0
+    need("jobs=4" in r_sp.stdout and "ran 1 of 1 requested modules" in r_sp.stdout and "pass=12  fail=0  error=0  skip=0" in r_sp.stdout, r_sp.stdout)
+    pids = [l.strip() for l in pid_log.read_text().splitlines() if l.strip()]
+    need(len(pids) == 12 and len(set(pids)) >= 2, f"expected multiple PIDs under --split-tests, got {pids}")
+
+    # 2. Mixed file: setUpClass + addClassCleanup classes MUST stay whole in 1 process; sibling fixture-free class splits!
+    sibling_pids = root / "sibling_pids.txt"
+    (tests / "test_mixed_fixtures.py").write_text(f"""
+import os, time, unittest
+
+class FixedClass(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.hits = []
+        cls.setup_pid = os.getpid()
+
+    @classmethod
+    def tearDownClass(cls):
+        assert len(cls.hits) == 6, f"setUpClass split! saw {{len(cls.hits)}} of 6"
+        assert set(cls.hits) == {{cls.setup_pid}}, f"methods ran in different PIDs: {{cls.hits}}"
+
+    def test_f1(self): type(self).hits.append(os.getpid())
+    def test_f2(self): type(self).hits.append(os.getpid())
+    def test_f3(self): type(self).hits.append(os.getpid())
+    def test_f4(self): type(self).hits.append(os.getpid())
+    def test_f5(self): type(self).hits.append(os.getpid())
+    def test_f6(self): type(self).hits.append(os.getpid())
+
+class CleanupClass(unittest.TestCase):
+    seen = []
+    def test_c1(self):
+        self.addClassCleanup(lambda: None)
+        type(self).seen.append(os.getpid())
+    def test_c2(self):
+        type(self).seen.append(os.getpid())
+    def test_c3(self):
+        type(self).seen.append(os.getpid())
+    def test_c4(self):
+        type(self).seen.append(os.getpid())
+        self.assertEqual(len(type(self).seen), 4)
+        self.assertEqual(len(set(type(self).seen)), 1)
+
+class FreeSibling(unittest.TestCase):
+    def _rec(self):
+        time.sleep(0.03)
+        with open({str(sibling_pids)!r}, "a") as fh:
+            fh.write(f"{{os.getpid()}}\\n")
+    def test_s1(self): self._rec()
+    def test_s2(self): self._rec()
+    def test_s3(self): self._rec()
+    def test_s4(self): self._rec()
+    def test_s5(self): self._rec()
+    def test_s6(self): self._rec()
+    def test_s7(self): self._rec()
+    def test_s8(self): self._rec()
+""")
+    r_mix = run_btest(root, "run", "--repo", str(root), "--module", "test_mixed_fixtures", "--engine", "embed", "--jobs", "4", "--split-tests", "--no-cache", "--cache-dir", str(cache))
+    need("pass=18  fail=0  error=0  skip=0" in r_mix.stdout, r_mix.stdout)
+    sibs = [l.strip() for l in sibling_pids.read_text().splitlines() if l.strip()]
+    need(len(sibs) == 8 and len(set(sibs)) >= 2, f"sibling fixture-free class did not split: {sibs}")
+
+    # 3. Module with setUpModule / tearDownModule MUST stay whole
+    (tests / "test_mod_fixture.py").write_text("""
+import os, unittest
+SEEN = []
+def setUpModule():
+    SEEN.append(("setup", os.getpid()))
+def tearDownModule():
+    assert len(SEEN) == 7, f"setUpModule split! saw {SEEN}"
+    assert len({p for _, p in SEEN}) == 1
+class M(unittest.TestCase):
+    def test_1(self): SEEN.append((1, os.getpid()))
+    def test_2(self): SEEN.append((2, os.getpid()))
+    def test_3(self): SEEN.append((3, os.getpid()))
+    def test_4(self): SEEN.append((4, os.getpid()))
+    def test_5(self): SEEN.append((5, os.getpid()))
+    def test_6(self): SEEN.append((6, os.getpid()))
+""")
+    r_mod = run_btest(root, "run", "--repo", str(root), "--module", "test_mod_fixture", "--engine", "embed", "--jobs", "4", "--split-tests", "--no-cache", "--cache-dir", str(cache))
+    need("jobs=1" in r_mod.stdout and "pass=6  fail=0  error=0  skip=0" in r_mod.stdout, r_mod.stdout)
+
+    # 4. Red failure under --split-tests + rerun preserves --split-tests
+    (tests / "test_split_red.py").write_text(
+        "import os, unittest\nclass R(unittest.TestCase):\n"
+        + "".join(f"    def test_{i}(self): pass\n" for i in range(7))
+        + "    def test_bad(self): self.fail('split-boom')\n"
+    )
+    r_red = run_btest(root, "run", "--repo", str(root), "--module", "test_split_red", "--engine", "embed", "--jobs", "4", "--split-tests", "--compact", "--no-cache", "--cache-dir", str(cache), code=1)
+    need("pass=7  fail=1  error=0  skip=0" in r_red.stdout and "split-boom" in r_red.stderr, r_red.stdout + r_red.stderr)
+    rerun_line = next(l for l in r_red.stderr.splitlines() if l.startswith("rerun: "))
+    need("--split-tests" in shlex.split(rerun_line[7:]), f"rerun lost --split-tests: {rerun_line}")
+
+    # 5. --split-threshold with --timings: splits only modules >= threshold
+    fast_pids = root / "fast_pids.txt"
+    slow_pids = root / "slow_pids.txt"
+    (tests / "test_fast_mod.py").write_text(
+        "import os, unittest\nclass F(unittest.TestCase):\n"
+        + "".join(f"    def test_{i}(self):\n        with open({str(fast_pids)!r}, 'a') as fh: fh.write(f'{{os.getpid()}}\\n')\n" for i in range(6))
+    )
+    (tests / "test_slow_mod.py").write_text(
+        "import os, unittest\nclass S(unittest.TestCase):\n"
+        + "".join(f"    def test_{i}(self):\n        with open({str(slow_pids)!r}, 'a') as fh: fh.write(f'{{os.getpid()}}\\n')\n" for i in range(8))
+    )
+    tf = root / "th.json"
+    tf.write_text(json.dumps({"test_fast_mod": 0.5, "test_slow_mod": 91.1}))
+    r_th = run_btest(root, "run", "--repo", str(root), "--module", "test_fast_mod", "--module", "test_slow_mod",
+                     "--engine", "embed", "--jobs", "4", "--split-tests", "--split-threshold", "10", "--timings", str(tf), "--no-cache", "--cache-dir", str(cache))
+    need("pass=14  fail=0  error=0  skip=0" in r_th.stdout, r_th.stdout)
+    fp = [l.strip() for l in fast_pids.read_text().splitlines() if l.strip()]
+    sp = [l.strip() for l in slow_pids.read_text().splitlines() if l.strip()]
+    need(len(fp) == 6 and len(set(fp)) == 1, f"fast module should not split: {fp}")
+    need(len(sp) == 8 and len(set(sp)) >= 2, f"slow module should split: {sp}")
+
+    # 6. BTEST_OFF=1 cleanly drops --split-tests
+    r_off = run_btest(root, "run", "--repo", str(root), "--module", "test_mod_fixture", "--split-tests", extra={"BTEST_OFF": "1"}, code=0)
+    need("Ran 6 tests" in r_off.stderr, r_off.stderr)
+
+print(f"{checks} --split-tests checks: 12-test parallel split ({sp_s*1000:.0f}ms), setUpClass/addClassCleanup/setUpModule preserved, threshold, rerun, BTEST_OFF=1")
+"##
+
+fn run_py_torture(script: str, exe: str) -> Result<str, str> needs { std.sys.Process } fails { std.sys.IoError } {
+    if !exe.ends_with("/btest") && exe != "btest" {
+        return .Err("run it from a binary named btest, not $exe")
+    }
+    let cmd = std.sys.argv_command(["python3", "-c", script.clone(), exe.clone()])
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let out = std.sys.Process.run_status(cmd)?
+    if out.status != (std.sys.Exit.Code { code: 0 }) {
+        return .Err(out.stderr.trim())
+    }
+    .Ok(out.stdout.trim())
+}
+
+pub fn run_torture_38_sharding_and_protocol(exe: str) -> Result<str, str> needs { std.sys.Process } fails { std.sys.IoError } {
+    run_py_torture(TORTURE_38_PY, exe)?
+}
+
+pub fn run_torture_39_child_zygote(exe: str) -> Result<str, str> needs { std.sys.Process } fails { std.sys.IoError } {
+    run_py_torture(TORTURE_39_PY, exe)?
+}
+
+pub fn run_torture_40_split_tests(exe: str) -> Result<str, str> needs { std.sys.Process } fails { std.sys.IoError } {
+    run_py_torture(TORTURE_40_PY, exe)?
+}

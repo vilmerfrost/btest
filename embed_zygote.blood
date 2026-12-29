@@ -15,6 +15,7 @@ struct ZygoteInitReq {
     repo: str
     jobs: u64
     no_network: bool
+    child_zygote: bool = true
     /// Removed by the pool when btest dies.
     scratch: Vec<str>
 }
@@ -64,11 +65,17 @@ _FRONT = {os.path.abspath(p) for p in os.environ.get("PYTHONPATH", "").split(os.
 sys.path[:] = [p for p in _USER_PATH if os.path.abspath(p) not in _FRONT]
 import unittest
 _PLAIN = set(sys.modules)
+import atexit
+import builtins
+import importlib
 import io
 import json
+import linecache
+import logging
 import pathlib
 import re
 import resource
+import runpy
 import select
 import selectors
 import shutil
@@ -77,9 +84,26 @@ import subprocess
 import tempfile
 import time
 import traceback
+import types
+import warnings
 sys.path[:] = _USER_PATH
 _EXTRA = {n.split(".")[0] for n in set(sys.modules) - _PLAIN}
+_EXTRA_CHECK = _EXTRA | {n + ".py" for n in _EXTRA}
 _mono_ns = getattr(time, "_btest_real_monotonic_ns", time.monotonic_ns)
+_ORIG_OS_EXECV = os.execv
+_ORIG_OS_EXECVE = os.execve
+_ORIG_POPEN_INIT = subprocess.Popen.__init__
+_ORIG_POPEN_EXEC = subprocess.Popen._execute_child
+_ORIG_UMASK = os.umask(0)
+os.umask(_ORIG_UMASK)
+_ORIG_WARNINGS_FILTERS = list(warnings.filters)
+_SELF_PY_REALPATH = os.path.realpath(sys.executable)
+_IN_VENV = (sys.prefix != sys.base_prefix)
+_CLEAN_CHILD_SYSPATH = [p for p in sys.path if p]
+_CLEAN_ZYGOTE_MODULES = None
+_CHILD_ZYGOTE_ENABLED = True
+_ZYGOTE_CHILD_HITS = 0
+_ZYGOTE_CHILD_BYPASS = 0
 "##
     let child_body = r##"
 
@@ -242,7 +266,9 @@ def _drop_shadowed(dirs):
 
 
 def _run_child_task(repo, task, wfd):
-    global _CHILD_WFD, _CHILD_PID, _CHILD_META
+    global _CHILD_WFD, _CHILD_PID, _CHILD_META, _ZYGOTE_CHILD_HITS, _ZYGOTE_CHILD_BYPASS
+    _ZYGOTE_CHILD_HITS = 0
+    _ZYGOTE_CHILD_BYPASS = 0
     _drop_shadowed(_import_dirs(repo))
     dilate = getattr(time, "_btest_time_scale_unit", None)
     if dilate is not None:
@@ -251,6 +277,13 @@ def _run_child_task(repo, task, wfd):
     _CHILD_PID = os.getpid()
     _CHILD_META = task
     _install_child_exit_guards()
+    if _CHILD_ZYGOTE_ENABLED and os.environ.get("BTEST_NO_CHILD_ZYGOTE") != "1":
+        try:
+            _ts = int(os.environ.get("BTEST_TIME_SCALE", "1") or "1")
+        except ValueError:
+            _ts = 1
+        if _ts <= 1:
+            _install_child_zygote_hook()
 
     t0 = _mono_ns()
     mod_name = task["module"]
@@ -361,8 +394,8 @@ def _run_child_task(repo, task, wfd):
             "duration_us": dur_us,
             "path_mutated": path_mutated,
             "sigaction_leaked": sig_leaked,
-            "vexec_inproc": 0,
-            "vexec_real": 0,
+            "vexec_inproc": _ZYGOTE_CHILD_HITS,
+            "vexec_real": _ZYGOTE_CHILD_BYPASS,
             "vexec_python_real": 0,
             "vexec_sandbox_pool_hits": 0,
             "cached_pass": False,
@@ -383,6 +416,369 @@ def _run_child_task(repo, task, wfd):
     out.push(btest.vexec.select_source())
     out.push(child_body)
     out
+}
+
+fn zygote_child_hook_source() -> str {
+    r##"
+
+_CZ_FORBIDDEN_ENV = frozenset((
+    "PYTHONHOME",
+    "PYTHONPATH",
+    "PYTHONSTARTUP",
+    "PYTHONNOUSERSITE",
+    "PYTHONSAFEPATH",
+    "PYTHONINSPECT",
+))
+_CZ_WRAPPER_BINS = frozenset((
+    "sandbox-exec",
+    "bwrap",
+    "env",
+    "timeout",
+    "nice",
+    "sudo",
+    "systemd-run",
+))
+_CZ_RESET_SIGNALS = tuple(
+    getattr(signal, n)
+    for n in ("SIGTERM", "SIGHUP", "SIGQUIT", "SIGUSR1", "SIGUSR2", "SIGALRM", "SIGCHLD", "SIGTSTP", "SIGCONT")
+    if hasattr(signal, n)
+)
+
+
+def _cz_close_fds_from(min_fd):
+    for d in ("/dev/fd", "/proc/self/fd"):
+        try:
+            names = os.listdir(d)
+        except OSError:
+            continue
+        for nm in names:
+            try:
+                fd = int(nm)
+            except ValueError:
+                continue
+            if fd >= min_fd:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        return
+    os.closerange(min_fd, 4096)
+
+
+def _cz_is_same_python(exe):
+    if exe == sys.executable:
+        return True
+    if os.path.basename(exe) in _CZ_WRAPPER_BINS:
+        return False
+    if _IN_VENV:
+        return os.path.abspath(exe) == os.path.abspath(sys.executable)
+    try:
+        return os.path.realpath(exe) == _SELF_PY_REALPATH
+    except OSError:
+        return False
+
+
+def _cz_classify(popen_obj, args, executable, preexec_fn, close_fds, pass_fds, cwd, env, shell, restore_signals, gid, gids, uid, umask, start_new_session, process_group):
+    if os.environ.get("BTEST_NO_CHILD_ZYGOTE") == "1":
+        return None
+    try:
+        if int(os.environ.get("BTEST_TIME_SCALE", "1") or "1") > 1:
+            return None
+    except ValueError:
+        pass
+    # Never os.fork() from a multi-threaded test process.
+    if len(sys._current_frames()) > 1:
+        return None
+    if (shell or preexec_fn is not None or not close_fds or pass_fds or start_new_session
+            or (process_group is not None and process_group != -1)
+            or (umask is not None and umask != -1)
+            or gid is not None or gids is not None or uid is not None
+            or not restore_signals):
+        return None
+    st_in, st_out, st_err = getattr(popen_obj, "_btest_stdio_args", (object(), object(), object()))
+    if st_in not in (None, subprocess.PIPE, subprocess.DEVNULL):
+        return None
+    if st_out not in (None, subprocess.PIPE, subprocess.DEVNULL):
+        return None
+    if st_err not in (None, subprocess.PIPE, subprocess.DEVNULL, subprocess.STDOUT):
+        return None
+    if ((st_in is None and os.isatty(0)) or (st_out is None and os.isatty(1)) or (st_err is None and os.isatty(2))):
+        return None
+    if not isinstance(args, (list, tuple)) or len(args) < 2:
+        return None
+    argv = []
+    for a in args:
+        try:
+            fa = os.fspath(a)
+        except TypeError:
+            return None
+        if not isinstance(fa, str):
+            return None
+        argv.append(fa)
+    if os.path.basename(argv[0]) in _CZ_WRAPPER_BINS:
+        return None
+    if executable is not None:
+        try:
+            exe = os.fspath(executable)
+        except TypeError:
+            return None
+        if not isinstance(exe, str) or not _cz_is_same_python(exe):
+            return None
+    elif not _cz_is_same_python(argv[0]):
+        return None
+
+    unbuffered = False
+    dont_write_bytecode = False
+    mode = None
+    target = None
+    child_argv = None
+    i = 1
+    while i < len(argv) and argv[i].startswith("-"):
+        tok = argv[i]
+        if tok in ("-B", "-u", "-Bu", "-uB"):
+            if "B" in tok:
+                dont_write_bytecode = True
+            if "u" in tok:
+                unbuffered = True
+            i += 1
+        elif tok == "-c":
+            if i + 1 >= len(argv):
+                return None
+            mode = "c"
+            target = argv[i + 1]
+            child_argv = ["-c"] + argv[i + 2:]
+            break
+        else:
+            return None
+
+    resolved_cwd = None
+    if cwd is not None:
+        try:
+            resolved_cwd = os.fspath(cwd)
+        except TypeError:
+            return None
+        if not isinstance(resolved_cwd, str) or not os.path.isdir(resolved_cwd):
+            return None
+
+    if mode is None:
+        if i >= len(argv):
+            return None
+        script_arg = argv[i]
+        base_dir = resolved_cwd if resolved_cwd is not None else os.getcwd()
+        script_check = script_arg if os.path.isabs(script_arg) else os.path.join(base_dir, script_arg)
+        if not os.path.isfile(script_check) or script_check.endswith((".pyc", ".pyo", ".zip")):
+            return None
+        mode = "script"
+        target = script_arg
+        child_argv = argv[i:]
+
+    eff_env = os.environ if env is None else env
+    child_env = {}
+    for k, v in eff_env.items():
+        if not isinstance(k, str) or not isinstance(v, str):
+            return None
+        if k in _CZ_FORBIDDEN_ENV:
+            return None
+        child_env[k] = v
+    if child_env.get("PYTHONUNBUFFERED"):
+        unbuffered = True
+    return (mode, target, child_argv, unbuffered, dont_write_bytecode, child_env, resolved_cwd, st_err is subprocess.STDOUT)
+
+
+def _cz_run_grandchild(plan, p2cread, c2pwrite, errwrite):
+    mode, target, child_argv, unbuffered, dont_write_bytecode, child_env, resolved_cwd, err_to_out = plan
+    rc = 0
+    try:
+        # Move any target pipe FDs out of {0, 1, 2} before dup2.
+        fds = [p2cread, c2pwrite, errwrite]
+        for idx in range(3):
+            fd = fds[idx]
+            while 0 <= fd <= 2:
+                fd = os.dup(fd)
+            fds[idx] = fd
+        p2cread, c2pwrite, errwrite = fds
+        if p2cread != -1:
+            os.dup2(p2cread, 0)
+        if c2pwrite != -1:
+            os.dup2(c2pwrite, 1)
+        if err_to_out:
+            os.dup2(1, 2)
+        elif errwrite != -1:
+            os.dup2(errwrite, 2)
+        for std_fd in (0, 1, 2):
+            try:
+                os.set_blocking(std_fd, True)
+            except OSError:
+                pass
+        _cz_close_fds_from(3)
+
+        # Restore original OS & subprocess hooks so grandchild behaves like fresh CPython.
+        os._exit = _ORIG_OS__EXIT
+        os.execv = _ORIG_OS_EXECV
+        os.execve = _ORIG_OS_EXECVE
+        subprocess.Popen.__init__ = _ORIG_POPEN_INIT
+        subprocess.Popen._execute_child = _ORIG_POPEN_EXEC
+
+        for sig in _CZ_RESET_SIGNALS:
+            try:
+                if signal.getsignal(sig) != signal.SIG_DFL:
+                    signal.signal(sig, signal.SIG_DFL)
+            except (OSError, ValueError):
+                pass
+        try:
+            if signal.getsignal(signal.SIGINT) != signal.default_int_handler:
+                signal.signal(signal.SIGINT, signal.default_int_handler)
+        except (OSError, ValueError):
+            pass
+        if hasattr(signal, "SIGPIPE"):
+            try:
+                if signal.getsignal(signal.SIGPIPE) != signal.SIG_IGN:
+                    signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+            except (OSError, ValueError):
+                pass
+        os.umask(_ORIG_UMASK)
+
+        atexit._clear()
+        if logging.getLogger().handlers:
+            logging.getLogger().handlers.clear()
+        if warnings.filters != _ORIG_WARNINGS_FILTERS:
+            warnings.filters[:] = list(_ORIG_WARNINGS_FILTERS)
+        if linecache.cache:
+            linecache.cache.clear()
+
+        if _CLEAN_ZYGOTE_MODULES is not None:
+            for k in set(sys.modules).difference(_CLEAN_ZYGOTE_MODULES):
+                sys.modules.pop(k, None)
+        sys.modules.pop("__main__", None)
+        if "random" in sys.modules:
+            sys.modules["random"].seed()
+
+        # Fast env sync: semantically identical to clear()+update(), avoiding O(N) unsetenv/setenv.
+        for k in [k for k in os.environ if k not in child_env]:
+            del os.environ[k]
+        for k, v in child_env.items():
+            if os.environ.get(k) != v:
+                os.environ[k] = v
+        if resolved_cwd is not None:
+            os.chdir(resolved_cwd)
+
+        sys.stdin = io.TextIOWrapper(io.BufferedReader(io.FileIO(0, "rb", closefd=False)), encoding="utf-8", errors="surrogateescape")
+        if unbuffered:
+            sys.stdout = io.TextIOWrapper(io.FileIO(1, "wb", closefd=False), encoding="utf-8", errors="surrogateescape", write_through=True)
+            sys.stderr = io.TextIOWrapper(io.FileIO(2, "wb", closefd=False), encoding="utf-8", errors="surrogateescape", write_through=True)
+        else:
+            sys.stdout = io.TextIOWrapper(io.BufferedWriter(io.FileIO(1, "wb", closefd=False)), encoding="utf-8", errors="surrogateescape")
+            sys.stderr = io.TextIOWrapper(io.BufferedWriter(io.FileIO(2, "wb", closefd=False)), encoding="utf-8", errors="surrogateescape", line_buffering=True)
+        sys.__stdin__, sys.__stdout__, sys.__stderr__ = sys.stdin, sys.stdout, sys.stderr
+
+        sys.dont_write_bytecode = bool(dont_write_bytecode or child_env.get("PYTHONDONTWRITEBYTECODE"))
+        sys.argv = child_argv
+        first_dir = "" if mode == "c" else os.path.dirname(os.path.abspath(target))
+        sys.path[:] = [first_dir] + _CLEAN_CHILD_SYSPATH
+        # Fast O(1) directory check for shadowed stdlib names (avoids 160 stat() calls per fork).
+        check_dir = os.getcwd() if not first_dir else first_dir
+        try:
+            dir_entries = set(os.listdir(check_dir))
+        except OSError:
+            dir_entries = ()
+        if dir_entries and _EXTRA_CHECK.intersection(dir_entries):
+            _drop_shadowed([check_dir])
+        sys.path_importer_cache.pop("", None)
+        sys.path_importer_cache.pop(check_dir, None)
+        if first_dir:
+            sys.path_importer_cache.pop(first_dir, None)
+
+        try:
+            main_mod = types.ModuleType("__main__")
+            main_mod.__builtins__ = builtins
+            main_mod.__package__ = None
+            main_mod.__spec__ = None
+            sys.modules["__main__"] = main_mod
+            if mode == "c":
+                exec(compile(target, "<string>", "exec"), main_mod.__dict__)
+            else:
+                main_mod.__file__ = target
+                main_mod.__cached__ = None
+                with open(target, "rb") as _fh:
+                    _src = _fh.read()
+                exec(compile(_src, target, "exec"), main_mod.__dict__)
+        except SystemExit as se:
+            c = se.code
+            if c is None:
+                rc = 0
+            elif isinstance(c, int):
+                rc = int(c)
+            else:
+                try:
+                    sys.stderr.write(str(c) + "\n")
+                except Exception:
+                    pass
+                rc = 1
+        except BaseException:
+            try:
+                traceback.print_exc(file=sys.stderr)
+            except Exception:
+                pass
+            rc = 1
+        try:
+            atexit._run_exitfuncs()
+        except BaseException:
+            pass
+    finally:
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                stream.flush()
+            except Exception:
+                pass
+        _ORIG_OS__EXIT(rc & 0xFF)
+
+
+def _install_child_zygote_hook():
+    def _wrapped_init(self, args, bufsize=-1, executable=None, stdin=None, stdout=None, stderr=None, *a, **kw):
+        self._btest_stdio_args = (stdin, stdout, stderr)
+        return _ORIG_POPEN_INIT(self, args, bufsize, executable, stdin, stdout, stderr, *a, **kw)
+
+    def _wrapped_exec(
+        self, args, executable, preexec_fn, close_fds,
+        pass_fds, cwd, env,
+        startupinfo, creationflags, shell,
+        p2cread, p2cwrite,
+        c2pread, c2pwrite,
+        errread, errwrite,
+        restore_signals,
+        gid, gids, uid, umask,
+        start_new_session, *extra
+    ):
+        global _ZYGOTE_CHILD_HITS, _ZYGOTE_CHILD_BYPASS
+        process_group = extra[0] if extra else -1
+        plan = _cz_classify(
+            self, args, executable, preexec_fn, close_fds, pass_fds, cwd, env,
+            shell, restore_signals, gid, gids, uid, umask, start_new_session, process_group
+        )
+        if plan is None:
+            _ZYGOTE_CHILD_BYPASS += 1
+            return _ORIG_POPEN_EXEC(
+                self, args, executable, preexec_fn, close_fds,
+                pass_fds, cwd, env,
+                startupinfo, creationflags, shell,
+                p2cread, p2cwrite,
+                c2pread, c2pwrite,
+                errread, errwrite,
+                restore_signals,
+                gid, gids, uid, umask,
+                start_new_session, *extra
+            )
+        pid = os.fork()
+        if pid == 0:
+            _cz_run_grandchild(plan, p2cread, c2pwrite, errwrite)
+        self.pid = pid
+        self._child_created = True
+        self._close_pipe_fds(p2cread, p2cwrite, c2pread, c2pwrite, errread, errwrite)
+        _ZYGOTE_CHILD_HITS += 1
+
+    subprocess.Popen.__init__ = _wrapped_init
+    subprocess.Popen._execute_child = _wrapped_exec
+"##
 }
 
 fn zygote_python_main_source() -> str {
@@ -430,7 +826,7 @@ def _peak_rss_kb():
 
 
 def _main():
-    global _NO_NETWORK
+    global _NO_NETWORK, _CHILD_ZYGOTE_ENABLED, _CLEAN_ZYGOTE_MODULES
     stdin_fd = sys.stdin.fileno()
     init_raw, in_buf = _read_init_line(stdin_fd)
     if not init_raw.strip():
@@ -439,6 +835,7 @@ def _main():
     repo = init.get("repo", "")
     jobs = max(1, int(init.get("jobs", 1)))
     _NO_NETWORK = bool(init.get("no_network", False))
+    _CHILD_ZYGOTE_ENABLED = bool(init.get("child_zygote", True))
 
     if sys.platform == "darwin" and os.environ.get("XPC_SERVICE_NAME", "").startswith("application."):
         os.environ["XPC_SERVICE_NAME"] = "0"
@@ -448,6 +845,7 @@ def _main():
         sys.path[:] = dirs + [p for p in sys.path if p not in dirs]
     if _NO_NETWORK:
         _install_no_network()
+    _CLEAN_ZYGOTE_MODULES = set(sys.modules.keys())
 
     # A thread (from a `.pth` file or a sitecustomize) can hold a lock at the fork and block a child.
     can_fork = hasattr(os, "fork") and len(sys._current_frames()) == 1
@@ -658,6 +1056,7 @@ _main()
 
 fn zygote_python_source() -> str {
     let out = zygote_python_child_source()
+    out.push(zygote_child_hook_source())
     out.push(zygote_python_main_source())
     out
 }
@@ -718,6 +1117,7 @@ fn zygote_record_resp(
     let stop = !res.ok && u.filter.selection.exitfirst
     if u.filter.parts == 1 {
         emit_live_failure(res, worker_opts.out)
+        emit_unit_done(res, worker_opts.out)
         if !worker_opts.as_json && worker_opts.verbose {
             let st_label = if res.ok { "PASS" } else { "FAIL" }
             std.sys.Stdio.write_out(
@@ -794,6 +1194,7 @@ fn run_embed_zygote_pool(
         repo: repo.clone(),
         jobs: embed_jobs,
         no_network: worker_opts.no_network,
+        child_zygote: !worker_opts.no_vexec && ((std.sys.Env.var("BTEST_NO_CHILD_ZYGOTE") ?? "") != "1"),
         scratch: scratch.clone(),
     }
     if is_dilated() { init_req.scratch.push(std.sys.Env.var("BTEST_TIME_SCALE_DIR") ?? "") }
@@ -859,6 +1260,7 @@ fn run_embed_zygote_pool(
         in_flight += 1
     }
 
+    let parts_seen = Map.new<u64, u64>()
     while in_flight > 0 && !broken {
         let resp_opt: Option<str> = .None
         loop {
@@ -894,6 +1296,9 @@ fn run_embed_zygote_pool(
                 break
             }
         }
+        let uidx_seen = decoded.uidx
+        let prev_seen = match parts_seen.get_view(uidx_seen) { .Some(v) => v, .None => 0u64 }
+        parts_seen.insert(uidx_seen, prev_seen + 1)
         if zygote_record_resp(move decoded, units, total, progress, worker_opts, mut executed_map) {
             if !stopped {
                 stopped = true
@@ -944,8 +1349,10 @@ fn run_embed_zygote_pool(
         if units[uidx].filter.parts <= 1 { continue }
         if executed_map.remove(uidx) is .Some(part) {
             let res = part
-            btest.py_embed.check_parts(mut res, units[uidx].test_count)
+            let seen_n = match parts_seen.get_view(uidx) { .Some(v) => v, .None => 0u64 }
+            btest.py_embed.check_parts_mode(mut res, units[uidx].test_count, units[uidx].filter.split_mode, seen_n, units[uidx].filter.parts)
             emit_live_failure(res, worker_opts.out)
+            emit_unit_done(res, worker_opts.out)
             btest.progress.module(progress, res)
             executed_map.insert(uidx, move res)
         }

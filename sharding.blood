@@ -222,6 +222,94 @@ fn plan_shards(repo: str, mut units: Vec<WorkUnit>, indices: Vec<u64>, jobs: u64
     extra
 }
 
+/// Static atomic-unit count for opt-in `--split-tests`:
+/// - `setUpModule` / `tearDownModule` / `load_tests` -> 1 (whole module)
+/// - Class with `setUpClass` / `tearDownClass` / `addClassCleanup` / `_class_cleanups` -> 1 (whole class)
+/// - Fixture-free class -> 1 unit per `def test_*` method
+/// Runtime MRO inspection in `_apply_plan` enforces the exact same rule on inherited fixtures too.
+fn split_tests_unit_count(src: str) -> u64 {
+    let total_units: u64 = 0
+    let in_class = false
+    let class_has_fixture = false
+    let class_tests: u64 = 0
+    for line in src.lines() {
+        let t = line.trim()
+        if t.is_empty() || t.starts_with("#") { continue }
+        if !line.starts_with(" ") && !line.starts_with("\t") {
+            if in_class {
+                total_units += if class_has_fixture { if class_tests > 0 { 1 } else { 0 } } else { class_tests }
+                in_class = false
+                class_has_fixture = false
+                class_tests = 0
+            }
+            if t.starts_with("def setUpModule(") || t.starts_with("def setUpModule ")
+                || t.starts_with("def tearDownModule(") || t.starts_with("def tearDownModule ")
+                || t.starts_with("def load_tests(") || t.starts_with("def load_tests ") {
+                return 1
+            }
+            if t.starts_with("class ") {
+                in_class = true
+                class_has_fixture = false
+                class_tests = 0
+            }
+            continue
+        }
+        if !in_class { continue }
+        if t.starts_with("def setUpClass(") || t.starts_with("def setUpClass ")
+            || t.starts_with("def tearDownClass(") || t.starts_with("def tearDownClass ")
+            || t.contains("addClassCleanup") || t.contains("_class_cleanups") || t.contains("enterClassContext") {
+            class_has_fixture = true
+        } else if (line.starts_with("    def test_") || line.starts_with("\tdef test_"))
+            || (line.starts_with("    async def test_") || line.starts_with("\tasync def test_")) {
+            class_tests += 1
+        }
+    }
+    if in_class {
+        total_units += if class_has_fixture { if class_tests > 0 { 1 } else { 0 } } else { class_tests }
+    }
+    if total_units == 0 { 1 } else { total_units }
+}
+
+/// Opt-in `--split-tests`: splits fixture-free TestCase methods across up to `jobs` isolated
+/// OS processes in the warm zygote pool, keeping `setUpModule` modules and `setUpClass` classes intact.
+fn plan_split_tests(
+    mut units: Vec<WorkUnit>,
+    indices: Vec<u64>,
+    jobs: u64,
+    timings: Map<str, f64>,
+    has_threshold: bool,
+    threshold_sec: f64
+) -> u64 needs { std.sys.Fs } {
+    if jobs <= 1 { return 0 }
+    let extra: u64 = 0
+    for idx in indices {
+        let u = units[idx]
+        if u.kind != "module" || u.test_count < 2 { continue }
+        if has_threshold {
+            let norm = btest.shard_proto.strip_tests_prefix(u.name)
+            let w_opt: Option<f64> = match timings.get_view(norm) {
+                .Some(v) => .Some(v),
+                .None => match timings.get_view(u.name) {
+                    .Some(v2) => .Some(v2),
+                    .None => .None,
+                },
+            }
+            let .Some(secs) = w_opt else { continue }
+            if secs < threshold_sec { continue }
+        }
+        let source: Option<str> = try std.sys.Fs.read_text(u.full_path)
+        let .Some(src) = source else { continue }
+        let atomic_units = split_tests_unit_count(src)
+        if atomic_units <= 1 { continue }
+        let parts = std.num.min(jobs, atomic_units)
+        if parts <= 1 { continue }
+        units[idx].filter.parts = parts
+        units[idx].filter.split_mode = "fixture_safe"
+        extra += parts - 1
+    }
+    extra
+}
+
 @derive(Copy)
 struct EmbedSlot {
     index: u64
@@ -269,4 +357,11 @@ test "every way to share state between tests vetoes the split" {
         assert shard_plan("$head    def test_a(self):\n        $stmt\n$ok").is_none()
         assert shard_plan("$head    def test_a(self): $stmt\n$ok").is_none()
     }
+}
+
+test "split_tests_unit_count keeps setUpModule and setUpClass whole while splitting sibling fixture-free classes" {
+    assert split_tests_unit_count("import unittest\ndef setUpModule(): pass\nclass A(unittest.TestCase):\n    def test_1(self): pass\n    def test_2(self): pass\n") == 1
+    assert split_tests_unit_count("import unittest\nclass A(unittest.TestCase):\n    @classmethod\n    def setUpClass(cls): pass\n    def test_1(self): pass\n    def test_2(self): pass\n") == 1
+    assert split_tests_unit_count("import unittest\nclass A(unittest.TestCase):\n    @classmethod\n    def setUpClass(cls): pass\n    def test_1(self): pass\n    def test_2(self): pass\nclass B(unittest.TestCase):\n    def test_3(self): pass\n    def test_4(self): pass\n    def test_5(self): pass\n") == 4
+    assert split_tests_unit_count("import unittest\nclass A(unittest.TestCase):\n    def test_1(self): self.addClassCleanup(lambda: None)\n    def test_2(self): pass\n") == 1
 }
