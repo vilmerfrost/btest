@@ -4449,19 +4449,86 @@ fn help_request(args: Vec<str>) -> Option<str> {
     .None
 }
 
+// Count successful CLI writes at the service boundary, including streaming
+// responses. Forward the original bytes immediately and leave stderr alone.
+layer CountStdout(total: std.sync.Atomic<u64>): std.sys.Stdio needs { std.sys.Stdio } {
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Stdio.write_out(bytes)?
+        let _ = total.fetch_add(bytes.len(), .Relaxed)
+    }
+    ..
+}
+
+test "telemetry uses only known command labels" {
+    assert telemetry_command(["pytest", "input.txt"]) == "pytest"
+    assert telemetry_command(["--help"]) == "help"
+    assert telemetry_command(["--version"]) == "version"
+    assert telemetry_command(["unlisted"]) == ""
+    assert telemetry_command(["input.txt"]) == ""
+    assert telemetry_command(expand_short_form(["test_example"])) == "run"
+    assert telemetry_command(expand_short_form(["example.py::test_case"])) == "pytest"
+}
+
+fn telemetry_command(args: Vec<str>) -> str {
+    if args.is_empty() { return "help" }
+    match args[0] {
+        "--help" | "-h" | "help" => "help",
+        "--version" | "-V" => "version",
+        _ => {
+            for name in COMMANDS.split(" ") {
+                if args[0] == name { return name.clone() }
+            }
+            ""
+        },
+    }
+}
+
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
-    let args = std.os.args()
-    if args.len() == 1 && (args[0] == "--version" || args[0] == "-V") {
-        std.sys.Stdio.write_out("btest $BTEST_VERSION\n")?
-        return 0
+    provide { std.os.Libc, btelemetry.TelemetrySys, btest.shim.Shim, btest.sandbox_pool.PoolShim } {
+        let args = std.os.args()
+        // Resolve shorthand modules to a fixed command without logging their names.
+        let topic = help_request(args)
+        if topic.is_none() { args = expand_short_form(args) }
+        let span = btelemetry.begin("btest", telemetry_command(args))
+        let out = std.sync.Atomic.new(0u64)
+        // Unhandled I/O failures still reach Blood's usual diagnostic and exit 1.
+        errdefer { btelemetry.finish_with_bytes(span, out.load(.Relaxed), 1) }
+        // Keep _worker single-threaded so process signals match stock Python.
+        let code = if !args.is_empty() && args[0] == "_worker" {
+            measured_worker(args, out)?
+        } else {
+            provide { std.tasks.PoolTasks } { measured_cli(move args, topic, out)? }
+        }
+        btelemetry.finish_with_bytes(span, out.load(.Relaxed), code)
+        code
     }
-    if help_request(args) is .Some(topic) {
-        std.sys.Stdio.write_out(if topic.is_empty() { usage() } else { command_help(topic) })?
-        return 0
+}
+
+fn measured_worker(args: Vec<str>, out: std.sync.Atomic<u64>) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, btest.shim.Shim, btest.sandbox_pool.PoolShim }
+    fails { std.sys.IoError }
+{
+    provide { CountStdout(out) } {
+        let .Some(env) = python_env_map(args, ".") else { return 2 }
+        provide { std.sys.Env.Fixed(move env) } { cmd_worker(args)? }
     }
-    args = expand_short_form(args)
-    let sub = args[0].clone()
-    if sub != "_worker" {
+}
+
+fn measured_cli(move args: Vec<str>, help: Option<str>, out: std.sync.Atomic<u64>) -> u8
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio,
+            std.os.Libc, btest.shim.Shim, btest.sandbox_pool.PoolShim, std.tasks.Tasks }
+    fails { std.sys.IoError }
+{
+    provide { CountStdout(out) } {
+        if args.len() == 1 && (args[0] == "--version" || args[0] == "-V") {
+            std.sys.Stdio.write_out("btest $BTEST_VERSION\n")?
+            return 0
+        }
+        if help is .Some(topic) {
+            std.sys.Stdio.write_out(if topic.is_empty() { usage() } else { command_help(topic) })?
+            return 0
+        }
+        let sub = args[0].clone()
         if !is_command(sub) {
             std.sys.Stdio.eprintln("btest: unknown command '$sub'.${did_you_mean(sub, COMMANDS.split(" "))} Run `btest --help`.")
             return 2
@@ -4473,15 +4540,6 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
                 .Err(msg) => { std.sys.Stdio.eprintln(msg); return 2 }
             }
         }
-    }
-    // Keep _worker 100% single-threaded (no PoolTasks threads) so POSIX process signals stay 1:1 with stock python3.
-    if sub == "_worker" {
-        provide { btest.shim.Shim, btest.sandbox_pool.PoolShim } {
-            let .Some(env) = python_env_map(args, ".") else { return 2 }
-            provide { std.sys.Env.Fixed(move env) } { return cmd_worker(args)? }
-        }
-    }
-    provide { std.os.Libc, btest.shim.Shim, btest.sandbox_pool.PoolShim, std.tasks.PoolTasks } {
         if !prepare_options(mut args)? { return 2 }
         if sub == "run" || sub == "pytest" || sub == "shard" || sub == "watch" {
             let .Some(env) = python_env_map(args, python_repo(args)) else { return 2 }

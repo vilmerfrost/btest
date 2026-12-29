@@ -100,7 +100,7 @@ In `--engine bpy`, `import psycopg` is a Postgres Wire v3 client in Blood. It co
 
 The loopback Postgres server in `btest`'s own tests also knows `CREATE EXTENSION vector`, `vector(N)` columns, `<->`, `<=>`, `<#>` and `<+>`, roles, `GRANT`/`REVOKE`, `SET LOCAL ROLE`, `set_config`/`current_setting`, and row security with permissive and restrictive policies. It stores rows in `bsqlite` and is a test server, not PostgreSQL: roles belong to one database, and policies with subqueries, column privileges, arrays and functions return SQLSTATE `0A000`.
 
-All execution stages (Stages 1–3 + Stage 4A/4B/4C + Stage 5 + Stage 6 + Stage 7B) are live in `btest` `1.5.0` on Blood `0.0.26` (`0` lint findings, `93/93` Blood tests, `50/50` mutation detection, `34/34` adversarial torture checks):
+All execution stages (Stages 1–3 + Stage 4A/4B/4C + Stage 5 + Stage 6 + Stage 7B) are live in `btest` `1.5.0` on Blood `0.0.26` (`0` lint findings, `94/94` Blood tests, `50/50` mutation detection, `34/34` adversarial torture checks):
 
 - **Stage 1 (`--engine embed`):** Single embedded `libpython` with `VExec` in-process subprocess virtualization, persistent macOS Seatbelt micro-child pool (`~17–75 µs/probe`), APFS `clonefile` / Linux reflink CoW fixtures, parallel AST discovery, transitive `bsqlite` skip cache, and native `--blood-pkg` passthrough. Verified at **100% parity across 1,271 real modules (`22,494` test/subtest outcomes)** with **0 false greens, 0 false reds** and **3.8x** aggregate cold speedup (**141.6x** warm).
 - **Stage 2 (`--engine bpy`, default via `--engine auto`):** Pure-Blood Python `.py` compiler, CPython `.pyc` `marshal` v4 decoder, zero-GC bytecode VM, and Blood-native stdlib (`unittest`/`mock`, `json`, `re`->`regex`, `sqlite3`->`bsqlite`, `os`/`pathlib`/`tempfile`/`io`, `hashlib`/`base64`/`collections`/`itertools`/`functools`/`dataclasses`/`datetime`). Runs pure-Python suites with **`libpython_loaded=false`**, `0` `python3` spawns, and **`9–10 MB` RSS** (`3.1x` batch / up to `8.1x` per-module speedup), falling back transparently to Stage 1 only on C extensions.
@@ -153,6 +153,13 @@ Measured on Apple Silicon macOS (Blood `0.0.23`–`0.0.25` release builds) again
 
 ## Build & Verify
 
+On Linux x86-64, use `blood build --release --opt s -o btest` for the
+13 MiB RSS target. In standalone runs of the fixtures from torture checks
+22–24 (`pytest --engine bpy --no-cache --json`), this build stayed below
+13 MiB across 30 runs. The default release build exceeded that target.
+The full torture suite also needs `pytest` on PATH and `bpython` on PATH
+or in `BTEST_BPYTHON_BIN`, with its `stdlib` directory beside the binary.
+
 ```sh
 blood check && blood lint && blood test   # needs Blood 0.0.26 and a C compiler for shim.c
 blood build --release -o btest            # builds the native release binary (22.5 s cold, 2.59 GiB peak footprint)
@@ -164,6 +171,19 @@ blood build --release -o btest            # builds the native release binary (22
 Run `btest --help` for engines, exit codes and environment variables, and `btest COMMAND --help` for the flags of one command (`run`, `pytest`, `shard`, `selftests`, `canary`, `cache`, `doctor`, `watch`, `discover`, `graph`, `verify-parity`, `mutate-check`, `torture-check`, `probe-darwin`, `sandbox-pool-bench`, `clone-bench`, `sig-check`).
 
 [Architecture](DESIGN.md) · [Plan](PLAN.md) · [Status](STATUS.md) · [Benchmarks](BENCHMARKS.md)
+
+## Local telemetry
+
+`btelemetry` 0.1.0 appends a local JSON line with the tool, a known command
+name, project directory name, elapsed time, peak RSS, stdout bytes written
+by the CLI, estimated tokens and exit status. It records no arguments or
+output content and sends nothing over the network.
+Output written directly by a child to inherited descriptors is outside the count.
+
+The log defaults to `$XDG_CACHE_HOME/bloodtools/telemetry.jsonl` or
+`~/.cache/bloodtools/telemetry.jsonl`. Set `BLOODTOOLS_TELEMETRY_FILE` to
+choose a file. Set `BLOODTOOLS_TELEMETRY=0` or `BLOODTOOLS_NO_TELEMETRY=1`
+to disable recording, including in sensitive project directories.
 
 ## License
 
