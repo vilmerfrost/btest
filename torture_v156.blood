@@ -1,0 +1,111 @@
+namespace btest.torture
+
+// An importable decoy must never mask the failing standalone file.
+const T42_FILES: str = r##"
+import importlib.util, os, shlex, subprocess, sys, tempfile, venv
+from pathlib import Path
+
+exe = sys.argv[1]
+env = {k:v for k,v in os.environ.items() if not k.startswith("BTEST_") and k not in ("PYTHONPATH", "GATE_SHARD", "VIRTUAL_ENV")}
+env["PYTHONDONTWRITEBYTECODE"] = "1"
+checks = 0
+
+def run(*args, code=0, passed=None, failed=0, off=False):
+    global checks
+    p = subprocess.run([exe, *args], cwd=root, env=dict(env, BTEST_OFF="1" if off else "0"),
+                       text=True, capture_output=True, timeout=60)
+    detail = f"{args} off={off}, exit {p.returncode}\n{p.stdout}\n{p.stderr}"
+    if p.returncode != code:
+        raise RuntimeError(detail)
+    if passed is not None:
+        count = "files" if args[0] == "pytest" else "modules"
+        if (f"tests: pass={passed}  fail={failed}  error=0  skip=0" not in p.stdout or
+            f"ran 1 of 1 requested {count}" not in p.stdout):
+            raise RuntimeError(detail)
+    if failed and ("test_change" not in p.stderr or "rerun: " not in p.stderr):
+        raise RuntimeError(detail)
+    checks += 1
+    return p
+
+with tempfile.TemporaryDirectory(prefix="btest-t42-") as tmp:
+    root = Path(tmp).resolve()
+    env["TMPDIR"] = str(root)
+    (root / "sub/tool").mkdir(parents=True)
+    (root / "sub/helper.py").write_text("VALUE = 7\n")
+    file = "sub/tool.test.py"
+    source = """import unittest
+from helper import VALUE
+class T(unittest.TestCase):
+    def test_change(self):
+        self.assertEqual(VALUE, 7)
+    def test_keep(self):
+        self.assertTrue(__file__.endswith('tool.test.py'))
+"""
+    (root / "sub/tool/test.py").write_text("import unittest\nclass T(unittest.TestCase):\n    def test_decoy(self): pass\n")
+    run(file, code=2)
+    venv.EnvBuilder(with_pip=False).create(root / "env")
+    py = str(root / "env/bin/python")
+    (root / "sub/venv.test.py").write_text(
+        "import sys, unittest\nclass T(unittest.TestCase):\n"
+        "    def test_prefix(self): self.assertEqual(sys.prefix, %r)\n" % str(root / "env"))
+    run("--python", py, "sub/venv.test.py", "--engine", "embed", passed=1)
+    (root / "sub/home.test.py").write_text(
+        "import os, unittest\nclass T(unittest.TestCase):\n"
+        "    def test_home(self): self.assertTrue(os.path.isfile(os.path.expanduser('~/.gitconfig')))\n")
+    run("sub/home.test.py", "--engine", "embed", "--isolate-home", passed=1)
+    commands = [(file,), ("run", "--repo", ".", "--module", file),
+                ("--python", py, file, "--engine", "embed"),
+                (file, "--engine", "bpy", "--strict-blood"),
+                (file, "--engine", "embed", "--child-zygote"),
+                (file, "--engine", "embed", "--time-scale", "3"),
+                ("pytest", file), ("pytest", "--engine", "bpy", file)]
+    for defect in (0, 1):
+        (root / file).write_text(source.replace("VALUE, 7", "VALUE, 8" if defect else "VALUE, 7"))
+        # Reuse the initial pass only until the source changes, even for an equal-size edit.
+        p = run(file, code=defect, passed=2-defect, failed=defect)
+        if not defect:
+            if "from cache" not in run(file, passed=2).stdout:
+                raise RuntimeError("expected a cached pass")
+        else:
+            line = p.stderr.split("rerun: ")[-1].splitlines()[0]
+            args = shlex.split(line)[1:]
+            if file not in args:
+                raise RuntimeError(line)
+            run(*args, code=1, passed=1, failed=1)
+        for cmd in commands:
+            run(*cmd, "--no-cache", code=defect, passed=2-defect, failed=defect)
+        for cmd in [(file,), (file, "--engine", "bpy"), ("pytest", file)]:
+            run(*cmd, "-k", "keep", passed=1)
+            run(*cmd, "-k", "change", code=defect, passed=1-defect, failed=defect)
+            run(*cmd, "-x", code=defect, passed=0 if defect else 2, failed=defect)
+        p = run(file, "-x", off=True, code=defect)
+        if ("FAILED (failures=1)" if defect else "Ran 2 tests") not in p.stderr:
+            raise RuntimeError(p.stderr)
+        if importlib.util.find_spec("pytest"):
+            stock = ("pytest", "--python", sys.executable, file)
+            run(*stock, "--engine", "embed", "--no-cache", code=defect, passed=2-defect, failed=defect)
+            run(*stock, off=True, code=defect)
+        for other in ("sub/my-tool.test.py", "my-tool.py"):
+            (root / other).write_text("import unittest\nclass T(unittest.TestCase):\n    def test_change(self): self.assertEqual(0, %d)\n" % defect)
+            run(other, "--engine", "embed", code=defect, passed=1-defect, failed=defect)
+    run(file, "-k", "no_such_test", code=5)
+    (root / file).write_text(source)
+    run(file, passed=2)
+    (root / "sub/helper.py").write_text("VALUE = 9\n")
+    run(file, code=1, passed=1, failed=1)
+    (root / file).write_text("def test_change():\n    assert 1 == 1\n")
+    run("pytest", file, passed=1)
+    (root / file).write_text("def test_change():\n    assert 0 == 1\n")
+    run("pytest", file, code=1, passed=0, failed=1)
+    run(file, off=True, code=5)
+print(f"{checks} explicit file runs including same-size mutations and a package decoy")
+"##
+
+fn run_torture_42_files(exe: str) -> Result<str, str> needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.argv_command(["python3", "-c", T42_FILES, exe.clone()])
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let out = std.sys.Process.run_status(cmd)?
+    if out.status != (std.sys.Exit.Code { code: 0 }) { return .Err(out.stderr.trim()) }
+    .Ok(out.stdout.trim())
+}

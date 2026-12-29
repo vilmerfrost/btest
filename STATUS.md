@@ -1,9 +1,11 @@
 # btest Status
 
-- **Version:** `1.5.5`
+- **Version:** `1.5.6`
 - **Toolchain:** Blood `0.0.26` + `bsqlite 0.1.0` + `regex 0.1.0` + `watch 0.1.0` + `btelemetry 0.1.0`
-- **Checks & Lint:** `blood check` OK · `blood lint` **`0` findings** · release binary built (`blood build --release` on macOS `arm64`: `16.15 s`, `3.21 GiB` RSS; `blood build --release --opt s` on Linux `x86_64`: `41.66 s`, `2.49 GiB` RSS)
-- **Unit tests:** `113/113` passing (`blood test` on macOS `arm64`; `110/110` non-`bpython` unit tests passing on Linux `x86_64` `blood-linux-v1`)
+- **Checks & lint:** `blood check` passed, `blood lint` reported zero findings and `blood build --release` succeeded on macOS arm64 and Linux x86_64.
+- **Unit tests:** `114/114` passed on both hosts, including the `bpython` tests.
+- **v1.5.6** loads explicit dotted and hyphenated Python filenames by path. Torture #42 checks a package with a similar name, sibling imports, interpreter selection, isolated homes, cache invalidation, filters, fail-fast, reruns and stock fallbacks.
+  - Both hosts passed `42/42` torture checks and caught `50/50` mutations with zero false greens. Linux used `blood-linux-v1` with `bpython` built in the sandbox.
 - **v1.5.5** fixes nested monorepo test-root discovery (`btest graph` / `btest discover` crash without top-level `tests/`) and trims excessive stdout/diagnostic volume while preserving 100% of the output contract:
   - **Nested `**/tests` discovery & empty-repo safety (`discover.blood`, `main.blood`):** When no top-level `tests/` directory exists, `discover_repo` and `discover_selected` recursively find nested `**/tests` subdirectories (skipping `.git`, `node_modules`, `.venv`, `venv`, `target`, `dist`, `build`, `__pycache__`, `.blood`, and dot-directories) instead of crashing with an unhandled `IoError`. When 0 test files exist anywhere, `btest graph` and `btest discover` exit `0` cleanly (`[]` for `graph --json`, clear message for human output).
   - **Bounded `btest graph --json` & huge failure diagnostics (`main.blood`, `cli.blood`, `agent_output.blood`):** Default `btest graph --json` caps serialized `deps` to `<= 10` per module and `<= 200` total across the output (cutting multi-hundred-module monorepo graph dumps from `> 24 MB` down to `< 100 KB`, while preserving exact `dep_count`, `cache_key`, and `deps_truncated: true`). Adds `--verbose` / `-v` for full uncapped edges and `--module NAME*` for targeted inspection on `btest graph`. Default non-verbose `format_failures` bounds tracebacks to `8 KiB` (head + tail) and `32` causes, and non-verbose JSON ledgers bound individual `detail` strings to `64 KiB` (head + tail), while `--verbose` preserves full detail and 100% of the stdout/stderr contract stays byte-exact.

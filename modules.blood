@@ -3,11 +3,14 @@ namespace btest
 // Finds the modules that `--module` names: discovered tests first, then other files of the repository,
 // then PYTHONPATH. A name that matches nothing stops the run before any test starts.
 
-/// `tests/test_a.py`, `tests.test_a` and `test_a` are one module. Nested files keep a dotted name.
+/// Importable files keep their dotted name. Standalone files keep their exact path for reruns.
 fn module_name(raw: str, repo: str) -> str {
     let n = raw.trim()
     if n.starts_with("$repo/") { n = n[(repo.len() + 1)..n.len()].clone() }
     while n.starts_with("./") { n = n[2..n.len()].clone() }
+    if btest.discover.needs_file_loader(n) {
+        return if n.contains("/") { n } else { "./$n" }
+    }
     if n.ends_with(".py") { n = n[0..(n.len() - 3)].clone() }
     if !n.starts_with("/") { n = n.replace("/", ".") }
     if n.starts_with("tests.") && !n[6..n.len()].contains(".") { n = n[6..n.len()].clone() }
@@ -45,6 +48,11 @@ fn python_path_dirs() -> Vec<str> needs { btest.shim.Shim, std.sys.Env, std.sys.
 
 /// The path of a module that discovery did not list: relative inside the repository, absolute outside.
 fn locate_module(repo: str, name: str, dirs: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    if name.contains("/") && name.ends_with(".py") {
+        let path = std.path.normalize(name)
+        let full = if path.starts_with("/") { path.clone() } else { std.path.join(repo, path) }
+        return if is_file(full) { .Some(path) } else { .None }
+    }
     if name.starts_with("/") { return if is_file("$name.py") { .Some("$name.py") } else { .None } }
     let rel = "${name.replace(".", "/")}.py"
     for cand in ["tests/$rel", rel.clone()] {
@@ -76,14 +84,14 @@ fn resolve_modules(repo: str, requested: Vec<str>, platform: str, mut disc: btes
         let found = false
         for m in disc.modules { if m.name == name { found = true } }
         if !found && locate_module(repo, name, dirs) is .Some(path) {
-            if platform == "linux" && path == "tests/$name.py" {
+            if platform == "linux" && (path == "tests/$name.py" || (path.starts_with("tests/test_") && !path[6..path.len()].contains("/"))) {
                 missing.push("btest run: module $name does not run on linux (ci/darwin-only)")
                 continue
             }
             let full = if path.starts_with("/") { path.clone() } else { std.path.join(repo, path) }
             let bytes = std.sys.Fs.read(full) catch { std.sys.IoError { .. } => [] }
             let text = btest.discover.decode_utf8_ascii_fallback(bytes.view_of())
-            if name.starts_with("/") { name = std.path.file_name(name) ?? name.clone() }
+            if name.starts_with("/") && !name.ends_with(".py") { name = std.path.file_name(name) ?? name.clone() }
             disc.modules.push(btest.discover.scan_python_module(name, path, text, btest.discover.fnv1a_bytes(bytes.view_of()), "portable"))
             found = true
         }
@@ -145,12 +153,38 @@ pub fn python_path_identity(repo: str) -> str needs { btest.shim.Shim, std.sys.E
     btest.graph.sha256_hex_str(std.text.join(facts, "\n"))[0..16].clone()
 }
 
+test "standalone paths never select a package twin or bypass darwin-only" {
+    provide { std.sys.Host, btest.shim.Shim, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("btest-paths-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = std.path.resolve(tmp.path())?
+        for dir in ["sub/tool", "tests", "ci"] { std.sys.Fs.make_dir_all(std.path.join(repo, dir))? }
+        std.sys.write_text(std.path.join(repo, "sub/tool/test.py"), "pass\n")?
+        assert locate_module(repo, "sub/tool.test.py", []).is_none()
+        std.sys.write_text(std.path.join(repo, "sub/tool.test.py"), "pass\n")?
+        assert locate_module(repo, "sub/tool.test.py", []) == .Some("sub/tool.test.py")
+        std.sys.write_text(std.path.join(repo, "tests/test_tool.test.py"), "pass\n")?
+        std.sys.write_text(std.path.join(repo, "ci/darwin-only"), "root test_tool.test\n")?
+        let paths: Vec<str> = ["tests/test_tool.test.py"]
+        let disc = discover_requested(repo, "linux", paths)?
+        assert disc.skipped_darwin_only == 1
+        assert resolve_modules(repo, paths, "linux", mut disc).is_err()
+        let mac = discover_requested(repo, "darwin", paths)?
+        assert mac.modules.len() == 1 && mac.modules[0].name == paths[0]
+    }
+}
+
 test "module names, files outside tests/ and PYTHONPATH resolve; a typo names close matches" {
     assert module_name("tests/test_a.py", "/r") == "test_a"
     assert module_name("./tests/test_a.py", "/r") == "test_a"
     assert module_name("/r/tests/test_a.py", "/r") == "test_a"
     assert module_name("tests.test_a", "/r") == "test_a"
     assert module_name("tests/unit/test_a.py", "/r") == "tests.unit.test_a"
+    assert module_name("./sub/tool.test.py", "/r") == "sub/tool.test.py"
+    assert module_name("my-tool.py", "/r") == "./my-tool.py"
+    assert module_name("/r/sub/my-tool.test.py", "/r") == "sub/my-tool.test.py"
+    assert module_name("sub/tool/test.py", "/r") == "sub.tool.test"
+    assert module_name("tests/test_åäö.py", "/r") == "test_åäö"
     provide { std.sys.Host, btest.shim.Shim } {
         assert canonical_module("tests/x/../test_a.py", "/r") == "tests/test_a.py"
         assert canonical_module(".//tests/./test_a.py", "/r") == "tests/test_a.py"

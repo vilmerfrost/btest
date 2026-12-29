@@ -11,6 +11,9 @@ Use `btest` instead of `python3 -m unittest` and `pytest`:
 
 ```sh
 btest test_a test_b --jobs auto --compact           # pass all modules in one call, never loop per module
+btest --python .venv/bin/python sub/my-tool.test.py
+btest run --repo . --module sub/tool.test.py -k keep
+btest pytest sub/tool.test.py -x
 btest run --changed-from main --jobs auto --compact
 btest pytest tests/ -k 'login and (valid or expired)' -x
 btest pytest tests/test_login.py::test_ok
@@ -18,6 +21,8 @@ btest run --help                                    # each command has its own h
 ```
 
 `run` checks every requested name before starting. If one name does not exist, no test runs and the exit code is `2`. The message lists close matches or names the nearest available module. Directories in `PYTHONPATH` count for imports and for `--module`.
+
+Pass standalone files such as `sub/tool.test.py` or `my-tool.py` explicitly. `run` loads their `unittest` cases from the file and keeps the path in cache keys and rerun commands. An empty unittest suite exits `5` even with `BTEST_OFF=1` for these paths. Use `pytest` for function tests. Stock pytest uses importlib mode for these paths unless you select another import mode. Automatic discovery patterns stay the same.
 
 ### Worker count and discovery
 
@@ -220,7 +225,7 @@ blood check && blood lint && blood test   # needs Blood 0.0.26 and a C compiler 
 blood build --release -o btest            # builds the native release binary (22.5 s cold, 2.59 GiB peak footprint)
 ./btest doctor --e2b                      # <10 ms E2B / container cgroup & pure-Blood readiness check
 ./btest mutate-check                      # 50/50 mutation gauntlet (0 false greens)
-./btest torture-check --all               # 41/41 adversarial torture suite
+./btest torture-check --all               # 42/42 adversarial torture suite
 ```
 
 Run `btest --help` for engines, exit codes and environment variables, and `btest COMMAND --help` for the flags of one command (`run`, `pytest`, `shard`, `selftests`, `canary`, `cache`, `doctor`, `watch`, `discover`, `graph`, `verify-parity`, `mutate-check`, `torture-check`, `probe-darwin`, `sandbox-pool-bench`, `clone-bench`, `sig-check`).

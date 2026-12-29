@@ -8,10 +8,51 @@ pub struct VExecStats {
     pub sandbox_pool_hits: u64
 }
 
-pub fn select_source() -> str {
+/// Shared by the embedded interpreter, its isolated children, parity and stock unittest.
+/// Compile the current bytes even when a same-size edit leaves a timestamp-valid pyc.
+pub fn loader_source() -> str {
     r##"
 import unittest
 
+def _file_target(name):
+    return "/" in name and name.endswith(".py")
+
+def _file_key(name):
+    import os
+    return "_btest_file_" + os.fsencode(name).hex()
+
+def _suite_outcomes(result, name):
+    if _file_target(name):
+        prefix = _file_key(name) + "."
+        for item in result.outcomes:
+            if item["id"].startswith(prefix):
+                item["id"] = name + "." + item["id"][len(prefix):]
+    return result.outcomes
+
+def _load_suite(name):
+    loader = unittest.TestLoader()
+    if not _file_target(name):
+        return loader.loadTestsFromName(name)
+    import importlib.util, os, sys
+    path = os.path.abspath(name)
+    sys.path.insert(0, os.path.dirname(path))
+    key = _file_key(name)
+    spec = importlib.util.spec_from_file_location(key, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[key] = module
+    try:
+        code = spec.loader.source_to_code(spec.loader.get_data(path), path)
+        exec(code, module.__dict__)
+        return loader.loadTestsFromModule(module)
+    except BaseException:
+        sys.modules.pop(key, None)
+        raise
+"##
+}
+
+pub fn select_source() -> str {
+    let out = loader_source()
+    out.push(r##"
 def _marks(owner):
     try:
         marks = vars(owner).get("pytestmark", ())
@@ -225,7 +266,8 @@ def _apply_plan(suite, result, plan):
     elif plan["parts"] > 1 or plan["selection"]["program"]:
         _select(suite, plan, [0], {})
     result.failfast = plan["selection"]["exitfirst"]
-"##
+"##)
+    out
 }
 
 pub fn python_bootstrap_source() -> str {
@@ -2093,11 +2135,11 @@ p = f = er = sk = 0
 outcomes = []
 res = None
 try:
-    suite = unittest.TestLoader().loadTestsFromName(m)
+    suite = _load_suite(m)
     res = R()
     _apply_plan(suite, res, json.loads(plan))
     suite.run(res)
-    outcomes = res.outcomes
+    outcomes = _suite_outcomes(res, m)
     for o in outcomes:
         st = o["status"]
         if st in ("pass", "xfail"): p += 1
@@ -2130,7 +2172,7 @@ print("__BTEST_ISO_MOD__ " + json.dumps({
 
 def _module_needs_isolated_child(repo, mod_name):
     try:
-        rel = mod_name.replace(".", os.sep) + ".py"
+        rel = mod_name if _file_target(mod_name) else mod_name.replace(".", os.sep) + ".py"
         found = [os.path.join(d, rel) for d in _import_dirs(repo) if os.path.isfile(os.path.join(d, rel))]
         if not found:
             return False
@@ -2254,8 +2296,7 @@ def _handle_run_module(req):
         sys.modules.pop(mod_name, None)
         importlib.invalidate_caches()
 
-        loader = unittest.TestLoader()
-        suite = loader.loadTestsFromName(mod_name)
+        suite = _load_suite(mod_name)
         res = _BTestResult()
         _apply_plan(suite, res, req["filter"])
         plan_sig = res.plan_sig
@@ -2266,7 +2307,7 @@ def _handle_run_module(req):
         if signal.getsignal(signal.SIGTERM) != saved_sigterm or signal.getsignal(signal.SIGHUP) != saved_sighup:
             sig_leaked = True
 
-        outcomes = res.outcomes
+        outcomes = _suite_outcomes(res, mod_name)
         for o in outcomes:
             st = o["status"]
             if st in ("pass", "xfail"):
