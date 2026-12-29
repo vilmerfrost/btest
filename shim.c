@@ -127,6 +127,32 @@ BTEST_EXPORT int64_t btest_now_ns(void) {
     return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
 }
 
+BTEST_EXPORT int64_t btest_wall_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) return 0;
+    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+}
+
+// The clock that dates files. Linux stamps them with a coarse clock that moves every 1-10 ms and lags.
+// `settle` waits until it has passed the present, so files from before and after never share a date.
+BTEST_EXPORT int64_t btest_file_clock_ns(int32_t settle) {
+#ifdef __linux__
+    int64_t present = btest_wall_ns();
+    int64_t now = 0;
+    for (int i = 0; i < 300; i++) {
+        struct timespec ts, nap = {0, 100000};
+        if (clock_gettime(CLOCK_REALTIME_COARSE, &ts) != 0) return btest_wall_ns();
+        now = (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+        if (!settle || now > present) break;
+        nanosleep(&nap, NULL);
+    }
+    return now;
+#else
+    (void)settle;
+    return btest_wall_ns();
+#endif
+}
+
 BTEST_EXPORT uint64_t btest_peak_rss_kb(void) {
 #ifdef __APPLE__
     struct rusage ru;
@@ -277,6 +303,84 @@ BTEST_EXPORT uint64_t btest_env_hash(void) {
     }
     free(ptrs);
     return h;
+}
+
+// Removes the time dilation of an outer `btest --time-scale` run from this process, so that a nested
+// btest, its cache and BTEST_OFF=1 see real time. Only the flag of this run turns dilation on.
+BTEST_EXPORT void btest_env_drop_time_scale(void) {
+    const char *dir = getenv("BTEST_TIME_SCALE_DIR");
+    const char *path = getenv("PYTHONPATH");
+    if (dir && *dir && path) {
+        size_t dlen = strlen(dir);
+        char *kept = (char *)calloc(strlen(path) + 2, 1);
+        if (kept) {
+            char *w = kept;
+            int first = 1;
+            for (const char *p = path;;) {
+                size_t n = strcspn(p, ":");
+                if (!(n == dlen && memcmp(p, dir, n) == 0)) {
+                    if (!first) *w++ = ':';
+                    memcpy(w, p, n);
+                    w += n;
+                    first = 0;
+                }
+                if (p[n] == '\0') break;
+                p += n + 1;
+            }
+            if (first) unsetenv("PYTHONPATH"); else setenv("PYTHONPATH", kept, 1);
+            free(kept);
+        }
+    }
+    unsetenv("BTEST_TIME_SCALE");
+    unsetenv("BTEST_TIME_SCALE_DIR");
+    unsetenv("BTEST_TIME_SCALE_CLOCK");
+    unsetenv("BTEST_TIME_SCALE_UNIT");
+}
+
+// Scratch directories that a signal must not leave behind. `defer` covers every other exit.
+#define BTEST_GUARD_SLOTS 4
+static char g_scratch[BTEST_GUARD_SLOTS][1024];
+static volatile sig_atomic_t g_scratch_used[BTEST_GUARD_SLOTS];
+
+static void btest_scratch_signal(int sig) {
+    // Only async-signal-safe calls.
+    for (int i = 0; i < BTEST_GUARD_SLOTS; i++) {
+        if (!g_scratch_used[i]) continue;
+        pid_t pid = fork();
+        if (pid == 0) {
+            execl("/bin/rm", "rm", "-rf", "--", g_scratch[i], (char *)NULL);
+            _exit(127);
+        }
+        int st;
+        while (pid > 0 && waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+BTEST_EXPORT void btest_scratch_guard(const unsigned char *p_ptr, size_t p_len, int32_t on) {
+    static const int sigs[3] = {SIGINT, SIGTERM, SIGHUP};
+    if (p_len == 0 || p_len >= sizeof(g_scratch[0])) return;
+    int used = 0;
+    for (int i = 0; i < BTEST_GUARD_SLOTS; i++) {
+        if (g_scratch_used[i] && !on && strlen(g_scratch[i]) == p_len && memcmp(g_scratch[i], p_ptr, p_len) == 0) {
+            g_scratch_used[i] = 0;
+        } else if (!g_scratch_used[i] && on) {
+            memcpy(g_scratch[i], p_ptr, p_len);
+            g_scratch[i][p_len] = '\0';
+            g_scratch_used[i] = 1;
+            on = 0;
+            used = 1;
+        }
+        used |= g_scratch_used[i];
+    }
+    for (int k = 0; k < 3; k++) {
+        struct sigaction sa;
+        if (sigaction(sigs[k], NULL, &sa) != 0) continue;
+        // A caller that ignores the signal (`nohup`) keeps it ignored.
+        if (used && sa.sa_handler == SIG_DFL) signal(sigs[k], btest_scratch_signal);
+        if (!used && sa.sa_handler == btest_scratch_signal) signal(sigs[k], SIG_DFL);
+    }
 }
 
 BTEST_EXPORT uint64_t btest_sigaction_hash(void) {

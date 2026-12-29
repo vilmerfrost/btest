@@ -890,7 +890,7 @@ fn vm_build_misc_stdlib_module_part_9(mut vm: Vm, name: str, obj_cls: u64) -> Op
         vm_class_set_attr(mut vm, ev_cls, "is_set", vm_make_builtin(mut vm, "threading.Event.is_set"))
         vm_class_set_attr(mut vm, ev_cls, "set", vm_make_builtin(mut vm, "threading.Event.set"))
         vm_class_set_attr(mut vm, ev_cls, "clear", vm_make_builtin(mut vm, "threading.Event.clear"))
-        vm_class_set_attr(mut vm, ev_cls, "wait", vm_make_builtin(mut vm, "threading.Event.is_set"))
+        vm_class_set_attr(mut vm, ev_cls, "wait", vm_make_builtin(mut vm, "threading.Event.wait"))
         return .Some(vm_make_mod(mut vm, "threading", [
             ("Lock", vm_make_builtin(mut vm, "threading.Lock")),
             ("RLock", vm_make_builtin(mut vm, "threading.Lock")),
@@ -977,9 +977,9 @@ fn vm_build_misc_stdlib_module_part_10(mut vm: Vm, name: str, obj_cls: u64) -> O
         vm_class_set_attr(mut vm, exec_cls, "__init__", vm_make_builtin(mut vm, "cf.Executor.__init__"))
         vm_class_set_attr(mut vm, exec_cls, "submit", vm_make_builtin(mut vm, "cf.Executor.submit"))
         vm_class_set_attr(mut vm, exec_cls, "map", vm_make_builtin(mut vm, "cf.Executor.map"))
-        vm_class_set_attr(mut vm, exec_cls, "shutdown", vm_make_builtin(mut vm, "logging.noop"))
+        vm_class_set_attr(mut vm, exec_cls, "shutdown", vm_make_builtin(mut vm, "cf.Executor.shutdown"))
         vm_class_set_attr(mut vm, exec_cls, "__enter__", vm_make_builtin(mut vm, "ctx.self_enter"))
-        vm_class_set_attr(mut vm, exec_cls, "__exit__", vm_make_builtin(mut vm, "ctx.noop_exit"))
+        vm_class_set_attr(mut vm, exec_cls, "__exit__", vm_make_builtin(mut vm, "cf.Executor.__exit__"))
         return .Some(vm_make_mod(mut vm, "concurrent.futures", [
             ("TimeoutError", PyVal.Obj(te)),
             ("ThreadPoolExecutor", PyVal.Obj(exec_cls)),
@@ -1896,28 +1896,27 @@ fn call_misc_stdlib_builtin_part_1(mut vm: Vm,
     // --- time ---
     if id == "time.monotonic_ns" {
         if vm.chaos.enabled { return .Ok(.Some(PyVal.Int(chaos_det_time_ns(mut vm.chaos, true)))) }
-        return .Ok(.Some(PyVal.Int(btest.shim.Shim.now_ns() + vm.chaos.time_scale_offset_ns)))
+        return .Ok(.Some(PyVal.Int(btest.shim.Shim.now_ns() + vm.chaos.skipped_ns)))
     }
     if id == "time.time_ns" {
         if vm.chaos.enabled { return .Ok(.Some(PyVal.Int(chaos_det_time_ns(mut vm.chaos, false)))) }
-        return .Ok(.Some(PyVal.Int(btest.shim.Shim.now_ns() + vm.chaos.time_scale_offset_ns)))
+        return .Ok(.Some(PyVal.Int(vm_wall_ns(mut vm.chaos))))
     }
     if id == "time.monotonic" {
         if vm.chaos.enabled { return .Ok(.Some(PyVal.Float(chaos_det_time_ns(mut vm.chaos, true).to_f64() / 1000000000.0))) }
-        return .Ok(.Some(PyVal.Float((btest.shim.Shim.now_ns() + vm.chaos.time_scale_offset_ns).to_f64() / 1000000000.0)))
+        return .Ok(.Some(PyVal.Float((btest.shim.Shim.now_ns() + vm.chaos.skipped_ns).to_f64() / 1000000000.0)))
     }
     if id == "time.time" {
         if vm.chaos.enabled { return .Ok(.Some(PyVal.Float(chaos_det_time_ns(mut vm.chaos, false).to_f64() / 1000000000.0))) }
-        return .Ok(.Some(PyVal.Float((btest.shim.Shim.now_ns() + vm.chaos.time_scale_offset_ns).to_f64() / 1000000000.0)))
+        return .Ok(.Some(PyVal.Float(vm_wall_ns(mut vm.chaos).to_f64() / 1000000000.0)))
     }
     if id == "time.sleep" {
         if !pos_args.is_empty() {
             let secs = py_as_f64(pos_args[0]) ?? 0.0
             if vm.chaos.enabled {
                 chaos_det_sleep(mut vm.chaos, secs)
-            } else if vm.chaos.time_scale > 1 && secs > 0.0 {
-                let add_ns = (secs * 1000000000.0).to_i64()
-                if add_ns > 0 { vm.chaos.time_scale_offset_ns += add_ns }
+            } else {
+                vm_skip_time(mut vm.chaos, secs)
             }
         }
         return .Ok(.Some(PyVal.NoneVal))
@@ -3400,16 +3399,28 @@ fn call_misc_stdlib_builtin_part_13(mut vm: Vm,
         }
         return .Ok(.Some(PyVal.NoneVal))
     }
-    if id == "threading.Event.is_set" {
+    if id == "threading.Event.is_set" || id == "threading.Event.wait" {
         let sv = bound_self.clone() ?? (if !pos_args.is_empty() { pos_args[0].clone() } else { PyVal.NoneVal })
-        let b = if sv is PyVal.Obj(oid) && oid < vm.heap.len() && vm.heap[oid] is HeapObj.Instance(inst) {
-            py_truthy(vm, attrs_get(inst.attrs.view_of(), "_set") ?? PyVal.Bool(false))
-        } else { false }
-        return .Ok(.Some(PyVal.Bool(b)))
+        let b = false
+        // A thread that slept before `set` sets the event later on the clock than now.
+        let at: i64 = 0
+        if sv is PyVal.Obj(oid) && oid < vm.heap.len() && vm.heap[oid] is HeapObj.Instance(inst) {
+            b = py_truthy(vm, attrs_get(inst.attrs.view_of(), "_set") ?? PyVal.Bool(false))
+            at = py_as_i64(attrs_get(inst.attrs.view_of(), "_set_ns") ?? PyVal.Int(0)) ?? 0
+        }
+        if id == "threading.Event.is_set" || vm.chaos.enabled { return .Ok(.Some(PyVal.Bool(b && at <= vm.chaos.skipped_ns))) }
+        let first: u64 = if bound_self is .None { 1 } else { 0 }
+        let limit = if pos_args.len() > first { py_as_f64(pos_args[first]) } else { py_as_f64(attrs_get(kw_args.view_of(), "timeout") ?? PyVal.NoneVal) }
+        if b { return .Ok(.Some(PyVal.Bool(vm_wait_until(mut vm.chaos, at, limit)))) }
+        vm_skip_time(mut vm.chaos, limit ?? 0.0)
+        return .Ok(.Some(PyVal.Bool(false)))
     }
     if id == "threading.Event.set" {
         let sv = bound_self.clone() ?? (if !pos_args.is_empty() { pos_args[0].clone() } else { PyVal.NoneVal })
-        if sv is PyVal.Obj(oid) { vm_inst_set_attr(mut vm, oid, "_set", PyVal.Bool(true)) }
+        if sv is PyVal.Obj(oid) {
+            vm_inst_set_attr(mut vm, oid, "_set", PyVal.Bool(true))
+            vm_inst_set_attr(mut vm, oid, "_set_ns", PyVal.Int(vm.chaos.skipped_ns))
+        }
         return .Ok(.Some(PyVal.NoneVal))
     }
     if id == "threading.Event.clear" {
@@ -3739,6 +3750,7 @@ fn call_misc_stdlib_builtin_part_16(mut vm: Vm,
         return .Ok(.Some(call_datetime_builtin(mut vm, "datetime.inst.strftime", .Some(dt), [PyVal.Str(fmt)], [])?))
     }
     if id == "time.gmtime" {
+        if vm.chaos.skipped_ns > 0 { return .Err(VmErr.Unsupported("time.gmtime after a sleep")) }
         return .Ok(.Some(vm_make_tuple(mut vm, [PyVal.Int(2026), PyVal.Int(1), PyVal.Int(1), PyVal.Int(0), PyVal.Int(0), PyVal.Int(0), PyVal.Int(3), PyVal.Int(1), PyVal.Int(0)])))
     }
     if id == "difflib.unified_diff" { return .Ok(.Some(vm_alloc_val(mut vm, move HeapObj.Iter(PyIter { items: [], idx: 0, is_gen: false, gen_id: 0 })))) }
@@ -3780,7 +3792,7 @@ pub fn call_misc_stdlib_builtin(
         }
         return .Ok(PyVal.Int(total))
     }
-    if call_ast_plist_builtin(mut vm, id, bound_self, pos_args)? is .Some(v) { return .Ok(v) }
+    if call_ast_plist_builtin(mut vm, id, bound_self, pos_args, kw_args)? is .Some(v) { return .Ok(v) }
     .Err(vm_unsupported(mut vm, "unsupported stdlib call: $id"))
 }
 
@@ -3974,6 +3986,8 @@ fn call_datetime_builtin_part_1(mut vm: Vm,
         } else {
             1798329600i64 // deterministic epoch anchor if wall clock not queried
         }
+        let ahead_us: i64 = if id == "datetime.fromtimestamp" { 0 } else { (vm.chaos.skipped_ns + vm.chaos.slept_ns) / 1000 }
+        ts_s += ahead_us / 1000000
         let tz = if id == "datetime.fromtimestamp" && pos_args.len() >= 2 { pos_args[1].clone() }
             else if id == "datetime.now" && !pos_args.is_empty() { pos_args[0].clone() }
             else { attrs_get(kw_args.view_of(), "tz") ?? PyVal.NoneVal }
@@ -3983,7 +3997,7 @@ fn call_datetime_builtin_part_1(mut vm: Vm,
         let mi = (rem % 3600) / 60
         let sc = rem % 60
         let (yr, mo, dy) = civil_from_days(days)
-        return .Ok(.Some(make_datetime_obj(mut vm, yr, mo, dy, hr, mi, sc, 0, tz)))
+        return .Ok(.Some(make_datetime_obj(mut vm, yr, mo, dy, hr, mi, sc, ahead_us % 1000000, tz)))
     }
     .Ok(.None)
 }

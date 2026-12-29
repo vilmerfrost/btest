@@ -15,6 +15,8 @@ struct ZygoteInitReq {
     repo: str
     jobs: u64
     no_network: bool
+    /// Removed by the pool when btest dies.
+    scratch: Vec<str>
 }
 
 @derive(std.Json)
@@ -53,21 +55,31 @@ struct ZygoteTaskResp {
 
 fn zygote_python_child_source() -> str {
     let head = r##"
+import sys
+# Boot from the standard library only: a `json.py` or `resource.py` in the current directory or on
+# PYTHONPATH belongs to the tests, not to this process.
+import os
+_USER_PATH = [p for p in sys.path if p]
+_FRONT = {os.path.abspath(p) for p in os.environ.get("PYTHONPATH", "").split(os.pathsep)}
+sys.path[:] = [p for p in _USER_PATH if os.path.abspath(p) not in _FRONT]
+import unittest
+_PLAIN = set(sys.modules)
 import io
 import json
-import os
 import pathlib
 import re
 import resource
+import select
 import selectors
 import shutil
 import signal
 import subprocess
-import sys
 import tempfile
 import time
 import traceback
-import unittest
+sys.path[:] = _USER_PATH
+_EXTRA = {n.split(".")[0] for n in set(sys.modules) - _PLAIN}
+_mono_ns = getattr(time, "_btest_real_monotonic_ns", time.monotonic_ns)
 "##
     let child_body = r##"
 
@@ -90,11 +102,17 @@ def _install_no_network():
     socket.socket.connect = _guarded_connect
 
 
-class _CaptureStream(io.StringIO):
-    encoding = "utf-8"
-    errors = "replace"
+class _CaptureStream(io.TextIOWrapper):
+    # A real text layer over bytes, so `sys.stdout.buffer` takes binary output.
+    def __init__(self):
+        self._raw_buf = io.BytesIO()
+        super().__init__(self._raw_buf, encoding="utf-8", errors="replace", newline="", write_through=True)
+
     def isatty(self):
         return False
+
+    def getvalue(self):
+        return self._raw_buf.getvalue().decode("utf-8", "replace")
 
 
 class _ZygoteResult(unittest.TestResult):
@@ -105,11 +123,11 @@ class _ZygoteResult(unittest.TestResult):
 
     def startTest(self, test):
         super().startTest(test)
-        self._starts[id(test)] = time.monotonic_ns()
+        self._starts[id(test)] = _mono_ns()
 
     def _elapsed_us(self, test):
         t0 = self._starts.pop(id(test), None)
-        return 0 if t0 is None else max(0, (time.monotonic_ns() - t0) // 1000)
+        return 0 if t0 is None else max(0, (_mono_ns() - t0) // 1000)
 
     def addSuccess(self, test):
         super().addSuccess(test)
@@ -154,6 +172,13 @@ def _write_all_fd(fd, data):
         mv = mv[n:]
 
 
+def _send_payload(fd, payload):
+    # The length comes first: a process that a test leaves behind keeps the pipe open, so the end of
+    # the pipe says nothing.
+    data = json.dumps(payload).encode("utf-8")
+    _write_all_fd(fd, b"%d\n" % len(data) + data)
+
+
 def _make_error_payload(task, detail, dur_us=0):
     mod = task["module"]
     return {
@@ -189,8 +214,7 @@ def _install_child_exit_guards():
                 msg = f"btest: a test called os.{name}, so this run has no result"
                 if _CHILD_WFD >= 0 and _CHILD_META is not None:
                     try:
-                        payload = json.dumps(_make_error_payload(_CHILD_META, msg)).encode("utf-8")
-                        _write_all_fd(_CHILD_WFD, payload)
+                        _send_payload(_CHILD_WFD, _make_error_payload(_CHILD_META, msg))
                         os.close(_CHILD_WFD)
                     except Exception:
                         pass
@@ -207,14 +231,28 @@ def _import_dirs(repo):
     return [p for p in dirs if os.path.isdir(p)]
 
 
+def _drop_shadowed(dirs):
+    # A module that only btest needed must not hide the repository's own module of that name.
+    for name in _EXTRA:
+        for d in dirs:
+            if os.path.isfile(os.path.join(d, name + ".py")) or os.path.isfile(os.path.join(d, name, "__init__.py")):
+                for key in [k for k in sys.modules if k == name or k.startswith(name + ".")]:
+                    del sys.modules[key]
+                break
+
+
 def _run_child_task(repo, task, wfd):
     global _CHILD_WFD, _CHILD_PID, _CHILD_META
+    _drop_shadowed(_import_dirs(repo))
+    dilate = getattr(time, "_btest_time_scale_unit", None)
+    if dilate is not None:
+        dilate(str(task["uidx"]))
     _CHILD_WFD = wfd
     _CHILD_PID = os.getpid()
     _CHILD_META = task
     _install_child_exit_guards()
 
-    t0 = time.monotonic_ns()
+    t0 = _mono_ns()
     mod_name = task["module"]
     kind = task["kind"]
     home_dir = task.get("home_dir", "")
@@ -257,14 +295,14 @@ def _run_child_task(repo, task, wfd):
                 else:
                     cap_err.write(str(c) + "\n")
                     rc = 1
-            except Exception:
+            except BaseException:
                 traceback.print_exc(file=cap_err)
                 rc = 1
             if os.environ.get("PATH", "") != saved_path_env:
                 path_mutated = True
             if signal.getsignal(signal.SIGTERM) != saved_sigterm or signal.getsignal(signal.SIGHUP) != saved_sighup:
                 sig_leaked = True
-            dur_us = max(0, (time.monotonic_ns() - t0) // 1000)
+            dur_us = max(0, (_mono_ns() - t0) // 1000)
             ok = (rc == 0 and not path_mutated and not sig_leaked)
             det = "" if ok else (cap_out.getvalue() + "\n" + cap_err.getvalue()).strip()[-4000:]
             passed = 1 if ok else 0
@@ -303,11 +341,13 @@ def _run_child_task(repo, task, wfd):
     except SystemExit as se:
         errors += 1
         outcomes.append({"id": mod_name, "status": "error", "duration_us": 0, "detail": f"SystemExit: {se.code}"})
-    except Exception:
+    except BaseException:
         errors += 1
         outcomes.append({"id": mod_name, "status": "error", "duration_us": 0, "detail": traceback.format_exc()})
+    if os.getpid() != _CHILD_PID:
+        _ORIG_OS__EXIT(1)  # a fork inside a test came back here: its parent reports the result
 
-    dur_us = max(0, (time.monotonic_ns() - t0) // 1000)
+    dur_us = max(0, (_mono_ns() - t0) // 1000)
     payload = {
         "slot": task["slot"],
         "uidx": task["uidx"],
@@ -331,14 +371,13 @@ def _run_child_task(repo, task, wfd):
             "tests": outcomes,
         },
     }
-    try:
-        _write_all_fd(wfd, json.dumps(payload).encode("utf-8"))
-    finally:
-        try:
-            os.close(wfd)
-        except OSError:
-            pass
-        _ORIG_OS__EXIT(0)
+    _CHILD_META = None
+    _send_payload(wfd, payload)
+    os.close(wfd)
+    # The result is delivered. Now clean up like an interpreter that ends: temporary directories,
+    # multiprocessing children, handlers of the tests.
+    import atexit
+    atexit._run_exitfuncs()
 "##
     let out = head
     out.push(btest.vexec.select_source())
@@ -365,15 +404,20 @@ def _read_init_line(fd):
         buf.extend(chunk)
 
 
-def _reap_pid(pid):
-    while True:
-        try:
-            _, status = os.waitpid(pid, 0)
-            return status
-        except InterruptedError:
-            continue
-        except ChildProcessError:
-            return 0
+def _exit_status(pid):
+    """The wait status, or None while the process runs."""
+    try:
+        done, status = os.waitpid(pid, os.WNOHANG)
+    except ChildProcessError:
+        return 0
+    return status if done else None
+
+
+def _kill_group(pid, sig):
+    try:
+        os.killpg(pid, sig)
+    except OSError:
+        pass
 
 
 def _peak_rss_kb():
@@ -400,13 +444,13 @@ def _main():
         os.environ["XPC_SERVICE_NAME"] = "0"
     if repo:
         os.chdir(repo)
-        for p in reversed(_import_dirs(repo)):
-            if p not in sys.path:
-                sys.path.insert(0, p)
+        dirs = _import_dirs(repo)
+        sys.path[:] = dirs + [p for p in sys.path if p not in dirs]
     if _NO_NETWORK:
         _install_no_network()
 
-    can_fork = hasattr(os, "fork")
+    # A thread (from a `.pth` file or a sitecustomize) can hold a lock at the fork and block a child.
+    can_fork = hasattr(os, "fork") and len(sys._current_frames()) == 1
     sys.stdout.write(json.dumps({
         "op": "ready",
         "python_version": sys.version.split()[0],
@@ -416,15 +460,37 @@ def _main():
     if not can_fork:
         return
 
+    test_sigterm = signal.getsignal(signal.SIGTERM)
+    test_sigint = signal.getsignal(signal.SIGINT)
+    if test_sigterm != signal.SIG_IGN:
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+    out_fd = sys.stdout.fileno()
     devnull_fd = os.open(os.devnull, os.O_RDWR)
     os.set_blocking(stdin_fd, False)
+    os.set_blocking(out_fd, False)
     sel = selectors.DefaultSelector()
     sel.register(stdin_fd, selectors.EVENT_READ)
-    stdin_eof = False
     stopped = False
     quitting = False
     pending = []
-    active = {}
+    active = {}     # result pipe -> [pid, task, bytes]
+    lingering = {}  # pid of a child that delivered its result -> when to kill it
+    out_buf = bytearray()
+
+    def _emit(tag, body):
+        out_buf.extend(tag + b" " + body + b"\n")
+        _flush()
+
+    def _flush():
+        # Never block on btest: it may be writing tasks to us at this moment.
+        while out_buf:
+            try:
+                del out_buf[:os.write(out_fd, out_buf[:65536])]
+            except (BlockingIOError, InterruptedError):
+                break
+        want = bool(out_buf)
+        if want != (out_fd in sel.get_map()):
+            sel.register(out_fd, selectors.EVENT_WRITE) if want else sel.unregister(out_fd)
 
     def _consume_in_buf():
         nonlocal stopped, quitting
@@ -439,146 +505,151 @@ def _main():
             msg = json.loads(line)
             op = msg.get("op")
             if op == "task":
-                if not stopped and not quitting:
+                if stopped or quitting:
+                    _emit(b"__BTEST_ZYGOTE_DROP__", b"1")
+                else:
                     pending.append(msg)
-            elif op == "stop":
+            elif op in ("stop", "quit"):
                 stopped = True
-                pending.clear()
-            elif op == "quit":
-                quitting = True
-                pending.clear()
+                quitting = quitting or op == "quit"
+                # btest waits for one answer per task, also for a task that never starts.
+                if pending:
+                    _emit(b"__BTEST_ZYGOTE_DROP__", b"%d" % len(pending))
+                    pending.clear()
 
     def _launch(task):
         rfd, wfd = os.pipe()
-        sys.stdout.flush()
-        sys.stderr.flush()
         pid = os.fork()
         if pid == 0:
             try:
+                # Its own group: `os.killpg` in a test must not reach other tests, and a stopped run
+                # can end everything that the test started.
+                os.setpgid(0, 0)
+                signal.signal(signal.SIGTERM, test_sigterm)
+                signal.signal(signal.SIGINT, test_sigint)
                 os.close(rfd)
-            except OSError:
-                pass
-            for afd in list(active.keys()):
-                try:
+                for afd in list(active):
                     os.close(afd)
+                try:
+                    sel.close()
                 except OSError:
                     pass
-            try:
-                sel.close()
-            except Exception:
-                pass
-            if wfd <= 2:
-                nw = os.dup(wfd)
-                os.close(wfd)
-                wfd = nw
-            try:
-                os.dup2(devnull_fd, 0)
-                os.dup2(devnull_fd, 1)
-                os.dup2(devnull_fd, 2)
+                if wfd <= 2:
+                    wfd = os.dup(wfd)
+                for fd in (0, 1, 2):
+                    os.dup2(devnull_fd, fd)
                 if devnull_fd > 2:
                     os.close(devnull_fd)
-            except OSError:
-                pass
-            _run_child_task(repo, task, wfd)
+                _run_child_task(repo, task, wfd)
+            finally:
+                # No exception may leave this block: the caller is the pool, and its cleanup would
+                # kill the other tests.
+                _ORIG_OS__EXIT(0)
+        try:
+            os.setpgid(pid, pid)
+        except OSError:
+            pass
         os.close(wfd)
         os.set_blocking(rfd, False)
         active[rfd] = [pid, task, bytearray()]
         sel.register(rfd, selectors.EVENT_READ)
 
+    def _payload(buf):
+        head, nl, body = bytes(buf[:20]).partition(b"\n")
+        if not nl or not head.isdigit() or len(buf) < len(head) + 1 + int(head):
+            return None
+        return bytes(buf[len(head) + 1:len(head) + 1 + int(head)])
+
+    def _drain(rfd):
+        while True:
+            try:
+                chunk = os.read(rfd, 1 << 18)
+            except (BlockingIOError, InterruptedError):
+                return
+            if not chunk:
+                if rfd in sel.get_map():
+                    sel.unregister(rfd)
+                return
+            active[rfd][2].extend(chunk)
+
+    def _settle(rfd):
+        """Reports a test process that delivered its result or that is gone."""
+        pid, task, buf = active[rfd]
+        body = _payload(buf)
+        if body is None:
+            status = _exit_status(pid)
+            if status is None:
+                return
+            _drain(rfd)
+            body = _payload(buf)
+            if body is None:
+                code = os.waitstatus_to_exitcode(status) if hasattr(os, "waitstatus_to_exitcode") else status
+                body = json.dumps(_make_error_payload(
+                    task,
+                    f"btest: test process exited unexpectedly (code={code}) — a test called os._exit or crashed, so this run has no result",
+                )).encode("utf-8")
+        else:
+            lingering[pid] = _mono_ns() + 5_000_000_000
+        if rfd in sel.get_map():
+            sel.unregister(rfd)
+        os.close(rfd)
+        del active[rfd]
+        _emit(b"__BTEST_ZYGOTE_RESP__", body)
+
+    def _reap_lingering():
+        for pid, limit in list(lingering.items()):
+            if _exit_status(pid) is not None:
+                del lingering[pid]
+            elif _mono_ns() > limit:
+                os.kill(pid, signal.SIGKILL)
+
+    clean = False
     try:
         _consume_in_buf()
         while True:
             while not stopped and pending and len(active) < jobs:
                 _launch(pending.pop(0))
-            if not active and (quitting or stdin_eof):
+            if quitting and not active and not lingering and not out_buf:
                 break
-            events = sel.select(timeout=0.5)
-            for key, _ in events:
-                fd = key.fd
-                if fd == stdin_fd:
+            for key, _ in sel.select(timeout=0.02 if active else 0.001 if lingering else 0.5):
+                if key.fd == stdin_fd:
                     try:
                         chunk = os.read(stdin_fd, 65536)
-                    except BlockingIOError:
-                        continue
-                    except InterruptedError:
-                        continue
-                    if not chunk:
-                        stdin_eof = True
-                        try:
-                            sel.unregister(stdin_fd)
-                        except Exception:
-                            pass
-                        if not quitting:
-                            stopped = True
-                            pending.clear()
-                    else:
-                        in_buf.extend(chunk)
-                        _consume_in_buf()
-                else:
-                    try:
-                        chunk = os.read(fd, 65536)
-                    except BlockingIOError:
-                        continue
-                    except InterruptedError:
+                    except (BlockingIOError, InterruptedError):
                         continue
                     if chunk:
-                        active[fd][2].extend(chunk)
+                        in_buf.extend(chunk)
+                        _consume_in_buf()
+                    elif quitting:
+                        sel.unregister(stdin_fd)
                     else:
-                        try:
-                            sel.unregister(fd)
-                        except Exception:
-                            pass
-                        os.close(fd)
-                        pid, task, buf = active.pop(fd)
-                        status = _reap_pid(pid)
-                        raw = bytes(buf).decode("utf-8", "replace").strip()
-                        out_obj = None
-                        if raw:
-                            try:
-                                out_obj = json.loads(raw)
-                            except Exception:
-                                out_obj = None
-                        if out_obj is None:
-                            code = os.waitstatus_to_exitcode(status) if hasattr(os, "waitstatus_to_exitcode") else status
-                            out_obj = _make_error_payload(
-                                task,
-                                f"btest: test process exited unexpectedly (code={code}) — a test called os._exit or crashed, so this run has no result",
-                            )
-                        sys.stdout.write("__BTEST_ZYGOTE_RESP__ " + json.dumps(out_obj) + "\n")
-                        sys.stdout.flush()
+                        return  # btest is gone: `finally` ends every test process
+                elif key.fd == out_fd:
+                    _flush()
+                elif key.fd in active:
+                    _drain(key.fd)
+            for rfd in list(active):
+                _settle(rfd)
+            _reap_lingering()
+        clean = True
+    except (BrokenPipeError, KeyboardInterrupt):
+        pass
     finally:
-        for fd, entry in list(active.items()):
-            pid = entry[0]
-            try:
-                sel.unregister(fd)
-            except Exception:
-                pass
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except OSError:
-                pass
-        for entry in list(active.values()):
-            pid = entry[0]
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except OSError:
-                pass
-            _reap_pid(pid)
-        active.clear()
-        try:
-            sel.close()
-        except Exception:
-            pass
-        try:
-            os.close(devnull_fd)
-        except OSError:
-            pass
-        sys.stdout.write(f"__BTEST_ZYGOTE_DONE__ {_peak_rss_kb()}\n")
-        sys.stdout.flush()
+        if not clean:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            pids = [e[0] for e in active.values()] + list(lingering)
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                for pid in pids:
+                    _kill_group(pid, sig)
+                limit = _mono_ns() + 300_000_000
+                while sig == signal.SIGTERM and _mono_ns() < limit and any(_exit_status(p) is None for p in pids):
+                    select.select([], [], [], 0.01)
+            for path in init.get("scratch", ()):
+                shutil.rmtree(path, ignore_errors=True)
+    os.set_blocking(out_fd, True)
+    sys.stdout.write(f"__BTEST_ZYGOTE_DONE__ {_peak_rss_kb()}\n")
+    sys.stdout.flush()
 
 
 _main()
@@ -667,6 +738,16 @@ fn zygote_record_resp(
     stop
 }
 
+/// Ends the pool process. It first gets the chance to stop its test processes, because each of them
+/// leads its own process group and an abort of the pool alone would leave them running.
+fn zygote_stop(move child: std.sys.IoChild) needs { std.sys.Process } {
+    let c = move child
+    c.close_stdin()
+    let gone = c.wait_within(3000000000u64) catch { std.sys.IoError { .. } => .None }
+    let _ = gone
+    c.abort()
+}
+
 /// Runs `slots` through a single warm CPython zygote process using `os.fork()`.
 /// Returns `.Err(reason)` if the zygote cannot boot or `os.fork()` is unavailable,
 /// allowing the caller to fall back cleanly to `_worker` / direct `exec`.
@@ -683,12 +764,17 @@ fn run_embed_zygote_pool(
     mut worker_rss_sum: u64,
     mut executed_map: Map<u64, btest.py_embed.ModuleRunResult>
 ) -> Result<(), str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let scratch: Vec<str> = []
     let pool_opt: Vec<btest.cow_fixture.FixturePool> = []
     defer {
         std.Vec.drain_with(move pool_opt) { move fp => btest.cow_fixture.FixturePool.close(move fp) }
+        for dir in scratch.clone() { btest.shim.Shim.scratch_guard(std.bytes.of_str(dir).view_of(), 0) }
     }
     if worker_opts.isolate_home {
-        pool_opt.push(btest.cow_fixture.FixturePool.create()?)
+        let homes = btest.cow_fixture.FixturePool.create()?
+        scratch.push(homes.path())
+        btest.shim.Shim.scratch_guard(std.bytes.of_str(scratch[0]).view_of(), 1)
+        pool_opt.push(move homes)
     }
 
     let py_exe = std.sys.Env.var("BTEST_PYTHON") ?? "python3"
@@ -708,7 +794,9 @@ fn run_embed_zygote_pool(
         repo: repo.clone(),
         jobs: embed_jobs,
         no_network: worker_opts.no_network,
+        scratch: scratch.clone(),
     }
+    if is_dilated() { init_req.scratch.push(std.sys.Env.var("BTEST_TIME_SCALE_DIR") ?? "") }
     let init_line = "${std.json.encode(init_req)}\n"
     let wrote_init = try {
         child.write_all(std.bytes.of_str(init_line).view_of())?
@@ -735,10 +823,10 @@ fn run_embed_zygote_pool(
         }
     }
     if ready.op != "ready" || !ready.can_fork {
-        child.abort()
+        zygote_stop(move child)
         return .Err("zygote cannot fork on this host")
     }
-    py_ver = if bpy_executed > 0 { "$py_ver+${ready.python_version}" } else { ready.python_version.clone() }
+    py_ver = engine_versions(py_ver, ready.python_version, bpy_executed)
 
     let total = slots.len()
     let has_exitfirst = for sl in slots {
@@ -784,6 +872,11 @@ fn run_embed_zygote_pool(
                 resp_opt = .Some(cand[22..cand.len()].clone())
                 break
             }
+            // Tasks that `-x` stopped before they started.
+            if cand.starts_with("__BTEST_ZYGOTE_DROP__ ") {
+                in_flight -= std.num.min(in_flight, parse_u64_default(cand[22..cand.len()].trim(), 0))
+                if in_flight == 0 { break }
+            }
             if cand.starts_with("__BTEST_ZYGOTE_DONE__ ") {
                 let rss = parse_u64_default(cand[22..cand.len()].trim(), 0)
                 worker_rss_sum += rss
@@ -791,7 +884,7 @@ fn run_embed_zygote_pool(
             }
         }
         let .Some(raw) = resp_opt else {
-            broken = true
+            broken = in_flight > 0
             break
         }
         in_flight -= 1
@@ -843,7 +936,7 @@ fn run_embed_zygote_pool(
             std.sys.IoError { .. } => std.sys.Exit.Unknown
         }
     } else {
-        child.abort()
+        zygote_stop(move child)
         return .Err("zygote worker terminated mid-batch")
     }
 
@@ -881,7 +974,12 @@ test "warm CPython zygote isolates process state and catches os._exit(0)" {
         )?
 
         let units: Vec<WorkUnit> = []
-        for name in ["test_z_dirty", "test_z_clean", "test_z_exit"] {
+        std.sys.write_text(std.path.join(root, "tests/test_z_stop.py"), "class B(BaseException): pass\nraise B('x')\n")?
+        std.sys.write_text(
+            std.path.join(root, "tests/test_z_fork.py"),
+            "import os, sys, time, unittest\nclass T(unittest.TestCase):\n    def test_fork(self):\n        sys.stdout.buffer.write(b'x')\n        if os.fork() == 0:\n            time.sleep(20)\n            os._exit(0)\n"
+        )?
+        for name in ["test_z_dirty", "test_z_clean", "test_z_exit", "test_z_stop", "test_z_fork"] {
             units.push(WorkUnit {
                 kind: "module",
                 name: name.clone(),
@@ -895,7 +993,8 @@ test "warm CPython zygote isolates process state and catches os._exit(0)" {
                 deps: [],
             })
         }
-        let slots: Vec<EmbedSlot> = [EmbedSlot { index: 0, part: 0 }, EmbedSlot { index: 1, part: 0 }, EmbedSlot { index: 2, part: 0 }]
+        let slots: Vec<EmbedSlot> = [EmbedSlot { index: 0, part: 0 }, EmbedSlot { index: 1, part: 0 }, EmbedSlot { index: 2, part: 0 },
+            EmbedSlot { index: 3, part: 0 }, EmbedSlot { index: 4, part: 0 }]
         let executed_map = Map.new<u64, btest.py_embed.ModuleRunResult>()
         let py_ver = ""
         let rss: u64 = 0
@@ -907,8 +1006,9 @@ test "warm CPython zygote isolates process state and catches os._exit(0)" {
             verbose: false,
             out: OutMode { as_json: true, verbose: false, compact: false, summary_only: false },
         }
+        let t0 = btest.shim.Shim.now_ns()
         let res = run_embed_zygote_pool(
-            root, "", units, [0u64, 1u64, 2u64], slots, 2, opts, 0,
+            root, "", units, [0u64, 1u64, 2u64, 3u64, 4u64], slots, 2, opts, 0,
             mut py_ver, mut rss, mut executed_map
         )?
         assert res.is_ok()
@@ -916,5 +1016,9 @@ test "warm CPython zygote isolates process state and catches os._exit(0)" {
         assert executed_map.lookup(0) is .Some(r0) && r0.ok && r0.passed == 1
         assert executed_map.lookup(1) is .Some(r1) && r1.ok && r1.passed == 1
         assert executed_map.lookup(2) is .Some(r2) && !r2.ok && r2.errors == 1
+        assert executed_map.lookup(3) is .Some(r3) && !r3.ok && r3.errors == 1
+        // The forked process holds the pipe for 20 s. The result must not wait for it.
+        assert executed_map.lookup(4) is .Some(r4) && r4.ok
+        assert btest.shim.Shim.now_ns() - t0 < 12000000000
     }
 }

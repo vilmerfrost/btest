@@ -38,8 +38,13 @@ pub struct ChaosState {
     pub virtual_ns: i64
     pub mono_ns: i64
     pub slept_ns: i64
-    pub time_scale: u64 = 1
-    pub time_scale_offset_ns: i64 = 0
+    /// Time that `time.sleep` skipped outside `--chaos`. The VM never waits: every clock adds this.
+    pub skipped_ns: i64 = 0
+    /// (wall clock at the end of a sleep, `skipped_ns` from then on). Dates files on the VM's clock.
+    pub sleep_log: Vec<(i64, i64)> = []
+    /// The latest end of a thread body, on the scale of `skipped_ns`. `Thread.start` runs the body at
+    /// once and then puts the clock back, so threads that sleep at the same time do not add up.
+    pub busy_until: i64 = 0
     pub time_calls: u64
     pub clock_jumped: bool
     pub susceptible_ops: u64
@@ -275,6 +280,44 @@ pub fn chaos_det_sleep(mut st: ChaosState, secs: f64) {
         path: "",
         detail: "advanced virtual clock by ${delta_ns / 1000000}ms in 0.000ms wall time",
     })
+}
+
+/// `time.sleep` outside `--chaos`: moves the clock on and does not wait.
+pub fn vm_skip_time(mut st: ChaosState, secs: f64) needs { btest.shim.Shim } {
+    if !(secs > 0.0) { return () }
+    st.skipped_ns += (secs * 1000000000.0).to_i64()
+    // The step of the file clock costs a few ms on Linux, so a shorter sleep does not wait for it.
+    st.sleep_log.push((btest.shim.Shim.file_clock_ns(if secs >= 0.01 { 1 } else { 0 }), st.skipped_ns))
+}
+
+/// Ends a thread body that began at `start`: puts the clock back and returns the end of the body.
+pub fn vm_thread_done(mut st: ChaosState, start: i64) -> i64 {
+    let end = st.skipped_ns
+    st.busy_until = std.num.max(st.busy_until, end)
+    st.skipped_ns = start
+    end
+}
+
+/// Waits on the VM's clock for something that happens at `at`. False, with the clock at the end of the
+/// timeout, when `timeout` seconds pass first.
+pub fn vm_wait_until(mut st: ChaosState, at: i64, timeout: Option<f64>) -> bool needs { btest.shim.Shim } {
+    let gap = (at - st.skipped_ns).to_f64() / 1000000000.0
+    if gap <= 0.0 { return true }
+    let late = timeout is .Some(t) && t < gap
+    vm_skip_time(mut st, if late { timeout ?? 0.0 } else { gap })
+    !late
+}
+
+/// The wall clock of the test.
+pub fn vm_wall_ns(mut st: ChaosState) -> i64 needs { btest.shim.Shim } {
+    if st.enabled { chaos_det_time_ns(mut st, false) } else { btest.shim.Shim.wall_ns() + st.skipped_ns }
+}
+
+/// A file time from the kernel on the clock of the test: later by the sleeps that came before it.
+pub fn vm_file_ns(st: ChaosState, real_ns: i64) -> i64 {
+    let shift: i64 = 0
+    for (at, skipped) in st.sleep_log { if at <= real_ns { shift = skipped } }
+    real_ns + shift
 }
 
 pub fn chaos_det_time_ns(mut st: ChaosState, is_mono: bool) -> i64 {
@@ -953,5 +996,28 @@ class TestHardenedWriter(unittest.TestCase):
                 assert(false)
             }
         }
+    }
+}
+
+test "a sleep moves the VM clocks and dates later files after it" {
+    provide { std.sys.Host, btest.shim.Shim } {
+        let st = chaos_state_disabled()
+        let before = vm_wall_ns(mut st)
+        let old_file = btest.shim.Shim.wall_ns()
+        vm_skip_time(mut st, 2.0)
+        assert vm_wall_ns(mut st) - before >= 2000000000
+        assert vm_file_ns(st, old_file) == old_file
+        let new_file = btest.shim.Shim.wall_ns()
+        assert vm_file_ns(st, new_file) == new_file + 2000000000
+        let start = st.skipped_ns
+        vm_skip_time(mut st, 1.0)
+        let end = vm_thread_done(mut st, start)
+        assert st.skipped_ns == start && end == start + 1000000000
+        assert !vm_wait_until(mut st, end, .Some(0.25))
+        assert vm_wait_until(mut st, end, .Some(5.0)) && st.skipped_ns == end
+        assert vm_wait_until(mut st, start, .None) && st.skipped_ns == end
+        st.skipped_ns = 2000000000
+        vm_skip_time(mut st, -1.0)
+        assert st.skipped_ns == 2000000000
     }
 }

@@ -1195,6 +1195,7 @@ fn call_stage5_os_builtin_part_1(mut vm: Vm,
         let rc = btest.shim.Shim.fd_fstat(fd, mut mode, mut sz, mut mt, mut uid)
         if rc != 0 { return .Err(errno_to_py_exc(mut vm, rc, "os.fstat($fd)")) }
         let cls_id = vm.builtin_classes.lookup("SimpleNamespace") ?? obj_cls
+        mt = vm_file_ns(vm.chaos, mt)
         let mtime_f = mt.to_f64() / 1000000000.0
         return .Ok(.Some(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
             class_id: cls_id,
@@ -1354,6 +1355,9 @@ fn call_stage5_os_builtin_part_3(mut vm: Vm,
         let _ = vm_setattr(mut vm, self_v, "_started", PyVal.Bool(false))
         let _ = vm_setattr(mut vm, self_v, "_alive", PyVal.Bool(false))
         let _ = vm_setattr(mut vm, self_v, "_cancelled", PyVal.Bool(false))
+        let interval = if is_timer && pos_args.len() >= 2 { pos_args[1].clone() } else { attrs_get(kw_args.view_of(), "interval") ?? PyVal.Int(0) }
+        let _ = vm_setattr(mut vm, self_v, "_interval", interval)
+        let _ = vm_setattr(mut vm, self_v, "_end_ns", PyVal.Int(0))
         let _ = vm_setattr(mut vm, self_v, "ident", PyVal.Int(btest.shim.Shim.proc_getpid().to_i64() + 1))
         return .Ok(.Some(PyVal.NoneVal))
     }
@@ -1393,7 +1397,13 @@ fn call_stage5_os_builtin_part_3(mut vm: Vm,
         }
         let _ = vm_setattr(mut vm, self_v, "_alive", PyVal.Bool(true))
         let run_fn = vm_getattr(mut vm, self_v, "run")?
-        match vm_call(mut vm, run_fn, [], []) {
+        let begin = vm.chaos.skipped_ns
+        let delay = py_as_f64(vm_getattr(mut vm, self_v, "_interval")?) ?? 0.0
+        if !vm.chaos.enabled { vm_skip_time(mut vm.chaos, delay) }
+        let ran = vm_call(mut vm, run_fn, [], [])
+        let end = vm_thread_done(mut vm.chaos, begin)
+        let _ = vm_setattr(mut vm, self_v, "_end_ns", PyVal.Int(end))
+        match move ran {
             .Ok(_) => ()
             .Err(VmErr.Unsupported(u)) => {
                 let _ = vm_setattr(mut vm, self_v, "_alive", PyVal.Bool(false))
@@ -1412,7 +1422,8 @@ fn call_stage5_os_builtin_part_3(mut vm: Vm,
         if is_def {
             let _ = vm_setattr(mut vm, self_v, "_deferred", PyVal.Bool(false))
             let run_fn = vm_getattr(mut vm, self_v, "run")?
-            match vm_call(mut vm, run_fn, [], []) {
+            let ran = vm_call(mut vm, run_fn, [], [])
+            match move ran {
                 .Ok(_) => ()
                 .Err(VmErr.Unsupported(u)) => {
                     let _ = vm_setattr(mut vm, self_v, "_alive", PyVal.Bool(false))
@@ -1424,10 +1435,19 @@ fn call_stage5_os_builtin_part_3(mut vm: Vm,
             }
             let _ = vm_setattr(mut vm, self_v, "_alive", PyVal.Bool(false))
         }
+        let limit = if pos_args.len() >= 2 { py_as_f64(pos_args[1]) } else { py_as_f64(attrs_get(kw_args.view_of(), "timeout") ?? PyVal.NoneVal) }
+        let end = py_as_i64(vm_getattr(mut vm, self_v, "_end_ns")?) ?? 0
+        let _ = vm_wait_until(mut vm.chaos, end, limit)
         return .Ok(.Some(PyVal.NoneVal))
     }
-    if id == "threading.Thread.is_alive" { return .Ok(.Some(vm_getattr(mut vm, pos_args[0], "_alive")?)) }
+    if id == "threading.Thread.is_alive" {
+        let end = py_as_i64(vm_getattr(mut vm, pos_args[0], "_end_ns")?) ?? 0
+        if end > vm.chaos.skipped_ns { return .Ok(.Some(PyVal.Bool(true))) }
+        return .Ok(.Some(vm_getattr(mut vm, pos_args[0], "_alive")?))
+    }
     if id == "threading.Timer.cancel" {
+        let end = py_as_i64(vm_getattr(mut vm, pos_args[0], "_end_ns")?) ?? 0
+        if end > vm.chaos.skipped_ns { return .Err(VmErr.Unsupported("threading.Timer.cancel after start")) }
         let _ = vm_setattr(mut vm, pos_args[0], "_cancelled", PyVal.Bool(true))
         return .Ok(.Some(PyVal.NoneVal))
     }
@@ -1506,19 +1526,27 @@ fn call_stage5_os_builtin_part_4(mut vm: Vm,
 
     // --- concurrent.futures ---
     if id == "cf.Executor.__init__" { return .Ok(.Some(PyVal.NoneVal)) }
+    if id == "cf.Executor.shutdown" || id == "cf.Executor.__exit__" {
+        let ready = vm.chaos.busy_until
+        let _ = vm_wait_until(mut vm.chaos, ready, .None)
+        return .Ok(.Some(if id == "cf.Executor.shutdown" { PyVal.NoneVal } else { PyVal.Bool(false) }))
+    }
     if id == "cf.Executor.submit" {
         let fn_v = pos_args[1]
         let fargs: Vec<PyVal> = []
         for i in 2u64..pos_args.len() { fargs.push(pos_args[i].clone()) }
         let fcls = vm.builtin_classes.lookup("concurrent.futures.Future") ?? obj_cls
-        let (res_v, exc_v): (PyVal, PyVal) = match vm_call(mut vm, fn_v, fargs, kw_args) {
+        let begin = vm.chaos.skipped_ns
+        let ran = vm_call(mut vm, fn_v, fargs, kw_args)
+        let end = vm_thread_done(mut vm.chaos, begin)
+        let (res_v, exc_v): (PyVal, PyVal) = match move ran {
             .Ok(v) => (v, PyVal.NoneVal),
             .Err(VmErr.PyExc(ex)) => (PyVal.NoneVal, ex),
             .Err(VmErr.Unsupported(u)) => return .Err(VmErr.Unsupported(u)),
         }
         return .Ok(.Some(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
             class_id: fcls,
-            attrs: [("_result", res_v), ("_exc", exc_v), ("_done", PyVal.Bool(true)), ("_cancelled", PyVal.Bool(false))],
+            attrs: [("_result", res_v), ("_exc", exc_v), ("_done", PyVal.Bool(true)), ("_cancelled", PyVal.Bool(false)), ("_end_ns", PyVal.Int(end))],
             native_kind: "Future",
             native_idx: 0,
         }))))
@@ -1527,8 +1555,19 @@ fn call_stage5_os_builtin_part_4(mut vm: Vm,
         let fn_v = pos_args[1]
         let xs = vm_to_vec(mut vm, pos_args[2])?
         let out: Vec<PyVal> = []
-        for x in xs { out.push(vm_call(mut vm, fn_v, [x.clone()], [])?) }
+        let begin = vm.chaos.skipped_ns
+        let end = begin
+        for x in xs {
+            out.push(vm_call(mut vm, fn_v, [x.clone()], [])?)
+            end = std.num.max(end, vm_thread_done(mut vm.chaos, begin))
+        }
+        let _ = vm_wait_until(mut vm.chaos, end, .None)
         return .Ok(.Some(vm_alloc_val(mut vm, move HeapObj.Iter(PyIter { items: out, idx: 0, is_gen: false, gen_id: 0 }))))
+    }
+    if id == "cf.Future.result" || id == "cf.Future.exception" {
+        let limit = if pos_args.len() >= 2 { py_as_f64(pos_args[1]) } else { py_as_f64(attrs_get(kw_args.view_of(), "timeout") ?? PyVal.NoneVal) }
+        let end = py_as_i64(vm_getattr(mut vm, pos_args[0], "_end_ns")?) ?? 0
+        if !vm_wait_until(mut vm.chaos, end, limit) { return .Err(vm_exc_err(mut vm, "TimeoutError", "")) }
     }
     if id == "cf.Future.result" {
         let ex = vm_getattr(mut vm, pos_args[0], "_exc")?
@@ -1536,7 +1575,7 @@ fn call_stage5_os_builtin_part_4(mut vm: Vm,
         return .Ok(.Some(vm_getattr(mut vm, pos_args[0], "_result")?))
     }
     if id == "cf.Future.exception" { return .Ok(.Some(vm_getattr(mut vm, pos_args[0], "_exc")?)) }
-    if id == "cf.Future.done" { return .Ok(.Some(PyVal.Bool(true))) }
+    if id == "cf.Future.done" { return .Ok(.Some(PyVal.Bool((py_as_i64(vm_getattr(mut vm, pos_args[0], "_end_ns")?) ?? 0) <= vm.chaos.skipped_ns))) }
     if id == "cf.Future.cancelled" { return .Ok(.Some(PyVal.Bool(false))) }
     if id == "cf.Future.cancel" { return .Ok(.Some(PyVal.Bool(false))) }
     if id == "cf.Future.add_done_callback" {
@@ -1548,6 +1587,9 @@ fn call_stage5_os_builtin_part_4(mut vm: Vm,
         return .Ok(.Some(vm_alloc_val(mut vm, move HeapObj.Iter(PyIter { items: xs, idx: 0, is_gen: false, gen_id: 0 }))))
     }
     if id == "cf.wait" {
+        let limit = if pos_args.len() >= 2 { py_as_f64(pos_args[1]) } else { py_as_f64(attrs_get(kw_args.view_of(), "timeout") ?? PyVal.NoneVal) }
+        let ready = vm.chaos.busy_until
+        if !vm_wait_until(mut vm.chaos, ready, limit) { return .Err(VmErr.Unsupported("concurrent.futures.wait that ends early")) }
         let xs = vm_to_vec(mut vm, pos_args[0])?
         let done = vm_make_set(mut vm, xs, false)
         let not_done = vm_make_set(mut vm, [], false)

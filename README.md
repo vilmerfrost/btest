@@ -31,9 +31,9 @@ An explicit module selects Python even in a Blood package with no `tests/` direc
 
 | Engine | Python | Use it for | Limits |
 |---|---|---|---|
-| `auto` (default of `run`) | as below | everyday runs | pure-Python runs in `bpy`; subprocess-heavy, kernel, heavy stdlib, filtered or sharded modules go straight to warm-zygote `embed`. Unsupported `bpy` files fall back to `embed` with a notice. Under `--strict-blood`, uses `bpython` (else `bpy`) with no CPython fallback |
+| `auto` (default of `run`) | as below | everyday runs | plain Python runs in `bpy`; modules that use processes, threads, `asyncio`, signals, `datetime.now()`, kernel APIs or heavy stdlib, and filtered or sharded modules, go straight to warm-zygote `embed`. Text in comments and strings does not count. Unsupported `bpy` files fall back to `embed` with a notice. Without a CPython, `run` uses `bpython` or `bpy`; without stock pytest, `pytest --engine auto` uses `bpython`. Under `--strict-blood`, uses `bpython` (else `bpy`) with no CPython fallback |
 | `bpython` | 3.12, VM in Blood | whole standard library, `conftest.py` | no native `ctypes` calls, no C extensions |
-| `embed` | your own CPython | any version, any package | warm `os.fork()` zygote pool for `>= 2` modules/shards (100% OS process isolation, ~0.3 ms CoW fork); falls back to direct exec if fork is unavailable |
+| `embed` | your own CPython | any version, any package | warm `os.fork()` zygote pool for `>= 2` modules/shards (each in its own process and process group, ~0.3 ms CoW fork). A crash, a `BaseException`, `os.killpg` or a leftover process of one module cannot change or delay another. Ctrl-C, SIGTERM, SIGHUP and SIGKILL of `btest` end every test process. Without fork, or with a thread running before it, separate workers run the modules and a notice says so |
 | `bpy` | small Python 3 VM | fastest start, least memory | a subset of the standard library |
 | `aot` | native code | heavy computation in simple `unittest` files | else `bpy` |
 
@@ -61,7 +61,13 @@ Failures go to stderr. Tests with the same root cause share one block with a cou
 
 ### Virtual time dilation (`--time-scale`)
 
-`run` and `pytest` accept `--time-scale N` (`1..1000`, default `1` = off) to accelerate `time.sleep(...)` tests without touching any repository files. Short I/O polls (`<= 0.05s`) clamp to `>= 2 ms` so child processes finish starting; longer sleeps scale by `1/N` and accumulate the skipped virtual delta into `time.monotonic`, `time.perf_counter`, and `time.time` across both parent tests and child Python subprocesses (via an ephemeral scratch `sitecustomize.py` cleaned up on exit) as well as `bpy` and `bpython`. Any failing module under `--time-scale > 1` is automatically confirmed once at `1x` real time (zero false reds, zero false greens), and dilated passes never enter the normal `1x` cache. `BTEST_OFF=1` drops `--time-scale` cleanly.
+`run` and `pytest` accept `--time-scale N` (`1..1000`, default `1` = off). It shortens `time.sleep(...)` in CPython and `bpython` tests and in their Python children, and writes nothing to the repository.
+
+- **One virtual clock.** `time.*`, `time.clock_gettime`, `datetime.now()`, `utcnow()` and `date.today()` move on by the skipped time. A test and its Python children share the clock. Sleeps that overlap do not add up. Sleeps stay `>= 2 ms`, so child processes get to start.
+- **Red or uncertain means 1x.** Some things keep real time: threads, background processes, sockets, SQLite, native extensions, file times, signal timers and subprocess timeouts that would have expired. A module that uses one of them and also skips time runs again at `1x`, like every red module, and that result counts. The summary says how many. Such modules gain no speed.
+- **Clean.** The shim is a scratch `sitecustomize.py` that also runs your own `sitecustomize.py` and keeps your `PYTHONPATH`. It is removed at the end and on a signal. Dilated passes never enter the cache. Only the flag turns dilation on: a nested `btest` and `BTEST_OFF=1` see real time.
+- `bpy` needs no flag: it never waits, its `sleep` only moves its own clock. `--chaos` has a virtual clock too and refuses `--time-scale` with exit 2.
+- **Limit.** The list above is what `btest` can detect. For a result that must hold at release, run without the flag.
 
 ### Python test selection
 
@@ -117,7 +123,7 @@ In `--engine bpy`, `import psycopg` is a Postgres Wire v3 client in Blood. It co
 
 The loopback Postgres server in `btest`'s own tests also knows `CREATE EXTENSION vector`, `vector(N)` columns, `<->`, `<=>`, `<#>` and `<+>`, roles, `GRANT`/`REVOKE`, `SET LOCAL ROLE`, `set_config`/`current_setting`, and row security with permissive and restrictive policies. It stores rows in `bsqlite` and is a test server, not PostgreSQL: roles belong to one database, and policies with subqueries, column privileges, arrays and functions return SQLSTATE `0A000`.
 
-All execution stages (Stages 1–3 + Stage 4A/4B/4C + Stage 5 + Stage 6 + Stage 7B) are live in `btest` `1.5.3` on Blood `0.0.26` (`0` lint findings, `108/108` Blood tests, `50/50` mutation detection, `37/37` adversarial torture checks):
+All execution stages (Stages 1–3 + Stage 4A/4B/4C + Stage 5 + Stage 6 + Stage 7B) are live in `btest` `1.5.3` on Blood `0.0.26` (`0` lint findings, `109/109` Blood tests, `50/50` mutation detection, `37/37` adversarial torture checks):
 
 - **Stage 1 (`--engine embed`):** Single embedded `libpython` with `VExec` in-process subprocess virtualization, persistent macOS Seatbelt micro-child pool (`~17–75 µs/probe`), APFS `clonefile` / Linux reflink CoW fixtures, parallel AST discovery, transitive `bsqlite` skip cache, and native `--blood-pkg` passthrough. Verified at **100% parity across 1,271 real modules (`22,494` test/subtest outcomes)** with **0 false greens, 0 false reds** and **3.8x** aggregate cold speedup (**141.6x** warm).
 - **Stage 2 (`--engine bpy`, default via `--engine auto`):** Pure-Blood Python `.py` compiler, CPython `.pyc` `marshal` v4 decoder, zero-GC bytecode VM, and Blood-native stdlib (`unittest`/`mock`, `json`, `re`->`regex`, `sqlite3`->`bsqlite`, `os`/`pathlib`/`tempfile`/`io`, `hashlib`/`base64`/`collections`/`itertools`/`functools`/`dataclasses`/`datetime`). Runs pure-Python suites with **`libpython_loaded=false`**, `0` `python3` spawns, and **`9–10 MB` RSS** (`3.1x` batch / up to `8.1x` per-module speedup), falling back transparently to Stage 1 only on C extensions.

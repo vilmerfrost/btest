@@ -9,6 +9,166 @@ namespace btest.torture
 //   4. Measurable speedup over cold per-module CPython spawns on a 20-module workload.
 //   5. Smart `--engine auto` runs pure-Python in `bpy` and routes subprocess modules straight to
 //      warm-zygote `embed` instead of burning 11x time in `bpython`.
+//   6. A test that raises KeyboardInterrupt or its own BaseException, kills its process group, forks a
+//      process that outlives it, writes 3 MB or binary output, or shares a name with a module of btest
+//      changes no other result and blocks nothing. `sys.exit(0)` in a module is an error.
+//   7. SIGINT, SIGTERM, SIGHUP and SIGKILL leave no test process, no grandchild and no scratch directory.
+//   8. `-x` never waits for a task that the pool dropped.
+
+const TORTURE_36_HOSTILE: str = r#"
+import json, os, signal, subprocess, sys, tempfile, time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+exe = sys.argv[1]
+env = {k: v for k, v in os.environ.items() if not k.startswith("BTEST_") and k not in ("PYTHONPATH", "GATE_SHARD", "VIRTUAL_ENV")}
+env["PYTHONDONTWRITEBYTECODE"] = "1"
+checks = 0
+
+def need(ok, msg):
+    global checks
+    checks += 1
+    if not ok:
+        raise SystemExit(f"T36 failed: {msg}")
+
+def body(text):
+    return "import os, signal, subprocess, sys, time, unittest\nclass T(unittest.TestCase):\n    def test_a(self):\n        " + text.replace("\n", "\n        ") + "\n"
+
+def repo(root, files):
+    (root / "tests").mkdir(parents=True)
+    for name, text in files.items():
+        (root / name if "/" in name else root / "tests" / name).write_text(text)
+    return str(root)
+
+def run(root, *args, limit=40):
+    r = subprocess.run([exe, "run", "--repo", root, "--no-cache", "--json", *args], env=env, capture_output=True, text=True, timeout=limit)
+    try:
+        return r, {m["module"]: m for m in json.loads(r.stdout)["results"]}
+    except ValueError:
+        raise SystemExit(f"T36 failed: {args} gave no report (exit {r.returncode}): {r.stdout[-500:]}{r.stderr[-500:]}")
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+with tempfile.TemporaryDirectory(prefix="btest-t36h-") as tmp:
+    tmp = Path(tmp).resolve()
+    clean = body(
+        "import logging, warnings, random\n"
+        "self.assertEqual(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)\n"
+        "self.assertEqual(signal.getsignal(signal.SIGUSR1), signal.SIG_DFL)\n"
+        "self.assertEqual(logging.getLogger().handlers, [])\n"
+        "self.assertFalse([f for f in warnings.filters if 'T36' in str(f)])\n"
+        "self.assertNotEqual(random.random(), random.Random(7).random())\n"
+        "fds = []\n"
+        "for fd in range(3, 64):\n"
+        "    try: os.fstat(fd); fds.append(fd)\n"
+        "    except OSError: pass\n"
+        "self.assertLessEqual(len(fds), 2, fds)")
+    dirty = body(
+        "import logging, warnings, random\n"
+        "signal.signal(signal.SIGUSR1, signal.SIG_IGN); logging.basicConfig(); random.seed(7)\n"
+        "warnings.filterwarnings('error', message='T36'); [os.open('/dev/null', 0) for _ in range(20)]")
+    marker = tmp / "atexit"
+    hostile = repo(tmp / "hostile", {
+        "test_a_base.py": "class B(BaseException): pass\nraise B('import')\n",
+        "test_a_kbi.py": body("raise KeyboardInterrupt"),
+        "test_a_group.py": body("os.killpg(os.getpgrp(), signal.SIGKILL)"),
+        "test_a_exit.py": "import sys\nsys.exit(0)\n",
+        "test_a_segv.py": body("os.kill(os.getpid(), signal.SIGSEGV)"),
+        "test_b_hold.py": body("if os.fork() == 0:\n    time.sleep(8); os._exit(0)"),
+        "test_b_back.py": body("pid = os.fork()\nif pid == 0: return\nos.waitpid(pid, 0); time.sleep(0.1); self.fail('parent')"),
+        "test_b_big.py": body("sys.stdout.write('x' * 3000000); os.write(1, b'z' * 3000000); os.write(2, b'\\xff' * 3000000)"),
+        "test_b_bytes.py": body("sys.stdout.buffer.write(b'\\xff\\xfe'); sys.stderr.buffer.write(b'\\x80')"),
+        "test_b_detail.py": body("self.fail('F' * 3000000)"),
+        "test_b_exitfn.py": body(f"import atexit, pathlib\natexit.register(pathlib.Path({str(marker)!r}).write_text, 'ran')"),
+        "test_b_name.py": body("import resource\nself.assertEqual(resource.OWN, 7)"), "./resource.py": "OWN = 7\n",
+        "test_c_dirty.py": dirty, "test_c_clean.py": clean, "test_c_clean2.py": clean,
+        **{f"test_s_{i}.py": body("time.sleep(0.6)") for i in range(4)},
+    })
+    t0 = time.monotonic()
+    r, got = run(hostile, "--engine", "embed", "--jobs", "6")
+    took = time.monotonic() - t0
+    red = sorted(m for m, v in got.items() if not v["ok"])
+    want = ["test_a_base", "test_a_exit", "test_a_group", "test_a_kbi", "test_a_segv", "test_b_back", "test_b_detail"]
+    need(r.returncode == 1 and red == want, f"hostile modules changed other results: red={red}: " + str([(m, got[m]["tests"][-1]["detail"][-300:]) for m in red if m not in want]))
+    need("separate workers" not in r.stderr, r.stderr)
+    need(took < 7.0, f"a process that a test left behind held the run for {took:.1f}s")
+    need(marker.exists(), "atexit handlers of a test did not run")
+
+    # A module with a Seatbelt profile keeps its own path and does not take the others along.
+    mixed = repo(tmp / "mixed", {"test_sb.py": body("self.assertTrue('sandbox-exec')"), "test_group.py": body("os.killpg(os.getpgrp(), signal.SIGKILL)"), "test_ok.py": body("pass")})
+    r, got = run(mixed, "--engine", "embed", "--jobs", "4")
+    need(r.returncode == 1 and [m for m, v in got.items() if not v["ok"]] == ["test_group"] and len(got) == 3, f"mixed: {r.stdout}")
+
+    # The path without the pool: one module.
+    for jobs in ("1", "4"):
+        one = repo(tmp / f"one{jobs}", {"test_quit.py": "import sys\nsys.exit(0)\n"})
+        r, got = run(one, "--engine", "embed", "--jobs", jobs)
+        need(r.returncode == 1 and not got["test_quit"]["ok"], f"sys.exit(0) in a module was green: {r.stdout}")
+
+    # -x while other tasks are on their way to the pool.
+    race = repo(tmp / "race", {f"test_x{i:02d}.py": body("self.fail('b')" if i % 3 == 0 else "pass") for i in range(18)})
+    with ThreadPoolExecutor(3) as ex:
+        codes = list(ex.map(lambda _: run(race, "--engine", "embed", "--jobs", "4", "-x", limit=15)[0].returncode, range(24)))
+    need(set(codes) == {1}, f"-x: {codes}")
+
+    # Signals.
+    def stop(case):
+        sig, flags = case
+        home = tmp / f"sig{int(sig)}{flags[0] if flags else ''}"
+        (home / "t").mkdir(parents=True)
+        pids = home / "pids"
+        nap = "import time\nfor _ in range(9): time.sleep(500)"
+        root = repo(home / "r", {f"test_l{i}.py": body(
+            f"p = subprocess.Popen([sys.executable, '-c', {nap!r}])\n"
+            f"with open({str(pids)!r}, 'a') as f: f.write(f'{{os.getpid()}} {{p.pid}}\\n')\n"
+            "for _ in range(9): time.sleep(500)") for i in range(2)})
+        p = subprocess.Popen([exe, "run", "--repo", root, "--engine", "embed", "--jobs", "2", "--no-cache", *flags], env={**env, "TMPDIR": str(home / "t")},
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+        end = time.monotonic() + 20
+        while time.monotonic() < end and not (pids.exists() and len(pids.read_text().split()) == 4):
+            time.sleep(0.02)
+        p.send_signal(sig)
+        p.wait(15)
+        found = [int(x) for x in pids.read_text().split()]
+        end = time.monotonic() + 6
+        left = ["?"]
+        while time.monotonic() < end and (left or any(map(alive, found))):
+            time.sleep(0.05)
+            left = [x.name for x in (home / "t").iterdir() if x.name.startswith(".btest")]
+        stay = [x for x in found if alive(x)]
+        for x in stay:
+            os.kill(x, signal.SIGKILL)
+        return None if len(found) == 4 and not stay and not left else f"{sig!r} {flags}: started {len(found)}, alive {stay}, scratch {left}"
+    cases = [(s, f) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGKILL) for f in ([], ["--time-scale", "2"], ["--isolate-home"])]
+    with ThreadPoolExecutor(4) as ex:
+        bad = [x for x in ex.map(stop, cases) if x]
+    need(not bad, "\n".join(bad))
+
+    # `auto`: text in comments and strings does not choose the engine, code does.
+    names = repo(tmp / "names", {
+        "test_n1.py": "import unittest\nclass T(unittest.TestCase):\n    def test_a(self):\n        # subprocess.run\n        q_empty = ['import subprocess']; q_empty.append(1); self.assertEqual(len(q_empty), 2)\n",
+        "test_n2.py": "from subprocess import run\nimport unittest\nclass T(unittest.TestCase):\n    def test_a(self): self.assertEqual(run(['true']).returncode, 0)\n",
+    })
+    r, got = run(names)
+    d = json.loads(r.stdout)
+    need(d["bpy_executed"] == 1 and d["tests_passed"] == 2 and d["engine"] == "auto(bpy+embed)", r.stdout)
+
+print(f"{checks} hostile checks: BaseException, killpg, fork, 3 MB, binary, shadowed names, atexit, 24x -x, 12 signal cases")
+"#
+
+fn run_torture_36_hostile(exe: str) -> Result<str, str> needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.argv_command(["python3", "-c", TORTURE_36_HOSTILE, exe.clone()])
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let out = std.sys.Process.run_status(cmd)?
+    if out.status != (std.sys.Exit.Code { code: 0 }) { return .Err(out.stderr.trim()) }
+    .Ok(out.stdout.trim())
+}
 
 fn run_torture_36_zygote_and_auto(exe: str) -> Result<str, str> needs { std.sys.Process } fails { std.sys.IoError } {
     if !exe.ends_with("/btest") && exe != "btest" {
@@ -177,6 +337,7 @@ with tempfile.TemporaryDirectory(prefix="btest-t36-") as tmp:
 
 print(f"{checks} checks: 16-mod fork isolation, Python+C os._exit(0)->1, -x 0 zombies, speedup {cold_s/zyg_s:.1f}x ({cold_s*1000:.0f}ms->{zyg_s*1000:.0f}ms), smart auto bpy+zygote")
 "#
+    let extra = match run_torture_36_hostile(exe)? { .Ok(text) => text, .Err(e) => return .Err(e) }
     let cmd = std.sys.argv_command(["python3", "-c", source, exe.clone()])
     cmd.stdout = .Capture
     cmd.stderr = .Capture
@@ -184,5 +345,5 @@ print(f"{checks} checks: 16-mod fork isolation, Python+C os._exit(0)->1, -x 0 zo
     if out.status != (std.sys.Exit.Code { code: 0 }) {
         return .Err(out.stderr.trim())
     }
-    .Ok(out.stdout.trim())
+    .Ok("${out.stdout.trim()}; $extra")
 }

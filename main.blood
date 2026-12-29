@@ -1169,6 +1169,17 @@ priv fn exit_status_u8(status: std.sys.Exit) -> u8 {
     }
 }
 
+/// Whether a file that `bpy` cannot run has somewhere to go. Without pytest `auto` uses bpython for all files.
+fn stock_pytest_works() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let python = std.sys.Env.var("BTEST_PYTHON") ?? "python3"
+    if btest.python_env.venv_has_pytest(python) { return true }
+    let probe = std.sys.argv_command([python, "-c", "import importlib.util, sys; sys.exit(importlib.util.find_spec('pytest') is None)"])
+    probe.stdout = .Null
+    probe.stderr = .Null
+    let st = std.sys.Process.run_status(probe) catch { std.sys.IoError { .. } => return false }
+    exit_status_u8(st.status) == 0
+}
+
 priv fn resolve_stock_pytest_prefix(repo: str, explicit_python: bool) -> Option<Vec<str>> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if std.sys.Env.var("BTEST_PYTEST_BIN") is .Some(custom) {
         if custom.is_empty() { return .None }
@@ -1557,11 +1568,52 @@ fn cmd_run_embed_phase(
     mut worker_rss_sum: u64,
     mut executed_map: Map<u64, btest.py_embed.ModuleRunResult>
 ) -> bool needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    // `_worker` serves Seatbelt profiles from the native `sandbox_pool`. Only modules that use them go
+    // there: one such file must not cost all others their own process.
+    let is_darwin = btest.shim.get_os_fingerprint().starts_with("Darwin")
+    let seatbelt: Vec<u64> = []
+    let active_indices: Vec<u64> = []
+    for idx in embed_indices {
+        let src: Option<str> = if is_darwin && !worker_opts.no_vexec && units[idx].touches_kernel && !is_dilated() {
+            try std.sys.Fs.read_text(units[idx].full_path)
+        } else { .None }
+        if src is .Some(text) && (text.contains("sandbox-exec") || text.contains("sandbox_init")) { seatbelt.push(idx) } else { active_indices.push(idx) }
+    }
+    if !seatbelt.is_empty() && !active_indices.is_empty() {
+        let first = embed_batch(
+            repo, progress, units, active_indices, false, requested_jobs, worker_opts, bpy_executed,
+            mut host_opt, mut py_ver, mut worker_rss_sum, mut executed_map
+        )?
+        if !first { return false }
+        for idx in active_indices {
+            if units[idx].filter.selection.exitfirst && executed_map.get_view(idx) is .Some(res) && !res.ok { return true }
+        }
+    }
+    let kernel = !seatbelt.is_empty()
+    embed_batch(
+        repo, progress, units, if kernel { seatbelt } else { active_indices }, kernel, requested_jobs, worker_opts, bpy_executed,
+        mut host_opt, mut py_ver, mut worker_rss_sum, mut executed_map
+    )?
+}
+
+/// Runs `embed_indices` in CPython: in the fork zygote, or with `kernel` in workers that keep a sandbox pool.
+fn embed_batch(
+    repo: str,
+    progress: str,
+    units: Vec<WorkUnit>,
+    embed_indices: Vec<u64>,
+    kernel: bool,
+    requested_jobs: u64,
+    worker_opts: WorkerOpts,
+    bpy_executed: u64,
+    mut host_opt: Option<btest.py_embed.PythonHostInfo>,
+    mut py_ver: str,
+    mut worker_rss_sum: u64,
+    mut executed_map: Map<u64, btest.py_embed.ModuleRunResult>
+) -> bool needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let active_indices = embed_indices.clone()
     let slots: Vec<EmbedSlot> = []
-    let any_touches_kernel = false
     for idx in active_indices {
-        if units[idx].touches_kernel { any_touches_kernel = true }
         for part in 0u64..units[idx].filter.parts { slots.push(EmbedSlot { index: idx, part }) }
     }
     let embed_jobs = std.num.min(requested_jobs, slots.len())
@@ -1569,14 +1621,12 @@ fn cmd_run_embed_phase(
     // Fast path: warm CPython fork zygote pool for >= 2 modules/shards (or when --time-scale > 1,
     // or when a single module may call os._exit/os.exec so a forked child isolates the exit cleanly
     // instead of terminating the parent btest process before reporting error=1).
-    // Keep Darwin Seatbelt kernel suites on `_worker` so native `sandbox_pool` stays active.
-    let is_darwin = btest.shim.get_os_fingerprint().starts_with("Darwin")
-    let time_scale_active = parse_u64_default((std.sys.Env.var("BTEST_TIME_SCALE") ?? "1").trim(), 1u64) > 1
+    let time_scale_active = is_dilated()
     let single_may_exit = if slots.len() == 1 {
         let src: Option<str> = try std.sys.Fs.read_text(units[slots[0].index].full_path)
         if src is .Some(s) { s.contains("os._exit(") || s.contains("os.exec") } else { false }
     } else { false }
-    let use_zygote = (slots.len() >= 2 || time_scale_active || single_may_exit) && !(is_darwin && !worker_opts.no_vexec && any_touches_kernel)
+    let use_zygote = time_scale_active || (!kernel && (slots.len() >= 2 || single_may_exit))
     if use_zygote {
         slots.sort_by(|a, b| {
             let pa = units[a.index].priority
@@ -1596,9 +1646,11 @@ fn cmd_run_embed_phase(
             mut worker_rss_sum,
             mut executed_map
         )?
-        if z_res.is_ok() {
+        // Only the zygote gives each module its own virtual clock. Without it the 1x pass runs the rest.
+        if z_res.is_ok() || time_scale_active {
             return true
         }
+        if z_res is .Err(why) && !worker_opts.as_json { std.sys.Stdio.eprintln("btest run: $why; the other modules run in separate workers") }
         // Cleanly rebuild remaining slots if zygote could not start or exited mid-batch.
         let rem_indices: Vec<u64> = []
         let rem_slots: Vec<EmbedSlot> = []
@@ -1628,7 +1680,7 @@ fn cmd_run_embed_phase(
         },
         .None => btest.py_embed.discover_python_host()?,
     }
-    py_ver = if bpy_executed > 0 { "$py_ver+${host.version}" } else { host.version.clone() }
+    py_ver = engine_versions(py_ver, host.version, bpy_executed)
 
     if embed_jobs <= 1 {
         let booted = btest.py_embed.boot_embedded_python(btest.py_embed.EmbedConfig {
@@ -1915,7 +1967,7 @@ priv fn cmd_run_select_units(
         }
         let prio: u64 = m.test_count + (if m.touches_kernel { 500 } else { 0 }) + (if m.uses_subprocess { 100 } else { 0 })
         let dep_subproc = for d in proof.deps {
-            if graph.files.get_view(d.path) is .Some(fi) && fi.uses_subprocess {
+            if d.path != m.path && graph.files.get_view(d.path) is .Some(fi) && fi.uses_subprocess {
                 break true
             }
         } else {
@@ -2095,6 +2147,17 @@ priv fn engine_label(requested: btest.engine.EngineKind, active: str, chaos: boo
     if used_embed { "auto($blood+embed)" } else { blood }
 }
 
+/// The `python_version` of the report. Several CPython batches of one run name their version once.
+fn engine_versions(before: str, python: str, bpy_executed: u64) -> str {
+    if bpy_executed == 0 { python.clone() } else if before.ends_with("+$python") { before.clone() } else { "$before+$python" }
+}
+
+/// Whether `auto` can hand a module to CPython.
+fn has_cpython() -> bool needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+    let python = std.sys.Env.var("BTEST_PYTHON") ?? "python3"
+    python.contains("/") || std.sys.which(python, .AllowScripts).is_some()
+}
+
 /// A module without a result is an error. A run can never be green with a module missing.
 fn fill_missing_results(units: Vec<WorkUnit>, uncached: Vec<u64>, why: str, out: OutMode, mut executed: Map<u64, btest.py_embed.ModuleRunResult>) needs { std.sys.Stdio } {
     for uidx in uncached {
@@ -2154,6 +2217,10 @@ fn cmd_run(args: Vec<str>) -> u8 needs { std.sys.Clock, btest.shim.Shim, std.sys
         .Err(msg) => { std.sys.Stdio.eprintln("btest: $msg"); return 2 }
     }
     let chaos_mode = chaos.on
+    if chaos_mode && time_scale > 1 {
+        std.sys.Stdio.eprintln("btest run: --time-scale cannot run with --chaos or --replay: their clock is already virtual. Remove --time-scale.")
+        return 2
+    }
 
     let requested_engine = match btest.engine.parse_engine(engine_raw) {
         .Ok(ek) => ek
@@ -2179,7 +2246,7 @@ fn cmd_run(args: Vec<str>) -> u8 needs { std.sys.Clock, btest.shim.Shim, std.sys
     }
     let active_engine = if select.active() && requested_engine == btest.engine.EngineKind.Auto {
         if strict_blood { btest.engine.EngineKind.Bpy } else { btest.engine.EngineKind.Embed }
-    } else if requested_engine == btest.engine.EngineKind.Auto && !strict_blood && !chaos_mode {
+    } else if requested_engine == btest.engine.EngineKind.Auto && !strict_blood && !chaos_mode && has_cpython() {
         // Smart `--engine auto`: pure-Python runs fast in `bpy`; subprocess-heavy or unsupported
         // modules go straight to the warm-zygote `embed` path instead of 11x slower `bpython`.
         btest.engine.EngineKind.Bpy
@@ -2207,6 +2274,7 @@ fn cmd_run(args: Vec<str>) -> u8 needs { std.sys.Clock, btest.shim.Shim, std.sys
     }
     if !blood_target.is_empty() {
         if select.active() { std.sys.Stdio.eprintln("btest run: -k and -x need Python modules"); return 2 }
+        if time_scale > 1 { std.sys.Stdio.eprintln("btest run: --time-scale has no effect on Blood tests; they run in real time") }
         return cmd_run_blood_passthrough(blood_target, platform, filter, no_cache, verbose, as_json, ledger_path)?
     }
 
@@ -2384,43 +2452,21 @@ fn cmd_run(args: Vec<str>) -> u8 needs { std.sys.Clock, btest.shim.Shim, std.sys
         chaos_first_summary: "",
         chaos_max_virt_ms: 0,
     }
-    let remaining: Vec<u64> = []
-    for idx in uncached_indices {
-        let auto_to_embed = requested_engine == btest.engine.EngineKind.Auto && !strict_blood
-            && (units[idx].prefers_embed || units[idx].kind == "selftest")
-        if !chaos_mode && (active_engine == btest.engine.EngineKind.Embed || units[idx].filter.parts > 1 || auto_to_embed) {
-            acc.embed_indices.push(idx)
-        } else { remaining.push(idx) }
-    }
-    let run_out = if time_scale > 1 { OutMode { as_json, verbose: false, compact: true, summary_only: false } } else { out }
-    let run_wopts = WorkerOpts { no_vexec, no_network, isolate_home, as_json, verbose, out: run_out }
-    let confirm_wopts = WorkerOpts { no_vexec, no_network, isolate_home, as_json, verbose, out }
-    if time_scale > 1 {
-        let ts_tmp = prepare_time_scale_dir()?
-        defer std.r#test.TempDir.close_quiet(move ts_tmp)
-        acc.out = run_out
-        let ts_env = make_time_scale_env(time_scale, ts_tmp.path())
-        let ok_ts = provide { std.sys.Env.Fixed(move ts_env) } {
-            cmd_run_execute_phases(
-                repo, cache_dir, btest.progress.hold_red(progress_arg(args)), units, remaining,
-                requested_engine, active_engine, bpython_bin_opt, chaos, strict_blood, requested_jobs,
-                run_wopts, mut host_opt, mut py_ver, mut worker_rss_sum, mut used_embed_stage1, mut acc
-            )?
-        }
-        if !ok_ts { return 1 }
-        acc.out = out
-        if !confirm_time_scale_failures_run(
-            repo, progress_arg(args), units, uncached_indices, requested_jobs, confirm_wopts,
-            strict_blood, requested_engine, bpython_bin_opt, cache_dir,
-            mut host_opt, mut py_ver, mut worker_rss_sum, mut acc
-        )? { return 1 }
+    let run_opts = WorkerOpts { no_vexec, no_network, isolate_home, as_json, verbose, out }
+    let phases_ok = if time_scale > 1 {
+        cmd_run_dilated(
+            repo, cache_dir, units, uncached_indices, select.exitfirst, requested_engine, active_engine, bpython_bin_opt,
+            chaos, strict_blood, requested_jobs, run_opts, time_scale,
+            mut host_opt, mut py_ver, mut worker_rss_sum, mut used_embed_stage1, mut acc
+        )?
     } else {
-        if !cmd_run_execute_phases(
-            repo, cache_dir, progress_arg(args), units, remaining,
-            requested_engine, active_engine, bpython_bin_opt, chaos, strict_blood, requested_jobs,
-            confirm_wopts, mut host_opt, mut py_ver, mut worker_rss_sum, mut used_embed_stage1, mut acc
-        )? { return 1 }
+        cmd_run_execute_phases(
+            repo, cache_dir, units, uncached_indices, requested_engine, active_engine, bpython_bin_opt,
+            chaos, strict_blood, requested_jobs, run_opts, 1, "",
+            mut host_opt, mut py_ver, mut worker_rss_sum, mut used_embed_stage1, mut acc
+        )?
     }
+    if !phases_ok { return 1 }
     let first_reason = if acc.fallbacks.is_empty() { "no engine returned a result" } else { "--strict-blood forbids the fallback (${acc.fallbacks[0].1})" }
     let aborted = false
     if select.exitfirst {
@@ -3741,6 +3787,96 @@ priv fn execute_pytest_bpython_pool(
     .Ok(())
 }
 
+/// Everything that stays the same between the passes of one `btest pytest` run.
+struct PytestJob {
+    repo: str
+    cache_dir: str
+    pg: PytestPgConfig
+    pg_dsn: str
+    worker_dsns: Vec<str>
+    requested_engine: btest.engine.EngineKind
+    use_bpython: bool
+    bpython_bin: str
+    strict_blood: bool
+    no_conftest: bool
+    n_workers: u64
+    progress: str
+    confirm_red: bool
+    exitfirst: bool
+    as_json: bool
+}
+
+/// Runs `items` once in the current environment. Returns an error message when the bpython pool cannot start.
+fn execute_pytest_items(
+    job: PytestJob,
+    items: Vec<btest.stock_pytest.Item>,
+    pool_mtx: std.sync.Mutex<Option<btest.pg.PgTemplatePool>>,
+    mut exec_map: Map<u64, PytestWorkerResult>,
+    mut bpython_executed: u64,
+    mut bpython_fallback: u64
+) -> Option<str> needs { std.sys.Stdio, btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    let progress = if job.confirm_red && !job.exitfirst { btest.progress.hold_red(job.progress) } else { job.progress.clone() }
+    if job.use_bpython {
+        let bp_res = execute_pytest_bpython_pool(
+            job.bpython_bin, job.repo, job.cache_dir, items, job.pg, job.pg_dsn, job.worker_dsns,
+            pool_mtx, job.requested_engine, job.strict_blood, job.no_conftest, job.n_workers, progress,
+            mut exec_map, mut bpython_executed, mut bpython_fallback
+        )?
+        if bp_res is .Err(msg) { return .Some(msg) }
+    } else {
+        let wcfg = PytestWorkerCfg {
+            confirm_first: job.confirm_red && job.exitfirst,
+            progress: progress.clone(),
+            repo: job.repo.clone(),
+            requested_engine: job.requested_engine,
+            no_conftest: job.no_conftest,
+            pg_pool_flag: job.pg.pool_flag,
+            tx_rollback: job.pg.tx_rollback,
+            pg_dsn: job.pg_dsn.clone(),
+        }
+        let next_slot = std.sync.Atomic.new(0u64)
+        let items_view = items.view_of()
+        let worker_dsns_view = job.worker_dsns.view_of()
+        let n_workers = std.num.min(job.n_workers, items.len())
+        if n_workers <= 1 {
+            let wdsn = if !worker_dsns_view.is_empty() { worker_dsns_view[0].clone() } else { "" }
+            let wres = pytest_worker_loop(0, wdsn, wcfg, items_view, next_slot, pool_mtx)?
+            std.Vec.drain_with(move wres) { move wr => exec_map.insert(wr.orig_idx, move wr) }
+        } else {
+            let env_snap = std.sys.Env.snapshot()
+            let all_batches: Vec<Vec<PytestWorkerResult>> = provide { std.sys.Env.Fixed(move env_snap) } {
+                scope {
+                    let handles: Vec<std.tasks.Task<Vec<PytestWorkerResult>, std.sys.IoError>> = []
+                    for wi in 0u64..n_workers {
+                        let t = fork {
+                            let wdsn = if wi < worker_dsns_view.len() { worker_dsns_view[wi].clone() } else { "" }
+                            pytest_worker_loop(wi, wdsn, wcfg, items_view, next_slot, pool_mtx)?
+                        }
+                        handles.push(move t)
+                    }
+                    let batches: Vec<Vec<PytestWorkerResult>> = []
+                    let first_err: Option<std.sys.IoError> = .None
+                    std.Vec.drain_with(move handles) { move h =>
+                        match std.tasks.Task.join(move h) {
+                            .Ok(v) => batches.push(move v),
+                            .Err(e) => if first_err is .None { first_err = .Some(e) },
+                        }
+                    }
+                    if first_err is .Some(e) { fail e }
+                    batches
+                }
+            }
+            std.Vec.drain_with(move all_batches) { move batch =>
+                std.Vec.drain_with(move batch) { move wr => exec_map.insert(wr.orig_idx, move wr) }
+            }
+        }
+    }
+    if job.confirm_red && !job.exitfirst {
+        confirm_red_files(job.repo, items, if job.pg.pool_flag { job.pg_dsn } else { "" }, job.pg_dsn, pool_mtx, job.progress, mut exec_map)?
+    }
+    .None
+}
+
 priv fn execute_pytest_units(
     repo: str,
     candidates: Vec<(str, str)>,
@@ -3771,7 +3907,8 @@ priv fn execute_pytest_units(
         return 2
     }
     let use_bpython = (requested_engine == btest.engine.EngineKind.Bpython)
-        || (!select.active() && requested_engine == btest.engine.EngineKind.Auto && extra.strict_blood && bpython_bin_opt.is_some())
+        || (!select.active() && requested_engine == btest.engine.EngineKind.Auto && bpython_bin_opt.is_some()
+            && (extra.strict_blood || !stock_pytest_works()))
 
     let t_graph0 = btest.shim.Shim.now_ns()
     let graph = btest.graph.build_dep_graph(repo)?
@@ -3902,90 +4039,20 @@ priv fn execute_pytest_units(
         let pool_mtx = std.sync.Mutex.new(pg_pool_init)
         defer { let _ = std.sync.Mutex.into_inner(move pool_mtx) }
 
-        let progress = if (extra.confirm_red || time_scale > 1) && !select.exitfirst { btest.progress.hold_red(extra.progress) } else { extra.progress.clone() }
-        let ts_dir_holder: Vec<std.r#test.TempDir> = []
-        defer { std.Vec.drain_with(move ts_dir_holder) { move td => std.r#test.TempDir.close_quiet(move td) } }
-        let run_env_opt: Option<std.sys.EnvMap> = if time_scale > 1 {
-            let td = prepare_time_scale_dir()?
-            let env_m = make_time_scale_env(time_scale, td.path())
-            ts_dir_holder.push(move td)
-            .Some(move env_m)
-        } else { .None }
-        let run_env = match move run_env_opt { .Some(m) => move m, .None => std.sys.Env.snapshot() }
-        let bp_err: Option<str> = provide { std.sys.Env.Fixed(move run_env) } {
-            if use_bpython {
-                let bp_bin = bpython_bin_opt ?? ""
-                let bp_res = execute_pytest_bpython_pool(
-                    bp_bin, repo, cache_dir, uncached_items, pg, pg_dsn, worker_dsns,
-                    pool_mtx, requested_engine, extra.strict_blood, no_conftest, n_workers, progress,
-                    mut exec_map, mut bpython_executed, mut bpython_fallback
-                )?
-                match bp_res { .Ok(_) => .None, .Err(msg) => .Some(msg) }
-            } else {
-                let wcfg = PytestWorkerCfg {
-                    confirm_first: extra.confirm_red && select.exitfirst,
-                    progress: progress.clone(),
-                    repo: repo.clone(),
-                    requested_engine,
-                    no_conftest,
-                    pg_pool_flag: pg.pool_flag,
-                    tx_rollback: pg.tx_rollback,
-                    pg_dsn: pg_dsn.clone(),
-                }
-                let next_slot = std.sync.Atomic.new(0u64)
-                let items_view = uncached_items.view_of()
-
-                let worker_dsns_view = worker_dsns.view_of()
-                if n_workers <= 1 {
-                    let wdsn = if !worker_dsns_view.is_empty() { worker_dsns_view[0].clone() } else { "" }
-                    let wres = pytest_worker_loop(0, wdsn, wcfg, items_view, next_slot, pool_mtx)?
-                    std.Vec.drain_with(move wres) { move wr => exec_map.insert(wr.orig_idx, move wr) }
-                } else {
-                    let env_snap = std.sys.Env.snapshot()
-                    let all_batches: Vec<Vec<PytestWorkerResult>> = provide { std.sys.Env.Fixed(move env_snap) } {
-                        scope {
-                            let handles: Vec<std.tasks.Task<Vec<PytestWorkerResult>, std.sys.IoError>> = []
-                            for wi in 0u64..n_workers {
-                                let t = fork {
-                                    let wdsn = if wi < worker_dsns_view.len() { worker_dsns_view[wi].clone() } else { "" }
-                                    pytest_worker_loop(wi, wdsn, wcfg, items_view, next_slot, pool_mtx)?
-                                }
-                                handles.push(move t)
-                            }
-                            let batches: Vec<Vec<PytestWorkerResult>> = []
-                            let first_err: Option<std.sys.IoError> = .None
-                            std.Vec.drain_with(move handles) { move h =>
-                                match std.tasks.Task.join(move h) {
-                                    .Ok(v) => batches.push(move v),
-                                    .Err(e) => if first_err is .None { first_err = .Some(e) },
-                                }
-                            }
-                            if first_err is .Some(e) { fail e }
-                            batches
-                        }
-                    }
-                    std.Vec.drain_with(move all_batches) { move batch =>
-                        std.Vec.drain_with(move batch) { move wr => exec_map.insert(wr.orig_idx, move wr) }
-                    }
-                }
-                .None
-            }
+        let job = PytestJob {
+            repo: repo.clone(), cache_dir: cache_dir.clone(), pg: pg.clone(), pg_dsn: pg_dsn.clone(), worker_dsns: worker_dsns.clone(),
+            requested_engine, use_bpython, bpython_bin: bpython_bin_opt ?? "", strict_blood: extra.strict_blood, no_conftest, n_workers,
+            progress: extra.progress.clone(), confirm_red: extra.confirm_red, exitfirst: select.exitfirst, as_json,
         }
-        if bp_err is .Some(msg) {
+        let pool_err = if time_scale > 1 {
+            execute_pytest_dilated(job, uncached_items, time_scale, pool_mtx, mut exec_map, mut bpython_executed, mut bpython_fallback)?
+        } else {
+            execute_pytest_items(job, uncached_items, pool_mtx, mut exec_map, mut bpython_executed, mut bpython_fallback)?
+        }
+        if pool_err is .Some(msg) {
             for wdb in worker_db_names { pytest_drop_db_locked(pool_mtx, wdb) }
             std.sys.Stdio.eprintln("btest pytest bpython pool: $msg")
             return 1
-        }
-
-        if time_scale > 1 {
-            confirm_time_scale_failures_pytest(
-                repo, cache_dir, uncached_items, pg, pg_dsn, worker_dsns, pool_mtx,
-                requested_engine, use_bpython, bpython_bin_opt ?? "", extra.strict_blood,
-                extra.confirm_red, no_conftest, n_workers, extra.progress, as_json,
-                mut exec_map, mut bpython_executed, mut bpython_fallback
-            )?
-        } else if extra.confirm_red && !select.exitfirst {
-            confirm_red_files(repo, uncached_items, if pg.pool_flag { pg_dsn } else { "" }, pg_dsn, pool_mtx, extra.progress, mut exec_map)?
         }
 
         // Drop persistent worker DBs cleanly after all workers have closed their pooled PgConns
@@ -4671,6 +4738,7 @@ fn telemetry_command(args: Vec<str>) -> str {
 
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
     provide { std.os.Libc, btelemetry.TelemetrySys, btest.shim.Shim, btest.sandbox_pool.PoolShim } {
+        btest.shim.Shim.env_drop_time_scale()
         let args = std.os.args()
         // Resolve shorthand modules to a fixed command without logging their names.
         let topic = help_request(args)

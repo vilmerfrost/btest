@@ -131,76 +131,61 @@ pub fn discover_bpython_bin(flag_path: str) -> Option<str> needs { btest.shim.Sh
     .None
 }
 
-/// True when `--engine auto` (without `--strict-blood`) should route a module
-/// directly to the warm-zygote CPython `embed` path instead of `bpy`/`bpython`.
-/// Subprocess-heavy, OS-process/kernel, multiprocessing, and heavy stdlib/C-ext
-/// modules run 5-11x faster in CPython's native warm fork zygote than in
-/// interpreted `bpython` or serial `bpy`. `ctypes` stays out of this list so
-/// `bpy` still runs `except ctypes.ArgumentError` and emits the exact fallback
-/// notice for native `ctypes` calls.
+// Imports that `--engine auto` gives to the warm CPython zygote: processes, kernel APIs and C engines run
+// 5-11x faster there, and threads, event loops and signals need real concurrency, which `bpy` only imitates.
+// `ctypes` is not here: `bpy` runs `except ctypes.ArgumentError` and names the exact call that needs CPython.
+const EMBED_IMPORTS: str = "subprocess multiprocessing pty threading _thread asyncio concurrent signal select selectors sched tarfile zipfile xml ssl numpy pandas scipy lxml yaml sqlalchemy grpc regex"
+
+const EMBED_CALLS: str = "os.system( os.popen( os.fork( os.exec os.spawn os.posix_spawn os.kill( os.killpg( os._exit( subprocess. __import__ importlib import_module .now( .today( .utcnow("
+
+/// `src` with comments and the text of plain strings blanked. f-strings stay: they run code.
+fn blank_text(src: str) -> str {
+    let out = ""
+    let n = src.len()
+    let i: u64 = 0
+    while i < n {
+        let b = src.byte(i)
+        if b == '#' {
+            while i < n && src.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if b != '"' && b != '\'' { out.push(src[i..i + utf8_width(b)]); i += utf8_width(b); continue }
+        let raw = i > 0 && (src.byte(i - 1) == 'f' || src.byte(i - 1) == 'F'
+            || (i > 1 && (src.byte(i - 2) == 'f' || src.byte(i - 2) == 'F') && (src.byte(i - 1) == 'r' || src.byte(i - 1) == 'R')))
+        let triple = i + 2 < n && src.byte(i + 1) == b && src.byte(i + 2) == b
+        let end = i + (if triple { 3 } else { 1 })
+        while end < n {
+            let c = src.byte(end)
+            if c == '\\' { end += 2; continue }
+            if c == '\n' && !triple { break }
+            if c == b && (!triple || (end + 2 < n && src.byte(end + 1) == b && src.byte(end + 2) == b)) { break }
+            end += 1
+        }
+        end = std.num.min(n, end + (if triple { 3 } else { 1 }))
+        if raw { out.push(src[i..end]) } else { out.push(" ") }
+        i = end
+    }
+    out
+}
+
+fn utf8_width(b: u8) -> u64 { if b < 192u8 { 1 } else if b < 224u8 { 2 } else if b < 240u8 { 3 } else { 4 } }
+
+/// Whether `--engine auto` (without `--strict-blood`) gives a module to the warm zygote and not to `bpy`.
+/// Both give the same verdict; a wrong guess costs only time. Text in comments and strings does not count.
 pub fn auto_prefers_embed(src: str, dep_uses_subprocess: bool) -> bool {
-    if dep_uses_subprocess {
-        return true
+    if dep_uses_subprocess { return true }
+    let heavy = EMBED_IMPORTS.split(" ")
+    let calls = EMBED_CALLS.split(" ")
+    let hit = for w in heavy { if src.contains(w) { break true } } else {
+        for w in calls { if src.contains(w) { break true } } else { false }
     }
-    if btest.discover.uses_subprocess_api(src) {
-        return true
-    }
-    for tok in [
-        "os.system(",
-        "os.popen(",
-        "os.fork(",
-        "os.exec",
-        "os.spawn",
-        "os.kill(",
-        "os._exit(",
-        "multiprocessing",
-        "ProcessPoolExecutor",
-        "pty.",
-        "sandbox-exec",
-        "sandbox_init",
-        "bwrap",
-        "import tarfile",
-        "from tarfile ",
-        "import zipfile",
-        "from zipfile ",
-        "import xml.",
-        "from xml.",
-        "import ssl",
-        "from ssl ",
-        "import numpy",
-        "from numpy ",
-        "import pandas",
-        "from pandas ",
-        "import scipy",
-        "from scipy ",
-        "import lxml",
-        "from lxml ",
-        "import yaml",
-        "from yaml ",
-        "import sqlalchemy",
-        "from sqlalchemy ",
-        "import grpc",
-        "from grpc ",
-        "import regex",
-        "from regex ",
-    ] {
-        if src.contains(tok) {
-            return true
-        }
-    }
-    // Heavy regex workloads (many compiled patterns or backrefs/lookarounds in large modules)
-    // run faster in CPython's C sre engine than in interpreted bytecode.
-    if src.len() >= 4096 && src.contains("re.compile(") {
-        let count: u64 = 0
-        let pos: u64 = 0
-        while pos < src.len() {
-            let found = try src.find_from("re.compile(", pos)
-            let .Ok(at) = found else { break }
-            count += 1
-            if count >= 4 { return true }
-            pos = at + 11
-        }
-    }
+    // Many compiled patterns in a large module run faster in the C engine of CPython.
+    let patterns = if src.len() >= 4096 { src.split("re.compile(").len() - 1 } else { 0 }
+    if patterns >= 4 { return true }
+    if !hit { return false }
+    let code = blank_text(src)
+    for w in calls { if code.contains(w) { return true } }
+    for m in btest.discover.extract_python_imports(code) { if heavy.contains(m.split(".")[0]) { return true } }
     false
 }
 
@@ -239,7 +224,9 @@ pub fn bpy_run_module(
 pub fn bpy_run_pytest_file(
     req: btest.bpy.PytestFileRequest
 ) -> btest.bpy.BpyModuleOutcome needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
-    btest.bpy.run_pytest_file_bpy(req)
+    // The Blood VM has its own clock: the environment of dilated Python children is not for it.
+    if !btest.is_dilated() { return btest.bpy.run_pytest_file_bpy(req) }
+    provide { std.sys.Env.Fixed(btest.real_time_env()) } { btest.bpy.run_pytest_file_bpy(req) }
 }
 
 pub fn bpy_run_pytest_file_pooled(
@@ -247,7 +234,8 @@ pub fn bpy_run_pytest_file_pooled(
     tx_rollback: bool,
     move pooled_conn: Option<btest.pg.PgConn>
 ) -> (btest.bpy.PooledPytestOutcome, Option<btest.pg.PgConn>) needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
-    btest.bpy.run_pytest_file_bpy_pooled(req, tx_rollback, move pooled_conn)
+    if !btest.is_dilated() { return btest.bpy.run_pytest_file_bpy_pooled(req, tx_rollback, move pooled_conn) }
+    provide { std.sys.Env.Fixed(btest.real_time_env()) } { btest.bpy.run_pytest_file_bpy_pooled(req, tx_rollback, move pooled_conn) }
 }
 
 pub fn bpy_run_script(
@@ -297,5 +285,14 @@ test "engine CLI parsing and Stage 7B 5-tier ladder resolution" {
     assert auto_prefers_embed("import numpy as np\n", false)
     assert !auto_prefers_embed("import json, math, unittest\nclass T(unittest.TestCase): pass\n", false)
     assert !auto_prefers_embed("import ctypes, unittest\nclass T(unittest.TestCase): pass\n", false)
+    for src in [
+        "from subprocess import run", "import os, subprocess as sp", "if x: import subprocess", "import os\nos.system('x')", "from concurrent.futures import wait",
+        "x = f\"{os.system('a')}\"", "from datetime import datetime\ndatetime.now()", "import xml.dom", "import threading", "S = 'it\\'s'\nimport select",
+        "D = \"\"\"a \" b\"\"\"\nimport signal", "__import__('subprocess')", "S = '\u{e5}'\nimport asyncio",
+    ] { assert auto_prefers_embed(src, false) }
+    for src in [
+        "# import subprocess\nimport json", "S = 'import subprocess; subprocess.run()'", "D = \"\"\"\nimport threading\nos.system(1)\n\"\"\"",
+        "empty.append(1); self.assert_empty.x", "import xmlish, selection, signals", "threading_note = 1", "S = r'\\'; T = 'import signal'",
+    ] { assert !auto_prefers_embed(src, false) }
     assert !auto_prefers_embed("import re, unittest\nPAT = re.compile(r'foo')\n", false)
 }

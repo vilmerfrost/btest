@@ -9,7 +9,124 @@ namespace btest.torture
 //   3. Race-sensitive test that fails under dilation (real background task needs 0.15s wall time)
 //      is automatically confirmed once at `1x` real time and turns green (zero false reds).
 //   4. Dilated passes NEVER poison the normal `1x` cache.
-//   5. Invalid/repeated `--time-scale` exits 2, and `BTEST_OFF=1` drops `--time-scale` cleanly.
+//   5. Broken tests that watch `datetime`, `clock_gettime`, `Event.wait`, a child, a subprocess timeout, a
+//      background process, file times or overlapping sleeps stay red at 50x and in the Blood VM.
+//   6. `-x` with a red that real time overturns still runs the rest. `--chaos` refuses the flag. An
+//      `--engine bpy` run stays in the VM. The user's sitecustomize runs. A nested btest sees real time.
+//   7. Invalid/repeated `--time-scale` exits 2, and `BTEST_OFF=1` drops `--time-scale` cleanly.
+
+const TORTURE_37_HONEST: str = r#"
+import json, os, subprocess, sys, tempfile
+from pathlib import Path
+
+exe = sys.argv[1]
+env = {k: v for k, v in os.environ.items() if not k.startswith("BTEST_") and k not in ("PYTHONPATH", "GATE_SHARD", "VIRTUAL_ENV")}
+env["PYTHONDONTWRITEBYTECODE"] = "1"
+checks = 0
+
+def need(ok, msg):
+    global checks
+    checks += 1
+    if not ok:
+        raise SystemExit(f"T37 failed: {msg}")
+
+HEAD = "import datetime, os, subprocess, sys, tempfile, threading, time, unittest\nmono = time.monotonic\nclass T(unittest.TestCase):\n    def test_a(self):\n        "
+
+def repo(root, files):
+    (root / "tests").mkdir(parents=True)
+    for name, text in files.items():
+        path = root / name if "/" in name else root / "tests" / f"test_{name}.py"
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(text if "/" in name else HEAD + text.replace("\n", "\n        ") + "\n")
+    return str(root)
+
+def run(root, *args, code=None, more=None):
+    r = subprocess.run([exe, "run", "--repo", root, *args], env={**env, **(more or {})}, capture_output=True, text=True, timeout=50)
+    need(code is None or r.returncode == code, f"{args}: exit {r.returncode}, not {code}\n{r.stdout[-1500:]}\n{r.stderr[-1500:]}")
+    return r
+
+def verdicts(r):
+    return {m["module"][5:]: m["ok"] for m in json.loads(r.stdout)["results"]}
+
+with tempfile.TemporaryDirectory(prefix="btest-t37h-") as tmp:
+    tmp = Path(tmp).resolve()
+    scratch = tmp / "t"
+    scratch.mkdir()
+    env["TMPDIR"] = str(scratch)
+    two_files = "d = tempfile.mkdtemp(); open(d + '/a', 'w').close(); time.sleep(0.6); open(d + '/b', 'w').close(); "
+    # Each of these is wrong in real time.
+    broken = {
+        "now": "a = datetime.datetime.now(); time.sleep(0.6); self.assertLess((datetime.datetime.now() - a).total_seconds(), 0.3)",
+        "utc": "z = datetime.timezone.utc; a = datetime.datetime.now(z); time.sleep(0.6); self.assertLess((datetime.datetime.now(z) - a).total_seconds(), 0.3)",
+        "gettime": "a = time.clock_gettime(time.CLOCK_MONOTONIC); time.sleep(0.6); self.assertLess(time.clock_gettime(time.CLOCK_MONOTONIC) - a, 0.3)",
+        "event": "e = threading.Event()\nthreading.Thread(target=lambda: (time.sleep(0.6), e.set())).start()\nself.assertTrue(e.wait(0.3))",
+        "child": "a = mono(); subprocess.run([sys.executable, '-c', 'import time; time.sleep(0.8)']); self.assertLess(mono() - a, 0.6)",
+        "limit": "subprocess.run([sys.executable, '-c', 'import time; time.sleep(1.5)'], timeout=0.9)",
+        "overlap": "a = mono(); ts = [threading.Thread(target=time.sleep, args=(0.4,)) for _ in range(4)]; [t.start() for t in ts]; [t.join() for t in ts]; self.assertGreater(mono() - a, 1.2)",
+        "shell": "d = tempfile.mkdtemp(); p = subprocess.Popen(['sh', '-c', f'sleep 0.3; touch {d}/f']); time.sleep(0.9); seen = os.path.exists(d + '/f'); p.wait(); self.assertFalse(seen)",
+        "mtime": two_files + "self.assertLess(os.path.getmtime(d + '/b') - os.path.getmtime(d + '/a'), 0.3)",
+        "stat": two_files + "self.assertLess(os.stat(d + '/b').st_mtime - os.stat(d + '/a').st_mtime, 0.3)",
+        "alarm": "import signal\nsignal.signal(signal.SIGALRM, lambda *_: 1 / 0); signal.setitimer(signal.ITIMER_REAL, 0.2); time.sleep(0.6); signal.setitimer(signal.ITIMER_REAL, 0)",
+    }
+    right = {"good": "a = mono(); w = datetime.datetime.now(); time.sleep(30); self.assertGreaterEqual(mono() - a, 29.9); self.assertGreaterEqual((datetime.datetime.now() - w).total_seconds(), 29.9); self.assertIsInstance(w, datetime.datetime)"}
+    honest = repo(tmp / "honest", {**broken, **right})
+    r = run(honest, "--engine", "embed", "--time-scale", "50", "--no-cache", "--jobs", "6", "--json", code=1)
+    got = verdicts(r)
+    need(got == {**{k: False for k in broken}, "good": True}, f"false results at 50x: {[k for k, ok in got.items() if ok != (k == 'good')]}")
+
+    # The VM never waits, but its clocks agree with each other, with and without the flag.
+    vm_keys = ("now", "event", "overlap", "stat")
+    vm = repo(tmp / "vm", {**{k: broken[k] for k in vm_keys}, **right,
+        "join": "a = mono(); t = threading.Thread(target=time.sleep, args=(5,)); t.start(); t.join(1); self.assertTrue(t.is_alive()); t.join(); self.assertGreaterEqual(mono() - a, 4.9)"})
+    for flags in ([], ["--time-scale", "50"]):
+        r = run(vm, "--engine", "bpy", "--no-cache", "--json", *flags, code=1)
+        got = verdicts(r)
+        need(got == {**{k: False for k in vm_keys}, "good": True, "join": True} and not json.loads(r.stdout)["libpython_loaded"], f"bpy {flags}: {got}")
+
+    # -x: the first red is false at 50x. The real defect behind it must still be found.
+    race = "d = tempfile.mkdtemp(); p = subprocess.Popen(['sh', '-c', f'sleep 0.15; touch {d}/f']); time.sleep(0.6); self.assertTrue(os.path.exists(d + '/f'))"
+    first = repo(tmp / "first", {"a": race, "b": "self.assertEqual(1, 2)", "c": "pass"})
+    got = verdicts(run(first, "--engine", "embed", "--time-scale", "50", "-x", "--jobs", "1", "--no-cache", "--json", code=1))
+    need(got.get("a") is True and got.get("b") is False, f"-x: {got}")
+    fine = repo(tmp / "fine", {"a": race, "b": "pass", "c": "pass"})
+    got = verdicts(run(fine, "--engine", "embed", "--time-scale", "50", "-x", "--jobs", "1", "--no-cache", "--json", code=0))
+    need(got == {"a": True, "b": True, "c": True}, f"-x: {got}")
+
+    # A crash that --chaos finds must not be confirmed away without chaos.
+    r = run(fine, "--chaos", "--time-scale", "50", code=2)
+    need("--time-scale" in r.stderr and "--chaos" in r.stderr, r.stderr)
+
+    # The user's own sitecustomize and PYTHONPATH, and a nested btest.
+    plain = "self.assertIsNone(os.environ.get('BTEST_TIME_SCALE')); self.assertNotIn('btest-ts', os.environ.get('PYTHONPATH', '') + str(sys.path)); self.assertFalse(hasattr(time, '_btest_time_scale_unit'))"
+    inner = repo(tmp / "inner", {"p": plain})
+    nested = "\n".join(
+        f"r = subprocess.run([{exe!r}, 'run', '--repo', {inner!r}, '--engine', 'embed'], capture_output=True, text=True, env={{**os.environ, {extra}: '1'}}); self.assertEqual(r.returncode, 0, r.stdout + r.stderr)"
+        for extra in ("'A'", "'BTEST_OFF'"))
+    outer = repo(tmp / "outer", {
+        "site": "self.assertEqual(os.environ.get('OWN_SITE'), '1'); import own_module; time.sleep(5)",
+        "nest": "time.sleep(5)\n" + nested,
+        "site/sitecustomize.py": "import os\nos.environ['OWN_SITE'] = '1'\n", "site/own_module.py": "",
+    })
+    r = run(outer, "--engine", "embed", "--time-scale", "50", "--no-cache", more={"PYTHONPATH": str(tmp / "outer" / "site")}, code=0)
+    need("confirmed" not in r.stderr, f"a deterministic sleep needed a second run: {r.stderr}")
+
+    # The variable alone changes nothing, and nothing stays behind.
+    loud = repo(tmp / "loud", {"p": plain})
+    run(loud, "--engine", "embed", more={"BTEST_TIME_SCALE": "50"}, code=0)
+    left = [p.name for p in scratch.iterdir() if "btest-ts" in p.name]
+    need(not left, f"scratch directories left: {left}")
+
+print(f"{checks} honesty checks: {len(broken)} broken time tests red at 50x, VM clocks, -x, --chaos, sitecustomize, nested btest")
+"#
+
+fn run_torture_37_honest(exe: str) -> Result<str, str> needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.argv_command(["python3", "-c", TORTURE_37_HONEST, exe.clone()])
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let out = std.sys.Process.run_status(cmd)?
+    if out.status != (std.sys.Exit.Code { code: 0 }) { return .Err(out.stderr.trim()) }
+    .Ok(out.stdout.trim())
+}
 
 fn run_torture_37_time_scale(exe: str) -> Result<str, str> needs { std.sys.Process } fails { std.sys.IoError } {
     if !exe.ends_with("/btest") && exe != "btest" {
@@ -125,17 +242,20 @@ with tempfile.TemporaryDirectory(prefix="btest-t37-") as tmp:
     # 6. Flag hygiene + BTEST_OFF=1 bypass
     for bad_args in (
         ["run", "--time-scale", "0"],
+        ["run", "--time-scale", "-5"],
+        ["run", "--time-scale"],
         ["run", "--time-scale", "1001"],
         ["run", "--time-scale", "fast"],
         ["run", "--time-scale", "10", "--time-scale", "20"],
         ["pytest", "--time-scale", "0"],
     ):
-        run_btest(root, *bad_args, code=2)
+        need("--time-scale" in run_btest(root, *bad_args, code=2).stderr, f"{bad_args}: the flag is not named")
     r_off = run_btest(root, "run", "--repo", str(root), "--module", "test_fast_cache", "--time-scale", "50", extra={"BTEST_OFF": "1"})
     need("Ran 1 test" in r_off.stderr, r_off.stderr)
 
 print(f"{checks} checks: 4.0s parent+child sleep in {dilated_s*1000:.0f}ms (--time-scale 50), bpy TTL pass, 0 false greens, race auto-confirmed at 1x, 1x cache pure, flags/BTEST_OFF ok")
 "#
+    let extra = match run_torture_37_honest(exe)? { .Ok(text) => text, .Err(e) => return .Err(e) }
     let cmd = std.sys.argv_command(["python3", "-c", source, exe.clone()])
     cmd.stdout = .Capture
     cmd.stderr = .Capture
@@ -143,5 +263,5 @@ print(f"{checks} checks: 4.0s parent+child sleep in {dilated_s*1000:.0f}ms (--ti
     if out.status != (std.sys.Exit.Code { code: 0 }) {
         return .Err(out.stderr.trim())
     }
-    .Ok(out.stdout.trim())
+    .Ok("${out.stdout.trim()}; $extra")
 }
