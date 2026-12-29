@@ -100,7 +100,7 @@ In `--engine bpy`, `import psycopg` is a Postgres Wire v3 client in Blood. It co
 
 The loopback Postgres server in `btest`'s own tests also knows `CREATE EXTENSION vector`, `vector(N)` columns, `<->`, `<=>`, `<#>` and `<+>`, roles, `GRANT`/`REVOKE`, `SET LOCAL ROLE`, `set_config`/`current_setting`, and row security with permissive and restrictive policies. It stores rows in `bsqlite` and is a test server, not PostgreSQL: roles belong to one database, and policies with subqueries, column privileges, arrays and functions return SQLSTATE `0A000`.
 
-All execution stages (Stages 1–3 + Stage 4A/4B/4C + Stage 5 + Stage 6 + Stage 7B) are live in `btest` `1.5.0` on Blood `0.0.26` (`0` lint findings, `94/94` Blood tests, `50/50` mutation detection, `34/34` adversarial torture checks):
+All execution stages (Stages 1–3 + Stage 4A/4B/4C + Stage 5 + Stage 6 + Stage 7B) are live in `btest` `1.5.1` on Blood `0.0.26` (`0` lint findings, `96/96` Blood tests, `50/50` mutation detection, `34/34` adversarial torture checks):
 
 - **Stage 1 (`--engine embed`):** Single embedded `libpython` with `VExec` in-process subprocess virtualization, persistent macOS Seatbelt micro-child pool (`~17–75 µs/probe`), APFS `clonefile` / Linux reflink CoW fixtures, parallel AST discovery, transitive `bsqlite` skip cache, and native `--blood-pkg` passthrough. Verified at **100% parity across 1,271 real modules (`22,494` test/subtest outcomes)** with **0 false greens, 0 false reds** and **3.8x** aggregate cold speedup (**141.6x** warm).
 - **Stage 2 (`--engine bpy`, default via `--engine auto`):** Pure-Blood Python `.py` compiler, CPython `.pyc` `marshal` v4 decoder, zero-GC bytecode VM, and Blood-native stdlib (`unittest`/`mock`, `json`, `re`->`regex`, `sqlite3`->`bsqlite`, `os`/`pathlib`/`tempfile`/`io`, `hashlib`/`base64`/`collections`/`itertools`/`functools`/`dataclasses`/`datetime`). Runs pure-Python suites with **`libpython_loaded=false`**, `0` `python3` spawns, and **`9–10 MB` RSS** (`3.1x` batch / up to `8.1x` per-module speedup), falling back transparently to Stage 1 only on C extensions.
@@ -169,6 +169,8 @@ blood build --release -o btest            # builds the native release binary (22
 ```
 
 Run `btest --help` for engines, exit codes and environment variables, and `btest COMMAND --help` for the flags of one command (`run`, `pytest`, `shard`, `selftests`, `canary`, `cache`, `doctor`, `watch`, `discover`, `graph`, `verify-parity`, `mutate-check`, `torture-check`, `probe-darwin`, `sandbox-pool-bench`, `clone-bench`, `sig-check`).
+
+`--platform` defaults to `linux` on Linux and `darwin` on macOS. An explicit value selects the platform rules and appears in the run ledger. In `bpy`, `sys.platform`, `platform.system()` and `platform.machine()` always describe the host running the tests.
 
 [Architecture](DESIGN.md) · [Plan](PLAN.md) · [Status](STATUS.md) · [Benchmarks](BENCHMARKS.md)
 

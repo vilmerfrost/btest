@@ -26,7 +26,7 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 - `bloodtools doctor` to verify toolchain and installed suite health
 
 ## Repo-Specific Notes (`btest`)
-- **Version:** `btest 1.5.0`. Keep `BTEST_VERSION` in `cli.blood` equal to `package.blood`. It is part of the cache key, so raise it when an engine can judge a test differently.
+- **Version:** `btest 1.5.1`. Keep `BTEST_VERSION` in `cli.blood` equal to `package.blood`. It is part of the cache key, so raise it when an engine can judge a test differently.
 - **Key commands:**
   - `btest test_x test_y` (short form of `run --module`)
   - `btest run --repo . --engine embed --module test_x --compact`
