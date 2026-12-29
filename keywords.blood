@@ -1,11 +1,13 @@
 namespace btest
 
-// Parse once to postfix. The two native runners and the embedded suite use the same matcher.
+// Parse once to postfix. The bpy runners use `matches`; the embedded suite evaluates the same program.
 @derive(std.Json)
 pub struct TestSelection {
     pub expr: str = ""
     pub program: Vec<str> = []
     pub exitfirst: bool = false
+    // Directories between the invocation directory and the detected repository. pytest matches them too.
+    pub dirs: Vec<str> = []
 }
 
 fn test_selection(args: Vec<str>) -> TestSelection {
@@ -20,13 +22,29 @@ fn precedence(op: str) -> u64 {
     if op == "not" { 3 } else if op == "and" { 2 } else if op == "or" { 1 } else { 0 }
 }
 
+/// The first character that pytest's scanner refuses, or "". Letters outside ASCII are word characters.
+fn refused_char(token: str) -> str {
+    let allowed = std.bytes.of_str(":+-.[]\\/")
+    for b in std.bytes.of_str(token).view_of() {
+        if is_word_byte(b) || allowed.contains(b) { continue }
+        let out = ""
+        if b < 128u8 { out.push_byte(b) }
+        return out
+    }
+    ""
+}
+
 fn keyword_program(expr: str) -> Result<Vec<str>, str> {
     let out: Vec<str> = []
     let ops: Vec<str> = []
     let operand = true
-    let tokens = expr.replace("(", " ( ").replace(")", " ) ").replace("\t", " ").replace("\n", " ").replace("\r", " ")
+    let tokens = expr.replace("(", " ( ").replace(")", " ) ").replace("\t", " ")
     for t in tokens.split(" ") {
         if t.is_empty() { continue }
+        if t != "(" && t != ")" {
+            let bad = refused_char(t)
+            if !bad.is_empty() { return .Err("unexpected character '$bad'") }
+        }
         if operand {
             if t == "(" || t == "not" { ops.push(t.clone()); continue }
             if t == ")" || t == "and" || t == "or" { return .Err("expected a keyword before '$t'") }
@@ -55,13 +73,25 @@ fn keyword_program(expr: str) -> Result<Vec<str>, str> {
     .Ok(out)
 }
 
-pub fn TestSelection.matches(s: TestSelection, path: str, id: str) -> bool {
+/// The directory and file names above a test. A file outside the repository adds only its own name.
+pub fn TestSelection.scope(s: TestSelection, path: str) -> Vec<str> {
+    if path.starts_with("/") { return [std.path.file_name(path) ?? path.clone()] }
+    let out = s.dirs.clone()
+    for part in path.split("/") { out.push(part.clone()) }
+    out
+}
+
+/// pytest looks for each keyword inside one name at a time: a directory, the file, a class, the test
+/// with its parameters, a marker or an attribute of the function. A keyword never spans two names.
+pub fn TestSelection.matches(s: TestSelection, names: Vec<str>) -> bool {
     if s.program.is_empty() { return true }
-    let node = "$path::$id".lower()
+    let lower: Vec<str> = []
+    for n in names { lower.push(n.lower()) }
     let stack: Vec<bool> = []
     for op in s.program {
         if op.starts_with("=") {
-            stack.push(node.contains(op[1..op.len()]))
+            let want = op[1..op.len()].clone()
+            stack.push(for n in lower { if n.contains(want) { break true } } else { false })
         } else {
             let b = stack.pop() ?? false
             if op == "not" { stack.push(!b) } else {
@@ -73,14 +103,34 @@ pub fn TestSelection.matches(s: TestSelection, path: str, id: str) -> bool {
     stack.len() == 1 && stack[0]
 }
 
-test "keyword expressions match paths, classes, methods and parameters in precedence order" {
+test "keyword expressions match names one at a time in precedence order" {
     let s = test_selection(["pytest", "-k", "Other or (LoGin and not slow) and BLUE", "-x"])
-    assert s.matches("tests/LOGIN.py", "TestCart::test_one[blue]")
-    assert !s.matches("tests/login.py", "TestSlow::test_one[blue]")
-    assert s.matches("tests/other.py", "test_slow")
+    assert s.matches(["tests", "LOGIN.py", "TestCart", "test_one[blue]"])
+    assert !s.matches(["tests", "login.py", "TestSlow", "test_one[blue]"])
+    assert !s.matches(["tests", "login.py", "test_one[blue]", "slow"])
+    assert s.matches(["tests", "other.py", "test_slow"])
     assert s.exitfirst
-    assert test_selection(["run", "-k", "not not a and b or c"]).matches("", "C")
-    assert !test_selection(["run", "-k", "not (a or b)"]).matches("", "B")
+    assert test_selection(["run", "-k", "not not a and b or c"]).matches(["C"])
+    assert !test_selection(["run", "-k", "not (a or b)"]).matches(["B"])
+    let nested = test_selection(["run", "-k", "not (a or (b and c))"])
+    assert nested.matches(["b"]) && !nested.matches(["b", "c"]) && !nested.matches(["a"])
     let cmd = rerun_command(["run", "-k", "a or b", "-x"], ".", ["test_red"])
     assert cmd.contains("-k 'a or b' -x")
+}
+
+test "operator words inside names stay names and separators never match" {
+    for word in ["test_android", "test_order", "test_nothing", "not_found", "ordered_and_clean", "AND", "Or", "test_case[fast-1]", "a.b", "x/y", "1+2", "c:d", "e\\f"] {
+        assert keyword_program(word) is .Ok(p) && p == ["=${word.lower()}"]
+    }
+    assert !test_selection(["run", "-k", "AND"]).matches(["test_or"])
+    assert test_selection(["run", "-k", "AND"]).matches(["test_android"])
+    for word in ["::", "Case.test_a", "unit/test_a"] {
+        assert !test_selection(["run", "-k", word.clone()]).matches(["unit", "test_a.py", "Case", "test_a"])
+    }
+    for bad in ["a,b", "a&b", "a|b", "a=b", "a;b", "'a'", "\"a\"", "a*", "$$a", "a!", "a\nb", "{a}", "@a", "a~"] {
+        assert keyword_program(bad) is .Err(why) && why.contains("unexpected character")
+    }
+    let s = TestSelection { dirs: ["pkg"] }
+    assert s.scope("unit/test_a.py") == ["pkg", "unit", "test_a.py"]
+    assert s.scope("/tmp/other/test_a.py") == ["test_a.py"]
 }

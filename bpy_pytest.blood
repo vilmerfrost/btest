@@ -577,11 +577,8 @@ pub fn vm_pytest_pg_getattr(
         if attr == "xfail" {
             return .Ok(.Some(vm_make_builtin(mut vm, "pytest.mark.xfail")))
         }
-        if attr == "asyncio" {
-            return .Ok(.Some(vm_make_builtin(mut vm, "pytest.mark.asyncio")))
-        }
-        // Any custom `@pytest.mark.<name>` returns a transparent decorator
-        return .Ok(.Some(vm_make_builtin(mut vm, "pytest.mark.custom")))
+        // Any other `@pytest.mark.<name>` only leaves its name for `-k`.
+        return .Ok(.Some(make_mark(mut vm, attr, "noop", [])))
     }
     if nk == "PgTxCtx" {
         if attr == "__enter__" { return .Ok(.Some(vm_make_bound_builtin(mut vm, "pg.tx.__enter__", obj))) }
@@ -704,6 +701,116 @@ fn get_func_or_obj_attr(vm: Vm, target: PyVal, key: str) -> Option<PyVal> {
         HeapObj.Instance(i) => attrs_get(i.attrs.view_of(), key),
         _ => .None,
     }
+}
+
+fn make_mark(mut vm: Vm, name: str, kind: str, extra: Vec<(str, PyVal)>) -> PyVal {
+    let cls_id = vm.builtin_classes.lookup("object") ?? 0
+    let attrs: Vec<(str, PyVal)> = [("name", PyVal.Str(name.clone())), ("kind", PyVal.Str(kind.clone()))]
+    for (k, v) in extra { attrs.push((k.clone(), v.clone())) }
+    vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance { class_id: cls_id, attrs, native_kind: "PytestMarkDec", native_idx: 0 }))
+}
+
+fn is_mark_target(vm: Vm, v: PyVal) -> bool {
+    v is PyVal.Obj(id) && id < vm.heap.len() && (vm.heap[id] is HeapObj.Function(_) || vm.heap[id] is HeapObj.Class(_)
+        || vm.heap[id] is HeapObj.StaticMethod(_) || vm.heap[id] is HeapObj.ClassMethod(_))
+}
+
+/// One mark, or the marks of a list such as `pytestmark = [...]`.
+fn mark_list(vm: Vm, value: Option<PyVal>) -> Vec<PyVal> {
+    let .Some(v) = value else { return [] }
+    let PyVal.Obj(id) = v else { return [] }
+    if id >= vm.heap.len() { return [] }
+    match vm.heap[id] {
+        HeapObj.List(xs) | HeapObj.Tuple(xs) => xs.clone(),
+        _ => [v.clone()],
+    }
+}
+
+fn mark_str(vm: Vm, mark: PyVal, key: str) -> str {
+    match get_func_or_obj_attr(vm, mark, key) { .Some(v) => py_str(vm, v), .None => "" }
+}
+
+fn mark_on(vm: Vm, mark: PyVal) -> bool {
+    py_truthy(vm, get_func_or_obj_attr(vm, mark, "cond") ?? PyVal.Bool(true))
+}
+
+/// Leaves the effect of `mark` on a function or class, and its name for `-k`.
+fn apply_mark(mut vm: Vm, mark: PyVal, outer: PyVal) {
+    let target = outer.clone()
+    if outer is PyVal.Obj(id) {
+        match vm.heap[id] {
+            HeapObj.StaticMethod(f) => target = f.clone(),
+            HeapObj.ClassMethod(f) => target = f.clone(),
+            _ => ()
+        }
+    }
+    let kind = mark_str(vm, mark, "kind")
+    let name = mark_str(vm, mark, "name")
+    if !name.is_empty() {
+        let names = match get_func_or_obj_attr(vm, target, "_pytest_marks") { .Some(v) => "${py_str(vm, v)}\n$name", .None => name }
+        set_func_or_obj_attr(mut vm, target, "_pytest_marks", PyVal.Str(names))
+    }
+    if kind == "skip" && mark_on(vm, mark) {
+        let reason = get_func_or_obj_attr(vm, mark, "reason") ?? PyVal.Str("skipped")
+        // TestCase classes and methods read the unittest names.
+        for (k, v) in [("_pytest_skip", PyVal.Bool(true)), ("_pytest_skip_reason", reason.clone()),
+            ("__unittest_skip__", PyVal.Bool(true)), ("__unittest_skip_why__", reason.clone())] {
+            set_func_or_obj_attr(mut vm, target, k, v)
+        }
+    } else if kind == "xfail" && mark_on(vm, mark) {
+        set_func_or_obj_attr(mut vm, target, "_pytest_xfail", PyVal.Bool(true))
+        set_func_or_obj_attr(mut vm, target, "_pytest_xfail_strict", get_func_or_obj_attr(vm, mark, "strict") ?? PyVal.Bool(false))
+    } else if kind == "parametrize" {
+        let an = get_func_or_obj_attr(vm, mark, "argnames") ?? PyVal.Str("")
+        let av = get_func_or_obj_attr(vm, mark, "argvalues") ?? vm_make_list(mut vm, [])
+        let iv = get_func_or_obj_attr(vm, mark, "ids") ?? PyVal.NoneVal
+        let spec = vm_make_tuple(mut vm, [an, av, iv])
+        let specs = mark_list(vm, get_func_or_obj_attr(vm, target, "_pytest_parametrize"))
+        specs.push(spec)
+        set_func_or_obj_attr(mut vm, target, "_pytest_parametrize", vm_make_list(mut vm, specs))
+    }
+}
+
+/// `pytestmark` of a module or class: the same marks as decorators on everything below it.
+fn apply_pytestmark(mut vm: Vm, mod_id: u64, funcs: Vec<(str, PyVal)>, classes: Vec<(str, u64)>) {
+    let module = mark_list(vm, vm_mod_get(vm, mod_id, "pytestmark"))
+    for (_, f) in funcs {
+        for m in module { apply_mark(mut vm, m, f) }
+    }
+    for (_, cid) in classes {
+        let own = mark_list(vm, py_class_lookup_attr(vm, cid, "pytestmark"))
+        for m in own { apply_mark(mut vm, m, PyVal.Obj(cid)) }
+        for m in module { apply_mark(mut vm, m, PyVal.Obj(cid)) }
+    }
+}
+
+/// The names that `-k` compares for a test: files, classes, the test, its marks and its attributes.
+fn keyword_names(vm: Vm, mod_id: u64, scope: Vec<str>, cls: str, id: str, func: PyVal) -> Vec<str> {
+    let names = scope.clone()
+    for m in mark_list(vm, vm_mod_get(vm, mod_id, "pytestmark")) { names.push(mark_str(vm, m, "name")) }
+    let holder: Option<PyVal> = .None
+    if !cls.is_empty() {
+        for part in cls.split("::") {
+            names.push(part.clone())
+            holder = match holder {
+                .Some(PyVal.Obj(cid)) => py_class_lookup_attr(vm, cid, part),
+                _ => vm_mod_get(vm, mod_id, part),
+            }
+            let .Some(PyVal.Obj(cid)) = holder else { continue }
+            let HeapObj.Class(c) = vm.heap[cid] else { continue }
+            for base in c.mro {
+                for n in mark_str(vm, PyVal.Obj(base), "_pytest_marks").split("\n") { names.push(n.clone()) }
+                for m in mark_list(vm, get_func_or_obj_attr(vm, PyVal.Obj(base), "pytestmark")) { names.push(mark_str(vm, m, "name")) }
+            }
+        }
+    }
+    names.push(id.clone())
+    for n in mark_str(vm, func, "_pytest_marks").split("\n") { names.push(n.clone()) }
+    if func is PyVal.Obj(fid) && fid < vm.heap.len() && vm.heap[fid] is HeapObj.Function(f) {
+        for (k, _) in f.view().attrs { if !k.starts_with("_") { names.push(k.clone()) } }
+    }
+    names.retain(|n| !n.is_empty())
+    names
 }
 
 fn call_stage4a_builtin_part_1(mut vm: Vm,
@@ -1221,18 +1328,9 @@ fn call_stage4a_builtin_part_6(mut vm: Vm,
     if id == "pytest.mark.parametrize" {
         if pos_args.len() < 2 { return .Err(vm_exc_err(mut vm, "TypeError", "parametrize() requires argnames and argvalues")) }
         let ids_val = attrs_get(kw_args.view_of(), "ids") ?? PyVal.NoneVal
-        let cls_id = vm.builtin_classes.lookup("object") ?? 0
-        return .Ok(.Some(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
-            class_id: cls_id,
-            attrs: [
-                ("kind", PyVal.Str("parametrize")),
-                ("argnames", pos_args[0].clone()),
-                ("argvalues", pos_args[1].clone()),
-                ("ids", ids_val),
-            ],
-            native_kind: "PytestMarkDec",
-            native_idx: 0,
-        }))))
+        return .Ok(.Some(make_mark(mut vm, "parametrize", "parametrize", [
+            ("argnames", pos_args[0].clone()), ("argvalues", pos_args[1].clone()), ("ids", ids_val),
+        ])))
     }
     .Ok(.None)
 }
@@ -1242,26 +1340,24 @@ fn call_stage4a_builtin_part_7(mut vm: Vm,
     bound_self: Option<PyVal>,
     pos_args: Vec<PyVal>,
     kw_args: Vec<(str, PyVal)>) -> Result<Option<PyVal>, VmErr> needs { btest.shim.Shim } {
-    if id == "pytest.mark.skip" {
-        if pos_args.len() == 1 && kw_args.is_empty() && pos_args[0] is PyVal.Obj(fid) && fid < vm.heap.len() {
-            if vm.heap[fid] is HeapObj.Function(_) || vm.heap[fid] is HeapObj.Class(_) {
-                set_func_or_obj_attr(mut vm, pos_args[0], "_pytest_skip", PyVal.Bool(true))
-                set_func_or_obj_attr(mut vm, pos_args[0], "_pytest_skip_reason", PyVal.Str("skipped"))
-                return .Ok(.Some(pos_args[0].clone()))
-            }
+    if id == "pytest.mark.skip" || id == "pytest.mark.xfail" {
+        let name = id[12..id.len()].clone()
+        let bare = pos_args.len() == 1 && kw_args.is_empty() && is_mark_target(vm, pos_args[0])
+        let attrs: Vec<(str, PyVal)> = if name == "skip" {
+            let reason = if attrs_get(kw_args.view_of(), "reason") is .Some(rv) { py_str(vm, rv) }
+                else if !bare && !pos_args.is_empty() { py_str(vm, pos_args[0]) }
+                else { "skipped" }
+            [("cond", PyVal.Bool(true)), ("reason", PyVal.Str(reason))]
+        } else {
+            let cond = if !bare && !pos_args.is_empty() { py_truthy(vm, pos_args[0]) }
+                else if attrs_get(kw_args.view_of(), "condition") is .Some(cv) { py_truthy(vm, cv) } else { true }
+            let strict = if attrs_get(kw_args.view_of(), "strict") is .Some(sv) { py_truthy(vm, sv) } else { false }
+            [("cond", PyVal.Bool(cond)), ("strict", PyVal.Bool(strict))]
         }
-        let reason = if attrs_get(kw_args.view_of(), "reason") is .Some(rv) {
-            py_str(vm, rv)
-        } else if !pos_args.is_empty() {
-            py_str(vm, pos_args[0])
-        } else { "skipped" }
-        let cls_id = vm.builtin_classes.lookup("object") ?? 0
-        return .Ok(.Some(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
-            class_id: cls_id,
-            attrs: [("kind", PyVal.Str("skip")), ("cond", PyVal.Bool(true)), ("reason", PyVal.Str(reason))],
-            native_kind: "PytestMarkDec",
-            native_idx: 0,
-        }))))
+        let mark = make_mark(mut vm, name, name, attrs)
+        if !bare { return .Ok(.Some(mark)) }
+        apply_mark(mut vm, mark, pos_args[0])
+        return .Ok(.Some(pos_args[0].clone()))
     }
     if id == "pytest.mark.skipif" {
         let cond = if !pos_args.is_empty() { py_truthy(vm, pos_args[0]) } else { false }
@@ -1270,81 +1366,19 @@ fn call_stage4a_builtin_part_7(mut vm: Vm,
         } else if pos_args.len() >= 2 {
             py_str(vm, pos_args[1])
         } else { "skipif condition true" }
-        let cls_id = vm.builtin_classes.lookup("object") ?? 0
-        return .Ok(.Some(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
-            class_id: cls_id,
-            attrs: [("kind", PyVal.Str("skip")), ("cond", PyVal.Bool(cond)), ("reason", PyVal.Str(reason))],
-            native_kind: "PytestMarkDec",
-            native_idx: 0,
-        }))))
+        return .Ok(.Some(make_mark(mut vm, "skipif", "skip", [("cond", PyVal.Bool(cond)), ("reason", PyVal.Str(reason))])))
     }
-    if id == "pytest.mark.xfail" {
-        if pos_args.len() == 1 && kw_args.is_empty() && pos_args[0] is PyVal.Obj(fid) && fid < vm.heap.len() {
-            if vm.heap[fid] is HeapObj.Function(_) || vm.heap[fid] is HeapObj.Class(_) {
-                set_func_or_obj_attr(mut vm, pos_args[0], "_pytest_xfail", PyVal.Bool(true))
-                set_func_or_obj_attr(mut vm, pos_args[0], "_pytest_xfail_strict", PyVal.Bool(false))
-                return .Ok(.Some(pos_args[0].clone()))
-            }
-        }
-        let cond = if !pos_args.is_empty() { py_truthy(vm, pos_args[0]) } else if attrs_get(kw_args.view_of(), "condition") is .Some(cv) { py_truthy(vm, cv) } else { true }
-        let strict = if attrs_get(kw_args.view_of(), "strict") is .Some(sv) { py_truthy(vm, sv) } else { false }
-        let cls_id = vm.builtin_classes.lookup("object") ?? 0
-        return .Ok(.Some(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
-            class_id: cls_id,
-            attrs: [("kind", PyVal.Str("xfail")), ("cond", PyVal.Bool(cond)), ("strict", PyVal.Bool(strict))],
-            native_kind: "PytestMarkDec",
-            native_idx: 0,
-        }))))
-    }
-    if id == "pytest.mark.asyncio" || id == "pytest.mark.custom" {
-        if pos_args.len() == 1 && kw_args.is_empty() && pos_args[0] is PyVal.Obj(fid) && fid < vm.heap.len() {
-            if vm.heap[fid] is HeapObj.Function(_) || vm.heap[fid] is HeapObj.Class(_) {
-                return .Ok(.Some(pos_args[0].clone()))
-            }
-        }
-        let cls_id = vm.builtin_classes.lookup("object") ?? 0
-        return .Ok(.Some(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
-            class_id: cls_id,
-            attrs: [("kind", PyVal.Str("noop"))],
-            native_kind: "PytestMarkDec",
-            native_idx: 0,
-        }))))
+    if id == "pytest.mark.custom" {
+        // `pytest.hookimpl`: a decorator without a mark.
+        if pos_args.len() == 1 && kw_args.is_empty() && is_mark_target(vm, pos_args[0]) { return .Ok(.Some(pos_args[0].clone())) }
+        return .Ok(.Some(make_mark(mut vm, "", "noop", [])))
     }
     if id == "pytest.MarkDec.__call__" {
-        if pos_args.is_empty() { return .Ok(.Some(PyVal.NoneVal)) }
-        let target = pos_args[0].clone()
-        let kind = "noop"
-        let dec_attrs: Vec<(str, PyVal)> = []
-        if bound_self is .Some(PyVal.Obj(did)) && did < vm.heap.len() && vm.heap[did] is HeapObj.Instance(i) {
-            dec_attrs = i.attrs.clone()
-            kind = py_str(vm, attrs_get(dec_attrs.view_of(), "kind") ?? PyVal.Str("noop"))
-        }
-        if kind == "skip" {
-            let cond = py_truthy(vm, attrs_get(dec_attrs.view_of(), "cond") ?? PyVal.Bool(true))
-            if cond {
-                set_func_or_obj_attr(mut vm, target, "_pytest_skip", PyVal.Bool(true))
-                set_func_or_obj_attr(mut vm, target, "_pytest_skip_reason", attrs_get(dec_attrs.view_of(), "reason") ?? PyVal.Str("skipped"))
-            }
-        } else if kind == "xfail" {
-            let cond = py_truthy(vm, attrs_get(dec_attrs.view_of(), "cond") ?? PyVal.Bool(true))
-            if cond {
-                set_func_or_obj_attr(mut vm, target, "_pytest_xfail", PyVal.Bool(true))
-                set_func_or_obj_attr(mut vm, target, "_pytest_xfail_strict", attrs_get(dec_attrs.view_of(), "strict") ?? PyVal.Bool(false))
-            }
-        } else if kind == "parametrize" {
-            let an = attrs_get(dec_attrs.view_of(), "argnames") ?? PyVal.Str("")
-            let av = attrs_get(dec_attrs.view_of(), "argvalues") ?? vm_make_list(mut vm, [])
-            let iv = attrs_get(dec_attrs.view_of(), "ids") ?? PyVal.NoneVal
-            let spec = vm_make_tuple(mut vm, [an, av, iv])
-            let existing = get_func_or_obj_attr(vm, target, "_pytest_parametrize")
-            let specs: Vec<PyVal> = []
-            if existing is .Some(PyVal.Obj(lid)) && lid < vm.heap.len() && vm.heap[lid] is HeapObj.List(xs) {
-                for x in xs { specs.push(x.clone()) }
-            }
-            specs.push(spec)
-            set_func_or_obj_attr(mut vm, target, "_pytest_parametrize", vm_make_list(mut vm, specs))
-        }
-        return .Ok(.Some(target))
+        let mark = match bound_self { .Some(m) => m.clone(), .None => PyVal.NoneVal }
+        // `@pytest.mark.db("main")`: the arguments give the same mark again.
+        if pos_args.is_empty() || !is_mark_target(vm, pos_args[0]) { return .Ok(.Some(mark)) }
+        apply_mark(mut vm, mark, pos_args[0])
+        return .Ok(.Some(pos_args[0].clone()))
     }
     if id == "pytest.param" {
         let pid = attrs_get(kw_args.view_of(), "id") ?? PyVal.NoneVal
@@ -2071,8 +2105,22 @@ fn parse_parametrize_argnames(vm: Vm, argnames_val: PyVal) -> Vec<str> {
 }
 
 struct ParamCase {
+    marks: Vec<PyVal> = []
     id_suffix: str
     bindings: Vec<(str, PyVal)>
+}
+
+/// pytest names a container or a plain object after its argument and position: `rows0`.
+fn param_id(vm: Vm, value: PyVal, arg: str, index: u64) -> str {
+    if value is PyVal.Obj(id) && id < vm.heap.len() {
+        match vm.heap[id] {
+            HeapObj.List(_) | HeapObj.Tuple(_) | HeapObj.Dict(_) | HeapObj.Set { .. } => return "$arg$index",
+            HeapObj.Class(c) => return c.name.clone(),
+            HeapObj.Function(f) => return f.view().name.clone(),
+            _ => ()
+        }
+    }
+    py_str(vm, value)
 }
 
 fn expand_parametrize(mut vm: Vm, fn_val: PyVal) -> Result<Vec<ParamCase>, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
@@ -2107,11 +2155,13 @@ fn expand_parametrize(mut vm: Vm, fn_val: PyVal) -> Result<Vec<ParamCase>, VmErr
         let vi: u64 = 0
         for av in argvalues {
             let custom_id = ""
+            let marks: Vec<PyVal> = []
             let row_vals: Vec<PyVal> = []
             if av is PyVal.Obj(pid) && pid < vm.heap.len() && vm.heap[pid] is HeapObj.Instance(pi) && pi.native_kind == "PytestParam" {
                 if attrs_get(pi.attrs.view_of(), "id") is .Some(idv) && !(idv is PyVal.NoneVal) {
                     custom_id = py_str(vm, idv)
                 }
+                marks = mark_list(vm, attrs_get(pi.attrs.view_of(), "marks"))
                 if attrs_get(pi.attrs.view_of(), "values") is .Some(PyVal.Obj(vtid)) && vtid < vm.heap.len() && vm.heap[vtid] is HeapObj.Tuple(vs) {
                     for v in vs { row_vals.push(v.clone()) }
                 }
@@ -2126,7 +2176,9 @@ fn expand_parametrize(mut vm: Vm, fn_val: PyVal) -> Result<Vec<ParamCase>, VmErr
                 custom_id
             } else {
                 let ps: Vec<str> = []
-                for rv in row_vals { ps.push(py_str(vm, rv)) }
+                for ri in 0u64..row_vals.len() {
+                    ps.push(param_id(vm, row_vals[ri], if ri < names.len() { names[ri] } else { "" }, vi))
+                }
                 std.text.join(ps, "-")
             }
             for base in cases {
@@ -2135,7 +2187,9 @@ fn expand_parametrize(mut vm: Vm, fn_val: PyVal) -> Result<Vec<ParamCase>, VmErr
                     nb.push((names[ni].clone(), row_vals[ni].clone()))
                 }
                 let nsuf = if base.id_suffix.is_empty() { label.clone() } else { "${base.id_suffix}-$label" }
-                next_cases.push(ParamCase { id_suffix: nsuf, bindings: nb })
+                let all = base.marks.clone()
+                for m in marks { all.push(m.clone()) }
+                next_cases.push(ParamCase { marks: all, id_suffix: nsuf, bindings: nb })
             }
             vi += 1
         }
@@ -2277,14 +2331,31 @@ pub fn vm_populate_sys_path(
     vm.sys_path = new_sp
 }
 
+/// The skip reason and the xfail state that `pytest.param(..., marks=...)` gives one case.
+fn case_marks(vm: Vm, pc: ParamCase) -> (Option<str>, bool) {
+    let skip: Option<str> = .None
+    let xfail = false
+    for m in pc.marks {
+        if !mark_on(vm, m) { continue }
+        let kind = mark_str(vm, m, "kind")
+        if kind == "skip" { skip = .Some(mark_str(vm, m, "reason")) }
+        if kind == "xfail" { xfail = true }
+    }
+    (skip, xfail)
+}
+
 // Collect keyword-selected cases before setup hooks. Save expanded rows so
 // parameter generators are consumed exactly once, even when no row matches.
-fn select_cases(mut vm: Vm, req: PytestFileRequest, name: str, func: PyVal, mut cnt: PytestRunCounters) -> Result<bool, VmErr>
+fn select_cases(mut vm: Vm, mod_id: u64, selection: btest.TestSelection, scope: Vec<str>, cls: str, name: str, func: PyVal, mut cnt: PytestRunCounters) -> Result<bool, VmErr>
     needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
     let cases = expand_parametrize(mut vm, func)?
+    let parts = name.split("::")
+    let short = parts[parts.len() - 1].clone()
     cases.retain(|pc| {
-        let id = if pc.id_suffix.is_empty() { name.clone() } else { "$name[${pc.id_suffix}]" }
-        req.selection.matches(req.rel_path, id)
+        let id = if pc.id_suffix.is_empty() { short.clone() } else { "$short[${pc.id_suffix}]" }
+        let names = keyword_names(vm, mod_id, scope, cls, id, func)
+        for m in pc.marks { names.push(mark_str(vm, m, "name")) }
+        selection.matches(names)
     })
     let found = !cases.is_empty()
     cnt.selected.insert(name.clone(), move cases)
@@ -2297,20 +2368,17 @@ fn selected_cases(mut vm: Vm, name: str, func: PyVal, mut cnt: PytestRunCounters
     expand_parametrize(mut vm, func)
 }
 
-fn filter_collected(mut vm: Vm, req: PytestFileRequest, mut funcs: Vec<(str, PyVal)>, mut classes: Vec<(str, u64)>, mut cnt: PytestRunCounters)
+fn filter_collected(mut vm: Vm, mod_id: u64, req: PytestFileRequest, mut funcs: Vec<(str, PyVal)>, mut classes: Vec<(str, u64)>, mut cnt: PytestRunCounters)
     -> Result<(), VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
     let keep = Set.new<str>()
+    let scope = req.selection.scope(req.rel_path)
     for (name, f) in funcs {
-        if select_cases(mut vm, req, "${req.module_name}::$name", f, mut cnt)? { let _ = keep.insert(name.clone()) }
+        if select_cases(mut vm, mod_id, req.selection, scope, "", "${req.module_name}::$name", f, mut cnt)? { let _ = keep.insert(name.clone()) }
     }
     funcs.retain(|p| keep.contains(p.0))
     let selector = node_selector(req.module_name)
     for (name, cid) in classes {
         for method in selected_methods(vm, cid, name, selector) {
-            if is_test_case(vm, cid) {
-                if req.selection.matches(req.rel_path, "${req.module_name}.$name.$method") { let _ = keep.insert(name.clone()) }
-                continue
-            }
             let .Some(raw) = py_class_lookup_attr(vm, cid, method) else { continue }
             let func = raw.clone()
             if raw is PyVal.Obj(id) && id < vm.heap.len() {
@@ -2320,7 +2388,7 @@ fn filter_collected(mut vm: Vm, req: PytestFileRequest, mut funcs: Vec<(str, PyV
                     _ => ()
                 }
             }
-            if select_cases(mut vm, req, "${req.module_name}::$name::$method", func, mut cnt)? { let _ = keep.insert(name.clone()) }
+            if select_cases(mut vm, mod_id, req.selection, scope, name, "${req.module_name}::$name::$method", func, mut cnt)? { let _ = keep.insert(name.clone()) }
         }
     }
     classes.retain(|p| keep.contains(p.0))
@@ -2328,7 +2396,7 @@ fn filter_collected(mut vm: Vm, req: PytestFileRequest, mut funcs: Vec<(str, PyV
 }
 
 test "exitfirst stops on errors and failures and lets skips pass" {
-    let cnt = PytestRunCounters { selection: btest.TestSelection { exitfirst: true }, path: "", passed: 0, failed: 0, errors: 0, skipped: 0, outcomes: [] }
+    let cnt = PytestRunCounters { selection: btest.TestSelection { exitfirst: true }, passed: 0, failed: 0, errors: 0, skipped: 0, outcomes: [] }
     pytest_record_outcome(mut cnt, "skip", "skip", 0, "")
     assert !stopped(cnt)
     pytest_record_outcome(mut cnt, "error", "error", 0, "")
@@ -2347,7 +2415,6 @@ fn stopped(cnt: PytestRunCounters) -> bool {
 struct PytestRunCounters {
     selected: Map<str, Vec<ParamCase>> = Map.new<str, Vec<ParamCase>>()
     selection: btest.TestSelection
-    path: str
     passed: u64
     failed: u64
     errors: u64
@@ -2522,8 +2589,9 @@ fn pytest_run_top_funcs(
         for pc in cases {
             let tid = if pc.id_suffix.is_empty() { "${req.module_name}::$fname" } else { "${req.module_name}::$fname[${pc.id_suffix}]" }
             if stopped(cnt) { break }
-            if is_skip {
-                pytest_record_outcome(mut cnt, tid, "skip", 0, skip_reason)
+            let (case_skip, case_xfail) = case_marks(vm, pc)
+            if is_skip || case_skip.is_some() {
+                pytest_record_outcome(mut cnt, tid, "skip", 0, case_skip ?? skip_reason)
                 continue
             }
             let mt0 = btest.shim.Shim.now_ns()
@@ -2578,7 +2646,7 @@ fn pytest_run_top_funcs(
             }
             teardown_scope(mut vm, mut fn_scope, mut cnt, tid)
             pytest_tx_test_exit(mut vm, tx_sp)
-            if is_xfail {
+            if is_xfail || case_xfail {
                 if status == "fail" || status == "error" { status = "xfail"; detail = "" }
                 else if status == "pass" && xfail_strict { status = "fail"; detail = "XPASS(strict)" }
             }
@@ -2714,14 +2782,15 @@ fn pytest_run_test_classes(
             }
             let m_skip = cls_skip || py_truthy(vm, get_func_or_obj_attr(vm, mval, "_pytest_skip") ?? PyVal.Bool(false))
             let m_skip_reason = if cls_skip { cls_skip_reason } else { py_str(vm, get_func_or_obj_attr(vm, mval, "_pytest_skip_reason") ?? PyVal.Str("skipped")) }
-            let m_xfail = py_truthy(vm, get_func_or_obj_attr(vm, mval, "_pytest_xfail") ?? PyVal.Bool(false))
+            let m_xfail = py_truthy(vm, get_func_or_obj_attr(vm, PyVal.Obj(cid), "_pytest_xfail") ?? PyVal.Bool(false)) || py_truthy(vm, get_func_or_obj_attr(vm, mval, "_pytest_xfail") ?? PyVal.Bool(false))
             let pnames = func_param_names(vm, mval, !is_static)
 
             for pc in cases {
                 let tid = if pc.id_suffix.is_empty() { "$mod_label::$cls_name::$mname" } else { "$mod_label::$cls_name::$mname[${pc.id_suffix}]" }
                 if stopped(cnt) { break }
-                if m_skip {
-                    pytest_record_outcome(mut cnt, tid, "skip", 0, m_skip_reason)
+                let (case_skip, case_xfail) = case_marks(vm, pc)
+                if m_skip || case_skip.is_some() {
+                    pytest_record_outcome(mut cnt, tid, "skip", 0, case_skip ?? m_skip_reason)
                     continue
                 }
                 let mt0 = btest.shim.Shim.now_ns()
@@ -2788,7 +2857,7 @@ fn pytest_run_test_classes(
                 }
                 teardown_scope(mut vm, mut fn_scope, mut cnt, tid)
                 pytest_tx_test_exit(mut vm, tx_sp)
-                if m_xfail && (status == "fail" || status == "error") { status = "xfail"; detail = "" }
+                if (m_xfail || case_xfail) && (status == "fail" || status == "error") { status = "xfail"; detail = "" }
                 let mdur_us: u64 = if btest.shim.Shim.now_ns() > mt0 { ((btest.shim.Shim.now_ns() - mt0) / 1000).to_u64() } else { 0 }
                 pytest_record_outcome(mut cnt, tid, status, mdur_us, detail)
             }
@@ -2925,11 +2994,12 @@ fn pytest_run_module(
 
     let mod_scope = scope_state_new_at(vm.pg_conns.len())
     let ses_scope = scope_state_new_at(vm.pg_conns.len())
-    let cnt = PytestRunCounters { selection: req.selection.clone(), path: req.rel_path.clone(), passed: 0, failed: 0, errors: 0, skipped: 0, outcomes: [] }
+    let cnt = PytestRunCounters { selection: req.selection.clone(), passed: 0, failed: 0, errors: 0, skipped: 0, outcomes: [] }
 
     let fallback: Option<str> = .None
+    apply_pytestmark(mut vm, mod_id, top_funcs, test_classes)
     if !req.selection.expr.is_empty() {
-        match filter_collected(mut vm, req, mut top_funcs, mut test_classes, mut cnt) {
+        match filter_collected(mut vm, mod_id, req, mut top_funcs, mut test_classes, mut cnt) {
             .Ok(_) => ()
             .Err(VmErr.Unsupported(reason)) => return BpyModuleOutcome.Fallback(reason)
             .Err(VmErr.PyExc(ex)) => return pytest_make_import_err(req, t0, "collection", format_py_exception(vm, ex))

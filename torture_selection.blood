@@ -18,6 +18,144 @@ fn selection_probe(exe: str, root: str, args: Vec<str>, code: u8, want: Vec<str>
     ""
 }
 
+// Files that a split could turn from red to green, or from green to red. Each has 40 tests more than shown.
+fn selection_split_probes(exe: str, root: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.write_text("$root/tests/shared.py", "items = []\n")?
+    std.sys.write_text("$root/tests/basecase.py", "import unittest\nseen = []\nclass TestCase(unittest.TestCase):\n    def tearDown(self): seen.append(1)\n")?
+    let fill = ""
+    for i in 100u64..140 { fill.push("    def test_$i(self): pass\n") }
+    let cls = "class Case(unittest.TestCase):\n"
+    let red = "pass=41  fail=1  error=0  skip=0"
+    let cases: Vec<(str, str, str, str)> = [
+        ("class attribute", "import unittest\n$cls", "    def test_0(self): Case.leak = 1\n    def test_z(self): self.assertFalse(hasattr(Case, 'leak'))\n", ""),
+        ("type(self)", "import unittest\n$cls", "    def test_0(self): type(self).leak = 1\n    def test_z(self): self.assertFalse(hasattr(self, 'leak'))\n", ""),
+        ("helper module", "import unittest\nimport shared\n$cls", "    def test_0(self): shared.items.append(1)\n    def test_z(self): self.assertEqual(shared.items, [])\n", ""),
+        ("import in a body", "import unittest\n$cls", "    def test_0(self):\n        import shared\n        shared.items.append(1)\n    def test_z(self):\n        import shared\n        self.assertEqual(shared.items, [])\n", ""),
+        ("patched library", "import unittest\nimport json\n$cls", "    def test_0(self): json.loads = len\n    def test_z(self): self.assertEqual(json.loads('10'), 10)\n", ""),
+        ("default argument", "import unittest\n$cls", "    def test_0(self, n=[]):\n        n.append(1)\n        self.assertEqual(len(n), 1)\n    def test_z(self): self.test_0()\n", ""),
+        ("base class in disguise", "import unittest\nimport basecase\nclass Case(basecase.TestCase):  # (unittest.TestCase):\n", "    def test_0(self): pass\n    def test_z(self): self.assertEqual(basecase.seen, [])\n", ""),
+        ("renamed import", "import basecase as unittest\n$cls", "    def test_0(self): pass\n    def test_z(self): self.assertEqual(unittest.seen, [])\n", ""),
+        ("repeated name", "import unittest\n$cls", "    def test_0(self): pass\n    def test_100(self): pass\n", "pass=41  fail=0  error=0  skip=0"),
+        ("inherited tests", "import unittest\nclass TestCase(unittest.TestCase):\n    def test_base(self): pass\nclass Case(TestCase):\n", "    def test_0(self): pass\n", "pass=43  fail=0  error=0  skip=0"),
+    ]
+    for (name, head, tests, want) in cases {
+        std.sys.write_text("$root/tests/test_split.py", "$head$fill$tests")?
+        let probe = selection_probe(exe, root, ["test_split", "--engine", "embed", "--jobs", "4", "--no-cache"], if want.is_empty() { 1 } else { 0 }, ["jobs=1", if want.is_empty() { red.clone() } else { want.clone() }])?
+        if !probe.is_empty() { return "$name: $probe" }
+    }
+    // A repository file that replaces an allowed module.
+    std.sys.write_text("$root/tests/heapq.py", "seen = []\n")?
+    std.sys.write_text("$root/tests/test_split.py", "import unittest, heapq\n$cls$fill")?
+    let probe = selection_probe(exe, root, ["test_split", "--engine", "embed", "--jobs", "4", "--no-cache"], 0, ["jobs=1", "pass=40"])?
+    std.sys.Fs.remove("$root/tests/heapq.py")?
+    if !probe.is_empty() { return "replaced module: $probe" }
+    ""
+}
+
+// `-k` compares names, marks and attributes like pytest, in every engine and in the isolated child.
+fn selection_name_probes(exe: str, root: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.write_text("$root/tests/test_marks.py", """
+import pytest
+import unittest
+@pytest.mark.slow
+def test_login_slow(): assert False
+def test_login(): pass
+def test_flag(): pass
+test_flag.nightly = True
+@pytest.mark.parametrize('n', [pytest.param(1, id='a-1'), pytest.param(2, marks=pytest.mark.weekly), pytest.param(3, marks=pytest.mark.skip(reason='no'))])
+def test_case(n): assert n == 1
+@pytest.mark.db("main")
+class TestStore:
+    def test_read(self): pass
+    @pytest.mark.slow
+    def test_write(self): assert False
+class CartCase(unittest.TestCase):
+    def test_add(self): self.fail('not selected')
+    def test_remove(self): pass
+""")?
+    let picks: Vec<(str, u8, str)> = [
+        ("login and not slow", 0, "pass=1  fail=0  error=0  skip=0"), ("slow", 1, "pass=0  fail=2  error=0  skip=0"),
+        ("db and not slow", 0, "pass=1  fail=0"), ("nightly", 0, "pass=1  fail=0"), ("weekly", 1, "pass=0  fail=1"),
+        ("cart and not add", 0, "pass=1  fail=0"), ("case[a-1]", 0, "pass=1  fail=0"), ("test_case", 1, "pass=1  fail=1  error=0  skip=1"),
+        ("tests and cartcase and remove", 0, "pass=1  fail=0"), ("not (login or case or (store and write))", 0, "pass=2  fail=0"),
+        ("CartCase.test_remove", 5, "no tests collected"), ("::", 5, "no tests collected"), ("test_or", 5, "no tests collected"),
+        ("login,cart", 2, "unexpected character ','"), ("login;", 2, "unexpected character ';'"),
+    ]
+    for (expr, code, want) in picks {
+        let probe = selection_probe(exe, root, ["pytest", "tests/test_marks.py", "--engine", "bpy", "-k", expr.clone()], code, [want.clone()])?
+        if !probe.is_empty() { return probe }
+    }
+    // The first file needs its own process, and only the child can apply the filter there.
+    std.sys.write_text("$root/tests/test_proc.py", "import os, unittest\nclass Case(unittest.TestCase):\n    def test_a(self): os.kill(os.getpid(), 0)\n    def test_b(self): self.fail('one')\n    def test_c(self): self.fail('two')\n")?
+    std.sys.write_text("$root/tests/test_leave.py", "import os, unittest\nclass Case(unittest.TestCase):\n    def test_a(self): self.fail('lost')\n    def test_b(self): os._exit(0)\n")?
+    let runs: Vec<(Vec<str>, u8, str)> = [
+        (["test_proc", "-k", "test_a"], 0, "pass=1  fail=0"), (["test_proc", "-x"], 1, "pass=1  fail=1"),
+        (["test_proc", "-k", "PROC and not test_a"], 1, "pass=0  fail=2"), (["test_leave", "-k", "test_b"], 1, "called os._exit"),
+        (["test_leave", "--engine", "embed", "--no-cache"], 1, "called os._exit"),
+    ]
+    for (args, code, want) in runs {
+        let probe = selection_probe(exe, root, args, code, [want.clone()])?
+        if !probe.is_empty() { return probe }
+    }
+    let off = ["BTEST_OFF=1", exe.clone(), "run", "test_proc"]
+    for (extra, want) in [("-x", "failures=1"), ("-k test_a", "cannot apply -k")] {
+        let cmd = std.sys.argv_command(["env"])
+        for a in off { std.sys.arg(mut cmd, a) }
+        for a in extra.split(" ") { std.sys.arg(mut cmd, a) }
+        cmd.cwd = root.clone()
+        cmd.stdout = .Capture
+        cmd.stderr = .Capture
+        let r = std.sys.Process.run_status(cmd)?
+        if r.status != (std.sys.Exit.Code { code: 1 }) || !r.stderr.contains(want) { return "BTEST_OFF $extra: ${r.stderr}" }
+    }
+    ""
+}
+
+fn make_link(to: str, path: str) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Process.run_status(std.sys.argv_command(["ln", "-s", to.clone(), path.clone()]))?.status == (std.sys.Exit.Code { code: 0 })
+}
+
+// A cached pass must end when any file behind it changes: through links and through every import form.
+fn selection_cache_probes(exe: str, root: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let test_src = "import unittest\nclass Case(unittest.TestCase):\n    def test_a(self): self.assertEqual(V, 1)\n"
+    std.sys.Fs.make_dir_all("$root/pkg")?
+    std.sys.Fs.make_dir_all("$root/far")?
+    std.sys.write_text("$root/pkg/__init__.py", "")?
+    std.sys.write_text("$root/pkg/star.py", "from .value import *\n")?
+    for (to, link) in [("../far/linked.py", "tests/test_linked.py"), ("far", "near")] {
+        if !make_link(to, "$root/$link")? { return "cannot link $link" }
+    }
+    let cases: Vec<(str, str, str)> = [
+        ("test_linked", "far/linked.py", "V = 1\n$test_src"),
+        ("test_dep", "pkg/value.py", "from pkg.value import (\n    V,\n)\n$test_src"),
+        ("test_dep", "pkg/value.py", "from pkg import (\n    value,\n)\nV = value.V\n$test_src"),
+        ("test_dep", "pkg/value.py", "import os; import pkg.value\nV = pkg.value.V\n$test_src"),
+        ("test_dep", "pkg/value.py", "from pkg.star import V\n$test_src"),
+        ("test_dep", "far/value.py", "from near import value\nV = value.V\n$test_src"),
+        ("test_dep", "pkg/value.py", "import runpy\nV = runpy.run_path('pkg/value.py')['V']\n$test_src"),
+    ]
+    for (name, dep, src) in cases {
+        let linked = name == "test_linked"
+        std.sys.write_text("$root/$dep", if linked { src.clone() } else { "V = 1\n" })?
+        if !linked { std.sys.write_text("$root/tests/$name.py", src)? }
+        for want in ["executed=1", "from cache"] {
+            let probe = selection_probe(exe, root, [name.clone(), "--engine", "embed"], 0, [want.clone()])?
+            if !probe.is_empty() { return "$dep: $probe" }
+        }
+        std.sys.write_text("$root/$dep", if linked { src.replace("V = 1", "V = 22") } else { "V = 22\n" })?
+        let probe = selection_probe(exe, root, [name.clone(), "--engine", "embed"], 1, ["pass=0  fail=1"])?
+        if !probe.is_empty() { return "stale pass after a change of $dep: $probe" }
+    }
+    std.sys.Fs.make_dir_all("$root/ci")?
+    std.sys.write_text("$root/ci/darwin-only", "root test_items\n")?
+    if !make_link(root, "$root/far/again")? { return "cannot link the repository" }
+    for path in ["tests/test_items.py", "tests//test_items.py", "tests/../tests/test_items.py", "$root/far/again/tests/test_items.py"] {
+        let probe = selection_probe(exe, root, [path.clone(), "--platform", "linux"], 2, ["does not run on linux"])?
+        if !probe.is_empty() { return probe }
+    }
+    ""
+}
+
 fn run_torture_35(exe: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
     let tmp = std.r#test.TempDir.with_prefix("btest-selection-")?
     defer std.r#test.TempDir.close_quiet(move tmp)
@@ -95,5 +233,9 @@ fn run_torture_35(exe: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env,
         if r.status != (std.sys.Exit.Code { code: 1 }) || view.modules_executed == 0 || view.modules_executed > 2
             || view.tests_passed != 0 || view.tests_failed != view.modules_executed { return .Err("$sub failed to stop the queue: ${r.stdout}") }
     }
-    .Ok("120 tests, shard three defect, shared setup, -k, -x, cache and parallel stop")
+    probe = selection_split_probes(exe, root)?
+    if probe.is_empty() { probe = selection_name_probes(exe, root)? }
+    if probe.is_empty() { probe = selection_cache_probes(exe, root)? }
+    if !probe.is_empty() { return .Err(probe) }
+    .Ok("shard defects, 11 files that must stay whole, -k names and marks, -x, stale cache, links and parallel stop")
 }

@@ -1763,6 +1763,26 @@ def _import_dirs(repo):
     return [p for p in dirs if os.path.isdir(p)]
 
 
+_BTEST_PID = os.getpid()
+
+
+def _guard_process_exit(name):
+    # Tests share this process. Leaving it early would report status 0 for a run without results.
+    original = getattr(os, name)
+
+    def leave(*args):
+        if os.getpid() == _BTEST_PID:
+            os.write(2, f"btest: a test called os.{name}, so this run has no result\n".encode())
+            _ORIG_OS__EXIT(1)
+        return original(*args)
+    return leave
+
+
+_ORIG_OS__EXIT = os._exit
+for _name in ("_exit", "execv", "execve"):
+    setattr(os, _name, _guard_process_exit(_name))
+
+
 def _handle_configure(req):
     _activate_venv(req.get("python_exe", ""))
     _capture_isolated_syspath()
@@ -1794,9 +1814,76 @@ _MODULE_ISOLATE_TOKENS = (
     "ctypes.pythonapi",
 )
 
-_ISOLATED_MOD_RUNNER = r'''
+# Shared by this interpreter and by the child of `_run_module_isolated_child`.
+_SELECT_SOURCE = r'''
+import unittest
+
+def _marks(owner):
+    try:
+        marks = vars(owner).get("pytestmark", ())
+    except TypeError:
+        return []
+    marks = marks if isinstance(marks, (list, tuple)) else (marks,)
+    return [getattr(getattr(m, "mark", m), "name", "") for m in marks]
+
+def _keyword_names(test, plan, shared):
+    # pytest compares each name on its own: directories, file, class, method, marks, attributes.
+    import sys
+    cls = type(test)
+    if cls not in shared:
+        names = [*plan["scope"], cls.__name__]
+        for owner in (sys.modules.get(cls.__module__), *cls.__mro__):
+            names += _marks(owner)
+        shared[cls] = [str(n).lower() for n in names]
+    method = getattr(test, "_testMethodName", "")
+    func = getattr(cls, method, None)
+    func = getattr(func, "__func__", func)
+    names = [method, *_marks(func)]
+    names += [k for k in getattr(func, "__dict__", ()) if not k.startswith("_") and k != "pytestmark"]
+    return shared[cls] + [str(n).lower() for n in names]
+
+def _wanted(test, plan, index, shared):
+    if type(test).__module__ == "unittest.loader":
+        return True  # an import error or a skipped module
+    if index % plan["parts"] != plan["part"]:
+        return False
+    program = plan["selection"]["program"]
+    if not program:
+        return True
+    names = _keyword_names(test, plan, shared)
+    stack = []
+    for op in program:
+        if op.startswith("="):
+            stack.append(any(op[1:] in n for n in names))
+        elif op == "not":
+            stack.append(not stack.pop())
+        else:
+            b, a = stack.pop(), stack.pop()
+            stack.append((a and b) if op == "and" else (a or b))
+    return stack == [True]
+
+def _select(suite, plan, seen, shared):
+    kept = []
+    for test in suite:
+        if isinstance(test, unittest.BaseTestSuite):
+            _select(test, plan, seen, shared)
+        else:
+            seen[0] += 1
+            if not _wanted(test, plan, seen[0] - 1, shared):
+                continue
+        kept.append(test)
+    suite._tests = kept
+
+def _apply_plan(suite, result, plan):
+    if plan["parts"] > 1 or plan["selection"]["program"]:
+        _select(suite, plan, [0], {})
+    result.failfast = plan["selection"]["exitfirst"]
+'''
+exec(_SELECT_SOURCE, globals())
+
+_ISOLATED_MOD_RUNNER = _SELECT_SOURCE + r'''
 import io, json, os, sys, time, traceback, unittest
-repo, m = sys.argv[1], sys.argv[2]
+repo, m, plan = sys.argv[1:4]
 sys.argv = ["unittest", m]
 os.chdir(repo)
 for p in (os.path.join(repo, "tests"), repo):
@@ -1847,6 +1934,7 @@ outcomes = []
 try:
     suite = unittest.TestLoader().loadTestsFromName(m)
     res = R()
+    _apply_plan(suite, res, json.loads(plan))
     suite.run(res)
     outcomes = res.outcomes
     for o in outcomes:
@@ -1895,7 +1983,7 @@ def _module_needs_isolated_child(repo, mod_name):
     return False
 
 
-def _run_module_isolated_child(repo, mod_name, home_dir, cow_dir):
+def _run_module_isolated_child(repo, mod_name, home_dir, cow_dir, plan):
     t0 = time.monotonic_ns()
     child_env = dict(os.environ)
     if home_dir:
@@ -1903,7 +1991,7 @@ def _run_module_isolated_child(repo, mod_name, home_dir, cow_dir):
     if cow_dir:
         child_env["BTEST_COW_HOME"] = cow_dir
     pr = _ORIG_RUN(
-        [_BTEST_CFG["python_exe"], "-c", _ISOLATED_MOD_RUNNER, repo, mod_name],
+        [_BTEST_CFG["python_exe"], "-c", _ISOLATED_MOD_RUNNER, repo, mod_name, json.dumps(plan)],
         cwd=repo,
         env=child_env,
         capture_output=True,
@@ -1947,7 +2035,7 @@ def _handle_run_module(req):
     cow_dir = req.get("cow_dir", "")
 
     if _module_needs_isolated_child(repo, mod_name):
-        return _run_module_isolated_child(repo, mod_name, home_dir, cow_dir)
+        return _run_module_isolated_child(repo, mod_name, home_dir, cow_dir, req["filter"])
 
     t0 = time.monotonic_ns()
     stats_before = dict(_BTEST_STATS)
@@ -2006,6 +2094,7 @@ def _handle_run_module(req):
         loader = unittest.TestLoader()
         suite = loader.loadTestsFromName(mod_name)
         res = _BTestResult()
+        _apply_plan(suite, res, req["filter"])
         suite.run(res)
 
         if os.environ.get("PATH", "") != saved_path_env:

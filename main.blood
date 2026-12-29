@@ -1194,6 +1194,8 @@ priv fn resolve_stock_pytest_prefix(repo: str, explicit_python: bool) -> Option<
     .None
 }
 
+const STOCK_PYTEST_FLAGS: str = "-k -x --exitfirst --noconftest --no-conftest --verbose -v --quiet -q"
+
 priv fn run_btest_off_pytest(
     repo: str,
     args: Vec<str>
@@ -1207,23 +1209,19 @@ priv fn run_btest_off_pytest(
     let i: u64 = 1
     while i < args.len() {
         let a = args[i]
-        if a == "--changed-from" || a == "--progress-jsonl" || a == "--repo" || a == "--engine" || a == "--pg-dsn" || a == "--pg-url"
-            || a == "--migrations-dir" || a == "--bpython-bin" || a == "--python"
-            || a == "--pg-image-digest" || a == "--pg-template-name" || a == "--pg-init-sql"
-            || a == "--jobs" || a == "-j" || a == "--cache-dir"
-            || a == "--ledger" || a == "--platform" || a == "--shard" || a == "--timings"
-            || a == "--units-filter"
-        {
-            i += 2
-            continue
+        // Drop the flags that only btest has, with their values. The rest belongs to pytest or its plugins.
+        let name = a.split("=")[0].clone()
+        let own = name.starts_with("-") && !STOCK_PYTEST_FLAGS.split(" ").contains(name)
+        let spec: Option<str> = .None
+        if own {
+            for line in "${flag_table("pytest")}\n${flag_table("shard")}".lines() {
+                let (names, arg, _) = parse_flag_line(line)
+                if names.contains(name) { spec = .Some(arg) }
+            }
         }
-        if a == "--cache-shared" || a == "--pg-pool" || a == "--pg-tx-rollback" || a == "--no-pg-tx-rollback"
-            || a == "--no-cache" || a == "--no-conftest" || a == "--no-fallback"
-            || a == "--strict-blood" || a == "--compact" || a == "--flake-check"
-            || a == "--flake-strict" || a == "--flake-only" || a == "--verify-parity"
-            || a == "--json"
-        {
-            i += 1
+        if a == "--no-conftest" { argv.push("--noconftest"); i += 1; continue }
+        if spec is .Some(arg) {
+            i += if arg.is_empty() || a.contains("=") { 1 } else { 2 }
             continue
         }
         argv.push(a.clone())
@@ -1960,7 +1958,7 @@ priv fn cmd_run_merge_results(
 }
 
 fn checked_repo(path: str) -> Option<str> needs { btest.shim.Shim, std.sys.Fs, std.sys.Stdio } {
-    if (try { std.sys.Fs.stat(path)? }) is .Ok(st) && st.kind == .Dir {
+    if btest.discover.path_kind(path) == .Dir {
         return .Some(btest.shim.get_realpath(path))
     }
     std.sys.Stdio.eprintln("btest: directory not found: $path")
@@ -1996,7 +1994,7 @@ fn chaos_flags(args: Vec<str>) -> Result<ChaosFlags, str> {
 }
 
 /// `BTEST_OFF=1`: stock `python3 -m unittest` with the same modules.
-fn run_btest_off_unittest(repo: str, modules: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+fn run_btest_off_unittest(repo: str, modules: Vec<str>, select: TestSelection) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let cmd_args: Vec<str> = [std.sys.Env.var("BTEST_PYTHON") ?? "python3", "-m", "unittest"]
     for raw in modules {
         let name = module_name(raw, repo)
@@ -2005,6 +2003,9 @@ fn run_btest_off_unittest(repo: str, modules: Vec<str>) -> u8 needs { std.sys.En
     if modules.is_empty() {
         for a in ["discover", "-s", std.path.join(repo, "tests"), "-p", "test_*.py"] { cmd_args.push(a.clone()) }
     }
+    if select.exitfirst { cmd_args.push("-f") }
+    // unittest has no keyword expressions. Run more tests than asked, never fewer, and say so.
+    if !select.expr.is_empty() { std.sys.Stdio.eprintln("btest run: BTEST_OFF=1: stock unittest cannot apply -k '${select.expr}', so all tests of the selected modules run") }
     let cmd = std.sys.argv_command(cmd_args)
     cmd.cwd = repo.clone()
     cmd.stdout = .Inherit
@@ -2058,7 +2059,10 @@ fn cmd_run(args: Vec<str>) -> u8 needs { std.sys.Clock, btest.shim.Shim, std.sys
     let limit = if find_flag(args, "--limit") is .Some(ls) { parse_u64_default(ls, 0) } else { 0 }
     let shard_raw = find_flag(args, "--shard") ?? ""
     let filter = find_flag(args, "--filter") ?? ""
-    let requested = find_flags(args, "--module")
+    let requested: Vec<str> = []
+    for raw in find_flags(args, "--module") { requested.push(canonical_module(raw, repo)) }
+    // The kill switch comes before every check of an engine: stock Python needs none of them.
+    if (std.sys.Env.var("BTEST_OFF") ?? "") == "1" { return run_btest_off_unittest(repo, requested, test_selection(args)) }
     let no_cache = has_flag(args, "--no-cache")
     let no_vexec = has_flag(args, "--no-vexec")
     let no_network = has_flag(args, "--no-network")
@@ -2162,9 +2166,6 @@ fn cmd_run(args: Vec<str>) -> u8 needs { std.sys.Clock, btest.shim.Shim, std.sys
     }
 
     let requested_jobs = job_count(args)
-
-    // Non-negotiable kill switch: BTEST_OFF=1 reverts immediately to stock python3
-    if (std.sys.Env.var("BTEST_OFF") ?? "") == "1" { return run_btest_off_unittest(repo, requested) }
 
     let has_tests_dir = std.sys.Fs.exists(std.path.join(repo, "tests")) catch { std.sys.IoError { .. } => false }
     if !has_tests_dir && requested.is_empty() {
@@ -2279,10 +2280,10 @@ fn cmd_run(args: Vec<str>) -> u8 needs { std.sys.Clock, btest.shim.Shim, std.sys
     }
 
     for idx in uncached_indices {
-        units[idx].filter = btest.py_embed.SuiteFilter { selection: select.clone(), path: units[idx].rel_path.clone() }
+        units[idx].filter = btest.py_embed.SuiteFilter { selection: select.clone(), scope: select.scope(units[idx].rel_path) }
     }
     let extra_jobs = if !strict_blood && !chaos_mode && (requested_engine == btest.engine.EngineKind.Auto || requested_engine == btest.engine.EngineKind.Embed) {
-        plan_shards(mut units, uncached_indices, requested_jobs)
+        plan_shards(repo, mut units, uncached_indices, requested_jobs)
     } else { 0u64 }
     let effective_jobs = std.num.max(1u64, std.num.min(requested_jobs, uncached_indices.len() + extra_jobs))
 
@@ -3230,7 +3231,14 @@ fn collect_py_files_in_dir(repo: str, rel_dir: str, depth: u64, mut out: Vec<str
         std.sys.IoError { .. } => return ()
     }
     for e in entries {
-        if e.kind == .Dir {
+        let linked = e.kind == .Symlink && btest.discover.path_kind(std.path.join(full, e.name)) == .Dir
+        if linked {
+            // pytest follows links to directories. Leave out a link to a directory that contains it.
+            let here = std.path.resolve(full) catch { std.sys.IoError { .. } => continue }
+            let real = std.path.resolve(std.path.join(full, e.name)) catch { std.sys.IoError { .. } => continue }
+            if here == real || here.starts_with("$real/") { continue }
+        }
+        if e.kind == .Dir || linked {
             if !e.name.starts_with(".") && e.name != "__pycache__" && e.name != ".venv" && e.name != "venv" && e.name != "node_modules" {
                 let child = if rel_dir.is_empty() { e.name.clone() } else { "$rel_dir/${e.name}" }
                 collect_py_files_in_dir(repo, child, depth + 1, mut out)
@@ -3547,6 +3555,7 @@ priv fn confirm_red_files(
 }
 
 struct PytestExtraOpts {
+    dirs: Vec<str> = []
     /// Run a red file again with the venv's own pytest before it is reported.
     confirm_red: bool = false
     reference: str
@@ -3693,6 +3702,7 @@ priv fn execute_pytest_units(
         return 2
     }
     let select = test_selection(extra.args)
+    select.dirs = extra.dirs.clone()
     if select.active() && (requested_engine == btest.engine.EngineKind.Bpython || requested_engine == btest.engine.EngineKind.Aot) {
         std.sys.Stdio.eprintln("btest pytest: -k and -x require auto, bpy or embed")
         return 2
@@ -4285,7 +4295,7 @@ fn cmd_pytest(args: Vec<str>) -> u8 needs { std.sys.Clock, btest.shim.Shim, std.
                 return 2
             }
         }
-        let st = std.sys.Fs.stat(path) catch {
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
             std.sys.IoError { .. } => { std.sys.Stdio.eprintln("btest pytest: file or directory not found: $arg"); return 4 }
         }
         if st.kind != .Dir && (st.kind != .File || !path.ends_with(".py")) {
@@ -4373,6 +4383,7 @@ fn cmd_pytest(args: Vec<str>) -> u8 needs { std.sys.Clock, btest.shim.Shim, std.
         jobs,
         PytestExtraOpts {
             reference: find_flag(args, "--changed-from") ?? "",
+            dirs: if repo.starts_with("$base/") { repo[(base.len() + 1)..repo.len()].clone().split("/") } else { [] },
             progress: progress_arg(args),
             confirm_red: has_venv_pytest && requested_engine == btest.engine.EngineKind.Auto && !strict_blood,
             bpython_bin_flag,

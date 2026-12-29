@@ -181,91 +181,111 @@ fn extract_dotted_ident(s: str, start: u64) -> str {
     s[start..end].clone()
 }
 
-fn collect_imports_from_line(trimmed: str, mut seen: Set<str>, mut out: Vec<str>) {
-    if trimmed.starts_with("import ") {
-        let rest = trimmed[7..trimmed.len()].clone()
-        let clean = if (try rest.find("#")) is .Ok(pos) { rest[0..pos].trim() } else { rest.trim() }
-        for item in clean.split(",") {
-            let part = item.trim()
-            if part.is_empty() { continue }
-            let mod_name = extract_dotted_ident(part, 0)
-            if !mod_name.is_empty() && seen.insert(mod_name.clone()) {
-                out.push(mod_name)
-            }
+/// `import a.b` has no names. `from m import x, y` and `from m import *` list them. Leading dots are dropped.
+pub struct ImportStmt {
+    pub module: str
+    pub names: Vec<str>
+    pub from_form: bool
+}
+
+/// The names after `import`, without parentheses, comments and line continuations.
+fn import_tail(content: str, start: u64) -> Vec<str> {
+    let text = ""
+    let depth: u64 = 0
+    let i = start
+    while i < content.len() {
+        let b = content.byte(i)
+        i += 1
+        if b == '#' {
+            while i < content.len() && content.byte(i) != '\n' { i += 1 }
+            continue
         }
-    } else if trimmed.starts_with("from ") {
-        let rest = trimmed[5..trimmed.len()].trim()
-        if (try rest.find(" import ")) is .Ok(imp_pos) {
-            let mod_part = rest[0..imp_pos].trim()
-            let rhs = rest[(imp_pos + 8)..rest.len()].trim()
-            let rhs_clean = if (try rhs.find("#")) is .Ok(hp) { rhs[0..hp].trim() } else { rhs }
-            if !mod_part.is_empty() {
-                let stripped = mod_part
-                while stripped.starts_with(".") {
-                    stripped = stripped[1..stripped.len()].clone()
-                }
-                if !stripped.is_empty() {
-                    if seen.insert(stripped.clone()) {
-                        out.push(stripped.clone())
-                    }
-                    let rhs_inner = rhs_clean.replace("(", "").replace(")", "")
-                    for sym in rhs_inner.split(",") {
-                        let s_ident = extract_ident(sym.trim(), 0)
-                        if !s_ident.is_empty() {
-                            let combined = "$stripped.$s_ident"
-                            if seen.insert(combined.clone()) {
-                                out.push(combined)
-                            }
-                        }
-                    }
-                } else {
-                    let rhs_inner = rhs_clean.replace("(", "").replace(")", "")
-                    for sym in rhs_inner.split(",") {
-                        let s_ident = extract_ident(sym.trim(), 0)
-                        if !s_ident.is_empty() && seen.insert(s_ident.clone()) {
-                            out.push(s_ident)
-                        }
-                    }
-                }
-            }
+        if b == ';' || b == '"' || b == '\'' || (b == '\n' && depth == 0) { break }
+        if b == '\\' {
+            if i < content.len() && content.byte(i) == '\r' { i += 1 }
+            i += 1
+            text.push(" ")
         }
+        else if b == '(' { depth += 1 }
+        else if b == ')' { break }
+        else if b == '\n' || b == '\r' || b == '\t' { text.push(" ") }
+        // Module names resolve in ASCII only.
+        else if b < 128u8 { text.push_byte(b) } else { text.push("?") }
     }
+    text.split(",")
+}
+
+/// Every import statement: also after `;` or `:`, in a string for `exec`, over several lines, or in a
+/// docstring. An extra dependency only repeats a test. A missing one would keep a stale pass.
+pub fn import_statements(content: str) -> Vec<ImportStmt> {
+    let out: Vec<ImportStmt> = []
+    let pos: u64 = 0
+    loop {
+        let at = content.find_from("import", pos) catch { std.NotFound { .. } => break }
+        pos = at + 6
+        if (at > 0 && is_ident_char(content.byte(at - 1))) || pos >= content.len() || is_ident_char(content.byte(pos)) { continue }
+        let start = at
+        while start > 0 {
+            let b = content.byte(start - 1)
+            if b == ';' || b == ':' || b == '"' || b == '\'' || b == '#' { break }
+            if b == '\n' && !(start > 1 && content.byte(start - 2) == '\\') { break }
+            start -= 1
+        }
+        if start > 0 && content.byte(start - 1) == '#' { continue }
+        let head = content[start..at].clone().replace("\\", " ").replace("\n", " ").replace("\t", " ").trim()
+        if head.is_empty() {
+            for part in import_tail(content, pos) {
+                let name = extract_dotted_ident(part.trim(), 0)
+                if !name.is_empty() { out.push(ImportStmt { module: name, names: [], from_form: false }) }
+            }
+            continue
+        }
+        if !head.starts_with("from ") && !head.starts_with("from.") { continue }
+        let name = head[4..head.len()].clone().replace(" ", "")
+        while name.starts_with(".") { name = name[1..name.len()].clone() }
+        if extract_dotted_ident(name, 0) != name { continue }
+        let names: Vec<str> = []
+        for part in import_tail(content, pos) {
+            let t = part.trim()
+            let sym = if t == "*" { "*" } else { extract_ident(t, 0) }
+            if !sym.is_empty() { names.push(sym) }
+        }
+        out.push(ImportStmt { module: name, names, from_form: true })
+    }
+    out
 }
 
 pub fn extract_python_imports(content: str) -> Vec<str> {
     let seen = Set.new<str>()
     let out: Vec<str> = []
-    let in_triple_single = false
-    let in_triple_double = false
-
-    for line in content.lines() {
-        let trimmed = line.trim()
-        let has_dq = trimmed.contains("\"\"\"")
-        let has_sq = trimmed.contains("'''")
-        if in_triple_double {
-            if has_dq && count_sub(trimmed, "\"\"\"") % 2 == 1 { in_triple_double = false }
-            continue
+    for st in import_statements(content) {
+        let keys: Vec<str> = []
+        if !st.module.is_empty() { keys.push(st.module.clone()) }
+        for n in st.names {
+            if n != "*" { keys.push(if st.module.is_empty() { n.clone() } else { "${st.module}.$n" }) }
         }
-        if in_triple_single {
-            if has_sq && count_sub(trimmed, "'''") % 2 == 1 { in_triple_single = false }
-            continue
-        }
-        if trimmed.is_empty() || trimmed.starts_with("#") {
-            continue
-        }
-        if has_dq && count_sub(trimmed, "\"\"\"") % 2 == 1 {
-            in_triple_double = true
-            continue
-        }
-        if has_sq && count_sub(trimmed, "'''") % 2 == 1 {
-            in_triple_single = true
-            continue
-        }
-        if trimmed.starts_with("import ") || trimmed.starts_with("from ") {
-            collect_imports_from_line(trimmed, mut seen, mut out)
-        }
+        for k in keys { if seen.insert(k.clone()) { out.push(k.clone()) } }
     }
     out
+}
+
+test "imports are found in every form that Python accepts" {
+    for (src, want) in [
+        ("import a, b.c as d  # import no\n", "a b.c"), ("from pkg import (\n    mod,  # note, (x)\n    other as o,\n)\n", "pkg pkg.mod pkg.other"),
+        ("from pkg import a, \\\n    b\n", "pkg pkg.a pkg.b"), ("import os, \\\n  pkg.mod\n", "os pkg.mod"), ("x = 1; import a\n", "a"),
+        ("if x: from a import b\n", "a a.b"), ("try: import a\nexcept ImportError: import b", "a b"), ("import\ta\n", "a"),
+        ("from . import (\n  mod,\n)\nfrom ..up.x import *\n", "mod up.x"), ("exec(\"import a\")\n", "a"), ("Q = '\"\"\"'\nimport a\n", "a"),
+        ("# import a\nimportlib = 1\nreimport = 2\nwe import b\n", ""), ("from \\\n  a import b\n", "a a.b"), ("import a, \u{e5}.b\nimport c", "a c"),
+    ] {
+        let got = std.text.join(extract_python_imports(src), " ")
+        assert got == want
+    }
+}
+
+/// Whether the code can run or read repository sources that no import statement names.
+pub fn reads_sources(content: str) -> bool {
+    for mark in ["runpy", "pkgutil", "exec(", ".py\"", ".py'"] { if content.contains(mark) { return true } }
+    false
 }
 
 pub fn uses_subprocess_api(content: str) -> bool {
@@ -292,8 +312,6 @@ pub fn scan_python_module(stem: str, rel_path: str, content: str, hash: u64, pla
     let _ = known_bases.insert("IsolatedAsyncioTestCase")
 
     let tests: Vec<str> = []
-    let imports: Vec<str> = []
-    let seen_imports = Set.new<str>()
     let in_test_class = false
     let class_indent: u64 = 0
     let current_class = ""
@@ -324,10 +342,6 @@ pub fn scan_python_module(stem: str, rel_path: str, content: str, hash: u64, pla
         if has_sq && count_sub(trimmed, "'''") % 2 == 1 {
             in_triple_single = true
             continue
-        }
-
-        if trimmed.starts_with("import ") || trimmed.starts_with("from ") {
-            collect_imports_from_line(trimmed, mut seen_imports, mut imports)
         }
 
         let indent = leading_spaces(line)
@@ -378,7 +392,7 @@ pub fn scan_python_module(stem: str, rel_path: str, content: str, hash: u64, pla
         hash,
         test_count: tests.len(),
         tests,
-        imports,
+        imports: extract_python_imports(content),
     }
 }
 
@@ -466,6 +480,11 @@ pub fn discover_repo_parallel(repo: str, platform: str) -> DiscoverReport needs 
     discover_selected(repo, platform, [])?
 }
 
+/// The kind of a path after its links. A missing path or a broken link is `Other`.
+pub fn path_kind(path: str) -> std.sys.FileKind needs { std.sys.Fs } {
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) { .Ok(st) => st.kind, .Err(_) => .Other }
+}
+
 // Explicit requests still go through the same platform manifest and sorted work list.
 pub fn discover_selected(repo: str, platform: str, names: Vec<str>) -> DiscoverReport needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     let tests_dir = std.path.join(repo, "tests")
@@ -479,7 +498,7 @@ pub fn discover_selected(repo: str, platform: str, names: Vec<str>) -> DiscoverR
     } else {
         for n in names {
             if !n.starts_with("test_") || n.contains("/") || n.contains(".") || stems.contains(n) { continue }
-            if (try std.sys.Fs.stat(std.path.join(tests_dir, "$n.py"))) is .Ok(st) && st.kind == .File {
+            if path_kind(std.path.join(tests_dir, "$n.py")) == .File {
                 stems.push(n.clone())
             }
         }

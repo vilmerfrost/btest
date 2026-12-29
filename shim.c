@@ -2018,25 +2018,6 @@ BTEST_EXPORT int32_t btest_clone_dir(
 typedef void PyObj;
 typedef ptrdiff_t PySsizeT;
 
-// CPython's public PyMethodDef ABI. The shim uses dynamic symbols throughout.
-typedef struct {
-    const char *name;
-    PyObj *(*call)(PyObj *, PyObj *);
-    int flags;
-    const char *doc;
-} BtestMethod;
-typedef PyObj *(*fn_PyObject_GetAttrString)(PyObj *, const char *);
-typedef int (*fn_PyObject_SetAttrString)(PyObj *, const char *, PyObj *);
-typedef PyObj *(*fn_PyObject_CallObject)(PyObj *, PyObj *);
-typedef PyObj *(*fn_PyObject_CallMethod)(PyObj *, const char *, const char *, ...);
-typedef int (*fn_PyObject_IsInstance)(PyObj *, PyObj *);
-typedef PyObj *(*fn_PyTuple_GetItem)(PyObj *, PySsizeT);
-typedef PyObj *(*fn_PyList_New)(PySsizeT);
-typedef PySsizeT (*fn_PyList_Size)(PyObj *);
-typedef PyObj *(*fn_PyList_GetItem)(PyObj *, PySsizeT);
-typedef int (*fn_PyList_Append)(PyObj *, PyObj *);
-typedef PyObj *(*fn_PyCFunction_NewEx)(BtestMethod *, PyObj *, PyObj *);
-typedef PyObj *(*fn_PyInstanceMethod_New)(PyObj *);
 typedef void (*fn_Py_InitializeEx)(int);
 typedef int (*fn_Py_IsInitialized)(void);
 typedef int (*fn_Py_FinalizeEx)(void);
@@ -2058,18 +2039,6 @@ typedef void (*fn_PyErr_Clear)(void);
 static struct {
     void *dl;
     int ready;
-    fn_PyObject_GetAttrString PyObject_GetAttrString;
-    fn_PyObject_SetAttrString PyObject_SetAttrString;
-    fn_PyObject_CallObject PyObject_CallObject;
-    fn_PyObject_CallMethod PyObject_CallMethod;
-    fn_PyObject_IsInstance PyObject_IsInstance;
-    fn_PyTuple_GetItem PyTuple_GetItem;
-    fn_PyList_New PyList_New;
-    fn_PyList_Size PyList_Size;
-    fn_PyList_GetItem PyList_GetItem;
-    fn_PyList_Append PyList_Append;
-    fn_PyCFunction_NewEx PyCFunction_NewEx;
-    fn_PyInstanceMethod_New PyInstanceMethod_New;
     fn_Py_InitializeEx Py_InitializeEx;
     fn_Py_IsInitialized Py_IsInitialized;
     fn_Py_FinalizeEx Py_FinalizeEx;
@@ -2127,18 +2096,6 @@ BTEST_EXPORT int32_t btest_py_init(
     } \
 } while (0)
 
-    LOAD_SYM(PyObject_GetAttrString, "PyObject_GetAttrString");
-    LOAD_SYM(PyObject_SetAttrString, "PyObject_SetAttrString");
-    LOAD_SYM(PyObject_CallObject, "PyObject_CallObject");
-    LOAD_SYM(PyObject_CallMethod, "PyObject_CallMethod");
-    LOAD_SYM(PyObject_IsInstance, "PyObject_IsInstance");
-    LOAD_SYM(PyTuple_GetItem, "PyTuple_GetItem");
-    LOAD_SYM(PyList_New, "PyList_New");
-    LOAD_SYM(PyList_Size, "PyList_Size");
-    LOAD_SYM(PyList_GetItem, "PyList_GetItem");
-    LOAD_SYM(PyList_Append, "PyList_Append");
-    LOAD_SYM(PyCFunction_NewEx, "PyCFunction_NewEx");
-    LOAD_SYM(PyInstanceMethod_New, "PyInstanceMethod_New");
     LOAD_SYM(Py_InitializeEx, "Py_InitializeEx");
     LOAD_SYM(Py_IsInitialized, "Py_IsInitialized");
     LOAD_SYM(Py_FinalizeEx, "Py_FinalizeEx");
@@ -2269,100 +2226,6 @@ BTEST_EXPORT int32_t btest_py_call(
 
     if (out_len) *out_len = (uint64_t)rlen;
     return 0;
-}
-
-// Only the single-threaded embed worker owns this interpreter. Borrow the Blood
-// buffers for one dispatch and restore TestSuite.run before any test executes.
-extern int32_t btest_match_id(const unsigned char *, size_t, const unsigned char *, size_t, uint64_t);
-typedef struct {
-    PyObj *suite_class, *original;
-    const unsigned char *filter;
-    size_t len;
-    int first, entered;
-    uint64_t index;
-} SuitePlan;
-static _Thread_local SuitePlan *active_suite;
-
-static int filter_suite(PyObj *suite, SuitePlan *plan, unsigned depth) {
-    if (depth > 128) return -1;
-    PyObj *tests = g_py.PyObject_GetAttrString(suite, "_tests");
-    if (!tests) return -1;
-    PyObj *kept = g_py.PyList_New(0);
-    PySsizeT n = g_py.PyList_Size(tests);
-    int rc = -1;
-    if (!kept || n < 0) goto done;
-    for (PySsizeT i = 0; i < n; ++i) {
-        PyObj *test = g_py.PyList_GetItem(tests, i);
-        if (!test) goto done;
-        int nested = g_py.PyObject_IsInstance(test, plan->suite_class);
-        if (nested < 0) goto done;
-        if (nested) {
-            if (filter_suite(test, plan, depth + 1) != 0) goto done;
-        } else {
-            PyObj *id = g_py.PyObject_CallMethod(test, "id", NULL);
-            if (!id) goto done;
-            PySsizeT len = 0;
-            const char *name = g_py.PyUnicode_AsUTF8AndSize(id, &len);
-            int match = name ? btest_match_id(plan->filter, plan->len, (const unsigned char *)name, (size_t)len, plan->index++) : -1;
-            g_py.Py_DecRef(id);
-            if (match < 0) goto done;
-            if (!match) continue;
-        }
-        if (g_py.PyList_Append(kept, test) != 0) goto done;
-    }
-    rc = g_py.PyObject_SetAttrString(suite, "_tests", kept);
-done:
-    if (kept) g_py.Py_DecRef(kept);
-    g_py.Py_DecRef(tests);
-    return rc;
-}
-
-static PyObj *run_selected_suite(PyObj *unused, PyObj *args) {
-    (void)unused;
-    SuitePlan *p = active_suite;
-    if (!p || p->entered) return NULL;
-    if (g_py.PyObject_SetAttrString(p->suite_class, "run", p->original) != 0) return NULL;
-    p->entered = 1;
-    PyObj *suite = g_py.PyTuple_GetItem(args, 0);
-    PyObj *result = g_py.PyTuple_GetItem(args, 1);
-    if (!suite || !result) return NULL;
-    if (p->first) {
-        PyObj *one = g_py.PyLong_FromUnsignedLongLong(1);
-        if (!one) return NULL;
-        int rc = g_py.PyObject_SetAttrString(result, "failfast", one);
-        g_py.Py_DecRef(one);
-        if (rc != 0) return NULL;
-    }
-    if (p->len && filter_suite(suite, p, 0) != 0) return NULL;
-    return g_py.PyObject_CallObject(p->original, args);
-}
-
-BTEST_EXPORT int32_t btest_py_selected(const unsigned char *req, size_t n,
-    const unsigned char *filter, size_t len, int32_t first, uint64_t *out_len) {
-    static BtestMethod method = {"run", run_selected_suite, 1 /* METH_VARARGS */, NULL};
-    if (!g_py.ready || active_suite) return -1;
-    PyObj *unittest = g_py.PyImport_AddModule("unittest");
-    PyObj *cls = unittest ? g_py.PyObject_GetAttrString(unittest, "TestSuite") : NULL;
-    PyObj *orig = cls ? g_py.PyObject_GetAttrString(cls, "run") : NULL;
-    PyObj *fn = orig ? g_py.PyCFunction_NewEx(&method, NULL, NULL) : NULL;
-    PyObj *bound = fn ? g_py.PyInstanceMethod_New(fn) : NULL;
-    int rc = -1;
-    if (bound && g_py.PyObject_SetAttrString(cls, "run", bound) == 0) {
-        SuitePlan plan = {cls, orig, filter, len, first, 0, 0};
-        active_suite = &plan;
-        rc = btest_py_call(req, n, out_len);
-        active_suite = NULL;
-        if (!plan.entered) {
-            (void)g_py.PyObject_SetAttrString(cls, "run", orig);
-            rc = -1;
-        }
-    }
-    if (bound) g_py.Py_DecRef(bound);
-    if (fn) g_py.Py_DecRef(fn);
-    if (orig) g_py.Py_DecRef(orig);
-    if (cls) g_py.Py_DecRef(cls);
-    if (g_py.PyErr_Occurred()) g_py.PyErr_Clear();
-    return rc;
 }
 
 BTEST_EXPORT int32_t btest_py_take_resp(unsigned char *out_ptr, size_t out_cap) {

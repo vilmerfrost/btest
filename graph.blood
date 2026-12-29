@@ -35,7 +35,11 @@ pub struct DepGraph {
     pub runtime_inputs_hash: u64
     pub runtime_inputs_sha256: str
     pub sources_sha256: str
+    // False when linked directories hold more files than `LINK_BUDGET`. Such a graph proves nothing.
+    pub complete: bool = true
 }
+
+const LINK_BUDGET: u64 = 20000
 
 @derive(std.Json)
 pub struct CacheRow {
@@ -120,10 +124,26 @@ pub fn is_runtime_input_file(rel: str, name: str) -> bool {
     false
 }
 
+/// The directories that links on the current path lead to, and how many more linked files to accept.
+struct LinkWalk {
+    trail: Vec<str> = []
+    left: u64 = LINK_BUDGET
+}
+
+/// The content of a regular file, also through a link. A link never opens a secret file.
+fn read_input(full: str, limit: u64) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    if (try std.sys.Fs.read_regular_bounded_nofollow(full, limit)) is .Ok(bytes) { return .Some(bytes) }
+    let real = std.path.resolve(full) catch { std.sys.IoError { .. } => return .None }
+    if real == full || is_env_file(std.path.file_name(real) ?? "") { return .None }
+    let linked: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow(real, limit)
+    linked
+}
+
 fn collect_repo_files(
     repo: str,
     rel_dir: str,
     depth: u64,
+    mut links: LinkWalk,
     mut out_py: Vec<str>,
     mut out_rt: Vec<str>
 ) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -137,13 +157,26 @@ fn collect_repo_files(
     for e in entries {
         // Exclude secrets before Python, fixture and migration classification.
         if is_env_file(e.name) { continue }
-        if e.kind == .Dir {
-            if !should_skip_dir(e.name) {
-                let child = if rel_dir.is_empty() { e.name.clone() } else { "$rel_dir/${e.name}" }
-                collect_repo_files(repo, child, depth + 1, mut out_py, mut out_rt)?
+        let rel = if rel_dir.is_empty() { e.name.clone() } else { "$rel_dir/${e.name}" }
+        let kind = if e.kind == .Symlink { btest.discover.path_kind(std.path.join(repo, rel)) } else { e.kind }
+        if kind == .Dir {
+            if should_skip_dir(e.name) { continue }
+            if e.kind != .Symlink {
+                collect_repo_files(repo, rel, depth + 1, mut links, mut out_py, mut out_rt)?
+                continue
             }
-        } else if e.kind == .File {
-            let rel = if rel_dir.is_empty() { e.name.clone() } else { "$rel_dir/${e.name}" }
+            // Follow each link once per path, never into a directory that contains it.
+            let real = std.path.resolve(std.path.join(repo, rel)) catch { std.sys.IoError { .. } => continue }
+            let here = std.path.resolve(full_dir) catch { std.sys.IoError { .. } => continue }
+            if links.trail.contains(real) || here == real || here.starts_with("$real/") || should_skip_dir(std.path.file_name(real) ?? "/") { continue }
+            links.trail.push(real)
+            collect_repo_files(repo, rel, depth + 1, mut links, mut out_py, mut out_rt)?
+            let _ = links.trail.pop() ?? ""
+        } else if kind == .File {
+            if !links.trail.is_empty() {
+                if links.left == 0 { return () }
+                links.left -= 1
+            }
             if e.name.ends_with(".py") {
                 if global_config(rel, e.name) { out_rt.push(rel.clone()) }
                 out_py.push(rel)
@@ -163,11 +196,9 @@ fn scan_runtime_range(repo: str, rels: [str], start: u64, end: u64) -> Vec<(DepE
         let name = std.path.file_name(rel) ?? rel.clone()
         let script = is_script_path(rel, name)
         let limit: u64 = if script { 8388608 } else { std.u64.MAX }
-        let bytes = std.sys.Fs.read_regular_bounded_nofollow(full, limit) catch {
-            std.sys.IoError { .. } => {
-                i += 1
-                continue
-            }
+        let .Some(bytes) = read_input(full, limit) else {
+            i += 1
+            continue
         }
         let binary = false
         if script {
@@ -196,11 +227,9 @@ fn scan_py_range(repo: str, rels: [str], start: u64, end: u64) -> Vec<LocalPyFil
     while i < end {
         let rel = rels[i]
         let full = std.path.join(repo, rel)
-        let bytes = std.sys.Fs.read_regular_bounded_nofollow(full, std.u64.MAX) catch {
-            std.sys.IoError { .. } => {
-                i += 1
-                continue
-            }
+        let .Some(bytes) = read_input(full, std.u64.MAX) else {
+            i += 1
+            continue
         }
         out.push(parse_source(rel, bytes.view_of()))
         i += 1
@@ -308,7 +337,8 @@ fn import_candidates(imp: str) -> Vec<str> {
 pub fn build_selected_graph(repo: str, roots: Vec<str>) -> DepGraph needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     let rels: Vec<str> = []
     let rt_rels: Vec<str> = []
-    collect_repo_files(repo, "", 0, mut rels, mut rt_rels)?
+    let links = LinkWalk {}
+    collect_repo_files(repo, "", 0, mut links, mut rels, mut rt_rels)?
     rels.sort()
     rt_rels.sort()
 
@@ -433,6 +463,7 @@ pub fn build_selected_graph(repo: str, roots: Vec<str>) -> DepGraph needs { std.
         runtime_inputs_hash: rt_hash,
         runtime_inputs_sha256: rt_sha256,
         sources_sha256: std.enc.hex_32(sources.finish()),
+        complete: links.left > 0,
     }
 }
 
@@ -481,6 +512,8 @@ fn source_dep(graph: DepGraph) -> DepEntry {
     DepEntry { path: "<repo_sources>", hash: btest.discover.fnv1a_bytes(std.bytes.of_str(graph.sources_sha256).view_of()) }
 }
 
+/// The cache key of a module and its dependencies. The key is empty when the graph lacks the module, for
+/// example a file outside the repository. Without a key a result is never stored or reused.
 pub fn compute_module_deps(
     graph: DepGraph,
     entry_rel_path: str,
@@ -572,7 +605,7 @@ pub fn compute_module_deps(
 
     let deps: Vec<DepEntry> = Vec.with_capacity<DepEntry>(dep_paths.len())
     let hasher = std.crypto.Sha256.new()
-    hasher.update(std.bytes.of_str("btest-cache-v4-fnhash\0$env_contract\0$os_kernel\0${graph.runtime_inputs_sha256}\0").view_of())
+    hasher.update(std.bytes.of_str("btest-cache-v5-imports\0$env_contract\0$os_kernel\0${graph.runtime_inputs_sha256}\0").view_of())
 
     if subprocess {
         hasher.update(std.bytes.of_str("subprocess\0${graph.sources_sha256}\0").view_of())
@@ -611,7 +644,8 @@ pub fn compute_module_deps(
         }
     }
 
-    (std.enc.hex_32(hasher.finish()), deps)
+    let key = if graph.complete && graph.files.contains(entry_rel_path) { std.enc.hex_32(hasher.finish()) } else { "" }
+    (key, deps)
 }
 
 fn collect_migration_files(base_dir: str, rel_dir: str, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
@@ -773,7 +807,7 @@ pub fn CacheDb.lookup_for_run(
     current_key: str,
     current_deps: Vec<DepEntry>
 ) -> CacheProof needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
-    if !c.disabled {
+    if !c.disabled && !current_key.is_empty() {
         return c.lookup(module, current_key, current_deps) catch {
             bsqlite.Error.Busy => {
                 disable_cache(mut c)
@@ -883,7 +917,7 @@ pub fn CacheDb.record_pass_for_run(
     duration_us: u64,
     now_ns: i64
 ) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
-    if c.disabled { return () }
+    if c.disabled || cache_key.is_empty() { return () }
     c.record_pass(module, cache_key, deps, test_count, duration_us, now_ns) catch {
         bsqlite.Error.Busy => disable_cache(mut c)
         e => fail e

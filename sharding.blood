@@ -1,35 +1,208 @@
 namespace btest
 
-// Only plain TestCase classes with independent methods qualify. Never split a
-// custom loader, shared setup, dynamic class, isolated subprocess or fixture file.
-fn shard_safe(src: str) -> bool {
-    for unsafe in ["setUpModule", "tearDownModule", "setUpClass", "tearDownClass", "setup_module",
-        "teardown_module", "fixture", "load_tests", "addModuleCleanup", "addClassCleanup", "global ",
-        "globals(", "setattr(", "exec(", "subTest(", "sys.modules", "os.environ", "self.__class__",
-        "pthread_sigmask", "os.kill(", "os.fork(", "resource.setrlimit", "multiprocessing", "ctypes",
-        "'''", "\"\"\"", "\t", "\\", ";"] {
-        if src.contains(unsafe) { return false }
+// Splits one unittest module over several workers. A split must never change a result, so a file
+// qualifies only when nothing in it can carry state from one test to the next. This is an allow list:
+// plain TestCase classes, `def test_x(self):` methods, imports of modules without shared state, and
+// method bodies that change only locals and attributes of `self`. Every other shape runs whole.
+
+const PURE_MODULES: str = "unittest time math json re string itertools operator functools collections fractions statistics textwrap base64 hashlib copy bisect heapq struct"
+
+// Names that reach files, the interpreter or objects that outlive one test.
+const SHARED_NAMES: str = "unittest TestCase import global open exec eval compile globals locals vars getattr setattr delattr type super dir input breakpoint exit quit help del class"
+
+// `subTest` reports more results than tests. The others register work that runs after the class.
+const SHARED_ATTRS: str = "addClassCleanup addModuleCleanup doClassCleanups enterClassContext enterModuleContext subTest failureException tzset run debug countTestCases"
+
+fn is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b >= 128u8
+}
+
+/// `line` with the text of its strings and its comment removed. `None` for f-strings, which run code,
+/// and for strings that do not end on this line.
+fn code_only(line: str) -> Option<str> {
+    let out = ""
+    let i: u64 = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == '#' { return .Some(out) }
+        if b != '"' && b != '\'' {
+            // Names outside ASCII are too rare to be worth a second comparison rule.
+            if b >= 128u8 { return .None }
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        let start = out.len()
+        while start > 0 && is_word_byte(out.byte(start - 1)) { start -= 1 }
+        let prefix = out[start..out.len()].lower()
+        if prefix.contains("f") || prefix.contains("t") { return .None }
+        let end = i + 1
+        while end < line.len() && line.byte(end) != b { end += 1 }
+        if end == line.len() { return .None }
+        out.push("''")
+        i = end + 1
     }
-    let in_class = false
+    .Some(out)
+}
+
+/// Only a plain name or `self.name` may be assigned.
+fn assigns_shared(target: str) -> bool {
+    if !target.contains(".") && !target.contains("[") { return false }
+    let t = target.trim()
+    if !t.starts_with("self.") { return true }
+    for b in std.bytes.of_str(t[5..t.len()]).view_of() { if !is_word_byte(b) { return true } }
+    false
+}
+
+/// Whether one line of a method body, already without strings, can touch state outside its own test.
+/// `depth` counts the brackets that earlier lines left open.
+fn line_shares_state(code: str, imports: Vec<str>, classes: Vec<str>, mut depth: i64) -> bool {
+    let n = code.len()
+    let i: u64 = 0
+    while i < n {
+        let b = code.byte(i)
+        if b == '(' || b == '[' || b == '{' { depth += 1 }
+        if b == ')' || b == ']' || b == '}' { depth -= 1 }
+        if b == '=' && depth == 0 {
+            let next = if i + 1 < n { code.byte(i + 1) } else { ' ' }
+            let prev = if i > 0 { code.byte(i - 1) } else { ' ' }
+            if next == '=' { i += 2; continue }
+            if prev != '!' && prev != '<' && prev != '>' || (i > 1 && code.byte(i - 2) == prev) {
+                let end = i
+                while end > 0 && !is_word_byte(code.byte(end - 1)) && code.byte(end - 1) != ']' && code.byte(end - 1) != ')' { end -= 1 }
+                if assigns_shared(code[0..end]) { return true }
+            }
+        }
+        if !is_word_byte(b) { i += 1; continue }
+        let start = i
+        while i < n && is_word_byte(code.byte(i)) { i += 1 }
+        let word = code[start..i].clone()
+        let after = code[i..n].trim_start()
+        if word.contains("__") { return true }
+        if start > 0 && code.byte(start - 1) == '.' {
+            if word.starts_with("_") || SHARED_ATTRS.split(" ").contains(word) { return true }
+            continue
+        }
+        if SHARED_NAMES.split(" ").contains(word) || classes.contains(word) { return true }
+        // A module may only be asked for one attribute: never passed on, never reached through.
+        if imports.contains(word) {
+            if !after.starts_with(".") { return true }
+            let end: u64 = 1
+            while end < after.len() && is_word_byte(after.byte(end)) { end += 1 }
+            let tail = after[end..after.len()].trim_start()
+            if tail.starts_with(".") || tail.starts_with("[") { return true }
+        }
+        // `for x.y in ...` and `with a as x.y` assign as well.
+        if word == "for" {
+            let to = match try after.find(" in ") { .Ok(p) => p, .Err(_) => return true }
+            if assigns_shared(after[0..to]) { return true }
+        }
+        if word == "as" {
+            let to: u64 = 0
+            while to < after.len() && after.byte(to) != ',' && after.byte(to) != ':' { to += 1 }
+            if assigns_shared(after[0..to]) { return true }
+        }
+    }
+    false
+}
+
+struct ShardPlan {
+    tests: u64 = 0
+    imports: Vec<str> = []
+}
+
+/// The number of tests of a file that may be split, and its imports. `None` when it must run whole.
+fn shard_plan(src: str) -> Option<ShardPlan> {
+    for b in std.bytes.of_str(src).view_of() {
+        if (b < 32u8 && b != '\n') || b == '\\' || b == ';' { return .None }
+    }
+    if src.contains("\"\"\"") || src.contains("'''") { return .None }
+    let imports: Vec<str> = []
+    let classes: Vec<str> = []
+    let ids = Set.new<str>()
+    let test_case = false
+    // The class names come first: a body can use a class that the file defines later.
+    for line in src.lines() {
+        if line.starts_with("class ") {
+            let p = line.find("(") catch { std.NotFound { .. } => return .None }
+            let name = line[6..p].clone()
+            if name.is_empty() || name == "TestCase" || classes.contains(name) || PURE_MODULES.split(" ").contains(name) { return .None }
+            for b in std.bytes.of_str(name).view_of() { if !is_word_byte(b) { return .None } }
+            classes.push(name)
+        }
+    }
+    let state = "top"
+    let depth: i64 = 0
+    let class_name = ""
     for line in src.lines() {
         let t = line.trim()
         if t.is_empty() || t.starts_with("#") { continue }
-        if line.starts_with("        ") { continue }
-        if line.starts_with("    ") && in_class {
-            if t.starts_with("def test_") || t.starts_with("@unittest.skip") || t == "@unittest.expectedFailure" { continue }
-            return false
-        }
-        if t.starts_with("class ") && (t.ends_with("(unittest.TestCase):") || t.ends_with("(TestCase):")) {
-            in_class = true
+        if line.starts_with("        ") {
+            if state != "body" { return .None }
+            let .Some(code) = code_only(line) else { return .None }
+            if line_shares_state(code, imports, classes, mut depth) { return .None }
             continue
         }
-        if !in_class && (t.starts_with("import ") || t == "from unittest import TestCase" || t == "from time import sleep") { continue }
-        return false
+        if depth != 0 { return .None }
+        if line.starts_with("    ") {
+            if state == "top" || line.byte(4) == ' ' { return .None }
+            if t.starts_with("@") {
+                if t != "@unittest.expectedFailure" && !t.starts_with("@unittest.skip") { return .None }
+                let .Some(code) = code_only(t[10..t.len()]) else { return .None }
+                if line_shares_state(code, imports, classes, mut depth) || depth != 0 { return .None }
+                state = "class"
+                continue
+            }
+            let head = t.find("(self):") catch { std.NotFound { .. } => return .None }
+            if !t.starts_with("def test_") { return .None }
+            for b in std.bytes.of_str(t[4..head]).view_of() { if !is_word_byte(b) { return .None } }
+            if !ids.insert("$class_name.${t[4..head]}") { return .None }
+            let .Some(code) = code_only(t[(head + 7)..t.len()]) else { return .None }
+            if line_shares_state(code, imports, classes, mut depth) { return .None }
+            state = "body"
+            continue
+        }
+        if line.starts_with(" ") { return .None }
+        if line.starts_with("class ") {
+            let p = line.find("(") catch { std.NotFound { .. } => return .None }
+            let base = line[p..line.len()].clone()
+            if !(base == "(unittest.TestCase):" && imports.contains("unittest")) && !(base == "(TestCase):" && test_case) { return .None }
+            class_name = line[6..p].clone()
+            state = "class"
+            continue
+        }
+        if !classes.is_empty() && !class_name.is_empty() { return .None }
+        if line == "from unittest import TestCase" { test_case = true; continue }
+        if line == "from time import sleep" { continue }
+        if !line.starts_with("import ") { return .None }
+        for part in line[7..line.len()].clone().split(",") {
+            let name = part.trim()
+            if !PURE_MODULES.split(" ").contains(name) { return .None }
+            imports.push(name)
+        }
     }
-    in_class
+    if ids.len() == 0 { .None } else { .Some(ShardPlan { tests: ids.len(), imports }) }
 }
 
-fn plan_shards(mut units: Vec<WorkUnit>, indices: Vec<u64>, jobs: u64) -> u64 needs { std.sys.Fs } {
+/// A repository file with the name of an allowed module replaces that module.
+fn shadowed(repo: str, imports: Vec<str>) -> bool needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+    let names = imports.clone()
+    names.push("unittest")
+    names.push("time")
+    let dirs = python_path_dirs()
+    dirs.push(repo.clone())
+    dirs.push(std.path.join(repo, "tests"))
+    for d in dirs {
+        for name in names {
+            for entry in ["$name.py", name.clone()] {
+                if (try std.sys.Fs.stat(std.path.join(d, entry))).is_ok() { return true }
+            }
+        }
+    }
+    false
+}
+
+fn plan_shards(repo: str, mut units: Vec<WorkUnit>, indices: Vec<u64>, jobs: u64) -> u64 needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
     if units.len() >= jobs { return 0 }
     let spare = jobs - units.len()
     let extra: u64 = 0
@@ -39,7 +212,9 @@ fn plan_shards(mut units: Vec<WorkUnit>, indices: Vec<u64>, jobs: u64) -> u64 ne
         if u.kind != "module" || u.external || u.test_count < 24 || !u.filter.selection.expr.is_empty() { continue }
         let source: Option<str> = try std.sys.Fs.read_text(u.full_path)
         let .Some(src) = source else { continue }
-        if !shard_safe(src) { continue }
+        let .Some(plan) = shard_plan(src) else { continue }
+        // Discovery counts the same tests, or one of the two misread the file.
+        if plan.tests != u.test_count || shadowed(repo, plan.imports) { continue }
         let add = std.num.min(3u64, spare - extra)
         units[idx].filter.parts = 1 + add
         extra += add
@@ -53,13 +228,45 @@ struct EmbedSlot {
     part: u64
 }
 
-test "shared module, class and fixture lifetimes always veto splitting" {
-    let src = "import unittest\nclass Case(unittest.TestCase):\n    def test_one(self): pass\n"
-    assert shard_safe(src)
-    for prefix in ["def setUpModule (): pass", "def tearDownModule(): pass", "def load_tests(*args): pass",
-        "@pytest.fixture( scope = 'module' )", "@pytest.fixture(\n scope=\"session\")", "from pytest import fixture as shared"] {
-        assert !shard_safe("$prefix\n$src")
+test "files without shared state split" {
+    let head = "import unittest\nimport json, time\n\nclass Case(unittest.TestCase):\n"
+    for body in [
+        "    def test_a(self): pass\n    def test_b(self): self.assertEqual(json.loads('[1]'), [1])\n",
+        "    # note\n    @unittest.skip('later')\n    def test_a(self):\n        self.box = [1, 2]\n        x = self.box\n        self.assertTrue(x == [1, 2] and 1 <= 2 != 3)\n",
+        "    def test_a(self):\n        with self.assertRaises(ValueError) as cm:\n            int('x')\n        for a, b in [(1, 2)]:\n            self.assertLess(a, b, msg='a.b = 1')\n",
+        "    def test_a(self):\n        time.sleep(0.01)\n        self.assertEqual(json.dumps(\n            [1],\n            indent=None,\n        ), '[1]')\n",
+        "    @unittest.expectedFailure\n    def test_a(self): self.fail('x')\n\nclass Two(unittest.TestCase):\n    def test_a(self): pass\n",
+    ] {
+        assert shard_plan("$head$body").is_some()
     }
-    assert !shard_safe("${src}    def setUpClass(cls): pass\n")
-    assert !shard_safe("${src}    def test_state(self): global shared\n")
+    assert shard_plan("from unittest import TestCase\nfrom time import sleep\nclass Case(TestCase):\n    def test_a(self): sleep(0.1)\n") is .Some(p) && p.tests == 1
+}
+
+test "every way to share state between tests vetoes the split" {
+    let head = "import unittest\nimport json\nclass Case(unittest.TestCase):\n"
+    let ok = "    def test_ok(self): pass\n"
+    for prefix in ["def setUpModule (): pass", "def tearDownModule(): pass", "def load_tests(*args): pass", "items = []",
+        "@pytest.fixture( scope = 'module' )", "@pytest.fixture(\n scope=\"session\")", "from pytest import fixture as shared",
+        "import helper", "import helper as unittest", "import json as j", "import os", "from helper import *", "@unittest.skip('all')",
+        "if True:\n        import helper", "class Base(unittest.TestCase):\n    shared = []", "class TestCase(unittest.TestCase):\n    def test_b(self): pass"] {
+        assert shard_plan("$prefix\n$head$ok").is_none()
+    }
+    for line in ["class Case(helper.Base):  # (unittest.TestCase):", "class Case(helper.TestCase):", "class Case(Mixin, unittest.TestCase):", "class Case(unittest.TestCase, metaclass=M):"] {
+        assert shard_plan("import unittest\n$line\n$ok").is_none()
+    }
+    assert shard_plan("${head}$ok${ok}").is_none()
+    assert shard_plan("${head}$ok${head.replace("import unittest\nimport json\n", "")}$ok").is_none()
+    for method in ["    def setUp(self): pass\n", "    def setUpClass(cls): pass\n", "    shared = []\n", "    def test_a(self, seen=[]): seen.append(1)\n",
+        "    async def test_a(self): pass\n", "        def test_a(self): pass\n", "    @classmethod\n    def test_a(self): pass\n",
+        "    @unittest.skipIf(Case.x, 'y')\n    def test_a(self): pass\n"] {
+        assert shard_plan("$head$method$ok").is_none()
+    }
+    for stmt in ["Case.leak = 1", "type(self).leak = 1", "self.__class__.leak = 1", "json.loads = None", "json.x += 1", "global shared", "import helper",
+        "from helper import x", "x = json", "m = json.JSONEncoder; m.x = 1", "json.encoder.X = 1", "json.encoder.append(1)", "f'{Case.x}'", "print(f\"{x}\")",
+        "setattr(json, 'x', 1)", "open('/tmp/x', 'w')", "exec('x = 1')", "for json.x in [1]: pass", "with a as json.x: pass", "x.y = 1", "x[0] = 1",
+        "x[0] <<= 1", "self.a.b = 1", "a, x.b = 1, 2", "if x: x.y = 1", "del x.y", "self._outcome.result = 1", "self.addClassCleanup(f)", "unittest.TestCase.x = 1",
+        "with self.subTest(1): pass", "x = \u{e5}", "self.failureException.x = 1", "'unclosed"] {
+        assert shard_plan("$head    def test_a(self):\n        $stmt\n$ok").is_none()
+        assert shard_plan("$head    def test_a(self): $stmt\n$ok").is_none()
+    }
 }
