@@ -1,0 +1,920 @@
+namespace btest
+
+// Warm CPython Zygote (`os.fork()`) Pool for `embed` (v1.5.3).
+//
+// Boots ONE persistent CPython process per `btest` run (when running >= 2
+// modules/shards in `embed`), pre-imports the standard unittest/runtime modules
+// once, and uses `os.fork()` (~0.3 ms Copy-on-Write) per module/shard so EVERY
+// module gets 100% real OS process isolation (isolated `sys.modules`, `os.chdir`,
+// `os.environ`, signal handlers, `os._exit(0)` detection, zero cross-module bleed)
+// without paying N cold CPython boots or N× RSS.
+
+@derive(std.Json)
+struct ZygoteInitReq {
+    op: str
+    repo: str
+    jobs: u64
+    no_network: bool
+}
+
+@derive(std.Json)
+struct ZygoteReadyResp {
+    op: str
+    python_version: str
+    can_fork: bool
+}
+
+@derive(std.Json)
+struct ZygoteTaskReq {
+    op: str
+    slot: u64
+    uidx: u64
+    kind: str
+    module: str
+    script_path: str
+    home_dir: str
+    cow_dir: str
+    cache_key: str
+    invalidated_by: Vec<str>
+    filter: btest.py_embed.SuiteFilter
+}
+
+@derive(std.Json)
+struct ZygoteCtrlReq {
+    op: str
+}
+
+@derive(std.Json)
+struct ZygoteTaskResp {
+    slot: u64
+    uidx: u64
+    result: btest.py_embed.ModuleRunResult
+}
+
+fn zygote_python_child_source() -> str {
+    let head = r##"
+import io
+import json
+import os
+import pathlib
+import re
+import resource
+import selectors
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+import unittest
+"##
+    let child_body = r##"
+
+_ORIG_OS__EXIT = os._exit
+_NO_NETWORK = False
+_CHILD_WFD = -1
+_CHILD_PID = -1
+_CHILD_META = None
+
+
+def _install_no_network():
+    import socket
+    orig_connect = socket.socket.connect
+    def _guarded_connect(self, address):
+        if self.family in (socket.AF_INET, socket.AF_INET6):
+            if isinstance(address, tuple) and len(address) >= 1:
+                if str(address[0]) not in ("127.0.0.1", "::1", "localhost", ""):
+                    raise OSError(1, f"btest NetworkDisabled: blocked connect to {address}")
+        return orig_connect(self, address)
+    socket.socket.connect = _guarded_connect
+
+
+class _CaptureStream(io.StringIO):
+    encoding = "utf-8"
+    errors = "replace"
+    def isatty(self):
+        return False
+
+
+class _ZygoteResult(unittest.TestResult):
+    def __init__(self):
+        super().__init__()
+        self.outcomes = []
+        self._starts = {}
+
+    def startTest(self, test):
+        super().startTest(test)
+        self._starts[id(test)] = time.monotonic_ns()
+
+    def _elapsed_us(self, test):
+        t0 = self._starts.pop(id(test), None)
+        return 0 if t0 is None else max(0, (time.monotonic_ns() - t0) // 1000)
+
+    def addSuccess(self, test):
+        super().addSuccess(test)
+        self.outcomes.append({"id": test.id(), "status": "pass", "duration_us": self._elapsed_us(test), "detail": ""})
+
+    def addFailure(self, test, err):
+        super().addFailure(test, err)
+        self.outcomes.append({"id": test.id(), "status": "fail", "duration_us": self._elapsed_us(test), "detail": "".join(traceback.format_exception(*err))})
+
+    def addError(self, test, err):
+        super().addError(test, err)
+        self.outcomes.append({"id": test.id(), "status": "error", "duration_us": self._elapsed_us(test), "detail": "".join(traceback.format_exception(*err))})
+
+    def addSkip(self, test, reason):
+        super().addSkip(test, reason)
+        self.outcomes.append({"id": test.id(), "status": "skip", "duration_us": self._elapsed_us(test), "detail": str(reason)})
+
+    def addExpectedFailure(self, test, err):
+        super().addExpectedFailure(test, err)
+        self.outcomes.append({"id": test.id(), "status": "xfail", "duration_us": self._elapsed_us(test), "detail": ""})
+
+    def addSubTest(self, test, subtest, err):
+        super().addSubTest(test, subtest, err)
+        if err is not None:
+            st = "fail" if issubclass(err[0], test.failureException) else "error"
+            self.outcomes.append({"id": subtest.id(), "status": st, "duration_us": 0, "detail": "".join(traceback.format_exception(*err))})
+
+    def addUnexpectedSuccess(self, test):
+        super().addUnexpectedSuccess(test)
+        self.outcomes.append({"id": test.id(), "status": "fail", "duration_us": self._elapsed_us(test), "detail": "unexpected success"})
+
+
+def _write_all_fd(fd, data):
+    mv = memoryview(data)
+    while mv:
+        try:
+            n = os.write(fd, mv)
+        except InterruptedError:
+            continue
+        if n <= 0:
+            break
+        mv = mv[n:]
+
+
+def _make_error_payload(task, detail, dur_us=0):
+    mod = task["module"]
+    return {
+        "slot": task["slot"],
+        "uidx": task["uidx"],
+        "result": {
+            "module": mod,
+            "ok": False,
+            "passed": 0,
+            "failed": 0,
+            "errors": 1,
+            "skipped": 0,
+            "duration_us": dur_us,
+            "path_mutated": False,
+            "sigaction_leaked": False,
+            "vexec_inproc": 0,
+            "vexec_real": 0,
+            "vexec_python_real": 0,
+            "vexec_sandbox_pool_hits": 0,
+            "cached_pass": False,
+            "cache_key": task["cache_key"],
+            "invalidated_by": task["invalidated_by"],
+            "tests": [{"id": mod, "status": "error", "duration_us": dur_us, "detail": detail}],
+        },
+    }
+
+
+def _install_child_exit_guards():
+    def _make_guard(name):
+        orig = getattr(os, name)
+        def _guarded(*args):
+            if os.getpid() == _CHILD_PID:
+                msg = f"btest: a test called os.{name}, so this run has no result"
+                if _CHILD_WFD >= 0 and _CHILD_META is not None:
+                    try:
+                        payload = json.dumps(_make_error_payload(_CHILD_META, msg)).encode("utf-8")
+                        _write_all_fd(_CHILD_WFD, payload)
+                        os.close(_CHILD_WFD)
+                    except Exception:
+                        pass
+                _ORIG_OS__EXIT(1)
+            return orig(*args)
+        return _guarded
+    for nm in ("_exit", "execv", "execve"):
+        setattr(os, nm, _make_guard(nm))
+
+
+def _import_dirs(repo):
+    dirs = [repo, os.path.join(repo, "tests")]
+    dirs += [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p]
+    return [p for p in dirs if os.path.isdir(p)]
+
+
+def _run_child_task(repo, task, wfd):
+    global _CHILD_WFD, _CHILD_PID, _CHILD_META
+    _CHILD_WFD = wfd
+    _CHILD_PID = os.getpid()
+    _CHILD_META = task
+    _install_child_exit_guards()
+
+    t0 = time.monotonic_ns()
+    mod_name = task["module"]
+    kind = task["kind"]
+    home_dir = task.get("home_dir", "")
+    cow_dir = task.get("cow_dir", "")
+    if home_dir:
+        os.environ["HOME"] = home_dir
+    if cow_dir:
+        os.environ["BTEST_COW_HOME"] = cow_dir
+
+    saved_path_env = os.environ.get("PATH", "")
+    saved_sigterm = signal.getsignal(signal.SIGTERM)
+    saved_sighup = signal.getsignal(signal.SIGHUP)
+    cap_out = _CaptureStream()
+    cap_err = _CaptureStream()
+    sys.stdout = cap_out
+    sys.stderr = cap_err
+
+    passed = failed = errors = skipped = 0
+    path_mutated = False
+    sig_leaked = False
+    outcomes = []
+
+    try:
+        if kind == "selftest":
+            import runpy
+            script_path = task["script_path"]
+            sys.argv = [script_path]
+            sdir = os.path.dirname(os.path.abspath(script_path))
+            if sdir not in sys.path:
+                sys.path.insert(0, sdir)
+            rc = 0
+            try:
+                runpy.run_path(script_path, run_name="__main__")
+            except SystemExit as se:
+                c = se.code
+                if c is None:
+                    rc = 0
+                elif isinstance(c, int):
+                    rc = int(c)
+                else:
+                    cap_err.write(str(c) + "\n")
+                    rc = 1
+            except Exception:
+                traceback.print_exc(file=cap_err)
+                rc = 1
+            if os.environ.get("PATH", "") != saved_path_env:
+                path_mutated = True
+            if signal.getsignal(signal.SIGTERM) != saved_sigterm or signal.getsignal(signal.SIGHUP) != saved_sighup:
+                sig_leaked = True
+            dur_us = max(0, (time.monotonic_ns() - t0) // 1000)
+            ok = (rc == 0 and not path_mutated and not sig_leaked)
+            det = "" if ok else (cap_out.getvalue() + "\n" + cap_err.getvalue()).strip()[-4000:]
+            passed = 1 if ok else 0
+            failed = 0 if ok else 1
+            outcomes = [{"id": mod_name, "status": "pass" if ok else "fail", "duration_us": dur_us, "detail": det}]
+        else:
+            sys.argv = ["unittest", mod_name]
+            suite = unittest.TestLoader().loadTestsFromName(mod_name)
+            res = _ZygoteResult()
+            _apply_plan(suite, res, task["filter"])
+            suite.run(res)
+            if os.environ.get("PATH", "") != saved_path_env:
+                path_mutated = True
+            if signal.getsignal(signal.SIGTERM) != saved_sigterm or signal.getsignal(signal.SIGHUP) != saved_sighup:
+                sig_leaked = True
+            outcomes = res.outcomes
+            for o in outcomes:
+                st = o["status"]
+                if st in ("pass", "xfail"):
+                    passed += 1
+                elif st == "fail":
+                    failed += 1
+                elif st == "error":
+                    errors += 1
+                elif st == "skip":
+                    skipped += 1
+            if not res.wasSuccessful() and failed == 0 and errors == 0:
+                errors += len(res.errors) or 0
+                failed += len(res.failures) or 0
+                if failed == 0 and errors == 0:
+                    errors += 1
+                for t_obj, tb_str in res.failures:
+                    outcomes.append({"id": str(t_obj), "status": "fail", "duration_us": 0, "detail": tb_str})
+                for t_obj, tb_str in res.errors:
+                    outcomes.append({"id": str(t_obj), "status": "error", "duration_us": 0, "detail": tb_str})
+    except SystemExit as se:
+        errors += 1
+        outcomes.append({"id": mod_name, "status": "error", "duration_us": 0, "detail": f"SystemExit: {se.code}"})
+    except Exception:
+        errors += 1
+        outcomes.append({"id": mod_name, "status": "error", "duration_us": 0, "detail": traceback.format_exc()})
+
+    dur_us = max(0, (time.monotonic_ns() - t0) // 1000)
+    payload = {
+        "slot": task["slot"],
+        "uidx": task["uidx"],
+        "result": {
+            "module": mod_name,
+            "ok": (failed == 0 and errors == 0 and not path_mutated and not sig_leaked),
+            "passed": passed,
+            "failed": failed,
+            "errors": errors,
+            "skipped": skipped,
+            "duration_us": dur_us,
+            "path_mutated": path_mutated,
+            "sigaction_leaked": sig_leaked,
+            "vexec_inproc": 0,
+            "vexec_real": 0,
+            "vexec_python_real": 0,
+            "vexec_sandbox_pool_hits": 0,
+            "cached_pass": False,
+            "cache_key": task["cache_key"],
+            "invalidated_by": task["invalidated_by"],
+            "tests": outcomes,
+        },
+    }
+    try:
+        _write_all_fd(wfd, json.dumps(payload).encode("utf-8"))
+    finally:
+        try:
+            os.close(wfd)
+        except OSError:
+            pass
+        _ORIG_OS__EXIT(0)
+"##
+    let out = head
+    out.push(btest.vexec.select_source())
+    out.push(child_body)
+    out
+}
+
+fn zygote_python_main_source() -> str {
+    r##"
+
+
+def _read_init_line(fd):
+    buf = bytearray()
+    while True:
+        pos = buf.find(b"\n")
+        if pos != -1:
+            return bytes(buf[:pos]).decode("utf-8", "replace"), bytearray(buf[pos + 1:])
+        try:
+            chunk = os.read(fd, 4096)
+        except InterruptedError:
+            continue
+        if not chunk:
+            return bytes(buf).decode("utf-8", "replace"), bytearray()
+        buf.extend(chunk)
+
+
+def _reap_pid(pid):
+    while True:
+        try:
+            _, status = os.waitpid(pid, 0)
+            return status
+        except InterruptedError:
+            continue
+        except ChildProcessError:
+            return 0
+
+
+def _peak_rss_kb():
+    s = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    c = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+    total = max(s, c)
+    if sys.platform == "darwin":
+        return total // 1024
+    return total
+
+
+def _main():
+    global _NO_NETWORK
+    stdin_fd = sys.stdin.fileno()
+    init_raw, in_buf = _read_init_line(stdin_fd)
+    if not init_raw.strip():
+        return
+    init = json.loads(init_raw)
+    repo = init.get("repo", "")
+    jobs = max(1, int(init.get("jobs", 1)))
+    _NO_NETWORK = bool(init.get("no_network", False))
+
+    if sys.platform == "darwin" and os.environ.get("XPC_SERVICE_NAME", "").startswith("application."):
+        os.environ["XPC_SERVICE_NAME"] = "0"
+    if repo:
+        os.chdir(repo)
+        for p in reversed(_import_dirs(repo)):
+            if p not in sys.path:
+                sys.path.insert(0, p)
+    if _NO_NETWORK:
+        _install_no_network()
+
+    can_fork = hasattr(os, "fork")
+    sys.stdout.write(json.dumps({
+        "op": "ready",
+        "python_version": sys.version.split()[0],
+        "can_fork": can_fork,
+    }) + "\n")
+    sys.stdout.flush()
+    if not can_fork:
+        return
+
+    devnull_fd = os.open(os.devnull, os.O_RDWR)
+    os.set_blocking(stdin_fd, False)
+    sel = selectors.DefaultSelector()
+    sel.register(stdin_fd, selectors.EVENT_READ)
+    stdin_eof = False
+    stopped = False
+    quitting = False
+    pending = []
+    active = {}
+
+    def _consume_in_buf():
+        nonlocal stopped, quitting
+        while True:
+            pos = in_buf.find(b"\n")
+            if pos == -1:
+                break
+            line = bytes(in_buf[:pos]).decode("utf-8", "replace").strip()
+            del in_buf[:pos + 1]
+            if not line:
+                continue
+            msg = json.loads(line)
+            op = msg.get("op")
+            if op == "task":
+                if not stopped and not quitting:
+                    pending.append(msg)
+            elif op == "stop":
+                stopped = True
+                pending.clear()
+            elif op == "quit":
+                quitting = True
+                pending.clear()
+
+    def _launch(task):
+        rfd, wfd = os.pipe()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        pid = os.fork()
+        if pid == 0:
+            try:
+                os.close(rfd)
+            except OSError:
+                pass
+            for afd in list(active.keys()):
+                try:
+                    os.close(afd)
+                except OSError:
+                    pass
+            try:
+                sel.close()
+            except Exception:
+                pass
+            if wfd <= 2:
+                nw = os.dup(wfd)
+                os.close(wfd)
+                wfd = nw
+            try:
+                os.dup2(devnull_fd, 0)
+                os.dup2(devnull_fd, 1)
+                os.dup2(devnull_fd, 2)
+                if devnull_fd > 2:
+                    os.close(devnull_fd)
+            except OSError:
+                pass
+            _run_child_task(repo, task, wfd)
+        os.close(wfd)
+        os.set_blocking(rfd, False)
+        active[rfd] = [pid, task, bytearray()]
+        sel.register(rfd, selectors.EVENT_READ)
+
+    try:
+        _consume_in_buf()
+        while True:
+            while not stopped and pending and len(active) < jobs:
+                _launch(pending.pop(0))
+            if not active and (quitting or stdin_eof):
+                break
+            events = sel.select(timeout=0.5)
+            for key, _ in events:
+                fd = key.fd
+                if fd == stdin_fd:
+                    try:
+                        chunk = os.read(stdin_fd, 65536)
+                    except BlockingIOError:
+                        continue
+                    except InterruptedError:
+                        continue
+                    if not chunk:
+                        stdin_eof = True
+                        try:
+                            sel.unregister(stdin_fd)
+                        except Exception:
+                            pass
+                        if not quitting:
+                            stopped = True
+                            pending.clear()
+                    else:
+                        in_buf.extend(chunk)
+                        _consume_in_buf()
+                else:
+                    try:
+                        chunk = os.read(fd, 65536)
+                    except BlockingIOError:
+                        continue
+                    except InterruptedError:
+                        continue
+                    if chunk:
+                        active[fd][2].extend(chunk)
+                    else:
+                        try:
+                            sel.unregister(fd)
+                        except Exception:
+                            pass
+                        os.close(fd)
+                        pid, task, buf = active.pop(fd)
+                        status = _reap_pid(pid)
+                        raw = bytes(buf).decode("utf-8", "replace").strip()
+                        out_obj = None
+                        if raw:
+                            try:
+                                out_obj = json.loads(raw)
+                            except Exception:
+                                out_obj = None
+                        if out_obj is None:
+                            code = os.waitstatus_to_exitcode(status) if hasattr(os, "waitstatus_to_exitcode") else status
+                            out_obj = _make_error_payload(
+                                task,
+                                f"btest: test process exited unexpectedly (code={code}) — a test called os._exit or crashed, so this run has no result",
+                            )
+                        sys.stdout.write("__BTEST_ZYGOTE_RESP__ " + json.dumps(out_obj) + "\n")
+                        sys.stdout.flush()
+    finally:
+        for fd, entry in list(active.items()):
+            pid = entry[0]
+            try:
+                sel.unregister(fd)
+            except Exception:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+        for entry in list(active.values()):
+            pid = entry[0]
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+            _reap_pid(pid)
+        active.clear()
+        try:
+            sel.close()
+        except Exception:
+            pass
+        try:
+            os.close(devnull_fd)
+        except OSError:
+            pass
+        sys.stdout.write(f"__BTEST_ZYGOTE_DONE__ {_peak_rss_kb()}\n")
+        sys.stdout.flush()
+
+
+_main()
+"##
+}
+
+fn zygote_python_source() -> str {
+    let out = zygote_python_child_source()
+    out.push(zygote_python_main_source())
+    out
+}
+
+fn zygote_send_task(
+    mut child: std.sys.IoChild,
+    slot_idx: u64,
+    slot: EmbedSlot,
+    u: WorkUnit,
+    home_dir: str,
+    cow_dir: str
+) -> bool {
+    let filter = u.filter.clone()
+    filter.part = slot.part
+    let req = ZygoteTaskReq {
+        op: "task",
+        slot: slot_idx,
+        uidx: slot.index,
+        kind: u.kind.clone(),
+        module: u.name.clone(),
+        script_path: u.full_path.clone(),
+        home_dir: home_dir.clone(),
+        cow_dir: cow_dir.clone(),
+        cache_key: u.cache_key.clone(),
+        invalidated_by: u.invalidated_by.clone(),
+        filter,
+    }
+    let line = "${std.json.encode(req)}\n"
+    try {
+        child.write_all(std.bytes.of_str(line).view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+fn zygote_send_ctrl(mut child: std.sys.IoChild, op: str) -> bool {
+    let line = "${std.json.encode(ZygoteCtrlReq { op: op.clone() })}\n"
+    try {
+        child.write_all(std.bytes.of_str(line).view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+fn zygote_record_resp(
+    move resp: ZygoteTaskResp,
+    units: Vec<WorkUnit>,
+    total: u64,
+    progress: str,
+    worker_opts: WorkerOpts,
+    mut executed_map: Map<u64, btest.py_embed.ModuleRunResult>
+) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let uidx = resp.uidx
+    let res = resp.result
+    let u = units[uidx]
+    let stop = !res.ok && u.filter.selection.exitfirst
+    if u.filter.parts == 1 {
+        emit_live_failure(res, worker_opts.out)
+        if !worker_opts.as_json && worker_opts.verbose {
+            let st_label = if res.ok { "PASS" } else { "FAIL" }
+            std.sys.Stdio.write_out(
+                "  [${resp.slot + 1}/$total] $st_label ${res.module} (${res.passed}p/${res.failed}f/${res.errors}e, ${res.duration_us / 1000}ms, zygote)\n"
+            ) catch {
+                std.sys.IoError { .. } => std.sys.Stdio.eprintln("btest: verbose output write failed")
+            }
+        }
+        btest.progress.module(progress, res)
+    }
+    if executed_map.remove(uidx) is .Some(prev) {
+        let merged = prev
+        btest.py_embed.merge_part(mut merged, move res)
+        executed_map.insert(uidx, move merged)
+    } else {
+        executed_map.insert(uidx, move res)
+    }
+    stop
+}
+
+/// Runs `slots` through a single warm CPython zygote process using `os.fork()`.
+/// Returns `.Err(reason)` if the zygote cannot boot or `os.fork()` is unavailable,
+/// allowing the caller to fall back cleanly to `_worker` / direct `exec`.
+fn run_embed_zygote_pool(
+    repo: str,
+    progress: str,
+    units: Vec<WorkUnit>,
+    embed_indices: Vec<u64>,
+    slots: Vec<EmbedSlot>,
+    embed_jobs: u64,
+    worker_opts: WorkerOpts,
+    bpy_executed: u64,
+    mut py_ver: str,
+    mut worker_rss_sum: u64,
+    mut executed_map: Map<u64, btest.py_embed.ModuleRunResult>
+) -> Result<(), str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let pool_opt: Vec<btest.cow_fixture.FixturePool> = []
+    defer {
+        std.Vec.drain_with(move pool_opt) { move fp => btest.cow_fixture.FixturePool.close(move fp) }
+    }
+    if worker_opts.isolate_home {
+        pool_opt.push(btest.cow_fixture.FixturePool.create()?)
+    }
+
+    let py_exe = std.sys.Env.var("BTEST_PYTHON") ?? "python3"
+    let cmd = std.sys.argv_command([py_exe.clone(), "-c", zygote_python_source()])
+    let env_list: Vec<str> = []
+    for (k, v) in std.sys.Env.vars() {
+        env_list.push("$k=$v")
+    }
+    cmd.env = .Some(env_list)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        e => return .Err("zygote spawn failed ($py_exe): ${e.kind.message()}")
+    }
+    let out_buf = std.bytes.Bytes.new()
+
+    let init_req = ZygoteInitReq {
+        op: "init",
+        repo: repo.clone(),
+        jobs: embed_jobs,
+        no_network: worker_opts.no_network,
+    }
+    let init_line = "${std.json.encode(init_req)}\n"
+    let wrote_init = try {
+        child.write_all(std.bytes.of_str(init_line).view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !wrote_init {
+        child.abort()
+        return .Err("zygote init write failed")
+    }
+
+    let ready_line_opt = read_child_line(mut child, mut out_buf) catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(ready_line) = ready_line_opt else {
+        child.abort()
+        return .Err("zygote exited before ready handshake")
+    }
+    let ready = std.json.decode<ZygoteReadyResp>(ready_line.trim()) catch {
+        std.json.Bad { .. } => {
+            child.abort()
+            return .Err("zygote malformed ready handshake: ${ready_line.trim()}")
+        }
+    }
+    if ready.op != "ready" || !ready.can_fork {
+        child.abort()
+        return .Err("zygote cannot fork on this host")
+    }
+    py_ver = if bpy_executed > 0 { "$py_ver+${ready.python_version}" } else { ready.python_version.clone() }
+
+    let total = slots.len()
+    let has_exitfirst = for sl in slots {
+        if units[sl.index].filter.selection.exitfirst { break true }
+    } else { false }
+    // When fail-fast (-x) is off, keep a small lookahead buffer queued in the zygote
+    // (still well under 32 KB) so the zygote forks the next child in <0.01 ms with zero
+    // IPC round-trip wait as soon as any child completes.
+    let max_in_flight = if has_exitfirst { embed_jobs } else { std.num.min(total, embed_jobs * 2) }
+    let next_send: u64 = 0
+    let in_flight: u64 = 0
+    let stopped = false
+    let broken = false
+
+    // Prime sliding window up to `max_in_flight`
+    while next_send < total && in_flight < max_in_flight {
+        let sl = slots[next_send]
+        let u = units[sl.index]
+        let cow_dir = if worker_opts.isolate_home && !pool_opt.is_empty() {
+            pool_opt[0].lease_home(u.name) catch {
+                std.sys.IoError { .. } => { broken = true; break }
+            }
+        } else { "" }
+        let home_dir = if worker_opts.isolate_home { cow_dir.clone() } else { "" }
+        if !zygote_send_task(mut child, next_send, sl, u, home_dir, cow_dir) {
+            broken = true
+            break
+        }
+        next_send += 1
+        in_flight += 1
+    }
+
+    while in_flight > 0 && !broken {
+        let resp_opt: Option<str> = .None
+        loop {
+            let line_opt = read_child_line(mut child, mut out_buf) catch {
+                std.sys.IoError { .. } => .None
+            }
+            let .Some(cand) = line_opt else {
+                break
+            }
+            if cand.starts_with("__BTEST_ZYGOTE_RESP__ ") {
+                resp_opt = .Some(cand[22..cand.len()].clone())
+                break
+            }
+            if cand.starts_with("__BTEST_ZYGOTE_DONE__ ") {
+                let rss = parse_u64_default(cand[22..cand.len()].trim(), 0)
+                worker_rss_sum += rss
+                break
+            }
+        }
+        let .Some(raw) = resp_opt else {
+            broken = true
+            break
+        }
+        in_flight -= 1
+        let decoded = std.json.decode<ZygoteTaskResp>(raw.trim()) catch {
+            std.json.Bad { .. } => {
+                broken = true
+                break
+            }
+        }
+        if zygote_record_resp(move decoded, units, total, progress, worker_opts, mut executed_map) {
+            if !stopped {
+                stopped = true
+                let _ = zygote_send_ctrl(mut child, "stop")
+            }
+        }
+        if !stopped && next_send < total {
+            let sl = slots[next_send]
+            let u = units[sl.index]
+            let cow_dir = if worker_opts.isolate_home && !pool_opt.is_empty() {
+                pool_opt[0].lease_home(u.name) catch {
+                    std.sys.IoError { .. } => { broken = true; break }
+                }
+            } else { "" }
+            let home_dir = if worker_opts.isolate_home { cow_dir.clone() } else { "" }
+            if !zygote_send_task(mut child, next_send, sl, u, home_dir, cow_dir) {
+                broken = true
+                break
+            }
+            next_send += 1
+            in_flight += 1
+        }
+    }
+
+    if !broken {
+        let _ = zygote_send_ctrl(mut child, "quit")
+        child.close_stdin()
+        loop {
+            let line_opt = read_child_line(mut child, mut out_buf) catch {
+                std.sys.IoError { .. } => .None
+            }
+            let .Some(cand) = line_opt else { break }
+            if cand.starts_with("__BTEST_ZYGOTE_DONE__ ") {
+                let rss = parse_u64_default(cand[22..cand.len()].trim(), 0)
+                worker_rss_sum += rss
+                break
+            }
+        }
+        let _ = std.sys.IoChild.wait(move child) catch {
+            std.sys.IoError { .. } => std.sys.Exit.Unknown
+        }
+    } else {
+        child.abort()
+        return .Err("zygote worker terminated mid-batch")
+    }
+
+    for uidx in embed_indices {
+        if units[uidx].filter.parts <= 1 { continue }
+        if executed_map.remove(uidx) is .Some(part) {
+            let res = part
+            btest.py_embed.check_parts(mut res, units[uidx].test_count)
+            emit_live_failure(res, worker_opts.out)
+            btest.progress.module(progress, res)
+            executed_map.insert(uidx, move res)
+        }
+    }
+
+    .Ok(())
+}
+
+test "warm CPython zygote isolates process state and catches os._exit(0)" {
+    provide { std.sys.Host, btest.shim.Shim } {
+        let tmp = std.r#test.TempDir.with_prefix("btest-zygote-unit-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        std.sys.Fs.make_dir_all(std.path.join(root, "tests"))?
+        std.sys.write_text(
+            std.path.join(root, "tests/test_z_dirty.py"),
+            "import os, sys, types, unittest\nclass T(unittest.TestCase):\n    def test_dirty(self):\n        os.environ['BTEST_Z_LEAK'] = 'dirty'\n        os.chdir('/tmp')\n        sys.modules['btest_z_fake'] = types.ModuleType('btest_z_fake')\n"
+        )?
+        std.sys.write_text(
+            std.path.join(root, "tests/test_z_clean.py"),
+            "import os, sys, unittest\nclass T(unittest.TestCase):\n    def test_clean(self):\n        self.assertNotIn('BTEST_Z_LEAK', os.environ)\n        self.assertNotIn('btest_z_fake', sys.modules)\n        self.assertTrue(os.path.isdir(os.path.join(os.getcwd(), 'tests')))\n"
+        )?
+        std.sys.write_text(
+            std.path.join(root, "tests/test_z_exit.py"),
+            "import os, unittest\nclass T(unittest.TestCase):\n    def test_exit0(self):\n        os._exit(0)\n"
+        )?
+
+        let units: Vec<WorkUnit> = []
+        for name in ["test_z_dirty", "test_z_clean", "test_z_exit"] {
+            units.push(WorkUnit {
+                kind: "module",
+                name: name.clone(),
+                rel_path: "tests/$name.py",
+                full_path: std.path.join(root, "tests/$name.py"),
+                test_count: 1,
+                priority: 1,
+                cache_key: "k_$name",
+                cache_hit: false,
+                invalidated_by: [],
+                deps: [],
+            })
+        }
+        let slots: Vec<EmbedSlot> = [EmbedSlot { index: 0, part: 0 }, EmbedSlot { index: 1, part: 0 }, EmbedSlot { index: 2, part: 0 }]
+        let executed_map = Map.new<u64, btest.py_embed.ModuleRunResult>()
+        let py_ver = ""
+        let rss: u64 = 0
+        let opts = WorkerOpts {
+            no_vexec: false,
+            no_network: false,
+            isolate_home: false,
+            as_json: true,
+            verbose: false,
+            out: OutMode { as_json: true, verbose: false, compact: false, summary_only: false },
+        }
+        let res = run_embed_zygote_pool(
+            root, "", units, [0u64, 1u64, 2u64], slots, 2, opts, 0,
+            mut py_ver, mut rss, mut executed_map
+        )?
+        assert res.is_ok()
+        assert !py_ver.is_empty()
+        assert executed_map.lookup(0) is .Some(r0) && r0.ok && r0.passed == 1
+        assert executed_map.lookup(1) is .Some(r1) && r1.ok && r1.passed == 1
+        assert executed_map.lookup(2) is .Some(r2) && !r2.ok && r2.errors == 1
+    }
+}

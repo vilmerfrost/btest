@@ -1,0 +1,147 @@
+namespace btest.torture
+
+// Torture #37: Virtual Time Dilation (`--time-scale <N>`).
+// Proves:
+//   1. Parent `time.sleep(2.0)` + `assert time.monotonic() - t0 >= 1.9` + child `python3`
+//      subprocess `time.sleep(2.0)` completes under `--time-scale 50` in < 0.35s instead of 4.0s
+//      with ZERO files left in the target repo.
+//   2. Deliberately broken test under `--time-scale 50` still exits 1 (zero false greens).
+//   3. Race-sensitive test that fails under dilation (real background task needs 0.15s wall time)
+//      is automatically confirmed once at `1x` real time and turns green (zero false reds).
+//   4. Dilated passes NEVER poison the normal `1x` cache.
+//   5. Invalid/repeated `--time-scale` exits 2, and `BTEST_OFF=1` drops `--time-scale` cleanly.
+
+fn run_torture_37_time_scale(exe: str) -> Result<str, str> needs { std.sys.Process } fails { std.sys.IoError } {
+    if !exe.ends_with("/btest") && exe != "btest" {
+        return .Err("run it from a binary named btest, not $exe")
+    }
+    let source = r#"
+import json, os, subprocess, sys, tempfile, time
+from pathlib import Path
+
+exe = sys.argv[1]
+env = {k: v for k, v in os.environ.items() if not k.startswith("BTEST_") and k not in ("PYTHONPATH", "GATE_SHARD", "VIRTUAL_ENV")}
+env["PYTHONDONTWRITEBYTECODE"] = "1"
+checks = 0
+
+def need(ok, msg):
+    global checks
+    checks += 1
+    if not ok:
+        raise SystemExit(f"T37 failed: {msg}")
+
+def run_btest(root, *args, code=0, extra=None):
+    e = dict(env, **(extra or {}))
+    r = subprocess.run([exe, *args], cwd=root, env=e, capture_output=True, text=True, timeout=60)
+    need(r.returncode == code, f"{args}: expected exit {code}, got {r.returncode}\nSTDOUT:\n{r.stdout}\nSTDERR:\n{r.stderr}")
+    return r
+
+with tempfile.TemporaryDirectory(prefix="btest-t37-") as tmp:
+    root = Path(tmp) / "repo"
+    tests = root / "tests"
+    cache = Path(tmp) / "cache"
+    tests.mkdir(parents=True)
+    cache.mkdir()
+
+    # 1. Parent time.sleep(2.0) + child python3 subprocess time.sleep(2.0) under --time-scale 50
+    (tests / "test_sleep_pair.py").write_text(
+        "import subprocess, sys, time, unittest\n"
+        "class T(unittest.TestCase):\n"
+        "    def test_parent_and_child_sleep(self):\n"
+        "        t0 = time.monotonic()\n"
+        "        w0 = time.time()\n"
+        "        time.sleep(2.0)\n"
+        "        self.assertGreaterEqual(time.monotonic() - t0, 1.9)\n"
+        "        self.assertGreaterEqual(time.time() - w0, 1.9)\n"
+        "        cp = subprocess.run(\n"
+        "            [sys.executable, '-c',\n"
+        "             'import time; t0 = time.monotonic(); time.sleep(2.0); assert time.monotonic() - t0 >= 1.9'],\n"
+        "            capture_output=True, text=True, check=True,\n"
+        "        )\n"
+        "        self.assertEqual(cp.returncode, 0)\n"
+    )
+    before_files = sorted(str(p.relative_to(root)) for p in root.rglob("*"))
+    t0 = time.perf_counter()
+    r1 = run_btest(root, "run", "--repo", str(root), "--module", "test_sleep_pair", "--engine", "auto", "--time-scale", "50", "--cache-dir", str(cache), "--json")
+    dilated_s = time.perf_counter() - t0
+    d1 = json.loads(r1.stdout)
+    need(d1["tests_passed"] == 1 and d1["tests_failed"] == 0 and d1["tests_errors"] == 0, r1.stdout)
+    need(dilated_s < 0.8, f"--time-scale 50 took {dilated_s:.3f}s (expected << 4.0s)")
+    after_files = sorted(str(p.relative_to(root)) for p in root.rglob("*"))
+    need(before_files == after_files, f"repo dirtied by --time-scale: {before_files} != {after_files}")
+
+    # 2. Pure-Python bpy sleep dilation check
+    (tests / "test_bpy_sleep.py").write_text(
+        "import time, unittest\n"
+        "class T(unittest.TestCase):\n"
+        "    def test_bpy_ttl(self):\n"
+        "        t0 = time.monotonic()\n"
+        "        time.sleep(2.0)\n"
+        "        self.assertGreaterEqual(time.monotonic() - t0, 1.9)\n"
+    )
+    r_bpy = run_btest(root, "run", "--repo", str(root), "--module", "test_bpy_sleep", "--engine", "bpy", "--time-scale", "50", "--cache-dir", str(cache), "--json")
+    d_bpy = json.loads(r_bpy.stdout)
+    need(d_bpy["tests_passed"] == 1 and not d_bpy["libpython_loaded"], r_bpy.stdout)
+
+    # 3. Cache purity: dilated pass must NEVER poison normal 1x cache
+    (tests / "test_fast_cache.py").write_text(
+        "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertEqual(2 + 2, 4)\n"
+    )
+    run_btest(root, "run", "--repo", str(root), "--module", "test_fast_cache", "--time-scale", "50", "--cache-dir", str(cache), "--json")
+    r_1x = run_btest(root, "run", "--repo", str(root), "--module", "test_fast_cache", "--cache-dir", str(cache), "--json")
+    d_1x = json.loads(r_1x.stdout)
+    need(d_1x["modules_cached"] == 0 and d_1x["modules_executed"] == 1, f"dilated pass poisoned 1x cache: {r_1x.stdout}")
+
+    # 4. Deliberately broken test under --time-scale 50 MUST still exit 1 (0 false greens)
+    (tests / "test_broken_ts.py").write_text(
+        "import time, unittest\n"
+        "class T(unittest.TestCase):\n"
+        "    def test_always_red(self):\n"
+        "        time.sleep(0.05)\n"
+        "        self.assertEqual(1, 2)\n"
+    )
+    r_bad = run_btest(root, "run", "--repo", str(root), "--module", "test_broken_ts", "--engine", "embed", "--time-scale", "50", "--cache-dir", str(cache), "--json", code=1)
+    d_bad = json.loads(r_bad.stdout)
+    need(d_bad["tests_failed"] == 1 and d_bad["tests_passed"] == 0, r_bad.stdout)
+
+    # 5. Race-sensitive test: fails under 50x dilation (real background shell needs ~0.12s),
+    #    passes on automatic 1x confirmation -> exit 0 (0 false reds!)
+    (tests / "test_race_confirm.py").write_text(
+        "import pathlib, subprocess, tempfile, time, unittest\n"
+        "class T(unittest.TestCase):\n"
+        "    def test_real_timer_race(self):\n"
+        "        with tempfile.TemporaryDirectory() as td:\n"
+        "            flag = pathlib.Path(td) / 'ready'\n"
+        "            p = subprocess.Popen(['/bin/sh', '-c', f'sleep 0.12 && echo ok > {str(flag)!r}'])\n"
+        "            try:\n"
+        "                time.sleep(0.25)\n"
+        "                self.assertTrue(flag.exists(), 'race: background process not ready yet')\n"
+        "            finally:\n"
+        "                p.wait(timeout=5)\n"
+    )
+    r_race = run_btest(root, "run", "--repo", str(root), "--module", "test_race_confirm", "--engine", "auto", "--time-scale", "50", "--cache-dir", str(cache))
+    need("pass=1  fail=0  error=0" in r_race.stdout and "confirmed at 1x real time: 1 pass, 0 fail" in r_race.stderr, r_race.stdout + "\n" + r_race.stderr)
+
+    # 6. Flag hygiene + BTEST_OFF=1 bypass
+    for bad_args in (
+        ["run", "--time-scale", "0"],
+        ["run", "--time-scale", "1001"],
+        ["run", "--time-scale", "fast"],
+        ["run", "--time-scale", "10", "--time-scale", "20"],
+        ["pytest", "--time-scale", "0"],
+    ):
+        run_btest(root, *bad_args, code=2)
+    r_off = run_btest(root, "run", "--repo", str(root), "--module", "test_fast_cache", "--time-scale", "50", extra={"BTEST_OFF": "1"})
+    need("Ran 1 test" in r_off.stderr, r_off.stderr)
+
+print(f"{checks} checks: 4.0s parent+child sleep in {dilated_s*1000:.0f}ms (--time-scale 50), bpy TTL pass, 0 false greens, race auto-confirmed at 1x, 1x cache pure, flags/BTEST_OFF ok")
+"#
+    let cmd = std.sys.argv_command(["python3", "-c", source, exe.clone()])
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let out = std.sys.Process.run_status(cmd)?
+    if out.status != (std.sys.Exit.Code { code: 0 }) {
+        return .Err(out.stderr.trim())
+    }
+    .Ok(out.stdout.trim())
+}

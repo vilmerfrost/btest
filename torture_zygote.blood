@@ -1,0 +1,188 @@
+namespace btest.torture
+
+// Torture #36: Warm CPython fork zygote pool & smart `--engine auto` routing.
+// Proves:
+//   1. Real OS process isolation via `os.fork()`: `sys.modules`, `os.environ`, `os.chdir`,
+//      `sys.path`, module globals and umask NEVER leak between modules (and defects stay red).
+//   2. `os._exit(0)` (both Python and raw C `ctypes.CDLL(None)._exit(0)`) exits 1 (0 false greens).
+//   3. `-x` parallel fail-fast stops the queue and drains cleanly with 0 zombies/orphans.
+//   4. Measurable speedup over cold per-module CPython spawns on a 20-module workload.
+//   5. Smart `--engine auto` runs pure-Python in `bpy` and routes subprocess modules straight to
+//      warm-zygote `embed` instead of burning 11x time in `bpython`.
+
+fn run_torture_36_zygote_and_auto(exe: str) -> Result<str, str> needs { std.sys.Process } fails { std.sys.IoError } {
+    if !exe.ends_with("/btest") && exe != "btest" {
+        return .Err("run it from a binary named btest, not $exe")
+    }
+    let source = r#"
+import json, os, subprocess, sys, tempfile, time
+from pathlib import Path
+
+exe = sys.argv[1]
+env = {k: v for k, v in os.environ.items() if not k.startswith("BTEST_") and k not in ("PYTHONPATH", "GATE_SHARD", "VIRTUAL_ENV")}
+env["PYTHONDONTWRITEBYTECODE"] = "1"
+checks = 0
+
+def need(ok, msg):
+    global checks
+    checks += 1
+    if not ok:
+        raise SystemExit(f"T36 failed: {msg}")
+
+def run_btest(root, *args, code=0):
+    r = subprocess.run([exe, *args], cwd=root, env=env, capture_output=True, text=True, timeout=60)
+    need(r.returncode == code, f"{args}: expected exit {code}, got {r.returncode}\nSTDOUT:\n{r.stdout}\nSTDERR:\n{r.stderr}")
+    return r
+
+with tempfile.TemporaryDirectory(prefix="btest-t36-") as tmp:
+    root = Path(tmp) / "repo"
+    tests = root / "tests"
+    cache = Path(tmp) / "cache"
+    tests.mkdir(parents=True)
+    cache.mkdir()
+
+    # 1. Process isolation across 16 alternating dirty/clean modules in warm fork zygote
+    (root / "shared_box.py").write_text("ITEMS = ['init']\nCOUNTER = 0\n")
+    for i in range(16):
+        if i % 2 == 0:
+            (tests / f"test_iso_{i:02d}.py").write_text(
+                "import os, sys, types, unittest, shared_box\n"
+                "class T(unittest.TestCase):\n"
+                f"    def test_dirty_{i}(self):\n"
+                f"        os.environ['BTEST_T36_LEAK'] = 'dirty_{i}'\n"
+                "        os.chdir('/tmp')\n"
+                "        os.umask(0o077)\n"
+                f"        sys.path.insert(0, '/nonexistent/t36/{i}')\n"
+                "        sys.modules['btest_t36_poison'] = types.ModuleType('btest_t36_poison')\n"
+                "        shared_box.ITEMS.append('poison')\n"
+                "        shared_box.COUNTER = 999\n"
+                "        self.assertEqual(shared_box.COUNTER, 999)\n"
+            )
+        else:
+            (tests / f"test_iso_{i:02d}.py").write_text(
+                "import os, sys, unittest, shared_box\n"
+                "class T(unittest.TestCase):\n"
+                f"    def test_clean_{i}(self):\n"
+                "        self.assertNotIn('BTEST_T36_LEAK', os.environ)\n"
+                "        self.assertNotIn('btest_t36_poison', sys.modules)\n"
+                "        self.assertFalse(any('/nonexistent/t36/' in p for p in sys.path))\n"
+                "        self.assertTrue(os.path.isdir(os.path.join(os.getcwd(), 'tests')))\n"
+                "        self.assertEqual(shared_box.ITEMS, ['init'])\n"
+                "        self.assertEqual(shared_box.COUNTER, 0)\n"
+                "        u = os.umask(0); os.umask(u)\n"
+                "        self.assertNotEqual(u, 0o077)\n"
+            )
+    r = run_btest(root, "run", "--repo", str(root), "--engine", "embed", "--jobs", "4", "--no-cache", "--cache-dir", str(cache), "--json")
+    data = json.loads(r.stdout)
+    need(data["modules_executed"] == 16 and data["tests_passed"] == 16 and data["tests_failed"] == 0 and data["tests_errors"] == 0, r.stdout)
+
+    # Deliberate defect inside zygote batch stays red (0 false greens)
+    (tests / "test_iso_01.py").write_text("import unittest\nclass T(unittest.TestCase):\n    def test_fail(self): self.assertEqual(1, 2)\n")
+    r_red = run_btest(root, "run", "--repo", str(root), "--engine", "embed", "--jobs", "4", "--no-cache", "--cache-dir", str(cache), "--json", code=1)
+    d_red = json.loads(r_red.stdout)
+    need(d_red["tests_failed"] == 1 and d_red["tests_passed"] == 15, r_red.stdout)
+
+    # 2. os._exit(0) (Python and raw C ctypes._exit(0)) inside zygote-forked children MUST exit 1
+    exit_root = Path(tmp) / "exit_repo"
+    (exit_root / "tests").mkdir(parents=True)
+    (exit_root / "tests" / "test_ok.py").write_text("import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): pass\n")
+    (exit_root / "tests" / "test_py_exit0.py").write_text("import os, unittest\nclass T(unittest.TestCase):\n    def test_die(self): os._exit(0)\n")
+    (exit_root / "tests" / "test_c_exit0.py").write_text(
+        "import ctypes, unittest\nclass T(unittest.TestCase):\n    def test_cdie(self): ctypes.CDLL(None)._exit(0)\n"
+    )
+    r_ex = run_btest(exit_root, "run", "--repo", str(exit_root), "--engine", "embed", "--jobs", "3", "--no-cache", "--cache-dir", str(cache), "--json", code=1)
+    d_ex = json.loads(r_ex.stdout)
+    need(d_ex["tests_passed"] == 1 and d_ex["tests_errors"] == 2, f"os._exit(0) false green: {r_ex.stdout}")
+    details = " ".join(t["detail"] for m in d_ex["results"] for t in m["tests"])
+    need("called os._exit" in details, f"missing os._exit diagnostic: {details}")
+
+    # 3. -x parallel fail-fast drains cleanly with 0 zombies/orphans
+    ff_root = Path(tmp) / "ff_repo"
+    (ff_root / "tests").mkdir(parents=True)
+    pid_dir = Path(tmp) / "ff_pids"
+    pid_dir.mkdir()
+    for i in range(10):
+        (ff_root / "tests" / f"test_ff_{i:02d}.py").write_text(
+            "import os, pathlib, time, unittest\n"
+            "class T(unittest.TestCase):\n"
+            f"    def test_f(self):\n"
+            f"        pathlib.Path({str(pid_dir)!r}, f'p_{{os.getpid()}}').write_text(str(os.getpid()))\n"
+            "        time.sleep(0.05)\n"
+            "        self.fail('boom')\n"
+        )
+    r_ff = run_btest(ff_root, "run", "--repo", str(ff_root), "--engine", "embed", "--jobs", "2", "-x", "--no-cache", "--cache-dir", str(cache), "--json", code=1)
+    d_ff = json.loads(r_ff.stdout)
+    need(1 <= d_ff["modules_executed"] <= 2 and d_ff["tests_failed"] == d_ff["modules_executed"], f"fail-fast did not stop queue: {r_ff.stdout}")
+    # Verify zero surviving forked children from the fail-fast batch
+    alive = []
+    for pf in pid_dir.iterdir():
+        pid = int(pf.read_text().strip())
+        try:
+            os.kill(pid, 0)
+            alive.append(pid)
+        except OSError:
+            pass
+    need(len(alive) == 0, f"orphaned/zombie child pids still alive after -x: {alive}")
+
+    # 4. Measurable speedup over cold per-module CPython spawns (20 modules)
+    sp_root = Path(tmp) / "speed_repo"
+    (sp_root / "tests").mkdir(parents=True)
+    mod_names = []
+    for i in range(20):
+        nm = f"test_sp_{i:02d}"
+        mod_names.append(nm)
+        (sp_root / "tests" / f"{nm}.py").write_text(
+            "import json, pathlib, re, subprocess, tempfile, unittest\n"
+            f"class T{i}(unittest.TestCase):\n"
+            "    def test_a(self): self.assertEqual(json.loads('[1,2]'), [1, 2])\n"
+            "    def test_b(self): self.assertIsNotNone(re.search(r'\\d+', 'abc123'))\n"
+        )
+    t_cold0 = time.perf_counter()
+    for nm in mod_names:
+        cp = subprocess.run([sys.executable, "-m", "unittest", f"tests.{nm}"], cwd=sp_root, env=env, capture_output=True)
+        need(cp.returncode == 0, f"cold unittest failed on {nm}")
+    cold_s = time.perf_counter() - t_cold0
+
+    t_zyg0 = time.perf_counter()
+    r_z = run_btest(sp_root, "run", "--repo", str(sp_root), "--engine", "embed", "--jobs", "4", "--no-cache", "--cache-dir", str(cache), "--json")
+    zyg_s = time.perf_counter() - t_zyg0
+    d_z = json.loads(r_z.stdout)
+    need(d_z["tests_passed"] == 40 and d_z["tests_failed"] == 0, r_z.stdout)
+    need(zyg_s < cold_s * 0.65, f"warm zygote ({zyg_s:.3f}s) not meaningfully faster than cold spawns ({cold_s:.3f}s)")
+
+    # 5. Smart `--engine auto`: pure Python stays in bpy (0 libpython), subprocess modules route straight to warm-zygote embed (0 bpython!)
+    auto_root = Path(tmp) / "auto_repo"
+    (auto_root / "tests").mkdir(parents=True)
+    (auto_root / "tests" / "test_pure.py").write_text(
+        "import json, unittest\nclass T(unittest.TestCase):\n    def test_pure(self): self.assertEqual(json.loads('{\"x\":7}')['x'], 7)\n"
+    )
+    r_pure = run_btest(auto_root, "run", "--repo", str(auto_root), "--engine", "auto", "--no-cache", "--cache-dir", str(cache), "--json")
+    d_pure = json.loads(r_pure.stdout)
+    need(d_pure["bpy_executed"] == 1 and d_pure["bpython_executed"] == 0 and not d_pure["libpython_loaded"], f"pure auto wrong engine: {r_pure.stdout}")
+
+    for i in range(4):
+        (auto_root / "tests" / f"test_sub_{i}.py").write_text(
+            "import subprocess, unittest\nclass T(unittest.TestCase):\n"
+            f"    def test_echo_{i}(self):\n"
+            "        r = subprocess.run(['/bin/echo', 'ok'], capture_output=True, text=True, check=True)\n"
+            "        self.assertEqual(r.stdout.strip(), 'ok')\n"
+        )
+    r_mix = run_btest(auto_root, "run", "--repo", str(auto_root), "--engine", "auto", "--jobs", "4", "--no-cache", "--cache-dir", str(cache), "--json")
+    d_mix = json.loads(r_mix.stdout)
+    need(
+        d_mix["tests_passed"] == 5 and d_mix["tests_failed"] == 0 and d_mix["tests_errors"] == 0
+        and d_mix["bpy_executed"] == 1 and d_mix["bpython_executed"] == 0,
+        f"mixed auto trapped in bpython or wrong counts: {r_mix.stdout}",
+    )
+
+print(f"{checks} checks: 16-mod fork isolation, Python+C os._exit(0)->1, -x 0 zombies, speedup {cold_s/zyg_s:.1f}x ({cold_s*1000:.0f}ms->{zyg_s*1000:.0f}ms), smart auto bpy+zygote")
+"#
+    let cmd = std.sys.argv_command(["python3", "-c", source, exe.clone()])
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let out = std.sys.Process.run_status(cmd)?
+    if out.status != (std.sys.Exit.Code { code: 0 }) {
+        return .Err(out.stderr.trim())
+    }
+    .Ok(out.stdout.trim())
+}

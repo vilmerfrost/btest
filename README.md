@@ -31,9 +31,9 @@ An explicit module selects Python even in a Blood package with no `tests/` direc
 
 | Engine | Python | Use it for | Limits |
 |---|---|---|---|
-| `auto` (default of `run`) | as below | everyday runs | tries `bpython`, else `bpy`, with a notice on fallback to `embed`. Filtered or sharded unittest runs use `embed` unless strict mode applies |
+| `auto` (default of `run`) | as below | everyday runs | pure-Python runs in `bpy`; subprocess-heavy, kernel, heavy stdlib, filtered or sharded modules go straight to warm-zygote `embed`. Unsupported `bpy` files fall back to `embed` with a notice. Under `--strict-blood`, uses `bpython` (else `bpy`) with no CPython fallback |
 | `bpython` | 3.12, VM in Blood | whole standard library, `conftest.py` | no native `ctypes` calls, no C extensions |
-| `embed` | your own CPython | any version, any package | slowest start |
+| `embed` | your own CPython | any version, any package | warm `os.fork()` zygote pool for `>= 2` modules/shards (100% OS process isolation, ~0.3 ms CoW fork); falls back to direct exec if fork is unavailable |
 | `bpy` | small Python 3 VM | fastest start, least memory | a subset of the standard library |
 | `aot` | native code | heavy computation in simple `unittest` files | else `bpy` |
 
@@ -58,6 +58,10 @@ Failures go to stderr. Tests with the same root cause share one block with a cou
 | `78` | no stock runner for `BTEST_OFF=1` |
 
 `BTEST_BPY_MAX_STEPS` sets the step limit of the `bpy` engine per file (`0`: no limit). Tests in `bpy` write files as CPython does: in place, through symlinks, with the normal file mode and the same error classes.
+
+### Virtual time dilation (`--time-scale`)
+
+`run` and `pytest` accept `--time-scale N` (`1..1000`, default `1` = off) to accelerate `time.sleep(...)` tests without touching any repository files. Short I/O polls (`<= 0.05s`) clamp to `>= 2 ms` so child processes finish starting; longer sleeps scale by `1/N` and accumulate the skipped virtual delta into `time.monotonic`, `time.perf_counter`, and `time.time` across both parent tests and child Python subprocesses (via an ephemeral scratch `sitecustomize.py` cleaned up on exit) as well as `bpy` and `bpython`. Any failing module under `--time-scale > 1` is automatically confirmed once at `1x` real time (zero false reds, zero false greens), and dilated passes never enter the normal `1x` cache. `BTEST_OFF=1` drops `--time-scale` cleanly.
 
 ### Python test selection
 
@@ -113,7 +117,7 @@ In `--engine bpy`, `import psycopg` is a Postgres Wire v3 client in Blood. It co
 
 The loopback Postgres server in `btest`'s own tests also knows `CREATE EXTENSION vector`, `vector(N)` columns, `<->`, `<=>`, `<#>` and `<+>`, roles, `GRANT`/`REVOKE`, `SET LOCAL ROLE`, `set_config`/`current_setting`, and row security with permissive and restrictive policies. It stores rows in `bsqlite` and is a test server, not PostgreSQL: roles belong to one database, and policies with subqueries, column privileges, arrays and functions return SQLSTATE `0A000`.
 
-All execution stages (Stages 1–3 + Stage 4A/4B/4C + Stage 5 + Stage 6 + Stage 7B) are live in `btest` `1.5.2` on Blood `0.0.26` (`0` lint findings, `106/106` Blood tests, `50/50` mutation detection, `35/35` adversarial torture checks):
+All execution stages (Stages 1–3 + Stage 4A/4B/4C + Stage 5 + Stage 6 + Stage 7B) are live in `btest` `1.5.3` on Blood `0.0.26` (`0` lint findings, `108/108` Blood tests, `50/50` mutation detection, `37/37` adversarial torture checks):
 
 - **Stage 1 (`--engine embed`):** Single embedded `libpython` with `VExec` in-process subprocess virtualization, persistent macOS Seatbelt micro-child pool (`~17–75 µs/probe`), APFS `clonefile` / Linux reflink CoW fixtures, parallel AST discovery, transitive `bsqlite` skip cache, and native `--blood-pkg` passthrough. Verified at **100% parity across 1,271 real modules (`22,494` test/subtest outcomes)** with **0 false greens, 0 false reds** and **3.8x** aggregate cold speedup (**141.6x** warm).
 - **Stage 2 (`--engine bpy`, default via `--engine auto`):** Pure-Blood Python `.py` compiler, CPython `.pyc` `marshal` v4 decoder, zero-GC bytecode VM, and Blood-native stdlib (`unittest`/`mock`, `json`, `re`->`regex`, `sqlite3`->`bsqlite`, `os`/`pathlib`/`tempfile`/`io`, `hashlib`/`base64`/`collections`/`itertools`/`functools`/`dataclasses`/`datetime`). Runs pure-Python suites with **`libpython_loaded=false`**, `0` `python3` spawns, and **`9–10 MB` RSS** (`3.1x` batch / up to `8.1x` per-module speedup), falling back transparently to Stage 1 only on C extensions.
@@ -162,7 +166,7 @@ Measured on Apple Silicon macOS (Blood `0.0.23`–`0.0.25` release builds) again
 - **E2B-native runner, pure-Blood `pytest` & Postgres Wire v3:** `btest doctor --e2b` runs in **11.5 ms** at **2.7 MB** RSS (`libpython_loaded=false`); portable SHA-256 shard packs (`2,958 B`, 0 host paths) wake fresh ephemeral VMs at **0.00 ms exec**; pure-Blood `btest pytest` + `bpy_pg` (`SCRAM-SHA-256`, Extended Query, `--pg-pool`) runs at **7–8 MB** RSS with **0** `python3` spawns and **10.9x** single-module / **27.0x** warm speedup on real `pytest` modules.
 - **Pure-Blood `selftests`, Linux `bwrap_pool` & `canary`:** Read-only `132`-unit `selftests --units` discovery finishes in **7.46 ms** at **4.05 MB** RSS (**315.4x** faster than Bash); warm `bsqlite` hits execute in **0.00 ms** for both `selftests` (**21.8x**) and 8-part `canary` (**11.3x**) with `libpython_loaded=false` and `BTEST_OFF=1` stock output and exit status for `pytest` and `selftests`, with exit `78` for `shard` and `canary`.
 - **Turbo cold Docker Postgres (`--pg-tx-rollback` + `--jobs N`):** Transparent `BEGIN`/`SAVEPOINT`/`ROLLBACK` isolation + migration-hashed persistent warm templates + pre-authenticated TCP workers run a 160-test real unmodified `pgvector/pgvector:pg17` SQL suite **`10.0x–12.4x`** faster cold on disk PG17 (`0.671 s` vs `8.332 s` stock `pytest -n 0`) and **`13.4x–18.5x`** faster cold on stock `tmpfs` PG17 (`0.263 s` vs `4.857 s` `-n 0` / `10.4x` vs `-n 8`, `8.2 MB` footprint, `libpython_loaded=false`).
-- **Zero false greens:** `1,271/1,271` monorepo modules (`22,494` outcomes), **`238/270` (`88.1%`)** real Docker `pgvector:pg17` full-`conftest.py` pure-Blood `bpython` + `bpy_pg` green modules (`636/636` 1:1 stock `pytest` parity on 40-module real DB+unit+crypto+pydantic slice, `libpython_loaded=false`, `0` `python3` spawns, `1,069x` warm speedup), `50/50` `mutate-check`, and `35/35` `torture-check --all`. [All measurements](BENCHMARKS.md)
+- **Zero false greens:** `1,271/1,271` monorepo modules (`22,494` outcomes), **`238/270` (`88.1%`)** real Docker `pgvector:pg17` full-`conftest.py` pure-Blood `bpython` + `bpy_pg` green modules (`636/636` 1:1 stock `pytest` parity on 40-module real DB+unit+crypto+pydantic slice, `libpython_loaded=false`, `0` `python3` spawns, `1,069x` warm speedup), `50/50` `mutate-check`, and `37/37` `torture-check --all`. [All measurements](BENCHMARKS.md)
 
 ## Build & Verify
 
@@ -178,7 +182,7 @@ blood check && blood lint && blood test   # needs Blood 0.0.26 and a C compiler 
 blood build --release -o btest            # builds the native release binary (22.5 s cold, 2.59 GiB peak footprint)
 ./btest doctor --e2b                      # <10 ms E2B / container cgroup & pure-Blood readiness check
 ./btest mutate-check                      # 50/50 mutation gauntlet (0 false greens)
-./btest torture-check --all               # 35/35 adversarial torture suite
+./btest torture-check --all               # 37/37 adversarial torture suite
 ```
 
 Run `btest --help` for engines, exit codes and environment variables, and `btest COMMAND --help` for the flags of one command (`run`, `pytest`, `shard`, `selftests`, `canary`, `cache`, `doctor`, `watch`, `discover`, `graph`, `verify-parity`, `mutate-check`, `torture-check`, `probe-darwin`, `sandbox-pool-bench`, `clone-bench`, `sig-check`).

@@ -1,0 +1,395 @@
+namespace btest
+
+// Virtual Time Dilation (`--time-scale <N>`, v1.5.3).
+//
+// Accelerates `time.sleep(...)` across parent test processes AND child Python
+// subprocesses via an ephemeral scratch `sitecustomize.py` on `PYTHONPATH`
+// (cleaned up automatically on exit, ZERO target-repo files touched) while
+// keeping `time.monotonic`, `time.perf_counter`, and `time.time` consistent
+// with the accumulated skipped sleep delta. Any failing module under
+// `--time-scale > 1` is automatically confirmed once at `1x` real time so
+// there are zero false reds and zero false greens, and dilated passes never
+// enter the normal `1x` cache.
+
+pub fn parse_time_scale(args: Vec<str>) -> u64 {
+    match find_flag(args, "--time-scale") {
+        .Some(raw) => parse_u64_default(raw.trim(), 1u64),
+        .None => 1u64,
+    }
+}
+
+pub fn time_scale_sitecustomize_source() -> str {
+    r##"# btest virtual time dilation (BTEST_TIME_SCALE > 1)
+import os as _os
+import threading as _threading
+import time as _time
+
+
+def _btest_install_time_scale():
+    try:
+        scale = int(_os.environ.get("BTEST_TIME_SCALE", "1") or "1")
+    except Exception:
+        scale = 1
+    if scale <= 1:
+        return
+    if getattr(_time, "_btest_time_scale_installed", False):
+        return
+    lock = _threading.Lock()
+    orig_sleep = _time.sleep
+    orig_mono = _time.monotonic
+    orig_mono_ns = _time.monotonic_ns
+    orig_perf = _time.perf_counter
+    orig_perf_ns = _time.perf_counter_ns
+    orig_time = _time.time
+    orig_time_ns = _time.time_ns
+    state = {"offset_ns": 0}
+
+    def _scaled_sleep(secs):
+        try:
+            s = float(secs)
+        except Exception:
+            return orig_sleep(secs)
+        if s <= 0.0:
+            return orig_sleep(s)
+        if s <= 0.05:
+            actual = min(s, max(0.002, s / scale))
+        else:
+            actual = s / scale
+        orig_sleep(actual)
+        skipped_ns = int((s - actual) * 1_000_000_000)
+        if skipped_ns > 0:
+            with lock:
+                state["offset_ns"] += skipped_ns
+
+    def _scaled_mono_ns():
+        with lock:
+            off = state["offset_ns"]
+        return orig_mono_ns() + off
+
+    def _scaled_mono():
+        with lock:
+            off = state["offset_ns"]
+        return orig_mono() + (off / 1_000_000_000.0)
+
+    def _scaled_perf_ns():
+        with lock:
+            off = state["offset_ns"]
+        return orig_perf_ns() + off
+
+    def _scaled_perf():
+        with lock:
+            off = state["offset_ns"]
+        return orig_perf() + (off / 1_000_000_000.0)
+
+    def _scaled_time_ns():
+        with lock:
+            off = state["offset_ns"]
+        return orig_time_ns() + off
+
+    def _scaled_time():
+        with lock:
+            off = state["offset_ns"]
+        return orig_time() + (off / 1_000_000_000.0)
+
+    _time.sleep = _scaled_sleep
+    _time.monotonic_ns = _scaled_mono_ns
+    _time.monotonic = _scaled_mono
+    _time.perf_counter_ns = _scaled_perf_ns
+    _time.perf_counter = _scaled_perf
+    _time.time_ns = _scaled_time_ns
+    _time.time = _scaled_time
+    _time._btest_time_scale_installed = True
+
+
+_btest_install_time_scale()
+"##
+}
+
+/// Builds an `EnvMap` with `BTEST_TIME_SCALE=<scale>` and `site_dir` prepended to `PYTHONPATH`.
+pub fn make_time_scale_env(scale: u64, site_dir: str) -> std.sys.EnvMap needs { std.sys.Env } {
+    let env = std.sys.Env.snapshot()
+    let prev = std.sys.Env.var("PYTHONPATH") ?? ""
+    let next_pp = if prev.is_empty() { site_dir.clone() } else { "$site_dir:$prev" }
+    try {
+        let e1 = std.sys.EnvMap.set(move env, "BTEST_TIME_SCALE", "$scale")?
+        std.sys.EnvMap.set(move e1, "PYTHONPATH", next_pp)?
+    } catch {
+        std.Malformed { .. } => std.sys.Env.snapshot()
+    }
+}
+
+/// Builds an `EnvMap` with `BTEST_TIME_SCALE` cleared and `site_dir` stripped from `PYTHONPATH`
+/// so `1x` confirmation always executes in unmodified real time.
+pub fn make_real_time_env(site_dir: str) -> std.sys.EnvMap needs { std.sys.Env } {
+    let env = std.sys.EnvMap.unset(std.sys.Env.snapshot(), "BTEST_TIME_SCALE")
+    if !site_dir.is_empty() {
+        let prev = std.sys.Env.var("PYTHONPATH") ?? ""
+        if !prev.is_empty() {
+            let kept: Vec<str> = []
+            for seg in prev.split(":") {
+                if !seg.is_empty() && seg != site_dir {
+                    kept.push(seg.clone())
+                }
+            }
+            if kept.is_empty() {
+                return std.sys.EnvMap.unset(move env, "PYTHONPATH")
+            }
+            return try {
+                std.sys.EnvMap.set(move env, "PYTHONPATH", std.text.join(kept, ":"))?
+            } catch {
+                std.Malformed { .. } => std.sys.EnvMap.unset(std.sys.Env.snapshot(), "BTEST_TIME_SCALE")
+            }
+        }
+    }
+    env
+}
+
+/// Materializes `sitecustomize.py` into a fresh ephemeral scratch directory (ZERO repo files touched).
+pub fn prepare_time_scale_dir() -> std.r#test.TempDir needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("btest-ts-")?
+    errdefer std.r#test.TempDir.close_quiet(move tmp)
+    std.sys.write_text(std.path.join(tmp.path(), "sitecustomize.py"), time_scale_sitecustomize_source())?
+    tmp
+}
+
+/// Re-runs any module that failed under `--time-scale > 1` ONCE at `1x` real time
+/// and replaces its result in `executed_map` with the authoritative `1x` outcome.
+fn confirm_time_scale_failures_run(
+    repo: str,
+    progress: str,
+    units: Vec<WorkUnit>,
+    uncached_indices: Vec<u64>,
+    requested_jobs: u64,
+    worker_opts: WorkerOpts,
+    strict_blood: bool,
+    requested_engine: btest.engine.EngineKind,
+    bpython_bin_opt: Option<str>,
+    cache_dir: str,
+    mut host_opt: Option<btest.py_embed.PythonHostInfo>,
+    mut py_ver: str,
+    mut worker_rss_sum: u64,
+    mut acc: CmdRunExecAcc
+) -> bool needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let failed_indices: Vec<u64> = []
+    for uidx in uncached_indices {
+        if acc.executed_map.get_view(uidx) is .Some(res) && !res.ok {
+            failed_indices.push(uidx)
+        }
+    }
+    if failed_indices.is_empty() {
+        return true
+    }
+
+    for uidx in failed_indices {
+        let _ = acc.executed_map.remove(uidx)
+    }
+
+    let rt_env = make_real_time_env("")
+    let ok_confirm = provide { std.sys.Env.Fixed(move rt_env) } {
+        if strict_blood {
+            if requested_engine == btest.engine.EngineKind.Bpython || bpython_bin_opt.is_some() {
+                let bp_bin = bpython_bin_opt ?? ""
+                cmd_run_bpython_phase(
+                    bp_bin, repo, cache_dir, units, failed_indices,
+                    requested_jobs, false, worker_opts.verbose, worker_opts.as_json, mut acc
+                )?
+                true
+            } else {
+                cmd_run_aot_bpy_phase(
+                    repo, cache_dir, units, failed_indices,
+                    requested_engine, worker_opts.verbose, worker_opts.as_json, mut acc
+                )?
+                true
+            }
+        } else {
+            cmd_run_embed_phase(
+                repo, progress, units, failed_indices, requested_jobs,
+                worker_opts, acc.bpy_executed + acc.bpython_executed,
+                mut host_opt, mut py_ver, mut worker_rss_sum, mut acc.executed_map
+            )?
+        }
+    }
+
+    let green: u64 = 0
+    for uidx in failed_indices {
+        if acc.executed_map.get_view(uidx) is .Some(res) && res.ok {
+            green += 1
+        }
+    }
+    if !worker_opts.as_json {
+        std.sys.Stdio.eprintln(
+            "btest run: ${failed_indices.len()} failing module(s) confirmed at 1x real time: $green pass, ${failed_indices.len() - green} fail"
+        )
+    }
+    ok_confirm
+}
+
+/// Executes `cmd_run`'s execution phases (chaos / bpython / aot+bpy / embed / isolated).
+priv fn cmd_run_execute_phases(
+    repo: str,
+    cache_dir: str,
+    progress: str,
+    units: Vec<WorkUnit>,
+    remaining: Vec<u64>,
+    requested_engine: btest.engine.EngineKind,
+    active_engine: btest.engine.EngineKind,
+    bpython_bin_opt: Option<str>,
+    chaos: ChaosFlags,
+    strict_blood: bool,
+    requested_jobs: u64,
+    worker_opts: WorkerOpts,
+    mut host_opt: Option<btest.py_embed.PythonHostInfo>,
+    mut py_ver: str,
+    mut worker_rss_sum: u64,
+    mut used_embed_stage1: bool,
+    mut acc: CmdRunExecAcc
+) -> bool needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    if !remaining.is_empty() && chaos.on {
+        cmd_run_chaos_phase(repo, units, remaining, chaos.runs, chaos.base_seed, chaos.replay, worker_opts.as_json, mut acc)?
+    } else if !remaining.is_empty() && active_engine == btest.engine.EngineKind.Bpython {
+        let bp_bin = bpython_bin_opt ?? ""
+        let allow_fb = requested_engine == btest.engine.EngineKind.Auto && !strict_blood
+        cmd_run_bpython_phase(bp_bin, repo, cache_dir, units, remaining, requested_jobs, allow_fb, worker_opts.verbose, worker_opts.as_json, mut acc)?
+    } else if !remaining.is_empty() && (requested_engine == btest.engine.EngineKind.Aot || requested_engine == btest.engine.EngineKind.Bpy || requested_engine == btest.engine.EngineKind.Auto) {
+        cmd_run_aot_bpy_phase(repo, cache_dir, units, remaining, requested_engine, worker_opts.verbose, worker_opts.as_json, mut acc)?
+    }
+
+    if !strict_blood {
+        emit_fallback_notice("btest run", "embed", acc.fallbacks, worker_opts.out)
+        if !acc.embed_indices.is_empty() {
+            used_embed_stage1 = true
+            let ok_embed = cmd_run_embed_phase(
+                repo, progress,
+                units,
+                acc.embed_indices,
+                requested_jobs,
+                worker_opts,
+                acc.bpy_executed + acc.bpython_executed,
+                mut host_opt,
+                mut py_ver,
+                mut worker_rss_sum,
+                mut acc.executed_map
+            )?
+            if !ok_embed { return false }
+        }
+        for uidx in acc.isolated_indices {
+            used_embed_stage1 = true
+            let exe = std.sys.Env.var("BTEST_PYTHON") ?? "python3"
+            let res = run_single_isolated_fallback(exe, repo, units[uidx])?
+            emit_live_failure(res, worker_opts.out)
+            btest.progress.module(acc.progress, res)
+            acc.executed_map.insert(uidx, move res)
+        }
+    }
+    true
+}
+
+/// Re-runs any pytest file that failed under `--time-scale > 1` ONCE at `1x` real time
+/// and replaces its result in `exec_map` with the authoritative `1x` outcome.
+priv fn confirm_time_scale_failures_pytest(
+    repo: str,
+    cache_dir: str,
+    uncached_items: Vec<btest.stock_pytest.Item>,
+    pg: PytestPgConfig,
+    pg_dsn: str,
+    worker_dsns: Vec<str>,
+    pool_mtx: std.sync.Mutex<Option<btest.pg.PgTemplatePool>>,
+    requested_engine: btest.engine.EngineKind,
+    use_bpython: bool,
+    bpython_bin: str,
+    strict_blood: bool,
+    confirm_red: bool,
+    no_conftest: bool,
+    n_workers: u64,
+    progress: str,
+    as_json: bool,
+    mut exec_map: Map<u64, PytestWorkerResult>,
+    mut bpython_executed: u64,
+    mut bpython_fallback: u64
+) needs { std.sys.Stdio, btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    let failed_items: Vec<btest.stock_pytest.Item> = []
+    for it in uncached_items {
+        if exec_map.lookup(it.orig_idx) is .Some(wr) && !wr.result.ok {
+            failed_items.push(it.clone())
+        }
+    }
+    if failed_items.is_empty() { return }
+
+    if confirm_red || requested_engine == btest.engine.EngineKind.Embed {
+        for it in failed_items {
+            if exec_map.remove(it.orig_idx) is .Some(prev) {
+                let updated = prev
+                updated.fallback_ran = false
+                exec_map.insert(it.orig_idx, move updated)
+            }
+        }
+        confirm_red_files(repo, failed_items, if pg.pool_flag { pg_dsn } else { "" }, pg_dsn, pool_mtx, progress, mut exec_map)?
+        return
+    }
+
+    if use_bpython {
+        let _ = execute_pytest_bpython_pool(
+            bpython_bin, repo, cache_dir, failed_items, pg, pg_dsn, worker_dsns,
+            pool_mtx, requested_engine, strict_blood, no_conftest, n_workers, progress,
+            mut exec_map, mut bpython_executed, mut bpython_fallback
+        )?
+    } else {
+        let wcfg = PytestWorkerCfg {
+            confirm_first: false,
+            progress: progress.clone(),
+            repo: repo.clone(),
+            requested_engine,
+            no_conftest,
+            pg_pool_flag: pg.pool_flag,
+            tx_rollback: pg.tx_rollback,
+            pg_dsn: pg_dsn.clone(),
+        }
+        let seq: u64 = 0
+        for it in failed_items {
+            seq += 1
+            let (r, br, fr, fb_why) = pytest_run_unit_isolated(wcfg, it, pool_mtx, "ts1x_$seq")?
+            btest.progress.module(progress, r)
+            exec_map.insert(it.orig_idx, PytestWorkerResult {
+                orig_idx: it.orig_idx,
+                why: fb_why,
+                result: r,
+                bpy_ran: br,
+                fallback_ran: fr,
+                clone_fallback_ran: false,
+            })
+        }
+    }
+
+    let green: u64 = 0
+    for it in failed_items {
+        if exec_map.lookup(it.orig_idx) is .Some(wr) && wr.result.ok {
+            green += 1
+        }
+    }
+    if !as_json {
+        std.sys.Stdio.eprintln(
+            "btest pytest: ${failed_items.len()} failing file(s) confirmed at 1x real time: $green pass, ${failed_items.len() - green} fail"
+        )
+    }
+}
+
+test "time_scale parses flags and builds clean dilated and real-time environments" {
+    provide { std.sys.Host } {
+        assert parse_time_scale(["run", "--no-cache"]) == 1
+        assert parse_time_scale(["run", "--time-scale", "50"]) == 50
+        let tmp = prepare_time_scale_dir()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        assert std.sys.Fs.exists(std.path.join(dir, "sitecustomize.py"))?
+        let dilated = make_time_scale_env(50, dir)
+        provide { std.sys.Env.Fixed(move dilated) } {
+            assert (std.sys.Env.var("BTEST_TIME_SCALE") ?? "") == "50"
+            assert (std.sys.Env.var("PYTHONPATH") ?? "").starts_with(dir)
+            let restored = make_real_time_env(dir)
+            provide { std.sys.Env.Fixed(move restored) } {
+                assert std.sys.Env.var("BTEST_TIME_SCALE").is_none()
+                assert !(std.sys.Env.var("PYTHONPATH") ?? "").contains(dir)
+            }
+        }
+    }
+}

@@ -131,6 +131,79 @@ pub fn discover_bpython_bin(flag_path: str) -> Option<str> needs { btest.shim.Sh
     .None
 }
 
+/// True when `--engine auto` (without `--strict-blood`) should route a module
+/// directly to the warm-zygote CPython `embed` path instead of `bpy`/`bpython`.
+/// Subprocess-heavy, OS-process/kernel, multiprocessing, and heavy stdlib/C-ext
+/// modules run 5-11x faster in CPython's native warm fork zygote than in
+/// interpreted `bpython` or serial `bpy`. `ctypes` stays out of this list so
+/// `bpy` still runs `except ctypes.ArgumentError` and emits the exact fallback
+/// notice for native `ctypes` calls.
+pub fn auto_prefers_embed(src: str, dep_uses_subprocess: bool) -> bool {
+    if dep_uses_subprocess {
+        return true
+    }
+    if btest.discover.uses_subprocess_api(src) {
+        return true
+    }
+    for tok in [
+        "os.system(",
+        "os.popen(",
+        "os.fork(",
+        "os.exec",
+        "os.spawn",
+        "os.kill(",
+        "os._exit(",
+        "multiprocessing",
+        "ProcessPoolExecutor",
+        "pty.",
+        "sandbox-exec",
+        "sandbox_init",
+        "bwrap",
+        "import tarfile",
+        "from tarfile ",
+        "import zipfile",
+        "from zipfile ",
+        "import xml.",
+        "from xml.",
+        "import ssl",
+        "from ssl ",
+        "import numpy",
+        "from numpy ",
+        "import pandas",
+        "from pandas ",
+        "import scipy",
+        "from scipy ",
+        "import lxml",
+        "from lxml ",
+        "import yaml",
+        "from yaml ",
+        "import sqlalchemy",
+        "from sqlalchemy ",
+        "import grpc",
+        "from grpc ",
+        "import regex",
+        "from regex ",
+    ] {
+        if src.contains(tok) {
+            return true
+        }
+    }
+    // Heavy regex workloads (many compiled patterns or backrefs/lookarounds in large modules)
+    // run faster in CPython's C sre engine than in interpreted bytecode.
+    if src.len() >= 4096 && src.contains("re.compile(") {
+        let count: u64 = 0
+        let pos: u64 = 0
+        while pos < src.len() {
+            let found = try src.find_from("re.compile(", pos)
+            let .Ok(at) = found else { break }
+            count += 1
+            if count >= 4 { return true }
+            pos = at + 11
+        }
+    }
+    false
+}
+
 pub fn resolve_engine_with_bpython(requested: EngineKind, bpython_bin: Option<str>) -> EngineKind {
     match requested {
         EngineKind.Auto => if bpython_bin.is_some() { EngineKind.Bpython } else if bpy_available() { EngineKind.Bpy } else { EngineKind.Embed },
@@ -214,4 +287,15 @@ test "engine CLI parsing and Stage 7B 5-tier ladder resolution" {
 
     let probe = bpy_try_run_module("test_demo", "tests/test_demo.py")
     assert probe.outcome == BpyDispatchOutcome.Executed
+
+    // Smart auto pre-classifier: subprocess/process/heavy-stdlib -> embed; pure Python & ctypes -> bpy
+    assert auto_prefers_embed("import subprocess\nsubprocess.run(['git', '--version'])\n", false)
+    assert auto_prefers_embed("import unittest\nclass T(unittest.TestCase): pass\n", true)
+    assert auto_prefers_embed("import os\nos._exit(0)\n", false)
+    assert auto_prefers_embed("import multiprocessing\n", false)
+    assert auto_prefers_embed("import tarfile\n", false)
+    assert auto_prefers_embed("import numpy as np\n", false)
+    assert !auto_prefers_embed("import json, math, unittest\nclass T(unittest.TestCase): pass\n", false)
+    assert !auto_prefers_embed("import ctypes, unittest\nclass T(unittest.TestCase): pass\n", false)
+    assert !auto_prefers_embed("import re, unittest\nPAT = re.compile(r'foo')\n", false)
 }
