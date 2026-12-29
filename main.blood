@@ -450,28 +450,83 @@ fn cmd_discover(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Fs, std.s
     0
 }
 
+const GRAPH_JSON_MAX_DEPS_PER_MOD: u64 = 10
+const GRAPH_JSON_MAX_TOTAL_DEPS: u64 = 200
+
+@derive(std.Json)
+struct GraphModuleJson {
+    module: str
+    path: str
+    cache_key: str
+    dep_count: u64
+    deps_truncated: bool
+    deps: Vec<btest.graph.DepEntry>
+}
+
+fn graph_matches_module(m: btest.discover.ModuleInfo, raw: str, repo: str) -> bool {
+    let norm = module_name(raw, repo)
+    m.name == raw || m.path == raw || m.name == norm
+}
+
 fn cmd_graph(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
-    let repo = find_flag(args, "--repo") ?? "."
+    let repo_raw = find_flag(args, "--repo") ?? "."
+    let .Some(repo) = checked_repo(repo_raw) else { return 2 }
     let platform = selected_platform(args)
     let as_json = has_flag(args, "--json")
+    let verbose = has_flag(args, "--verbose") || has_flag(args, "-v")
+    let req_mods = find_flags(args, "--module")
 
     let t0 = btest.shim.Shim.now_ns()
     let report = btest.discover.discover_repo_parallel(repo, platform)?
+    let selected: Vec<btest.discover.ModuleInfo> = []
+    if req_mods.is_empty() {
+        selected = report.modules
+    } else {
+        for raw in req_mods {
+            let matched = false
+            for m in report.modules {
+                if graph_matches_module(m, raw, repo) {
+                    matched = true
+                    if !(for prev in selected { if prev.path == m.path { break true } } else { false }) {
+                        selected.push(m.clone())
+                    }
+                }
+            }
+            if !matched {
+                std.sys.Stdio.eprintln("btest graph: module not found: $raw")
+                return 2
+            }
+        }
+    }
     let graph = btest.graph.build_dep_graph(repo)?
     let os_fp = btest.shim.get_os_fingerprint()
-    let proofs: Vec<btest.graph.CacheProof> = []
+    let proofs: Vec<GraphModuleJson> = []
     let total_edges: u64 = 0
-    for m in report.modules {
+    let remaining_deps = GRAPH_JSON_MAX_TOTAL_DEPS
+    for m in selected {
         let (key, deps) = btest.graph.compute_module_deps(graph, m.path, platform, os_fp)
-        total_edges += deps.len()
-        proofs.push(btest.graph.CacheProof {
+        let full_count = deps.len()
+        total_edges += full_count
+        let shown: Vec<btest.graph.DepEntry> = []
+        let truncated = false
+        if verbose {
+            shown = deps
+        } else {
+            let cap = std.num.min(GRAPH_JSON_MAX_DEPS_PER_MOD, remaining_deps)
+            let take = std.num.min(cap, full_count)
+            for i in 0u64..take {
+                shown.push(deps[i].clone())
+            }
+            remaining_deps -= take
+            truncated = take < full_count
+        }
+        proofs.push(GraphModuleJson {
             module: m.name.clone(),
+            path: m.path.clone(),
             cache_key: key,
-            hit: false,
-            test_count: 0,
-            invalidated_by: [],
-            dep_count: deps.len(),
-            deps,
+            dep_count: full_count,
+            deps_truncated: truncated,
+            deps: shown,
         })
     }
     let elapsed_us: u64 = ((btest.shim.Shim.now_ns() - t0) / 1000).to_u64()
@@ -480,8 +535,11 @@ fn cmd_graph(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Fs, std.sys.
         std.sys.Stdio.write_out("$out\n")?
     } else {
         std.sys.Stdio.write_out(
-            "btest graph ($platform) — $repo\n  py_files=${graph.files.len()}  test_modules=${proofs.len()}  transitive_dep_links=$total_edges  elapsed=${elapsed_us / 1000}.${(elapsed_us % 1000) / 10} ms\n"
+            "btest graph ($platform) — $repo_raw\n  py_files=${graph.files.len()}  test_modules=${proofs.len()}  transitive_dep_links=$total_edges  elapsed=${elapsed_us / 1000}.${(elapsed_us % 1000) / 10} ms\n"
         )?
+        if proofs.is_empty() {
+            std.sys.Stdio.write_out("  no test files found (checked tests/ and nested **/tests)\n")?
+        }
     }
     0
 }
@@ -2699,6 +2757,7 @@ fn cmd_run(args: Vec<str>) -> u8 needs { std.sys.Clock, btest.shim.Shim, std.sys
     if any_fail {
         emit_failure_report(out, ledger.results, counts_text(ledger), rerun_command(args, repo, btest.agent_output.failed_modules(ledger.results)))
     }
+    if !verbose { btest.agent_output.cap_result_details(mut ledger.results) }
 
     let parity_failed = cmd_run_emit_report_and_parity(
         progress_arg(args) == "-",
@@ -4363,6 +4422,7 @@ priv fn execute_pytest_units(
         }
         emit_failure_report(extra.out, ledger.results, counts_text(ledger), rerun_command(extra.args, repo, targets))
     }
+    if !verbose { btest.agent_output.cap_result_details(mut ledger.results) }
     if !ledger_path.is_empty() {
         std.sys.write_text(ledger_path, std.json.encode(ledger))?
     }

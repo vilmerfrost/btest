@@ -23,7 +23,7 @@ btest run --help                                    # each command has its own h
 
 The default `--jobs auto` subtracts the one-minute load average from the online CPU count and rounds down. It keeps at least one worker and respects container and memory limits. Ten CPUs at load 1.5 leave eight workers. At load 8 they leave two. Use `--jobs N` for a fixed positive limit.
 
-Explicit module names go directly to their files. Missing names trigger a directory lookup for suggestions. The dependency graph indexes filenames and reads reachable Python sources and runtime inputs. Dynamic imports and subprocesses still require the full source digest. Full runs and `--changed-from` retain complete discovery.
+Explicit module names go directly to their files. Missing names trigger a directory lookup for suggestions. When no top-level `tests/` directory exists, `btest graph` and `btest discover` automatically find nested `**/tests` subdirectories (skipping `.git`, `node_modules`, `.venv`, `target`, `dist`, `build`, `__pycache__`, and dot-directories) and exit `0` cleanly when no test files exist anywhere. `btest graph --json` bounds per-module dependency lists by default (`deps_truncated: true` when trimmed, keeping exact `dep_count` and `cache_key`); pass `--verbose`/`-v` for full edges or `--module NAME` to inspect specific modules. The dependency graph indexes filenames and reads reachable Python sources and runtime inputs. Dynamic imports and subprocesses still require the full source digest. Full runs and `--changed-from` retain complete discovery.
 
 With spare workers, `run` in `embed` or `auto` can divide 24 or more independent, ordinary `unittest.TestCase` methods among up to four workers. A file splits only if btest can prove from its source that no test sees another test's state. It must import nothing but `unittest` and a short list of standard modules that hold no process state (`PURE_MODULES` in `sharding.blood`). Fixtures, module or class state, other base classes, repeated names, assignments to imported modules, `open`, `type(self)`, `subTest` and non-ASCII names all keep the file in one worker. So does a repository file that replaces one of those modules. Each worker imports the module. Very short tests can finish sooner with `--jobs 1`. Results, failures and progress merge into one module.
 
@@ -78,7 +78,7 @@ btest run (...) — ran 2 of 2 requested modules (executed=2, cached=0)
 
 The second line ends with `(from cache)` when nothing had to run, and with `(1 of 2 from cache)` when a part came from the cache. Results of another `btest` version are never reused.
 
-Failures go to stderr. Tests with the same root cause share one block with a count, runner frames are hidden, and a list of all failed tests comes last. `--compact` prints one line per cause (file, line, exception, test names) and a `rerun:` command that keeps your other flags. `--summary-only` prints the result lines and the failed test names. `--verbose` adds full tracebacks.
+Failures go to stderr. Tests with the same root cause share one block with a count, runner frames are hidden, huge tracebacks and failure details are bounded cleanly while keeping top frames and trailing exceptions, and a list of all failed tests comes last. `--compact` prints one line per cause (file, line, exception, test names) and a `rerun:` command that keeps your other flags. `--summary-only` prints the result lines and the failed test names. `--verbose` adds full untouched tracebacks and full JSON details.
 
 | Exit code | Meaning |
 |---:|---|
@@ -220,7 +220,7 @@ blood check && blood lint && blood test   # needs Blood 0.0.26 and a C compiler 
 blood build --release -o btest            # builds the native release binary (22.5 s cold, 2.59 GiB peak footprint)
 ./btest doctor --e2b                      # <10 ms E2B / container cgroup & pure-Blood readiness check
 ./btest mutate-check                      # 50/50 mutation gauntlet (0 false greens)
-./btest torture-check --all               # 37/37 adversarial torture suite
+./btest torture-check --all               # 41/41 adversarial torture suite
 ```
 
 Run `btest --help` for engines, exit codes and environment variables, and `btest COMMAND --help` for the flags of one command (`run`, `pytest`, `shard`, `selftests`, `canary`, `cache`, `doctor`, `watch`, `discover`, `graph`, `verify-parity`, `mutate-check`, `torture-check`, `probe-darwin`, `sandbox-pool-bench`, `clone-bench`, `sig-check`).

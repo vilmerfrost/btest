@@ -35,12 +35,44 @@ fn is_library_frame(line: str) -> bool {
     line.contains("/site-packages/") || line.contains("/lib/python3") || line.contains("/bpython/stdlib/") || line.contains("\"<frozen ")
 }
 
+const MAX_TRACEBACK_BYTES: u64 = 8192
+const MAX_CAUSES_DEFAULT: u64 = 32
+const MAX_DETAIL_JSON_BYTES: u64 = 65536
+
 /// `text` cut to at most `max` bytes, never inside a UTF-8 character.
 fn clip(text: str, max: u64) -> str {
     if text.len() <= max { return text.clone() }
     let end = max
     while end > 0 && text.byte(end) >= 128u8 && text.byte(end) < 192u8 { end -= 1 }
     "${text[0..end]}..."
+}
+
+/// Keeps the head and tail of a huge diagnostic blob so top frames and the trailing exception stay visible.
+pub fn clip_middle(text: str, max: u64, hint: str) -> str {
+    if text.len() <= max { return text.clone() }
+    let half = max / 2
+    let head = half
+    while head > 0 && text.byte(head) >= 128u8 && text.byte(head) < 192u8 { head -= 1 }
+    let tail = text.len() - half
+    while tail < text.len() && text.byte(tail) >= 128u8 && text.byte(tail) < 192u8 { tail += 1 }
+    if tail <= head { return text.clone() }
+    let omitted = tail - head
+    "${text[0..head]}\n... (truncated $omitted bytes; $hint) ...\n${text[tail..text.len()]}"
+}
+
+/// Caps pathological multi-MB failure details in non-verbose JSON ledgers while preserving head & tail.
+pub fn cap_result_details(mut results: Vec<btest.py_embed.ModuleRunResult>) {
+    for i in 0u64..results.len() {
+        for j in 0u64..results[i].tests.len() {
+            if results[i].tests[j].detail.len() > MAX_DETAIL_JSON_BYTES {
+                results[i].tests[j].detail = clip_middle(
+                    results[i].tests[j].detail,
+                    MAX_DETAIL_JSON_BYTES,
+                    "pass --verbose for full detail"
+                )
+            }
+        }
+    }
 }
 
 fn file_name(path: str) -> str {
@@ -275,12 +307,19 @@ pub fn format_failures(results: Vec<btest.py_embed.ModuleRunResult>, counts: str
     ]
     let n: u64 = 0
     for c in causes {
+        if n == MAX_CAUSES_DEFAULT { break }
         n += 1
         let where_at = if c.location.is_empty() { "" } else { "${c.location} " }
         out.push("")
         out.push("$n) ${plural(c.test_ids.len(), "test", "tests")}: $where_at${c.headline}")
         // One line of detail is the headline again.
-        if c.traceback.contains("\n") { out.push(c.traceback.clone()) }
+        if c.traceback.contains("\n") {
+            out.push(clip_middle(c.traceback, MAX_TRACEBACK_BYTES, "pass --verbose for full traceback"))
+        }
+    }
+    if causes.len() > n {
+        out.push("")
+        out.push("  +${plural(causes.len() - n, "more cause", "more causes")} (--verbose or --json lists all)")
     }
     out.push("")
     push_failed_names(causes, mut out)
@@ -370,4 +409,27 @@ test "a traceback of runner frames only stays complete" {
     assert clean_traceback(only) == only
     let r = sample_result("test_dead", [])
     assert format_compact_failures([r], "error=1", "x").contains("module failed")
+}
+
+test "huge tracebacks and failure details are bounded while keeping head and tail" {
+    let big = "Traceback (most recent call last):\n  File \"/r/tests/test_big.py\", line 7, in test_boom\n    self.fail(msg)\nAssertionError: "
+    for _ in 0u64..1200 { big.push("0123456789abcdefghij") }
+    big.push("TAIL_MARKER")
+    let r = sample_result("test_big", [failing("test_boom", big)])
+    let report = format_failures([r], "pass=0 fail=1", "btest run --module test_big")
+    assert report.len() < 12000
+    assert report.contains("test_big.py:7")
+    assert report.contains("truncated ")
+    assert report.contains("TAIL_MARKER")
+    assert report.contains("test_big::test_boom")
+
+    let huge = "HEAD_MARKER\n"
+    for _ in 0u64..4000 { huge.push("ABCDEFGHIJ0123456789") }
+    huge.push("\nEND_MARKER")
+    let list: Vec<btest.py_embed.ModuleRunResult> = [sample_result("test_huge", [failing("test_h", huge)])]
+    cap_result_details(mut list)
+    assert list[0].tests[0].detail.len() < 66000
+    assert list[0].tests[0].detail.starts_with("HEAD_MARKER")
+    assert list[0].tests[0].detail.ends_with("END_MARKER")
+    assert list[0].tests[0].detail.contains("truncated ")
 }

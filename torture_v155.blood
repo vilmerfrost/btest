@@ -1,0 +1,152 @@
+namespace btest.torture
+
+// Torture #41 (v1.5.5):
+//   1. `btest graph` and `btest discover` work cleanly in monorepos with ONLY nested `**/tests`
+//      (e.g. `subpkg/tests/test_a.py`, `backend/tests/unit/test_b.py`) and NO top-level `tests/`,
+//      skipping `.git`, `node_modules`, `.venv`, `target`, `dist`, `build`, `__pycache__`, and
+//      computing real transitive deps and SHA-256 cache keys.
+//   2. `btest graph` and `btest discover` exit 0 with clear non-crash output (and `[]` JSON) in a
+//      completely empty repo (0 test files anywhere).
+//   3. `btest graph --json` caps redundant per-module dep dumps cleanly by default (while keeping
+//      exact `dep_count`, `cache_key`, and `deps_truncated`), unlocks full edges with `--verbose`,
+//      and filters cleanly with `--module`.
+//   4. Pathological huge failure tracebacks are bounded cleanly on default stderr and default
+//      `--json` while preserving head frames, trailing exception, failed test name, `rerun:`, and
+//      output contract lines, while `--verbose` preserves full detail.
+
+const TORTURE_41_PY: str = r##"
+import json, os, subprocess, sys, tempfile
+from pathlib import Path
+
+exe = sys.argv[1]
+env = {k: v for k, v in os.environ.items() if not k.startswith("BTEST_") and k not in ("PYTHONPATH", "GATE_SHARD", "VIRTUAL_ENV")}
+env["PYTHONDONTWRITEBYTECODE"] = "1"
+checks = 0
+
+def need(ok, msg):
+    global checks
+    checks += 1
+    if not ok:
+        raise SystemExit(f"T41 failed: {msg}")
+
+def run_cli(cwd, *args, code=0):
+    r = subprocess.run([exe, *args], cwd=cwd, env=env, capture_output=True, text=True, timeout=60)
+    need(r.returncode == code, f"{args}: expected exit {code}, got {r.returncode}\nSTDOUT:\n{r.stdout}\nSTDERR:\n{r.stderr}")
+    return r
+
+with tempfile.TemporaryDirectory(prefix="btest-t41-") as tmp:
+    tmp = Path(tmp).resolve()
+
+    # 1. Empty repo: `btest graph` and `btest discover` MUST exit 0 and NEVER crash.
+    empty = tmp / "empty"
+    empty.mkdir()
+    r_eh = run_cli(empty, "graph", "--repo", str(empty))
+    need("test_modules=0" in r_eh.stdout and "no test files found" in r_eh.stdout and not r_eh.stderr, r_eh.stdout + r_eh.stderr)
+    r_ej = run_cli(empty, "graph", "--repo", str(empty), "--json")
+    need(json.loads(r_ej.stdout) == [] and not r_ej.stderr, r_ej.stdout + r_ej.stderr)
+    r_ed = run_cli(empty, "discover", "--repo", str(empty), "--json")
+    ed = json.loads(r_ed.stdout)
+    need(ed["total_files"] == 0 and ed["included_modules"] == 0 and ed["modules"] == [], r_ed.stdout)
+    r_eds = run_cli(empty, "discover", "--repo", str(empty), "--serial")
+    need("files=0" in r_eds.stdout and "included=0" in r_eds.stdout, r_eds.stdout)
+
+    # 2. Monorepo with nested `subpkg/tests/test_a.py` + `backend/tests/unit/test_b.py` and NO root `tests/`
+    mono = tmp / "mono"
+    for d in (
+        "subpkg/tests",
+        "backend/tests/unit",
+        ".git/tests",
+        "node_modules/pkg/tests",
+        ".venv/lib/tests",
+        "target/tests",
+        "dist/tests",
+        "build/tests",
+        "__pycache__/tests",
+    ):
+        (mono / d).mkdir(parents=True)
+    (mono / "subpkg" / "helper.py").write_text("VAL = 42\n")
+    (mono / "subpkg" / "tests" / "test_a.py").write_text(
+        "import unittest\nfrom subpkg import helper\nclass T(unittest.TestCase):\n    def test_val(self): self.assertEqual(helper.VAL, 42)\n"
+    )
+    (mono / "backend" / "tests" / "unit" / "test_b.py").write_text(
+        "def test_ok():\n    assert 1 + 1 == 2\n"
+    )
+    for skip_dir in (".git", "node_modules/pkg", ".venv/lib", "target", "dist", "build", "__pycache__"):
+        (mono / skip_dir / "tests" / "test_ignored.py").write_text("def test_skip(): pass\n")
+
+    r_mh = run_cli(mono, "graph", "--repo", str(mono))
+    need("test_modules=2" in r_mh.stdout and "no test files found" not in r_mh.stdout, r_mh.stdout)
+    r_mj = run_cli(mono, "graph", "--repo", str(mono), "--json")
+    mj = json.loads(r_mj.stdout)
+    need(len(mj) == 2, f"expected 2 modules in mono graph: {r_mj.stdout}")
+    by_mod = {row["module"]: row for row in mj}
+    need("subpkg.tests.test_a" in by_mod and "backend.tests.unit.test_b" in by_mod, str(by_mod.keys()))
+    ta = by_mod["subpkg.tests.test_a"]
+    need(ta["path"] == "subpkg/tests/test_a.py" and len(ta["cache_key"]) == 64, str(ta))
+    need(ta["dep_count"] >= 2 and any(d["path"] == "subpkg/helper.py" for d in ta["deps"]), str(ta))
+    need(not ta["deps_truncated"], str(ta))
+    # --module filter on graph
+    r_mf = run_cli(mono, "graph", "--repo", str(mono), "--module", "subpkg.tests.test_a", "--json")
+    mf = json.loads(r_mf.stdout)
+    need(len(mf) == 1 and mf[0]["module"] == "subpkg.tests.test_a", r_mf.stdout)
+    run_cli(mono, "graph", "--repo", str(mono), "--module", "does_not_exist", code=2)
+
+    # 3. Large multi-module repo: default `btest graph --json` MUST bound stdout volume vs `--verbose`.
+    big = tmp / "big"
+    (big / "tests").mkdir(parents=True)
+    (big / "shared").mkdir(parents=True)
+    for i in range(25):
+        (big / "shared" / f"h_{i:02d}.py").write_text(f"V = {i}\n")
+    imports = "\n".join(f"from shared import h_{i:02d}" for i in range(25))
+    for i in range(40):
+        (big / "tests" / f"test_m_{i:02d}.py").write_text(
+            f"{imports}\nimport unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertEqual(h_00.V, 0)\n"
+        )
+    r_compact = run_cli(big, "graph", "--repo", str(big), "--json")
+    r_full = run_cli(big, "graph", "--repo", str(big), "--json", "--verbose")
+    compact_rows = json.loads(r_compact.stdout)
+    full_rows = json.loads(r_full.stdout)
+    need(len(compact_rows) == 40 and len(full_rows) == 40, "40 modules expected")
+    need(len(r_compact.stdout) * 3 < len(r_full.stdout), f"expected compact graph << full: {len(r_compact.stdout)} vs {len(r_full.stdout)}")
+    need(sum(len(row["deps"]) for row in compact_rows) <= 200, "compact total deps exceeded cap")
+    need(all(row["deps_truncated"] for row in compact_rows) and all(not row["deps_truncated"] for row in full_rows), "truncation flags wrong")
+    need(all(c["dep_count"] == f["dep_count"] and c["cache_key"] == f["cache_key"] for c, f in zip(compact_rows, full_rows)), "dep_count/cache_key mismatch")
+
+    # 4. Pathological huge failure detail: bounded on default stderr and default --json, full with --verbose.
+    huge = tmp / "huge"
+    (huge / "tests").mkdir(parents=True)
+    (huge / "tests" / "test_huge_fail.py").write_text(
+        "import unittest\nclass T(unittest.TestCase):\n"
+        "    def test_boom(self):\n"
+        "        self.fail('START_MARK ' + ('X' * 200000) + ' END_MARK')\n"
+    )
+    cache_dir = tmp / "cache"
+    r_def = run_cli(huge, "run", "--repo", str(huge), "--engine", "embed", "--no-cache", "--cache-dir", str(cache_dir), code=1)
+    need("ran 1 of 1 requested modules" in r_def.stdout, r_def.stdout)
+    need("tests: pass=0  fail=1  error=0  skip=0" in r_def.stdout, r_def.stdout)
+    need(len(r_def.stderr) < 20000, f"default stderr too large: {len(r_def.stderr)}")
+    need("truncated " in r_def.stderr and "END_MARK" in r_def.stderr and "test_huge_fail.T.test_boom" in r_def.stderr and "rerun: " in r_def.stderr, r_def.stderr[:500])
+
+    r_json = run_cli(huge, "run", "--repo", str(huge), "--engine", "embed", "--no-cache", "--cache-dir", str(cache_dir), "--json", code=1)
+    jd = json.loads(r_json.stdout)
+    det = jd["results"][0]["tests"][0]["detail"]
+    need(len(r_json.stdout) < 80000 and "truncated " in det and "END_MARK" in det, f"json detail len={len(det)}")
+
+    r_verb = run_cli(huge, "run", "--repo", str(huge), "--engine", "embed", "--no-cache", "--cache-dir", str(cache_dir), "--json", "--verbose", code=1)
+    jv = json.loads(r_verb.stdout)
+    need(len(jv["results"][0]["tests"][0]["detail"]) >= 200000, "verbose json must preserve full detail")
+
+print(f"{checks} v1.5.5 checks: nested **/tests graph/discover, empty repo, bounded graph JSON, bounded huge failure output")
+"##
+
+fn run_torture_41_graph_and_output_bounds(exe: str) -> Result<str, str> needs { std.sys.Process } fails { std.sys.IoError } {
+    if !exe.ends_with("/btest") && exe != "btest" {
+        return .Err("run it from a binary named btest, not $exe")
+    }
+    let cmd = std.sys.argv_command(["python3", "-c", TORTURE_41_PY, exe.clone()])
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let out = std.sys.Process.run_status(cmd)?
+    if out.status != (std.sys.Exit.Code { code: 0 }) { return .Err(out.stderr.trim()) }
+    .Ok(out.stdout.trim())
+}

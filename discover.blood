@@ -488,27 +488,128 @@ pub fn path_kind(path: str) -> std.sys.FileKind needs { std.sys.Fs } {
     match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) { .Ok(st) => st.kind, .Err(_) => .Other }
 }
 
-// Explicit requests still go through the same platform manifest and sorted work list.
-pub fn discover_selected(repo: str, platform: str, names: Vec<str>) -> DiscoverReport needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
-    let tests_dir = std.path.join(repo, "tests")
-    let stems: Vec<str> = []
-    if names.is_empty() {
-        for e in std.sys.Fs.list(tests_dir)? {
-            if e.name.starts_with("test_") && e.name.ends_with(".py") {
-                stems.push(e.name[0..(e.name.len() - 3)].clone())
-            }
-        }
+fn is_discover_skip_dir(name: str) -> bool {
+    name == ".git"
+        || name == ".blood"
+        || name == ".venv"
+        || name == "venv"
+        || name == "__pycache__"
+        || name == "node_modules"
+        || name == ".mypy_cache"
+        || name == ".pytest_cache"
+        || name == ".ruff_cache"
+        || name == "target"
+        || name == "dist"
+        || name == "build"
+        || name.starts_with(".")
+}
+
+fn is_test_py_file(name: str) -> bool {
+    name.ends_with(".py") && (name.starts_with("test_") || name.ends_with("_test.py"))
+}
+
+fn nested_module_name(rel_path: str) -> str {
+    let no_ext = if rel_path.ends_with(".py") {
+        rel_path[0..(rel_path.len() - 3)].clone()
     } else {
-        for n in names {
-            if !n.starts_with("test_") || n.contains("/") || n.contains(".") || stems.contains(n) { continue }
-            if path_kind(std.path.join(tests_dir, "$n.py")) == .File {
-                stems.push(n.clone())
+        rel_path.clone()
+    }
+    no_ext.replace("/", ".")
+}
+
+fn collect_tests_under_dir(repo: str, rel_dir: str, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    if depth > 8 { return () }
+    let full_dir = std.path.join(repo, rel_dir)
+    let entries = std.sys.Fs.list(full_dir) catch {
+        std.sys.IoError { .. } => return ()
+    }
+    for e in entries {
+        let rel = "$rel_dir/${e.name}"
+        let full = std.path.join(repo, rel)
+        if e.kind == .Dir {
+            if !is_discover_skip_dir(e.name) {
+                collect_tests_under_dir(repo, rel, depth + 1, mut out)
             }
+        } else if is_test_py_file(e.name) && (e.kind == .File || (e.kind == .Symlink && path_kind(full) == .File)) {
+            out.push(rel)
         }
     }
-    stems.sort()
+}
+
+/// Discovers Python test files inside nested `**/tests` directories when no root `tests/` exists.
+fn find_nested_test_files(repo: str, rel_dir: str, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    if depth > 8 { return () }
+    let full_dir = if rel_dir.is_empty() { repo.clone() } else { std.path.join(repo, rel_dir) }
+    let entries = std.sys.Fs.list(full_dir) catch {
+        std.sys.IoError { .. } => return ()
+    }
+    for e in entries {
+        if e.kind != .Dir || is_discover_skip_dir(e.name) { continue }
+        let child = if rel_dir.is_empty() { e.name.clone() } else { "$rel_dir/${e.name}" }
+        if e.name == "tests" {
+            collect_tests_under_dir(repo, child, 0, mut out)
+        } else {
+            find_nested_test_files(repo, child, depth + 1, mut out)
+        }
+    }
+}
+
+/// Collects `(stem, rel_path)` pairs from top-level `tests/` if present, else nested `**/tests`.
+fn collect_discover_candidates(repo: str, names: Vec<str>) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let tests_dir = std.path.join(repo, "tests")
+    if path_kind(tests_dir) == .Dir {
+        let stems: Vec<str> = []
+        if names.is_empty() {
+            let entries = std.sys.Fs.list(tests_dir) catch {
+                std.sys.IoError { .. } => []
+            }
+            for e in entries {
+                if e.name.starts_with("test_") && e.name.ends_with(".py") {
+                    stems.push(e.name[0..(e.name.len() - 3)].clone())
+                }
+            }
+        } else {
+            for n in names {
+                if !n.starts_with("test_") || n.contains("/") || n.contains(".") || stems.contains(n) { continue }
+                if path_kind(std.path.join(tests_dir, "$n.py")) == .File {
+                    stems.push(n.clone())
+                }
+            }
+        }
+        stems.sort()
+        let out: Vec<(str, str)> = Vec.with_capacity<(str, str)>(stems.len())
+        for stem in stems {
+            out.push((stem.clone(), "tests/$stem.py"))
+        }
+        return out
+    }
+
+    let nested_rels: Vec<str> = []
+    find_nested_test_files(repo, "", 0, mut nested_rels)
+    nested_rels.sort()
+    let out: Vec<(str, str)> = []
+    for rel in nested_rels {
+        let stem = nested_module_name(rel)
+        if !names.is_empty() && !names.contains(stem) && !names.contains(rel) {
+            continue
+        }
+        out.push((stem, rel.clone()))
+    }
+    out
+}
+
+fn prepare_scan_work(
+    repo: str,
+    platform: str,
+    names: Vec<str>
+) -> (Vec<ScanWorkItem>, u64, u64, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let candidates = collect_discover_candidates(repo, names)
+    let total_files = candidates.len()
+    if total_files == 0 {
+        return ([], 0, 0, 0)
+    }
     let ht_darwin_extra: Vec<str> = []
-    for stem in stems {
+    for (stem, _) in candidates {
         if is_host_truth_darwin_extra(stem) { ht_darwin_extra.push(stem.clone()) }
     }
 
@@ -524,9 +625,9 @@ pub fn discover_selected(repo: str, platform: str, names: Vec<str>) -> DiscoverR
     let skipped_darwin: u64 = 0
     let skipped_linux_canary: u64 = 0
     let is_linux = platform == "linux"
-    let work: Vec<ScanWorkItem> = Vec.with_capacity<ScanWorkItem>(stems.len())
+    let work: Vec<ScanWorkItem> = Vec.with_capacity<ScanWorkItem>(candidates.len())
 
-    for stem in stems {
+    for (stem, rel) in candidates {
         let in_darwin_only = darwin_only.contains(stem)
         if is_linux && in_darwin_only {
             skipped_darwin += 1
@@ -536,10 +637,18 @@ pub fn discover_selected(repo: str, platform: str, names: Vec<str>) -> DiscoverR
             skipped_linux_canary += 1
             continue
         }
-        let rel = "tests/$stem.py"
         let full = std.path.join(repo, rel)
         let tag = if in_darwin_only { "darwin-only" } else if is_host_truth_linux(stem) { "linux-canary" } else { "portable" }
-        work.push(ScanWorkItem { stem: stem.clone(), rel, full, tag })
+        work.push(ScanWorkItem { stem: stem.clone(), rel: rel.clone(), full, tag })
+    }
+    (work, total_files, skipped_darwin, skipped_linux_canary)
+}
+
+// Explicit requests still go through the same platform manifest and sorted work list.
+pub fn discover_selected(repo: str, platform: str, names: Vec<str>) -> DiscoverReport needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let (work, total_files, skipped_darwin, skipped_linux_canary) = prepare_scan_work(repo, platform, names)?
+    if total_files == 0 {
+        return empty_report(repo, platform)
     }
 
     let width = std.tasks.Tasks.width()
@@ -609,7 +718,7 @@ pub fn discover_selected(repo: str, platform: str, names: Vec<str>) -> DiscoverR
     DiscoverReport {
         repo: repo.clone(),
         platform: platform.clone(),
-        total_files: stems.len(),
+        total_files,
         included_modules: modules.len(),
         skipped_darwin_only: skipped_darwin,
         skipped_linux_canary,
@@ -622,68 +731,25 @@ pub fn discover_selected(repo: str, platform: str, names: Vec<str>) -> DiscoverR
 }
 
 pub fn discover_repo(repo: str, platform: str) -> DiscoverReport needs { std.sys.Fs } fails { std.sys.IoError } {
-    let tests_dir = std.path.join(repo, "tests")
-    let entries = std.sys.Fs.list(tests_dir)?
-
-    let stems: Vec<str> = []
-    let ht_darwin_extra: Vec<str> = []
-    for e in entries {
-        if e.name.starts_with("test_") && e.name.ends_with(".py") {
-            let stem = e.name[0..(e.name.len() - 3)].clone()
-            stems.push(stem.clone())
-            if is_host_truth_darwin_extra(stem) {
-                ht_darwin_extra.push(stem)
-            }
-        }
-    }
-    stems.sort()
-    ht_darwin_extra.sort()
-
-    // Parse ci/darwin-only if present
-    let manifest_path = std.path.join(repo, "ci/darwin-only")
-    let darwin_only = Set.new<str>()
-    if std.sys.Fs.exists(manifest_path)? {
-        let mtxt: Option<str> = try std.sys.Fs.read_text(manifest_path)
-        if mtxt is .Some(t) {
-            darwin_only = parse_darwin_manifest(t, ht_darwin_extra)
-        }
+    let (work, total_files, skipped_darwin, skipped_linux_canary) = prepare_scan_work(repo, platform, [])?
+    if total_files == 0 {
+        return empty_report(repo, platform)
     }
 
-    let modules: Vec<ModuleInfo> = []
-    let skipped_darwin: u64 = 0
-    let skipped_linux_canary: u64 = 0
+    let modules = scan_range(work.view_of(), 0, work.len())?
     let total_tests: u64 = 0
     let subprocess_modules: u64 = 0
     let kernel_modules: u64 = 0
-    let is_linux = platform == "linux"
-
-    for stem in stems {
-        let in_darwin_only = darwin_only.contains(stem)
-        if is_linux && in_darwin_only {
-            skipped_darwin += 1
-            continue
-        }
-        if is_linux && is_host_truth_linux(stem) {
-            skipped_linux_canary += 1
-            continue
-        }
-        let rel = "tests/$stem.py"
-        let full = std.path.join(repo, rel)
-        let bytes = std.sys.Fs.read(full)?
-        let hash = fnv1a_bytes(bytes.view_of())
-        let text = decode_utf8_ascii_fallback(bytes.view_of())
-        let tag = if in_darwin_only { "darwin-only" } else if is_host_truth_linux(stem) { "linux-canary" } else { "portable" }
-        let info = scan_python_module(stem, rel, text, hash, tag)
+    for info in modules {
         total_tests += info.test_count
         if info.uses_subprocess { subprocess_modules += 1 }
         if info.touches_kernel { kernel_modules += 1 }
-        modules.push(info)
     }
 
     DiscoverReport {
         repo: repo.clone(),
         platform: platform.clone(),
-        total_files: stems.len(),
+        total_files,
         included_modules: modules.len(),
         skipped_darwin_only: skipped_darwin,
         skipped_linux_canary,
@@ -692,6 +758,63 @@ pub fn discover_repo(repo: str, platform: str) -> DiscoverReport needs { std.sys
         kernel_modules,
         elapsed_us: 0,
         modules,
+    }
+}
+
+test "discovers nested **/tests when root tests/ is absent and handles empty repos without crashing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("btest-nested-disc-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+
+        // 1. Empty repo: must return empty report cleanly, never crash.
+        let empty_dir = std.path.join(root, "empty")
+        std.sys.Fs.make_dir_all(empty_dir)?
+        let er_par = discover_repo_parallel(empty_dir, "darwin")?
+        let er_ser = discover_repo(empty_dir, "darwin")?
+        assert er_par.total_files == 0 && er_par.modules.is_empty()
+        assert er_ser.total_files == 0 && er_ser.modules.is_empty()
+
+        // 2. Monorepo with nested subpkg/tests and backend/tests/unit (no top-level tests/)
+        //    plus skipped dirs that must be ignored.
+        let mono = std.path.join(root, "mono")
+        for d in [
+            "subpkg/tests",
+            "backend/tests/unit",
+            ".git/tests",
+            "node_modules/pkg/tests",
+            ".venv/lib/tests",
+            "target/tests",
+            "dist/tests",
+            "build/tests",
+            "__pycache__/tests",
+        ] {
+            std.sys.Fs.make_dir_all(std.path.join(mono, d))?
+        }
+        let body = "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): pass\n"
+        std.sys.write_text(std.path.join(mono, "subpkg/tests/test_a.py"), body)?
+        std.sys.write_text(std.path.join(mono, "backend/tests/unit/test_b.py"), body)?
+        for bad in [
+            ".git/tests/test_bad.py",
+            "node_modules/pkg/tests/test_bad.py",
+            ".venv/lib/tests/test_bad.py",
+            "target/tests/test_bad.py",
+            "dist/tests/test_bad.py",
+            "build/tests/test_bad.py",
+            "__pycache__/tests/test_bad.py",
+        ] {
+            std.sys.write_text(std.path.join(mono, bad), body)?
+        }
+
+        let rep = discover_repo_parallel(mono, "darwin")?
+        assert rep.total_files == 2
+        assert rep.included_modules == 2
+        assert rep.modules[0].name == "backend.tests.unit.test_b"
+        assert rep.modules[0].path == "backend/tests/unit/test_b.py"
+        assert rep.modules[1].name == "subpkg.tests.test_a"
+        assert rep.modules[1].path == "subpkg/tests/test_a.py"
+        let rep_ser = discover_repo(mono, "darwin")?
+        assert rep_ser.included_modules == 2
     }
 }
 
