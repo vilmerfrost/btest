@@ -154,9 +154,7 @@ pub fn vm_open_file(mut vm: Vm, pos_args: Vec<PyVal>, kw_args: Vec<(str, PyVal)>
             chaos_vfs_write(mut vm.chaos, abs_p, [])
         } else {
             // Truncate/create immediately
-            std.sys.Fs.write(abs_p, []) catch {
-                std.sys.IoError { .. } => return .Err(vm_exc_err(mut vm, "OSError", "cannot open file for write: '$abs_p'"))
-            }
+            if py_write_file(mut vm, abs_p, []) is .Err(e) { return .Err(e) }
         }
     } else if is_append {
         let existing = if vm.chaos.enabled {
@@ -218,6 +216,29 @@ pub fn vm_open_file(mut vm: Vm, pos_args: Vec<PyVal>, kw_args: Vec<(str, PyVal)>
     })))
 }
 
+/// Writes a file the way CPython does: in place, through symbolic links, refused when it is read-only,
+/// and without a disk flush. `Fs.write` would replace the file and flush it, which is slower and hides
+/// a missing permission from the test.
+fn py_write_file(mut vm: Vm, path: str, data: [u8]) -> Result<(), VmErr> needs { std.sys.Fs } {
+    let failed: Option<std.sys.IoKind> = try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+        let wrote = try std.sys.Fs.write_all(fd, data)
+        std.sys.Fs.close(move fd)?
+        match wrote { .Ok(_) => .None, .Err(e) => .Some(e.kind) }
+    } catch {
+        std.sys.IoError { kind, .. } => .Some(kind),
+    }
+    let .Some(kind) = failed else { return .Ok(()) }
+    let (name, why) = match kind {
+        .NotFound => ("FileNotFoundError", "No such file or directory"),
+        .Denied | .NotPermitted => ("PermissionError", "Permission denied"),
+        .IsDir => ("IsADirectoryError", "Is a directory"),
+        .NotDir => ("NotADirectoryError", "Not a directory"),
+        _ => ("OSError", "cannot write file"),
+    }
+    .Err(vm_exc_err(mut vm, name, "$why: '$path'"))
+}
+
 fn io_flush_idx(mut vm: Vm, idx: u64) -> Result<(), VmErr> needs { btest.shim.Shim, std.sys.Fs } {
     if idx >= vm.io_buffers.len() { return .Ok(()) }
     if vm.io_buffers[idx].is_mem || !vm.io_buffers[idx].dirty { return .Ok(()) }
@@ -247,9 +268,7 @@ fn io_flush_idx(mut vm: Vm, idx: u64) -> Result<(), VmErr> needs { btest.shim.Sh
             off += w
         }
     } else {
-        std.sys.Fs.write(p, data) catch {
-            std.sys.IoError { .. } => return .Err(vm_exc_err(mut vm, "OSError", "failed to flush file"))
-        }
+        if py_write_file(mut vm, p, data.view_of()) is .Err(e) { return .Err(e) }
     }
     vm.io_buffers[idx].dirty = false
     .Ok(())
@@ -2782,9 +2801,7 @@ fn call_pathlib_method_part_2(mut vm: Vm,
             chaos_vfs_write(mut vm.chaos, abs_p, data)
             chaos_on_write_complete(mut vm.chaos, abs_p, data, WriteDurabilityFlags { in_place_overwrite: ex_before, fsynced: false })
         } else {
-            std.sys.write_text(abs_p, txt) catch {
-                e => return .Err(vm_exc_err(mut vm, "OSError", "failed to write '$abs_p': ${std.text.show(e)}"))
-            }
+            if py_write_file(mut vm, abs_p, std.bytes.of_str(txt).view_of()) is .Err(e) { return .Err(e) }
         }
         return .Ok(.Some(PyVal.Int(txt.len().to_i64())))
     }
@@ -2798,18 +2815,14 @@ fn call_pathlib_method_part_2(mut vm: Vm,
             chaos_vfs_write(mut vm.chaos, abs_p, bs)
             chaos_on_write_complete(mut vm.chaos, abs_p, bs, WriteDurabilityFlags { in_place_overwrite: ex_before, fsynced: false })
         } else {
-            std.sys.Fs.write(abs_p, bs) catch {
-                std.sys.IoError { .. } => return .Err(vm_exc_err(mut vm, "OSError", "failed to write '$abs_p'"))
-            }
+            if py_write_file(mut vm, abs_p, bs.view_of()) is .Err(e) { return .Err(e) }
         }
         return .Ok(.Some(PyVal.Int(n.to_i64())))
     }
     if id == "pathlib.Path.touch" {
         let exists = std.sys.Fs.exists(abs_p) catch { std.sys.IoError { .. } => false }
         if !exists {
-            std.sys.Fs.write(abs_p, []) catch {
-                std.sys.IoError { .. } => return .Err(vm_exc_err(mut vm, "OSError", "failed to touch '$abs_p'"))
-            }
+            if py_write_file(mut vm, abs_p, []) is .Err(e) { return .Err(e) }
         }
         return .Ok(.Some(PyVal.NoneVal))
     }

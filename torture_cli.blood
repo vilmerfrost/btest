@@ -1,0 +1,133 @@
+namespace btest.torture
+
+// The contract that agents rely on: no request is dropped in silence, a red run is short and names every
+// test, and a file that the Blood engines cannot run goes to CPython with a reason.
+fn run_torture_34_cli_contract() -> Result<str, str> needs { btest.shim.Shim, std.sys.Process } fails { std.sys.IoError } {
+    let source = r#"
+import json, os, re, shlex, shutil, subprocess, sys, tempfile
+from pathlib import Path
+
+exe = sys.argv[1]
+env = {k: v for k, v in os.environ.items() if not k.startswith("BTEST_") and k not in ("PYTHONPATH", "GATE_SHARD")}
+env["PYTHONDONTWRITEBYTECODE"] = "1"
+checks = 0
+
+def need(ok, what):
+    global checks
+    checks += 1
+    if not ok:
+        raise SystemExit(f"CLI contract: {what}")
+
+def btest(*args, code=0, extra=None, program=None):
+    r = subprocess.run([program or exe, *args], capture_output=True, text=True, cwd="repo", env=dict(env, **(extra or {})))
+    need(r.returncode == code, f"{args}: expected exit {code}, got {r.returncode}\n{r.stdout}\n{r.stderr}")
+    return r
+
+HEAD = "import unittest\nclass T(unittest.TestCase):\n"
+with tempfile.TemporaryDirectory(prefix="btest-t34-") as tmp:
+    os.chdir(tmp)
+    for d in ("repo/tests/unit", "ext", "bin"):
+        Path(d).mkdir(parents=True)
+    def write(path, text):
+        Path(path).write_text(text)
+    write("repo/tests/test_login.py", HEAD + "    def test_one(self): pass\n")
+    write("repo/tests/test_cart.py", HEAD + "    def test_two(self): pass\n    def test_three(self): pass\n")
+    write("repo/tests/unit/test_deep.py", HEAD + "    def test_deep(self): pass\n")
+    write("ext/test_outside.py", HEAD + "    def test_ext(self): import outside_helper; self.assertEqual(outside_helper.X, 1)\n")
+    write("ext/outside_helper.py", "X = 1\n")
+    write("repo/tests/test_red.py", "import unittest\ndef helper(): raise ValueError('boom')\nclass T(unittest.TestCase):\n"
+          "    def test_x(self): helper()\n    def test_y(self): helper()\n"
+          "    def test_z(self): self.assertEqual(2, 0, 'usage: tool\\nTry: tool --help')\n")
+    write("repo/tests/test_argerr.py", "import ctypes, unittest\nclass T(unittest.TestCase):\n    def test_err(self):\n"
+          "        try: int('x')\n        except (ValueError, ctypes.ArgumentError): pass\n")
+    # The test catches the missing library itself, so only the fallback can give the true result.
+    write("repo/tests/test_cdll.py", "import ctypes, os, unittest\nclass T(unittest.TestCase):\n    def test_pid(self):\n"
+          "        try: lib = ctypes.CDLL(None)\n        except OSError: lib = None\n"
+          "        self.assertIsNotNone(lib)\n        self.assertEqual(lib.getpid(), os.getpid())\n")
+    write("repo/tests/test_struct.py", "import ctypes, unittest\nclass P(ctypes.Structure): _fields_ = [('a', ctypes.c_int)]\n"
+          "class T(unittest.TestCase):\n    def test_p(self): self.assertEqual((P(3).a, ctypes.sizeof(P)), (3, 4))\n")
+    write("repo/tests/test_exit.py", HEAD + "    def test_dies(self): import os; os._exit(0)\n")
+    cache = ["--cache-dir", str(Path(tmp, "cache"))]
+    line = lambda r: next(l for l in r.stdout.splitlines() if l.startswith("  tests: "))
+
+    # Every requested module runs, and a missing one stops the run with its name.
+    two = ["--module", "test_login", "--module", "test_cart"]
+    r = btest("run", *two, *cache)
+    need("ran 2 of 2 requested modules" in r.stdout and line(r) == "  tests: pass=3  fail=0  error=0  skip=0", r.stdout)
+    r = btest("run", *two, *cache)
+    need(line(r) == "  tests: pass=3  fail=0  error=0  skip=0  (from cache)", r.stdout)
+    write("repo/tests/test_login.py", HEAD + "    def test_one(self): self.assertTrue(1)\n")
+    need(line(btest("run", *two, *cache)).endswith("(1 of 2 from cache)"), "partly cached run")
+    for bad in (["--module", "test_login", "--module", "test_lgoin"], ["--module", "test_lgoin", "--module", "test_login"], ["test_lgoin"]):
+        r = btest("run", *bad, *cache, code=2)
+        need("module not found: test_lgoin. Did you mean test_login?" in r.stderr and not r.stdout, r.stderr)
+    r = btest("test_login", "tests/test_cart.py", "tests/unit/test_deep.py", *cache)
+    need("ran 3 of 3 requested modules" in r.stdout, r.stdout)
+    need("ran 1 of 1" in btest("tests/test_cart.py::T::test_two", *cache).stdout, "short node ID")
+    for engine in ("auto", "embed", "bpy"):
+        for _ in range(2):
+            r = btest("run", "--module", "test_outside", "--engine", engine, *cache, extra={"PYTHONPATH": str(Path(tmp, "ext"))})
+            need("pass=1" in r.stdout and "from cache" not in r.stdout, r.stdout)
+    r = btest("run", *two, *cache, code=0, extra={"BTEST_OFF": "1"})
+    need("Ran 3 tests" in r.stderr, "BTEST_OFF must run every module")
+
+    # Flags: nothing unknown, repeated or incomplete is ignored. Help works on every command.
+    for args, want in ((["run", "--bogus-flag"], "'--bogus-flag'"), (["pytest", "--bogus-flag"], "'--bogus-flag'"), (["shard", "--bogus-flag"], "'--bogus-flag'"),
+                       (["selftests", "--bogus-flag"], "'--bogus-flag'"), (["canary", "--bogus-flag"], "'--bogus-flag'"), (["discover", "--bogus-flag"], "'--bogus-flag'"),
+                       (["cache", "pack", "--bogus-flag"], "'--bogus-flag'"), (["run", "--modul", "x"], "--module"), (["run", "--module"], "missing value for --module"),
+                       (["run", "--engine", "embed", "--engine", "bpy"], "--engine given more than once"), (["run", "--jobs", "two"], "--jobs needs a number"),
+                       (["run", "--engine", "embed", "--strict-blood"], "--strict-blood"), (["rnu"], "Did you mean run?")):
+        need(want in btest(*args, code=2).stderr, f"{args}: {want}")
+    main_help = btest("--help").stdout
+    for name in re.findall(r"^  ([a-z-]+)  ", main_help.split("Commands")[1].split("Engines")[0], re.M):
+        text = btest(name, "--help").stdout
+        need("Example:\n  btest " + name in text and len(text.splitlines()) < 90, f"help of {name}")
+    need(re.fullmatch(r"btest \d+\.\d+\.\d+\n", btest("--version").stdout), "--version is not clean semver")
+
+    # Red output: one block per cause, runner frames hidden, every test named, real module names.
+    both = ["--module", "test_red", "--module", "test_login"]
+    for engine in ("auto", "embed", "bpy"):
+        r = btest("run", *both, "--engine", engine, "--no-cache", *cache, code=1)
+        need(r.stderr.count("Traceback") == 2 and "1) 2 tests: test_red.py:2 ValueError: boom" in r.stderr, r.stderr)
+        need("unittest/case.py" not in r.stderr and "_btest_mod_" not in r.stderr and "_btest_harness" not in r.stderr, r.stderr)
+        need("btest: FAILED pass=1 fail=1 error=2 skip=0" in r.stderr, r.stderr)
+        for t in "xyz":
+            need(f"\n  test_red.T.test_{t}\n" in r.stderr, f"{engine}: name of test_{t} lost: {r.stderr}")
+        # --compact: one line per cause, the assertion as reason, and a rerun command with every flag.
+        r = btest("run", *both, "--engine", engine, "--no-cache", "--compact", *cache, code=1)
+        need("Traceback" not in r.stderr and "LIVE-FAIL" not in r.stderr, r.stderr)
+        need(re.search(r"x2 test_red\.py:2 ValueError: boom \[test_red\.T\.test_x, test_red\.T\.test_y\]", r.stderr), r.stderr)
+        need("test_red.py:6 AssertionError: 2 != 0 : usage: tool [test_red.T.test_z]" in r.stderr, r.stderr)
+        rerun = shlex.split(next(l for l in r.stderr.splitlines() if l.startswith("rerun: "))[7:])
+        need(rerun[0] == "btest" and rerun[-2:] == ["--module", "test_red"] and rerun.count("--module") == 1, str(rerun))
+        need(rerun[rerun.index("--engine") + 1] == engine and "--no-cache" in rerun and "--compact" in rerun, str(rerun))
+        need("ran 1 of 1" in btest(*rerun[1:], code=1).stdout, "rerun command")
+    need("Traceback" in btest("run", *both, "--compact", "--verbose", *cache, code=1).stderr, "--compact --verbose")
+    r = btest("run", *both, "--summary-only", *cache, code=1)
+    need(len(r.stdout.splitlines()) == 2 and "Traceback" not in r.stderr and "test_red.T.test_z" in r.stderr, r.stdout + r.stderr)
+
+    # Fallback: `except ctypes.ArgumentError` works, native calls leave the Blood engines with a reason.
+    need("pass=1" in btest("run", "--module", "test_argerr", *cache).stdout, "ctypes.ArgumentError")
+    mixed = ["--module", "test_cdll", "--module", "test_struct", "--module", "test_login", "--no-cache"]
+    r = btest("run", *mixed, *cache)
+    need("pass=3" in r.stdout and "fallback_to_embed=2" in r.stdout, r.stdout)
+    notice = [l for l in r.stderr.splitlines() if "fell back to embed" in l]
+    need(len(notice) == 1 and "test_cdll (" in notice[0] and "ctypes" in notice[0], r.stderr)
+    data = json.loads(btest("run", *mixed, "--strict-blood", "--json", *cache, code=1).stdout)
+    need(len(data["results"]) == 3 and data["tests_passed"] == 1, "strict run lost a module")
+    # A test that kills its worker is an error, not a silent exit 0.
+    need("error=1" in btest("run", "--module", "test_exit", "--module", "test_login", "--no-cache", *cache, code=1).stdout, "os._exit(0) in a test")
+    # Without bpython the bpy engine must not lose a module under --strict-blood either.
+    lone = shutil.copy(exe, "bin/btest")
+    nobp = {"HOME": tmp, "PATH": "/usr/bin:/bin"}
+    r = btest("run", *mixed, "--strict-blood", *cache, code=1, extra=nobp, program=str(Path(lone).resolve()))
+    need("ran 3 of 3 requested modules" in r.stdout and "pass=1  fail=0  error=2" in r.stdout and "--strict-blood forbids" in r.stderr, r.stdout + r.stderr)
+print(f"{checks} CLI checks: selection, flags, help, red output, rerun and fallback")
+"#
+    let cmd = std.sys.argv_command(["python3", "-c", source, btest.shim.get_self_exe()])
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let out = std.sys.Process.run_status(cmd)?
+    if out.status != (std.sys.Exit.Code { code: 0 }) { return .Err(out.stderr.trim()) }
+    .Ok(out.stdout.trim())
+}

@@ -438,6 +438,7 @@ import warnings
 from collections import namedtuple
 from pathlib import Path
 
+import ctypes
 import pytest
 
 _CaptureResult = namedtuple("CaptureResult", ["out", "err"])
@@ -544,8 +545,26 @@ def _pg_bridge_op(op, sp_name=""):
         pass
 
 
+# Set per request: true when the caller can run this file again in embed or stock pytest.
+_can_fall_back = False
+
+
+def _arm_ctypes():
+    ct = sys.modules.get("ctypes")
+    if ct is not None and hasattr(ct, "_unavailable"):
+        ct._stop = _can_fall_back
+        del ct._unavailable[:]
+
+
+def _hidden_native_call():
+    """A native call that the test caught itself. Its result says nothing about the real library."""
+    ct = sys.modules.get("ctypes")
+    seen = getattr(ct, "_unavailable", None) if ct is not None else None
+    return f"FALLBACK:{seen[0][:160]}" if seen and _can_fall_back else ""
+
+
 def _detect_c_ext_fallback(exc):
-    if type(exc).__name__ == "_CtypesUnavailableError":
+    if type(exc).__name__ in ("_CtypesUnavailableError", "_CtypesStop"):
         return f"FALLBACK:{str(exc)[:160]}"
     if not isinstance(exc, (ImportError, ModuleNotFoundError)):
         return None
@@ -558,7 +577,17 @@ def _detect_c_ext_fallback(exc):
     root = mname.split(".")[0] if mname else ""
     if root in c_wheels:
         return f"FALLBACK:unshimmed_c_ext:{root}"
+    # A standard library module that bpython lacks. The real interpreter has it.
+    if _can_fall_back and mname and f"No module named {mname!r}" in msg and root in getattr(sys, "stdlib_module_names", ()):
+        return f"FALLBACK:bpython has no stdlib module {mname}"
     return None
+
+
+def _public_mod_name(stem, seq):
+    """The name that unittest and pytest report. A name that another module owns keeps a prefix."""
+    if stem.isidentifier() and stem not in sys.modules and stem not in getattr(sys, "stdlib_module_names", ()):
+        return stem
+    return f"_btest_mod_{seq}_{stem}"
 
 
 class _CapsysFixture:
@@ -1469,7 +1498,10 @@ def handle_request(req, seq):
     cap_err = _CaptureIO()
     global _ACTIVE_SHIM_EXE, _ACTIVE_SHIM_PYPATH
     stem = os.path.splitext(os.path.basename(filepath))[0] if filepath else "test"
-    mod_name = "__main__" if mode == "exec" else f"_btest_mod_{seq}_{stem}"
+    mod_name = "__main__" if mode == "exec" else _public_mod_name(stem, seq)
+    global _can_fall_back
+    _can_fall_back = bool(req.get("can_fall_back", False))
+    _arm_ctypes()
 
     t0 = time.perf_counter()
     tests_out = []
@@ -1537,6 +1569,8 @@ def handle_request(req, seq):
                     tests_out.append({"id": filepath, "status": "error", "duration_us": 0, "detail": traceback.format_exc()})
         else:
             tests_out, fallback_reason = _run_unittest_full(filepath, mod_name)
+        if not fallback_reason and not needs_clone_fb:
+            fallback_reason = _hidden_native_call()
     finally:
         sys.stdout = orig_out
         sys.stderr = orig_err

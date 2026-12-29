@@ -10,9 +10,9 @@ Before writing or editing Blood code, run:
 Never guess Rust, Zig, or Go syntax.
 
 ## Engineering Skill
-Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs.org/docs/](https://bloodtools.bloodpkgs.org/docs/)) for the full Blood `0.0.25` engineering laws and shipping gate.
+Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs.org/docs/](https://bloodtools.bloodpkgs.org/docs/)) for the full Blood `0.0.26` engineering laws and shipping gate.
 
-## Blood `0.0.25` Hard Laws
+## Blood `0.0.26` Hard Laws
 - Keep new or edited functions `<= 450` lines with minimal `needs` (convention; only `btest`'s torture suite checks it mechanically, at `<= 500` lines for `fn`/`pub fn` in its own top-level files; prevents cold `--release` OOM).
 - Keep `provide { std.sys.Host }` strictly in `main.blood` and `test` blocks — never inside exported library functions.
 - Run `blood check && blood lint && blood test` (`0` lint findings) after edits (both auto-sync disk).
@@ -26,7 +26,10 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 - `bloodtools doctor` to verify toolchain and installed suite health
 
 ## Repo-Specific Notes (`btest`)
+- **Version:** `btest 1.5.0`. Keep `BTEST_VERSION` in `cli.blood` equal to `package.blood`. It is part of the cache key, so raise it when an engine can judge a test differently.
 - **Key commands:**
+  - `btest test_x test_y` (short form of `run --module`)
+  - `btest run --repo . --engine embed --module test_x --compact`
   - `btest run --repo .`
   - `btest run --blood-pkg .`
   - `btest pytest tests/ --pg-pool --jobs 8 --compact`
@@ -36,12 +39,16 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 - **Red results in `auto`:** with pytest in the venv, `stock_pytest.blood` runs red files again and its result counts. `--engine bpy|bpython` and `--strict-blood` stay pure.
 - **Unsupported pytest or psycopg features:** return `VmErr.Unsupported` with a reason. Do not ignore a hook, option or argument that can change a result.
 - **Postgres files:** `bpy_pg.blood` (wire client, pool, loopback server), `bpy_psycopg.blood` (the `psycopg` API), `pg_errors.blood` (SQLSTATE names), `pg_sim*.blood` (the loopback server's SQL, roles, pgvector and row security). Compare simulator changes with a real PostgreSQL before you trust them.
-- **Flag hygiene:** Unknown flags are silently ignored — always verify flag spelling against `btest --help`.
+- **Flag hygiene:** Unknown, repeated or incomplete flags and missing modules exit `2` and are named. The flag tables in `cli.blood` drive both `--help` and the check: add a new flag there first, or it is refused.
+- **Output contract:** `ran X of Y requested modules` and `tests: pass=N  fail=N  error=N  skip=N` stay as they are; other tools parse them. Failure text goes to stderr.
+- **File writes in `bpy`:** use `py_write_file` (`bpy_stdlib_io.blood`), not `std.sys.Fs.write`. The latter replaces the file, sets mode `0600` and flushes the disk; CPython does none of these.
 - **Kill switch (`BTEST_OFF=1`):** Falls back to stock runners (`run` -> `python3`, `pytest` -> stock `pytest`, `selftests` -> stock `bash`) with inherited output and the real exit status. Missing runners, `shard` and `canary` exit `78`.
 - **Strict Blood & flake radar:** Use `--strict-blood` / `--no-fallback` to forbid engine fallback and `--flake-check` / `--flake-strict` / `--flake-only` for parallel-flake detection.
-- **Mechanical size & torture gates:** Keep top-level `fn`/`pub fn` `<= 450` lines (torture check `#27` mechanically enforces `<= 500` lines for top-level `fn`/`pub fn`). Run `./btest torture-check --all` (`33/33`, from a binary named `btest`) and `./btest mutate-check` (`50/50`) after behavioral changes.
+- **Mechanical size & torture gates:** Keep top-level `fn`/`pub fn` `<= 450` lines (torture check `#27` mechanically enforces `<= 500` lines for top-level `fn`/`pub fn`). Run `./btest torture-check --all` (`34/34`, from a binary named `btest`) and `./btest mutate-check` (`50/50`) after behavioral changes.
 - Never touch `logo/` or `LICENSE`. Stay 100% public-repo safe: zero personal local paths, private IPs, private client/repo names, or secrets.
 
 Torture #32 covers four-way cold starts and upgrades, concurrent shared WAL writes, fixture and dynamic import invalidation, cold `--changed-from` selection, progress events and cache pack pruning. Preserve normal exits 4 and 5. Only an explicit comparison with no affected candidates may return 0 for an empty selection.
 
 Torture #33 (`torture_venv_pg.blood`) covers `.venv` detection, `--python`, the cache per environment, stock confirmation of a red file, attributes on `config` and `session`, conftest end hooks, pgvector order and values, settings, roles, row security and `psycopg` over TCP. Each part has a defect that must stay red.
+
+Torture #34 (`torture_cli.blood`) covers the contract for agents: every requested module runs, a missing module or an unknown, repeated or incomplete flag exits 2 and is named, every command has help, `(from cache)` is shown, red output is short but names every test, `rerun:` keeps every flag, and `ctypes` files fall back to `embed` with a notice.

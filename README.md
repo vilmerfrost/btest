@@ -5,6 +5,49 @@
 
 btest runs Python and Blood test suites in a single native [Blood](https://blood-lang.org) binary without spawning child `python3` processes, keeping real OS kernel probes (macOS Seatbelt, Linux namespaces/`bwrap`, `sigaction`) and copy-on-write fixtures intact. With `BTEST_OFF=1`, `run`, `pytest` and `selftests` pass through stdout, stderr and the exit status of stock Python, pytest and Bash respectively. An unavailable runner, `shard` or `canary` exits `78`.
 
+### Quick start
+
+Use `btest` instead of `python3 -m unittest` and `pytest`:
+
+```sh
+btest test_login test_cart                          # short form of `btest run --module ... --module ...`
+btest run --repo . --module test_login --compact    # one line per different failure
+btest pytest tests/test_login.py::test_ok
+btest run --help                                    # each command has its own help page
+```
+
+`run` executes every requested module. If one name does not exist, no test runs, the exit code is `2` and the message names the module and close matches. Directories in `PYTHONPATH` count for imports and for `--module`.
+
+| Engine | Python | Use it for | Limits |
+|---|---|---|---|
+| `auto` (default of `run`) | as below | everyday runs | tries `bpython`, else `bpy`; a file that needs more runs again in `embed`, with a one-line notice |
+| `bpython` | 3.12, VM in Blood | whole standard library, `conftest.py` | no native `ctypes` calls, no C extensions |
+| `embed` | your own CPython | any version, any package | slowest start |
+| `bpy` | small Python 3 VM | fastest start, least memory | a subset of the standard library |
+| `aot` | native code | heavy computation in simple `unittest` files | else `bpy` |
+
+These two lines on stdout are a contract. Scripts can parse them:
+
+```text
+btest run (...) — ran 2 of 2 requested modules (executed=2, cached=0)
+  tests: pass=3  fail=0  error=0  skip=0
+```
+
+The second line ends with `(from cache)` when nothing had to run, and with `(1 of 2 from cache)` when a part came from the cache. Results of another `btest` version are never reused.
+
+Failures go to stderr. Tests with the same root cause share one block with a count, runner frames are hidden, and a list of all failed tests comes last. `--compact` prints one line per cause (file, line, exception, test names) and a `rerun:` command that keeps your other flags. `--summary-only` prints the result lines and the failed test names. `--verbose` adds full tracebacks.
+
+| Exit code | Meaning |
+|---:|---|
+| `0` | all tests passed |
+| `1` | a test failed |
+| `2` | unknown, repeated or incomplete flag, or unknown module |
+| `4` | path not found |
+| `5` | no tests collected |
+| `78` | no stock runner for `BTEST_OFF=1` |
+
+`BTEST_BPY_MAX_STEPS` sets the step limit of the `bpy` engine per file (`0`: no limit). Tests in `bpy` write files as CPython does: in place, through symlinks, with the normal file mode and the same error classes.
+
 ### Python test selection
 
 `btest pytest tests`, `btest shard` and `btest run --engine bpython` collect functions and methods starting with `test`, inherited methods, nested `Test*` classes and `unittest.TestCase` subclasses of any name. Plain test classes with custom constructors are excluded. Module and class hooks, fixture teardown, subtests, unexpected successes and failing cleanups affect the exit status. A new collection version invalidates older cached results. Empty modules cannot produce cached passes.
@@ -53,7 +96,7 @@ In `--engine bpy`, `import psycopg` is a Postgres Wire v3 client in Blood. It co
 
 The loopback Postgres server in `btest`'s own tests also knows `CREATE EXTENSION vector`, `vector(N)` columns, `<->`, `<=>`, `<#>` and `<+>`, roles, `GRANT`/`REVOKE`, `SET LOCAL ROLE`, `set_config`/`current_setting`, and row security with permissive and restrictive policies. It stores rows in `bsqlite` and is a test server, not PostgreSQL: roles belong to one database, and policies with subqueries, column privileges, arrays and functions return SQLSTATE `0A000`.
 
-All execution stages (Stages 1–3 + Stage 4A/4B/4C + Stage 5 + Stage 6 + Stage 7B) are live in Blood `0.0.25` (`0` lint findings, `84/84` Blood tests, `50/50` mutation detection, `33/33` adversarial torture checks):
+All execution stages (Stages 1–3 + Stage 4A/4B/4C + Stage 5 + Stage 6 + Stage 7B) are live in `btest` `1.5.0` on Blood `0.0.26` (`0` lint findings, `93/93` Blood tests, `50/50` mutation detection, `34/34` adversarial torture checks):
 
 - **Stage 1 (`--engine embed`):** Single embedded `libpython` with `VExec` in-process subprocess virtualization, persistent macOS Seatbelt micro-child pool (`~17–75 µs/probe`), APFS `clonefile` / Linux reflink CoW fixtures, parallel AST discovery, transitive `bsqlite` skip cache, and native `--blood-pkg` passthrough. Verified at **100% parity across 1,271 real modules (`22,494` test/subtest outcomes)** with **0 false greens, 0 false reds** and **3.8x** aggregate cold speedup (**141.6x** warm).
 - **Stage 2 (`--engine bpy`, default via `--engine auto`):** Pure-Blood Python `.py` compiler, CPython `.pyc` `marshal` v4 decoder, zero-GC bytecode VM, and Blood-native stdlib (`unittest`/`mock`, `json`, `re`->`regex`, `sqlite3`->`bsqlite`, `os`/`pathlib`/`tempfile`/`io`, `hashlib`/`base64`/`collections`/`itertools`/`functools`/`dataclasses`/`datetime`). Runs pure-Python suites with **`libpython_loaded=false`**, `0` `python3` spawns, and **`9–10 MB` RSS** (`3.1x` batch / up to `8.1x` per-module speedup), falling back transparently to Stage 1 only on C extensions.
@@ -82,7 +125,7 @@ All execution stages (Stages 1–3 + Stage 4A/4B/4C + Stage 5 + Stage 6 + Stage 
   - **5-Tier Engine Ladder & Persistent `bpython` Pool (`bpython_worker.blood`, `engine.blood`):** Adds `--engine bpython`, `--no-fallback` / `--strict-blood`, and `--bpython-bin` auto-discovery (`--engine auto` routes Tier 0 `bsqlite` warm cache -> Tier 1 `bpy-aot` -> Tier 2 persistent `bpython --btest-worker` multi-core JSONL pool -> Tier 3 `bpy` -> Tier 4 `embed` only when `--no-fallback` is unset). Runs `100/100` isolated modules in **`1.04 s`** with `0` leaks, `libpython_loaded=false`, and `0` `python3` spawns.
   - **Pure-Blood `bpy_pg` Unix-Socket RPC Bridge (`pg_bridge.blood`) + Zero-Repo-Write Pure-Python Shims (`bpython_shims_pkg.blood`, `bpython_shims_harness.blood`):** Exposes a per-worker `AF_UNIX` bridge (`BTEST_PG_BRIDGE`) backed by live pre-authenticated `btest.pg.PgConn` in `BEGIN`/`SAVEPOINT`/`ROLLBACK` Turbo mode with concurrent per-connection stream handlers, exact Postgres `SQLSTATE` -> `psycopg.errors.*` propagation, and automatic isolated-clone fallback. Injects pure-Python shims (`psycopg`/`psycopg_pool`, `cryptography` AES-GCM/Fernet/PBKDF2, `pydantic`, `dotenv`, `httpx`, full `conftest.py` `pytest` harness) from a content-hashed cache directory with zero target-repo writes — pushing real read-only full-`conftest.py` pure-Blood Docker `pgvector:pg17` green modules from `58/270` to **`238/270` (`88.1%`, `4.1x` jump)** with `libpython_loaded=false`, `0` `python3` spawns, and **`636/636`** (`0` false greens / `0` false reds) parity on a 40-module real DB+unit+crypto+pydantic benchmark (**`1,069x`** warm cache speedup).
   - Flake radar ignores single-line and multiline triple-quoted Python fixtures in every rule. It still checks code around triple-quoted strings. The port rule also skips lines that begin with quoted examples.
-  - **Agent-First Superpowers (`fn_hash.blood`, `agent_output.blood`, `flake_radar.blood`):** Sound function-level SHA-256 cache invalidation (editing `fn_b()` leaves `fn_a()` tests at `0.0 ms` warm cache HIT while re-running `fn_b()` tests; module-level edits re-run all dependents); `--compact` zero-noise agent failure output (strips internal frames, collapses duplicates `xN`, prints `< 20` lines + 1-line rerun command — **`89.4%` / `9.4x`** smaller on 12 distinct failures, **`>97%`** on duplicate failures); and `< 50 ms` static `--flake-check` / `--flake-strict` / `--flake-only` parallel-flake radar (`1,304` files scanned in `56.6 ms`, `270` files in `5.4 ms`, detecting hardcoded `/tmp` I/O paths, hardcoded ports, unguarded `os.chdir`, and module-global mutable caches; `--flake-only` runs only the static scan and exits immediately without executing tests).
+  - **Agent-First Superpowers (`fn_hash.blood`, `agent_output.blood`, `flake_radar.blood`):** Sound function-level SHA-256 cache invalidation (editing `fn_b()` leaves `fn_a()` tests at `0.0 ms` warm cache HIT while re-running `fn_b()` tests; module-level edits re-run all dependents); `--compact` zero-noise agent failure output (strips internal frames, one line per cause with `xN` for duplicates, then a rerun command with every original flag — **`89.4%` / `9.4x`** smaller on 12 distinct failures, **`>97%`** on duplicate failures); and `< 50 ms` static `--flake-check` / `--flake-strict` / `--flake-only` parallel-flake radar (`1,304` files scanned in `56.6 ms`, `270` files in `5.4 ms`, detecting hardcoded `/tmp` I/O paths, hardcoded ports, unguarded `os.chdir`, and module-global mutable caches; `--flake-only` runs only the static scan and exits immediately without executing tests).
 
 ## Slice 0 -> Stage 7B highlights
 
@@ -102,19 +145,19 @@ Measured on Apple Silicon macOS (Blood `0.0.23`–`0.0.25` release builds) again
 - **E2B-native runner, pure-Blood `pytest` & Postgres Wire v3:** `btest doctor --e2b` runs in **11.5 ms** at **2.7 MB** RSS (`libpython_loaded=false`); portable SHA-256 shard packs (`2,958 B`, 0 host paths) wake fresh ephemeral VMs at **0.00 ms exec**; pure-Blood `btest pytest` + `bpy_pg` (`SCRAM-SHA-256`, Extended Query, `--pg-pool`) runs at **7–8 MB** RSS with **0** `python3` spawns and **10.9x** single-module / **27.0x** warm speedup on real `pytest` modules.
 - **Pure-Blood `selftests`, Linux `bwrap_pool` & `canary`:** Read-only `132`-unit `selftests --units` discovery finishes in **7.46 ms** at **4.05 MB** RSS (**315.4x** faster than Bash); warm `bsqlite` hits execute in **0.00 ms** for both `selftests` (**21.8x**) and 8-part `canary` (**11.3x**) with `libpython_loaded=false` and `BTEST_OFF=1` stock output and exit status for `pytest` and `selftests`, with exit `78` for `shard` and `canary`.
 - **Turbo cold Docker Postgres (`--pg-tx-rollback` + `--jobs N`):** Transparent `BEGIN`/`SAVEPOINT`/`ROLLBACK` isolation + migration-hashed persistent warm templates + pre-authenticated TCP workers run a 160-test real unmodified `pgvector/pgvector:pg17` SQL suite **`10.0x–12.4x`** faster cold on disk PG17 (`0.671 s` vs `8.332 s` stock `pytest -n 0`) and **`13.4x–18.5x`** faster cold on stock `tmpfs` PG17 (`0.263 s` vs `4.857 s` `-n 0` / `10.4x` vs `-n 8`, `8.2 MB` footprint, `libpython_loaded=false`).
-- **Zero false greens:** `1,271/1,271` monorepo modules (`22,494` outcomes), **`238/270` (`88.1%`)** real Docker `pgvector:pg17` full-`conftest.py` pure-Blood `bpython` + `bpy_pg` green modules (`636/636` 1:1 stock `pytest` parity on 40-module real DB+unit+crypto+pydantic slice, `libpython_loaded=false`, `0` `python3` spawns, `1,069x` warm speedup), `50/50` `mutate-check`, and `33/33` `torture-check --all` (Stages 1–7B). [All measurements](BENCHMARKS.md)
+- **Zero false greens:** `1,271/1,271` monorepo modules (`22,494` outcomes), **`238/270` (`88.1%`)** real Docker `pgvector:pg17` full-`conftest.py` pure-Blood `bpython` + `bpy_pg` green modules (`636/636` 1:1 stock `pytest` parity on 40-module real DB+unit+crypto+pydantic slice, `libpython_loaded=false`, `0` `python3` spawns, `1,069x` warm speedup), `50/50` `mutate-check`, and `34/34` `torture-check --all`. [All measurements](BENCHMARKS.md)
 
 ## Build & Verify
 
 ```sh
-blood check && blood lint && blood test   # needs Blood 0.0.25 and a C compiler for shim.c
+blood check && blood lint && blood test   # needs Blood 0.0.26 and a C compiler for shim.c
 blood build --release -o btest            # builds the native release binary (22.5 s cold, 2.59 GiB peak footprint)
 ./btest doctor --e2b                      # <10 ms E2B / container cgroup & pure-Blood readiness check
 ./btest mutate-check                      # 50/50 mutation gauntlet (0 false greens)
-./btest torture-check --all               # 33/33 adversarial torture suite
+./btest torture-check --all               # 34/34 adversarial torture suite
 ```
 
-Run `btest --help` to list subcommands (`run`, `pytest`, `shard`, `selftests`, `canary`, `cache`, `doctor`, `watch`, `discover`, `graph`, `verify-parity`, `mutate-check`, `torture-check`, `probe-darwin`, `sandbox-pool-bench`, `clone-bench`, `sig-check`).
+Run `btest --help` for engines, exit codes and environment variables, and `btest COMMAND --help` for the flags of one command (`run`, `pytest`, `shard`, `selftests`, `canary`, `cache`, `doctor`, `watch`, `discover`, `graph`, `verify-parity`, `mutate-check`, `torture-check`, `probe-darwin`, `sandbox-pool-bench`, `clone-bench`, `sig-check`).
 
 [Architecture](DESIGN.md) · [Plan](PLAN.md) · [Status](STATUS.md) · [Benchmarks](BENCHMARKS.md)
 

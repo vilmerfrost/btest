@@ -71,6 +71,10 @@ pub struct PyIter {
     pub idx: u64
     pub is_gen: bool
     pub gen_id: u64
+    // A `range` iterator counts here instead of building every int first.
+    pub range_left: u64 = 0
+    pub range_next: i64 = 0
+    pub range_step: i64 = 0
 }
 
 @derive(Copy, Eq)
@@ -116,7 +120,7 @@ pub enum HeapObj {
     Tuple(Vec<PyVal>),
     Dict(Vec<(PyVal, PyVal)>),
     Set { items: Vec<PyVal>, frozen: bool },
-    Function(PyFunc),
+    Function(Box<PyFunc>),
     Builtin(PyBuiltin),
     BoundMethod { func: PyVal, self_val: PyVal },
     Class(PyClass),
@@ -127,8 +131,8 @@ pub enum HeapObj {
     Range { start: i64, stop: i64, step: i64 },
     Slice { start: Option<i64>, stop: Option<i64>, step: Option<i64> },
     Iter(PyIter),
-    Generator(PyGen),
-    Coroutine(PyGen),
+    Generator(Box<PyGen>),
+    Coroutine(Box<PyGen>),
     Super { cls_id: u64, obj: PyVal },
     Property { fget: PyVal, fset: PyVal, fdel: PyVal },
     StaticMethod(PyVal),
@@ -239,9 +243,17 @@ pub struct SubTestFailure {
     pub detail: str
 }
 
+/// Bytecode steps one module may run before `bpy` gives up. It stops endless loops. `auto` then runs the
+/// module in `embed`. `BTEST_BPY_MAX_STEPS` overrides it.
+pub const VM_DEFAULT_MAX_STEPS: u64 = 400000000
+/// The heap has no garbage collector, so this bounds memory.
+pub const VM_MAX_HEAP_OBJECTS: u64 = 5000000
+
 pub linear struct Vm {
     pub heap: Vec<HeapObj>
     pub units: Vec<CodeUnit>
+    pub code_spares: Map<u64, u64>
+    pub code_pool: Vec<Vec<CodeObj>>
     pub modules: Map<str, u64>
     pub builtins: Map<str, PyVal>
     pub builtin_classes: Map<str, u64>
@@ -303,6 +315,8 @@ pub fn Vm.close_returning_pooled_pg(move vm: Vm) -> Option<btest.pg.PgConn> need
     let Vm {
         heap: _,
         units: _,
+        code_spares: _,
+        code_pool: _,
         modules: _,
         builtins: _,
         builtin_classes: _,
@@ -1320,7 +1334,7 @@ fn py_repr_depth(vm: Vm, v: PyVal, depth: u64) -> str {
                     for x in items { parts.push(py_repr_depth(vm, x, depth + 1)) }
                     if frozen { "frozenset({${std.text.join(parts, ", ")}})" } else { "{${std.text.join(parts, ", ")}}" }
                 }
-                HeapObj.Function(f) => "<function ${f.qualname}>",
+                HeapObj.Function(f) => "<function ${f.view().qualname}>",
                 HeapObj.Builtin(b) => "<built-in function ${b.id}>",
                 HeapObj.BoundMethod { .. } => "<bound method>",
                 HeapObj.Class(c) => "<class '${c.name}'>",
@@ -1409,7 +1423,7 @@ pub fn py_dict_lookup(vm: Vm, pairs: [(PyVal, PyVal)], key: PyVal) -> Option<PyV
     let i: u64 = 0
     while i < pairs.len {
         let (k, v) = pairs[i]
-        if py_eq_simple(vm, k, key) { return .Some(v.clone()) }
+        if py_key_eq(vm, k, key) { return .Some(v.clone()) }
         i += 1
     }
     .None
@@ -1562,9 +1576,10 @@ pub fn vm_func_set_owner_class(mut vm: Vm, fid: u64, cid: u64) {
     if fid >= vm.heap.len() { return () }
     let obj = vm_heap_take(mut vm, fid)
     match move obj {
-        HeapObj.Function(f) => {
+        HeapObj.Function(boxed) => {
+            let f = std.Box.get(boxed)
             f.owner_class_id = .Some(cid)
-            vm_heap_put(mut vm, fid, move HeapObj.Function(move f))
+            vm_heap_put(mut vm, fid, move HeapObj.Function(std.Box.new(move f)))
         }
         other => vm_heap_put(mut vm, fid, move other),
     }
@@ -1662,13 +1677,30 @@ pub fn vm_iter_set_idx(mut vm: Vm, it_id: u64, idx: u64) {
     }
 }
 
+/// Next value of a lazy range iterator, or `.None` when it is not one or is used up.
+pub fn vm_iter_range_next(mut vm: Vm, it_id: u64) -> Option<i64> {
+    if it_id >= vm.heap.len() { return .None }
+    let (left, val, step) = match vm.heap[it_id] {
+        HeapObj.Iter(it) => (it.range_left, it.range_next, it.range_step),
+        _ => return .None,
+    }
+    if left == 0 { return .None }
+    // Do not compute a value past the last one: it could overflow.
+    let after = if left > 1 { val + step } else { val }
+    vm.heap[it_id] = HeapObj.Iter(PyIter {
+        items: [], idx: 0, is_gen: false, gen_id: 0, range_left: left - 1, range_next: after, range_step: step
+    })
+    .Some(val)
+}
+
 pub fn vm_gen_set_done(mut vm: Vm, gid: u64) {
     if gid >= vm.heap.len() { return () }
     let obj = vm_heap_take(mut vm, gid)
     match move obj {
-        HeapObj.Generator(g) => {
+        HeapObj.Generator(boxed) => {
+            let g = std.Box.get(boxed)
             g.done = true
-            vm_heap_put(mut vm, gid, move HeapObj.Generator(move g))
+            vm_heap_put(mut vm, gid, move HeapObj.Generator(std.Box.new(move g)))
         }
         other => vm_heap_put(mut vm, gid, move other),
     }
@@ -1686,22 +1718,36 @@ pub fn vm_exc_push_tb(mut vm: Vm, eid: u64, line: str) {
     }
 }
 
+/// Equality for container keys. Most keys are str or int, and those need no object lookups.
+fn py_key_eq(vm: Vm, a: PyVal, b: PyVal) -> bool {
+    match (a, b) {
+        (PyVal.Str(x), PyVal.Str(y)) => x == y,
+        (PyVal.Int(x), PyVal.Int(y)) => x == y,
+        (PyVal.Str(_), PyVal.Int(_)) | (PyVal.Int(_), PyVal.Str(_)) => false,
+        _ => py_eq_simple(vm, a, b),
+    }
+}
+
+fn py_find_key(vm: Vm, pairs: [(PyVal, PyVal)], key: PyVal) -> Option<u64> {
+    for i in 0u64..pairs.len() {
+        let (k, _) = pairs[i]
+        if py_key_eq(vm, k, key) { return .Some(i) }
+    }
+    .None
+}
+
+fn py_find_item(vm: Vm, items: [PyVal], elem: PyVal) -> Option<u64> {
+    for i in 0u64..items.len() {
+        if py_key_eq(vm, items[i], elem) { return .Some(i) }
+    }
+    .None
+}
+
 pub fn py_dict_set_id(mut vm: Vm, dict_id: u64, key: PyVal, val: PyVal) {
     if dict_id >= vm.heap.len() { return () }
-    let existing_idx: Option<u64> = .None
-    let keys: Vec<PyVal> = []
-    if vm.heap[dict_id] is HeapObj.Dict(ps) {
-        for (k, _) in ps { keys.push(k.clone()) }
-    } else {
-        return ()
-    }
-    let i: u64 = 0
-    while i < keys.len() {
-        if py_eq_simple(vm, keys[i], key) {
-            existing_idx = .Some(i)
-            break
-        }
-        i += 1
+    let existing_idx = match vm.heap[dict_id] {
+        HeapObj.Dict(ps) => py_find_key(vm, ps.view_of(), key),
+        _ => return (),
     }
     let obj = vm_heap_take(mut vm, dict_id)
     match move obj {
@@ -1718,20 +1764,9 @@ pub fn py_dict_set_id(mut vm: Vm, dict_id: u64, key: PyVal, val: PyVal) {
 
 pub fn py_dict_del_id(mut vm: Vm, dict_id: u64, key: PyVal) -> Option<PyVal> {
     if dict_id >= vm.heap.len() { return .None }
-    let keys: Vec<PyVal> = []
-    if vm.heap[dict_id] is HeapObj.Dict(ps) {
-        for (k, _) in ps { keys.push(k.clone()) }
-    } else {
-        return .None
-    }
-    let found: Option<u64> = .None
-    let i: u64 = 0
-    while i < keys.len() {
-        if py_eq_simple(vm, keys[i], key) {
-            found = .Some(i)
-            break
-        }
-        i += 1
+    let found = match vm.heap[dict_id] {
+        HeapObj.Dict(ps) => py_find_key(vm, ps.view_of(), key),
+        _ => return .None,
     }
     let .Some(idx) = found else { return .None }
     let obj = vm_heap_take(mut vm, dict_id)
@@ -1757,14 +1792,9 @@ pub fn py_dict_del_id(mut vm: Vm, dict_id: u64, key: PyVal) -> Option<PyVal> {
 
 pub fn py_set_add_id(mut vm: Vm, set_id: u64, elem: PyVal) {
     if set_id >= vm.heap.len() { return () }
-    let cur: Vec<PyVal> = []
-    if vm.heap[set_id] is HeapObj.Set { items, .. } {
-        for x in items { cur.push(x.clone()) }
-    } else {
-        return ()
-    }
-    for x in cur {
-        if py_eq_simple(vm, x, elem) { return () }
+    match vm.heap[set_id] {
+        HeapObj.Set { items, .. } => if py_find_item(vm, items.view_of(), elem).is_some() { return () },
+        _ => return (),
     }
     let obj = vm_heap_take(mut vm, set_id)
     match move obj {
@@ -1778,17 +1808,9 @@ pub fn py_set_add_id(mut vm: Vm, set_id: u64, elem: PyVal) {
 
 pub fn py_set_discard_id(mut vm: Vm, set_id: u64, elem: PyVal) -> bool {
     if set_id >= vm.heap.len() { return false }
-    let cur: Vec<PyVal> = []
-    if vm.heap[set_id] is HeapObj.Set { items, .. } {
-        for x in items { cur.push(x.clone()) }
-    } else {
-        return false
-    }
-    let found: Option<u64> = .None
-    let i: u64 = 0
-    while i < cur.len() {
-        if py_eq_simple(vm, cur[i], elem) { found = .Some(i); break }
-        i += 1
+    let found = match vm.heap[set_id] {
+        HeapObj.Set { items, .. } => py_find_item(vm, items.view_of(), elem),
+        _ => return false,
     }
     let .Some(idx) = found else { return false }
     let obj = vm_heap_take(mut vm, set_id)

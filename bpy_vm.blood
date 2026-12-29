@@ -27,6 +27,38 @@ fn vm_get_code(vm: Vm, unit_id: u64, code_id: u32) -> CodeObj {
     vm.units[unit_id].codes[code_id.to_u64()].clone()
 }
 
+// A frame needs its own copy of the code object, because `vm` stays writable while the frame runs.
+// Calls hand their copy back, so a function that runs many times is copied once per recursion level.
+const MAX_SPARE_CODES: u64 = 8
+
+fn vm_code_key(unit_id: u64, code_id: u32) -> u64 {
+    (unit_id << 32u64) | code_id.to_u64()
+}
+
+fn vm_borrow_code(mut vm: Vm, unit_id: u64, code_id: u32) -> CodeObj {
+    if vm.code_spares.lookup(vm_code_key(unit_id, code_id)) is .Some(slot) {
+        let spare = vm.code_pool[slot].pop() catch { std.NotFound { .. } => return vm_get_code(vm, unit_id, code_id) }
+        return spare
+    }
+    vm_get_code(vm, unit_id, code_id)
+}
+
+fn vm_return_code(mut vm: Vm, unit_id: u64, code_id: u32, move co: CodeObj) {
+    let key = vm_code_key(unit_id, code_id)
+    let slot = match vm.code_spares.lookup(key) {
+        .Some(known) => known,
+        .None => {
+            let fresh = vm.code_pool.len()
+            vm.code_pool.push([])
+            vm.code_spares.insert(key, fresh)
+            fresh
+        }
+    }
+    if vm.code_pool[slot].len() < MAX_SPARE_CODES {
+        vm.code_pool[slot].push(move co)
+    }
+}
+
 fn const_to_pyval(mut vm: Vm, cv: ConstVal) -> PyVal {
     match cv {
         ConstVal.NoneVal => PyVal.NoneVal,
@@ -147,6 +179,11 @@ pub fn vm_to_vec(mut vm: Vm, iter_val: PyVal) -> Result<Vec<PyVal>, VmErr> needs
                             }
                         }
                         return .Ok(out)
+                    }
+                    if it.range_left > 0 {
+                        let rest: Vec<PyVal> = Vec.with_capacity<PyVal>(it.range_left)
+                        while vm_iter_range_next(mut vm, id) is .Some(n) { rest.push(PyVal.Int(n)) }
+                        return .Ok(rest)
                     }
                     let out: Vec<PyVal> = []
                     let i = it.idx
@@ -281,6 +318,12 @@ pub fn vm_get_iter(mut vm: Vm, val: PyVal) -> Result<PyVal, VmErr> needs { btest
     if val is PyVal.Obj(id) && id < vm.heap.len() {
         match vm.heap[id] {
             HeapObj.Iter(_) => return .Ok(val.clone()),
+            HeapObj.Range { start, stop, step } => {
+                return .Ok(vm_alloc_val(mut vm, move HeapObj.Iter(PyIter {
+                    items: [], idx: 0, is_gen: false, gen_id: 0,
+                    range_left: range_len(start, stop, step), range_next: start, range_step: step
+                })))
+            }
             HeapObj.Generator(_) => {
                 return .Ok(vm_alloc_val(mut vm, move HeapObj.Iter(PyIter { items: [], idx: 0, is_gen: true, gen_id: id })))
             }
@@ -311,6 +354,12 @@ pub fn vm_iter_next_obj(mut vm: Vm, it_val: PyVal) -> Result<Option<PyVal>, VmEr
         HeapObj.Iter(it) => {
             if it.is_gen {
                 return vm_gen_next(mut vm, it.gen_id)
+            }
+            if it.range_left > 0 {
+                return .Ok(match vm_iter_range_next(mut vm, id) {
+                    .Some(n) => .Some(PyVal.Int(n)),
+                    .None => .None,
+                })
             }
             if it.idx < it.items.len() {
                 let v = it.items[it.idx].clone()
@@ -345,8 +394,8 @@ pub fn vm_gen_next(mut vm: Vm, gen_id: u64) -> Result<Option<PyVal>, VmErr> need
     if gen_id >= vm.heap.len() { return .Ok(.None) }
     let g_opt: Option<PyGen> = match vm.heap[gen_id] {
         HeapObj.Generator(g) => {
-            if g.done { return .Ok(.None) }
-            .Some(g.clone())
+            if g.view().done { return .Ok(.None) }
+            .Some(std.Box.get(g))
         }
         _ => .None,
     }
@@ -369,7 +418,7 @@ pub fn vm_gen_next(mut vm: Vm, gen_id: u64) -> Result<Option<PyVal>, VmErr> need
     }
     match vm_exec_frame(mut vm, mut frame) {
         .Ok(StepResult.Yielded(v)) => {
-            vm.heap[gen_id] = HeapObj.Generator(PyGen {
+            vm.heap[gen_id] = HeapObj.Generator(std.Box.new(PyGen {
                 code_unit_id: frame.code_unit_id,
                 code_id: frame.code_id,
                 globals_mod: frame.globals_mod,
@@ -383,7 +432,7 @@ pub fn vm_gen_next(mut vm: Vm, gen_id: u64) -> Result<Option<PyVal>, VmErr> need
                 pending_unwind: frame.pending_unwind,
                 done: false,
                 started: true,
-            })
+            }))
             .Ok(.Some(v))
         }
         .Ok(StepResult.Returned(_)) => {
@@ -401,11 +450,11 @@ fn vm_getattr_func(mut vm: Vm, id: u64, attr: str) -> Result<PyVal, VmErr> {
     let HeapObj.Function(f) = vm.heap[id] else {
         return .Err(vm_exc_err(mut vm, "AttributeError", "'function' object has no attribute '$attr'"))
     }
-    if attr == "__name__" { return .Ok(PyVal.Str(f.name.clone())) }
-    if attr == "__qualname__" { return .Ok(PyVal.Str(f.qualname.clone())) }
+    if attr == "__name__" { return .Ok(PyVal.Str(f.view().name.clone())) }
+    if attr == "__qualname__" { return .Ok(PyVal.Str(f.view().qualname.clone())) }
     if attr == "__code__" {
-        let fcu = f.code_unit_id
-        let fci = f.code_id
+        let fcu = f.view().code_unit_id
+        let fci = f.view().code_id
         let fco = vm_get_code(vm, fcu, fci)
         let vns: Vec<PyVal> = []
         for v in fco.varnames { vns.push(PyVal.Str(v.clone())) }
@@ -430,25 +479,25 @@ fn vm_getattr_func(mut vm: Vm, id: u64, attr: str) -> Result<PyVal, VmErr> {
         })))
     }
     if attr == "__closure__" {
-        if f.closure.is_empty() { return .Ok(PyVal.NoneVal) }
+        if f.view().closure.is_empty() { return .Ok(PyVal.NoneVal) }
         let cs: Vec<PyVal> = []
-        for cid in f.closure { cs.push(PyVal.Obj(cid)) }
+        for cid in f.view().closure { cs.push(PyVal.Obj(cid)) }
         return .Ok(vm_make_tuple(mut vm, cs))
     }
     if attr == "__defaults__" {
-        if f.defaults.is_empty() { return .Ok(PyVal.NoneVal) }
-        return .Ok(vm_make_tuple(mut vm, f.defaults.clone()))
+        if f.view().defaults.is_empty() { return .Ok(PyVal.NoneVal) }
+        return .Ok(vm_make_tuple(mut vm, f.view().defaults.clone()))
     }
     if attr == "__kwdefaults__" {
-        if f.kwdefaults.is_empty() { return .Ok(PyVal.NoneVal) }
+        if f.view().kwdefaults.is_empty() { return .Ok(PyVal.NoneVal) }
         let ps: Vec<(PyVal, PyVal)> = []
-        for (k, v) in f.kwdefaults { ps.push((PyVal.Str(k.clone()), v.clone())) }
+        for (k, v) in f.view().kwdefaults { ps.push((PyVal.Str(k.clone()), v.clone())) }
         return .Ok(vm_make_dict(mut vm, ps))
     }
     if attr == "__annotations__" { return .Ok(vm_make_dict(mut vm, [])) }
     if attr == "__doc__" { return .Ok(PyVal.NoneVal) }
     if attr == "__module__" {
-        let mn = if f.globals_mod < vm.heap.len() && vm.heap[f.globals_mod] is HeapObj.Module(m) {
+        let mn = if f.view().globals_mod < vm.heap.len() && vm.heap[f.view().globals_mod] is HeapObj.Module(m) {
             m.name.clone()
         } else { "__main__" }
         return .Ok(PyVal.Str(mn))
@@ -456,13 +505,13 @@ fn vm_getattr_func(mut vm: Vm, id: u64, attr: str) -> Result<PyVal, VmErr> {
     if attr == "__globals__" {
         let dict_cls = vm.builtin_classes.lookup("dict") ?? 0
         return .Ok(vm_alloc_val(mut vm, move HeapObj.Instance(PyInstance {
-            class_id: dict_cls, attrs: [], native_kind: "ModDict", native_idx: f.globals_mod
+            class_id: dict_cls, attrs: [], native_kind: "ModDict", native_idx: f.view().globals_mod
         })))
     }
     if attr == "__wrapped__" {
-        if attrs_get(f.attrs.view_of(), "__wrapped__") is .Some(w) { return .Ok(w) }
+        if attrs_get(f.view().attrs.view_of(), "__wrapped__") is .Some(w) { return .Ok(w) }
     }
-    if attrs_get(f.attrs.view_of(), attr) is .Some(v) { return .Ok(v) }
+    if attrs_get(f.view().attrs.view_of(), attr) is .Some(v) { return .Ok(v) }
     .Err(vm_exc_err(mut vm, "AttributeError", "'function' object has no attribute '$attr'"))
 }
 
@@ -612,6 +661,10 @@ pub fn vm_getattr(mut vm: Vm, obj: PyVal, attr: str) -> Result<PyVal, VmErr> nee
                         if attrs_get(m.attrs.view_of(), "__getattr__") is .Some(gfn) {
                             return vm_call(mut vm, gfn, [PyVal.Str(attr.clone())], [])
                         }
+                    }
+                    // The VM's ctypes has only some names. The rest exist in CPython.
+                    if mname == "ctypes" && !attr.starts_with("__") {
+                        return .Err(vm_unsupported(mut vm, "ctypes.$attr requires --engine embed"))
                     }
                     .Err(vm_exc_err(mut vm, "AttributeError", "module '$mname' has no attribute '$attr'"))
                 }
@@ -813,7 +866,8 @@ pub fn vm_setattr(mut vm: Vm, obj: PyVal, attr: str, val: PyVal) -> Result<(), V
             vm_heap_put(mut vm, id, move HeapObj.Class(move cls))
             return .Ok(())
         }
-        HeapObj.Function(fn_obj) => {
+        HeapObj.Function(boxed) => {
+            let fn_obj = std.Box.get(boxed)
             if attr == "__kwdefaults__" {
                 fn_obj.kwdefaults = []
                 if val is PyVal.Obj(kdid) && kdid < vm.heap.len() {
@@ -831,7 +885,7 @@ pub fn vm_setattr(mut vm: Vm, obj: PyVal, attr: str, val: PyVal) -> Result<(), V
             } else {
                 attrs_set(mut fn_obj.attrs, attr, val)
             }
-            vm_heap_put(mut vm, id, move HeapObj.Function(move fn_obj))
+            vm_heap_put(mut vm, id, move HeapObj.Function(std.Box.new(move fn_obj)))
             return .Ok(())
         }
         HeapObj.ExceptionObj(ex) => {
@@ -866,9 +920,10 @@ pub fn vm_delattr(mut vm: Vm, obj: PyVal, attr: str) -> Result<(), VmErr> {
             vm_heap_put(mut vm, id, move HeapObj.Module(move m))
             r
         }
-        HeapObj.Function(f) => {
+        HeapObj.Function(boxed) => {
+            let f = std.Box.get(boxed)
             let r = attrs_del(mut f.attrs, attr)
-            vm_heap_put(mut vm, id, move HeapObj.Function(move f))
+            vm_heap_put(mut vm, id, move HeapObj.Function(std.Box.new(move f)))
             r
         }
         other => {
@@ -1155,13 +1210,13 @@ fn vm_set_subscr(mut vm: Vm, obj: PyVal, idx: PyVal, val: PyVal) -> Result<(), V
             return .Ok(())
         }
         HeapObj.List(xs) => {
-            let xs_copy = xs.clone()
-            let n = xs_copy.len().to_i64()
+            let n = xs.len().to_i64()
             if idx is PyVal.Obj(sid) && sid < vm.heap.len() {
                 let slice_opt: Option<(Option<i64>, Option<i64>, Option<i64>)> = if vm.heap[sid] is HeapObj.Slice { start, stop, step } {
                     .Some((start, stop, step))
                 } else { .None }
                 if slice_opt is .Some((start, stop, step)) {
+                    let xs_copy = xs.clone()
                     let repl = vm_to_vec(mut vm, val)?
                     let (a, b, st) = match py_slice_indices(n, start, stop, step) {
                         .Ok(t) => t,
@@ -1976,6 +2031,10 @@ fn vm_binop_part_6(mut vm: Vm, op: Op, a: PyVal, b: PyVal) -> Result<Option<PyVa
 }
 
 fn vm_binop(mut vm: Vm, op: Op, a: PyVal, b: PyVal) -> Result<PyVal, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    // Plain ints match none of the earlier parts, so go straight to integer arithmetic.
+    if a is PyVal.Int(_) && b is PyVal.Int(_) {
+        if vm_binop_part_5(mut vm, op, a, b)? is .Some(v) { return .Ok(v) }
+    }
     if vm_decimal_binop(mut vm, op, a, b)? is .Some(v) { return .Ok(v) }
     if vm_binop_part_1(mut vm, op, a, b)? is .Some(v) { return .Ok(v) }
     if vm_binop_part_2(mut vm, op, a, b)? is .Some(v) { return .Ok(v) }
@@ -2080,6 +2139,17 @@ fn vm_contains(mut vm: Vm, needle: PyVal, hay: PyVal) -> Result<bool, VmErr> nee
 }
 
 fn vm_compare(mut vm: Vm, op: Op, a: PyVal, b: PyVal) -> Result<bool, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    if a is PyVal.Int(x) && b is PyVal.Int(y) {
+        match op {
+            Op.CmpEq => return .Ok(x == y),
+            Op.CmpNe => return .Ok(x != y),
+            Op.CmpLt => return .Ok(x < y),
+            Op.CmpLe => return .Ok(x <= y),
+            Op.CmpGt => return .Ok(x > y),
+            Op.CmpGe => return .Ok(x >= y),
+            _ => ()
+        }
+    }
     if op == Op.CmpIs { return .Ok(py_is_same(a, b)) }
     if op == Op.CmpIsNot { return .Ok(!py_is_same(a, b)) }
     if op == Op.CmpIn { return vm_contains(mut vm, a, b) }
@@ -2174,7 +2244,7 @@ pub fn vm_call(
             vm_call_builtin_id(mut vm, b.id.clone(), b.bound_self.clone(), pos_args, kw_args)
         }
         HeapObj.Function(f) => {
-            vm_call_pyfunc(mut vm, f.clone(), pos_args, kw_args)
+            vm_call_pyfunc(mut vm, std.Box.get(f), pos_args, kw_args)
         }
         HeapObj.Class(cls) => {
             let cname = cls.name.clone()
@@ -2316,7 +2386,19 @@ fn vm_call_pyfunc(
     pos_args: Vec<PyVal>,
     kw_args: Vec<(str, PyVal)>
 ) -> Result<PyVal, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
-    let co = vm_get_code(vm, f.code_unit_id, f.code_id)
+    let co = vm_borrow_code(mut vm, f.code_unit_id, f.code_id)
+    let res = vm_call_pyfunc_code(mut vm, f, co, pos_args, kw_args)
+    vm_return_code(mut vm, f.code_unit_id, f.code_id, move co)
+    res
+}
+
+fn vm_call_pyfunc_code(
+    mut vm: Vm,
+    f: PyFunc,
+    co: CodeObj,
+    pos_args: Vec<PyVal>,
+    kw_args: Vec<(str, PyVal)>
+) -> Result<PyVal, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
     let nlocals = co.varnames.len()
     let locals: Vec<Option<PyVal>> = Vec.filled<Option<PyVal>>(nlocals, .None)
 
@@ -2416,7 +2498,7 @@ fn vm_call_pyfunc(
     }
 
     if co.is_coroutine {
-        return .Ok(vm_alloc_val(mut vm, move HeapObj.Coroutine(PyGen {
+        return .Ok(vm_alloc_val(mut vm, move HeapObj.Coroutine(std.Box.new(PyGen {
             code_unit_id: f.code_unit_id,
             code_id: f.code_id,
             globals_mod: f.globals_mod,
@@ -2430,11 +2512,11 @@ fn vm_call_pyfunc(
             pending_unwind: .None,
             done: false,
             started: false,
-        })))
+        }))))
     }
 
     if co.is_generator {
-        return .Ok(vm_alloc_val(mut vm, move HeapObj.Generator(PyGen {
+        return .Ok(vm_alloc_val(mut vm, move HeapObj.Generator(std.Box.new(PyGen {
             code_unit_id: f.code_unit_id,
             code_id: f.code_id,
             globals_mod: f.globals_mod,
@@ -2448,7 +2530,7 @@ fn vm_call_pyfunc(
             pending_unwind: .None,
             done: false,
             started: false,
-        })))
+        }))))
     }
 
     let frame = ExecFrame {
@@ -2466,7 +2548,7 @@ fn vm_call_pyfunc(
     }
     let self_arg: Option<PyVal> = if !pos_args.is_empty() { .Some(pos_args[0].clone()) } else { .None }
     vm.super_stack.push((f.owner_class_id, self_arg))
-    let res = vm_exec_frame(mut vm, mut frame)
+    let res = vm_exec_frame_code(mut vm, mut frame, co)
     let _ = vm.super_stack.pop() catch { std.NotFound { .. } => (Option.None<u64>, Option.None<PyVal>) }
     match res? {
         StepResult.Returned(v) => .Ok(v),
@@ -3337,19 +3419,19 @@ fn vm_exec_op_part_6(mut vm: Vm, mut frame: ExecFrame, co: CodeObj, ins: Instr, 
                     }
                 }
             }
-            let fco = vm_get_code(vm, frame.code_unit_id, cid)
-            let fn_val = vm_alloc_val(mut vm, move HeapObj.Function(PyFunc {
+            let fname = vm.units[frame.code_unit_id].codes[cid.to_u64()].name.clone()
+            let fn_val = vm_alloc_val(mut vm, move HeapObj.Function(std.Box.new(PyFunc {
                 code_unit_id: frame.code_unit_id,
                 code_id: cid,
-                name: fco.name.clone(),
-                qualname: fco.name.clone(),
+                name: fname.clone(),
+                qualname: fname,
                 defaults,
                 kwdefaults,
                 closure,
                 globals_mod: frame.globals_mod,
                 owner_class_id: .None,
                 attrs: [],
-            }))
+            })))
             frame.stack.push(fn_val)
         }
         _ => return FrameStep.Unhandled,
@@ -3460,14 +3542,14 @@ fn vm_exec_op_part_8(mut vm: Vm, mut frame: ExecFrame, co: CodeObj, ins: Instr, 
             if body_fn is PyVal.Obj(fid) && fid < vm.heap.len() {
                 if vm.heap[fid] is HeapObj.Function(bf) {
                     let cframe = ExecFrame {
-                        code_unit_id: bf.code_unit_id,
-                        code_id: bf.code_id,
-                        globals_mod: bf.globals_mod,
+                        code_unit_id: bf.view().code_unit_id,
+                        code_id: bf.view().code_id,
+                        globals_mod: bf.view().globals_mod,
                         locals_dict: .Some(ns_id),
                         ip: 0,
                         stack: [],
                         locals: [],
-                        cells: bf.closure.clone(),
+                        cells: bf.view().closure.clone(),
                         try_stack: [],
                         active_exc: .None,
                         pending_unwind: .None,
@@ -3588,10 +3670,54 @@ fn vm_exec_op_part_9(mut vm: Vm, mut frame: ExecFrame, co: CodeObj, ins: Instr, 
 }
 
 fn vm_exec_frame(mut vm: Vm, mut frame: ExecFrame) -> Result<StepResult, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let co = vm_borrow_code(mut vm, frame.code_unit_id, frame.code_id)
+    let res = vm_exec_frame_code(mut vm, mut frame, co)
+    vm_return_code(mut vm, frame.code_unit_id, frame.code_id, move co)
+    res
+}
+
+/// The handler group of an opcode: `vm_exec_op_part_<n>`.
+fn vm_op_group(op: Op) -> u8 {
+    match op {
+        Op.Nop | Op.LoadNone | Op.LoadTrue | Op.LoadFalse | Op.LoadConst | Op.PopTop | Op.DupTop | Op.DupTopTwo
+        | Op.RotTwo | Op.RotThree | Op.LoadLocal | Op.StoreLocal | Op.DelLocal | Op.LoadDeref | Op.StoreDeref
+        | Op.DelDeref | Op.LoadClosure | Op.LoadGlobal | Op.StoreGlobal | Op.DelGlobal => 1u8,
+        Op.LoadName | Op.StoreName | Op.DelName | Op.LoadAttr | Op.StoreAttr | Op.DelAttr | Op.BinarySubscr
+        | Op.StoreSubscr | Op.DelSubscr | Op.BuildSlice | Op.UnaryNot | Op.UnaryNeg | Op.UnaryPos => 2u8,
+        Op.MapAdd | Op.DictMerge | Op.ListToTuple | Op.UnpackSeq | Op.UnpackEx | Op.Jump | Op.PopJumpIfFalse
+        | Op.PopJumpIfTrue | Op.JumpIfFalseOrPop | Op.JumpIfTrueOrPop | Op.GetIter => 4u8,
+        Op.ForIter | Op.SetupLoop | Op.PopLoop | Op.LoopBreak | Op.LoopContinue | Op.ReturnValue | Op.YieldValue
+        | Op.YieldFrom | Op.AwaitVal | Op.SetupExcept | Op.SetupFinally | Op.PopBlock | Op.EndFinally => 5u8,
+        Op.Raise | Op.Reraise | Op.MatchExc | Op.LoadExc | Op.ClearExc | Op.AssertFail | Op.WithEnter
+        | Op.WithExitNormal | Op.MakeFunction => 6u8,
+        Op.Call | Op.CallKw | Op.CallEx => 7u8,
+        Op.BuildClass | Op.ImportName => 8u8,
+        Op.ImportFrom | Op.ImportStar => 9u8,
+        _ => 3u8,
+    }
+}
+
+/// `BTEST_BPY_MAX_STEPS=N` sets the step budget. A value that is not a positive number keeps the default.
+pub fn vm_apply_step_limit(mut vm: Vm) needs { std.sys.Env } {
+    let raw = std.sys.Env.var("BTEST_BPY_MAX_STEPS") ?? ""
+    let wanted = std.num.parse_u64(raw.trim()) catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+    if wanted > 0 { vm.step_limit = wanted }
+}
+
+fn vm_budget_reason(vm: Vm) -> Option<str> {
+    if vm.step_count > vm.step_limit {
+        return .Some("bpy step budget exceeded: ${vm.step_limit} bytecode steps in one module (endless loop, or a heavy test: use --engine auto or embed, or raise BTEST_BPY_MAX_STEPS)")
+    }
+    if vm.heap.len() > VM_MAX_HEAP_OBJECTS {
+        return .Some("bpy heap budget exceeded: $VM_MAX_HEAP_OBJECTS live objects in one module (use --engine auto or embed)")
+    }
+    .None
+}
+
+fn vm_exec_frame_code(mut vm: Vm, mut frame: ExecFrame, co: CodeObj) -> Result<StepResult, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
     let prev_gmod = vm.current_globals_mod
     vm.current_globals_mod = frame.globals_mod
     defer { vm.current_globals_mod = prev_gmod }
-    let co = vm_get_code(vm, frame.code_unit_id, frame.code_id)
     let code_len = co.code.len()
 
     loop {
@@ -3599,22 +3725,28 @@ fn vm_exec_frame(mut vm: Vm, mut frame: ExecFrame) -> Result<StepResult, VmErr> 
             return .Ok(StepResult.Returned(PyVal.NoneVal))
         }
         vm.step_count += 1
-        if vm.step_count > vm.step_limit || vm.heap.len() > 2500000 {
-            return .Err(vm_unsupported(mut vm, "vm step/heap budget exceeded (falls back to Stage 1 embed)"))
+        if vm.step_count > vm.step_limit || vm.heap.len() > VM_MAX_HEAP_OBJECTS {
+            return .Err(vm_unsupported(mut vm, vm_budget_reason(vm) ?? "bpy budget exceeded"))
         }
         let ins = co.code[frame.ip]
         frame.ip += 1
 
         let step_err: Option<VmErr> = .None
-        let fs = vm_exec_op_part_1(mut vm, mut frame, co, ins, mut step_err)
-        if fs is FrameStep.Unhandled { fs = vm_exec_op_part_2(mut vm, mut frame, co, ins, mut step_err) }
-        if fs is FrameStep.Unhandled { fs = vm_exec_op_part_3(mut vm, mut frame, co, ins, mut step_err) }
-        if fs is FrameStep.Unhandled { fs = vm_exec_op_part_4(mut vm, mut frame, co, ins, mut step_err) }
-        if fs is FrameStep.Unhandled { fs = vm_exec_op_part_5(mut vm, mut frame, co, ins, mut step_err) }
-        if fs is FrameStep.Unhandled { fs = vm_exec_op_part_6(mut vm, mut frame, co, ins, mut step_err) }
-        if fs is FrameStep.Unhandled { fs = vm_exec_op_part_7(mut vm, mut frame, co, ins, mut step_err) }
-        if fs is FrameStep.Unhandled { fs = vm_exec_op_part_8(mut vm, mut frame, co, ins, mut step_err) }
-        if fs is FrameStep.Unhandled { fs = vm_exec_op_part_9(mut vm, mut frame, co, ins, mut step_err) }
+        let fs = match vm_op_group(ins.op) {
+            1u8 => vm_exec_op_part_1(mut vm, mut frame, co, ins, mut step_err),
+            2u8 => vm_exec_op_part_2(mut vm, mut frame, co, ins, mut step_err),
+            3u8 => vm_exec_op_part_3(mut vm, mut frame, co, ins, mut step_err),
+            4u8 => vm_exec_op_part_4(mut vm, mut frame, co, ins, mut step_err),
+            5u8 => vm_exec_op_part_5(mut vm, mut frame, co, ins, mut step_err),
+            6u8 => vm_exec_op_part_6(mut vm, mut frame, co, ins, mut step_err),
+            7u8 => vm_exec_op_part_7(mut vm, mut frame, co, ins, mut step_err),
+            8u8 => vm_exec_op_part_8(mut vm, mut frame, co, ins, mut step_err),
+            _ => vm_exec_op_part_9(mut vm, mut frame, co, ins, mut step_err),
+        }
+        // Never skip an opcode that no handler knows: that would be a silent wrong result.
+        if fs is FrameStep.Unhandled {
+            return .Err(vm_unsupported(mut vm, "unhandled opcode in ${co.name}"))
+        }
         match fs {
             FrameStep.Done(r) => return .Ok(r),
             FrameStep.Fault(e) => return .Err(e),
@@ -3761,6 +3893,7 @@ pub fn run_compiled_bpy_with_chaos(
 ) -> Result<(btest.py_embed.ModuleRunResult, ChaosState), str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
     let t0 = btest.shim.Shim.now_ns()
     let vm = vm_create(req.repo, req.module_name)
+    vm_apply_step_limit(mut vm)
     vm.chaos = move chaos
     defer Vm.close(move vm)
 
@@ -3854,6 +3987,7 @@ pub fn run_python_script_bpy(
     }
 
     let vm = vm_create(req.repo, "__main__")
+    vm_apply_step_limit(mut vm)
     defer Vm.close(move vm)
 
     // Apply isolated per-unit environment overlay (thread-safe, no process-wide env mutation).
@@ -4055,6 +4189,7 @@ pub fn run_python_module_bpy(
     }
 
     let vm = vm_create(repo, module_name)
+    vm_apply_step_limit(mut vm)
     defer Vm.close(move vm)
     vm_populate_sys_path(mut vm, repo, full_path)
 
@@ -4322,14 +4457,14 @@ fn run_unittest_classes(
             let is_xfail = py_truthy(vm, py_class_lookup_attr(vm, cid, "__unittest_expecting_failure__") ?? PyVal.Bool(false))
             if method_val is PyVal.Obj(mfid) && mfid < vm.heap.len() {
                 if vm.heap[mfid] is HeapObj.Function(mf) {
-                    if attrs_get(mf.attrs.view_of(), "__unittest_skip__") is .Some(skv) && py_truthy(vm, skv) {
+                    if attrs_get(mf.view().attrs.view_of(), "__unittest_skip__") is .Some(skv) && py_truthy(vm, skv) {
                         is_skip = true
-                        skip_why = match attrs_get(mf.attrs.view_of(), "__unittest_skip_why__") {
+                        skip_why = match attrs_get(mf.view().attrs.view_of(), "__unittest_skip_why__") {
                             .Some(w) => py_str(vm, w),
                             .None => "",
                         }
                     }
-                    if attrs_get(mf.attrs.view_of(), "__unittest_expecting_failure__") is .Some(xf) && py_truthy(vm, xf) {
+                    if attrs_get(mf.view().attrs.view_of(), "__unittest_expecting_failure__") is .Some(xf) && py_truthy(vm, xf) {
                         is_xfail = true
                     }
                 }
@@ -4531,9 +4666,10 @@ pub fn vm_await_val(
     if vm.heap[oid] is HeapObj.Coroutine(_) {
         let obj = vm_heap_take(mut vm, oid)
         match move obj {
-            HeapObj.Coroutine(gen) => {
+            HeapObj.Coroutine(boxed) => {
+                let gen = std.Box.get(boxed)
                 if gen.done {
-                    vm_heap_put(mut vm, oid, move HeapObj.Coroutine(move gen))
+                    vm_heap_put(mut vm, oid, move HeapObj.Coroutine(std.Box.new(move gen)))
                     return .Err(vm_exc_err(mut vm, "RuntimeError", "cannot reuse already awaited coroutine"))
                 }
                 let frame = ExecFrame {
@@ -4550,7 +4686,7 @@ pub fn vm_await_val(
                     pending_unwind: gen.pending_unwind.clone(),
                 }
                 gen.done = true
-                vm_heap_put(mut vm, oid, move HeapObj.Coroutine(move gen))
+                vm_heap_put(mut vm, oid, move HeapObj.Coroutine(std.Box.new(move gen)))
                 return match vm_exec_frame(mut vm, mut frame) {
                     .Ok(StepResult.Returned(v)) => .Ok(v),
                     .Ok(StepResult.Yielded(v)) => .Ok(v),
@@ -4646,6 +4782,27 @@ test "bpy_vm_core_language_and_unittest" {
             }
         }
         assert(btest.shim.Shim.py_is_loaded() == 0)
+    }
+}
+
+// Mode, symbolic links, read-only files and error classes as in CPython. The same file passes there.
+test "files are written in place like CPython writes them" {
+    provide { std.sys.Host, btest.shim.Shim } {
+        let td = std.r#test.TempDir.with_prefix("btest-bpy-write-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let src = "import os, stat, tempfile, unittest\nfrom pathlib import Path\n\nclass T(unittest.TestCase):\n    def setUp(self):\n        self.tmp = tempfile.TemporaryDirectory()\n        self.d = Path(self.tmp.name)\n    def tearDown(self):\n        self.tmp.cleanup()\n    def test_mode(self):\n        old = os.umask(0o022)\n        os.umask(old)\n        p = self.d / \"a.txt\"\n        p.write_text(\"x\")\n        self.assertEqual(stat.S_IMODE(os.stat(p).st_mode), 0o666 & ~old)\n    def test_symlink_is_followed(self):\n        real = self.d / \"real.txt\"\n        real.write_text(\"old\")\n        link = self.d / \"link.txt\"\n        os.symlink(real, link)\n        with open(link, \"w\") as f:\n            f.write(\"new\")\n        self.assertEqual(real.read_text(), \"new\")\n        self.assertTrue(os.path.islink(link))\n    @unittest.skipIf(os.getuid() == 0, \"root may write read-only files\")\n    def test_readonly_is_refused(self):\n        p = self.d / \"ro.txt\"\n        p.write_text(\"x\")\n        os.chmod(p, 0o400)\n        with self.assertRaises(PermissionError):\n            p.write_text(\"y\")\n        with self.assertRaises(PermissionError):\n            open(p, \"w\")\n        self.assertEqual(p.read_text(), \"x\")\n    def test_missing_directory(self):\n        with self.assertRaises(FileNotFoundError):\n            (self.d / \"no\" / \"a.txt\").write_text(\"x\")\n    def test_directory(self):\n        with self.assertRaises(IsADirectoryError):\n            self.d.write_bytes(b\"x\")\n    def test_append_and_reopen(self):\n        p = self.d / \"log\"\n        with open(p, \"a\") as f: f.write(\"1\")\n        with open(p, \"a\") as f: f.write(\"2\")\n        with open(p) as f: self.assertEqual(f.read(), \"12\")\n"
+        std.sys.write_text(std.path.join(td.path(), "test_write.py"), src)?
+        match run_python_module_bpy(BpyRunRequest { repo: td.path(), module_name: "test_write", rel_path: "test_write.py", cache_key: "w1", invalidated_by: [] }) {
+            BpyModuleOutcome.Executed(res) => {
+                for t in res.tests { if t.status != "pass" { std.sys.Stdio.eprintln("${t.id} (${t.status}): ${t.detail}") } }
+                assert res.ok
+                assert res.passed + res.skipped == 6
+            }
+            BpyModuleOutcome.Fallback(why) => {
+                std.sys.Stdio.eprintln("unexpected fallback: $why")
+                assert false
+            }
+        }
     }
 }
 

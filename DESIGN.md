@@ -2,7 +2,7 @@
 
 ## Core Thesis
 
-Replace multi-process Python test orchestration with **one native Blood `0.0.23+` binary** that runs existing Python test suites, native Blood test suites, and real OS kernel-boundary probes (macOS Seatbelt, Linux namespaces/`bwrap`, `SIGTERM`/`SIGHUP`) with **zero `python3` subprocess spawns**, **100.00% result parity**, and an instant `BTEST_OFF=1` kill switch.
+Replace multi-process Python test orchestration with **one native Blood `0.0.26+` binary** that runs existing Python test suites, native Blood test suites, and real OS kernel-boundary probes (macOS Seatbelt, Linux namespaces/`bwrap`, `SIGTERM`/`SIGHUP`) with **zero `python3` subprocess spawns**, **100.00% result parity**, and an instant `BTEST_OFF=1` kill switch.
 
 ---
 

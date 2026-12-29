@@ -1,0 +1,164 @@
+namespace btest
+
+// Finds the modules that `--module` names: discovered tests first, then other files of the repository,
+// then PYTHONPATH. A name that matches nothing stops the run before any test starts.
+
+/// `tests/test_a.py`, `tests.test_a` and `test_a` are one module. Nested files keep a dotted name.
+fn module_name(raw: str, repo: str) -> str {
+    let n = raw.trim()
+    if n.starts_with("$repo/") { n = n[(repo.len() + 1)..n.len()].clone() }
+    while n.starts_with("./") { n = n[2..n.len()].clone() }
+    if n.ends_with(".py") { n = n[0..(n.len() - 3)].clone() }
+    if !n.starts_with("/") { n = n.replace("/", ".") }
+    if n.starts_with("tests.") && !n[6..n.len()].contains(".") { n = n[6..n.len()].clone() }
+    n
+}
+
+fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(st) => st.kind == .File,
+        .Err(_) => false,
+    }
+}
+
+/// The directories of PYTHONPATH as absolute paths. A relative entry starts at the working directory.
+fn python_path_dirs() -> Vec<str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+    let out: Vec<str> = []
+    for seg in (std.sys.Env.var("PYTHONPATH") ?? "").split(":") {
+        let s = seg.trim()
+        if s.is_empty() || !(std.sys.Fs.exists(s) catch { std.sys.IoError { .. } => false }) { continue }
+        let real = btest.shim.get_realpath(s)
+        if !out.contains(real) { out.push(real) }
+    }
+    out
+}
+
+/// The path of a module that discovery did not list: relative inside the repository, absolute outside.
+fn locate_module(repo: str, name: str, dirs: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    if name.starts_with("/") { return if is_file("$name.py") { .Some("$name.py") } else { .None } }
+    let rel = "${name.replace(".", "/")}.py"
+    for cand in ["tests/$rel", rel.clone()] {
+        if is_file(std.path.join(repo, cand)) { return .Some(cand.clone()) }
+    }
+    for d in dirs {
+        let full = std.path.join(d, rel)
+        if is_file(full) {
+            return .Some(if full.starts_with("$repo/") { full[(repo.len() + 1)..full.len()].clone() } else { full })
+        }
+    }
+    .None
+}
+
+/// Adds every requested module that discovery lacks. The error text names each missing module.
+fn resolve_modules(repo: str, requested: Vec<str>, platform: str, mut disc: btest.discover.DiscoverReport) -> Result<Vec<str>, str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+    let names: Vec<str> = []
+    let missing: Vec<str> = []
+    let dirs = python_path_dirs()
+    for raw in requested {
+        let name = module_name(raw, repo)
+        if names.contains(name) { continue }
+        let found = false
+        for m in disc.modules { if m.name == name { found = true } }
+        if !found && locate_module(repo, name, dirs) is .Some(path) {
+            if platform == "linux" && path == "tests/$name.py" {
+                missing.push("btest run: module $name does not run on linux (ci/darwin-only)")
+                continue
+            }
+            let full = if path.starts_with("/") { path.clone() } else { std.path.join(repo, path) }
+            let bytes = std.sys.Fs.read(full) catch { std.sys.IoError { .. } => [] }
+            let text = btest.discover.decode_utf8_ascii_fallback(bytes.view_of())
+            if name.starts_with("/") { name = std.path.file_name(name) ?? name.clone() }
+            disc.modules.push(btest.discover.scan_python_module(name, path, text, btest.discover.fnv1a_bytes(bytes.view_of()), "portable"))
+            found = true
+        }
+        if found { names.push(name) } else {
+            let known: Vec<str> = []
+            for m in disc.modules { known.push(m.name.clone()) }
+            for d in dirs {
+                for e in std.sys.Fs.list(d) catch { std.sys.IoError { .. } => [] } {
+                    if btest.e2b.is_python_test_filename(e.name) { known.push(e.name[0..(e.name.len() - 3)].clone()) }
+                }
+            }
+            missing.push("btest run: module not found: $raw.${did_you_mean(name, known)}")
+        }
+    }
+    if missing.is_empty() { return .Ok(names) }
+    let where_at = if dirs.is_empty() { "tests/ and the repository root" } else { "tests/, the repository root and PYTHONPATH" }
+    missing.push("No test ran. Searched $where_at of $repo. `btest discover --repo $repo --json` lists every module.")
+    .Err(std.text.join(missing, "\n"))
+}
+
+fn hash_python_files(dir: str, depth: u64, mut left: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    if depth > 8 { return () }
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return () }
+    for e in entries {
+        if left == 0 || e.name.starts_with(".") || e.name == "__pycache__" || e.name == "node_modules" { continue }
+        let full = std.path.join(dir, e.name)
+        if e.kind == .Dir { hash_python_files(full, depth + 1, mut left, mut out); continue }
+        if !e.name.ends_with(".py") { continue }
+        left -= 1
+        if (try std.sys.Fs.stat(full)) is .Ok(st) { out.push("$full|${st.len}|${st.modified.ns}") }
+    }
+}
+
+/// The state of the Python files in PYTHONPATH outside the repository, for the cache key. The dependency
+/// graph covers only the repository, so a changed helper elsewhere must make the results stale.
+pub fn python_path_identity(repo: str) -> str needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+    let root = btest.shim.get_realpath(repo)
+    let facts: Vec<str> = []
+    let left: u64 = 20000
+    for d in python_path_dirs() {
+        if d == root || d.starts_with("$root/") { continue }
+        facts.push(d.clone())
+        hash_python_files(d, 0, mut left, mut facts)
+    }
+    if facts.is_empty() { return "" }
+    // A tree too large to check never gives a cached result.
+    if left == 0 { facts.push("${btest.shim.Shim.now_ns()}") }
+    facts.sort()
+    btest.graph.sha256_hex_str(std.text.join(facts, "\n"))[0..16].clone()
+}
+
+test "module names, files outside tests/ and PYTHONPATH resolve; a typo names close matches" {
+    assert module_name("tests/test_a.py", "/r") == "test_a"
+    assert module_name("./tests/test_a.py", "/r") == "test_a"
+    assert module_name("/r/tests/test_a.py", "/r") == "test_a"
+    assert module_name("tests.test_a", "/r") == "test_a"
+    assert module_name("tests/unit/test_a.py", "/r") == "tests.unit.test_a"
+    provide { std.sys.Host, btest.shim.Shim } {
+        let tmp = std.r#test.TempDir.with_prefix("btest-modules-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        let repo = std.path.join(root, "repo")
+        let ext = std.path.join(root, "ext")
+        std.sys.Fs.make_dir_all(std.path.join(repo, "tests/unit"))?
+        std.sys.Fs.make_dir_all(ext)?
+        let body = "import unittest\nclass T(unittest.TestCase):\n    def test_a(self): pass\n"
+        for f in ["repo/tests/test_login.py", "repo/tests/unit/test_deep.py", "ext/test_outside.py"] {
+            std.sys.write_text(std.path.join(root, f), body)?
+        }
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("PYTHONPATH", ext.clone())])?) } {
+            let disc = btest.discover.discover_repo(repo, "darwin")?
+            let got = resolve_modules(repo, ["test_login", "tests/unit/test_deep.py", "test_outside", "test_login"], "darwin", mut disc)
+            assert got is .Ok(names) && names == ["test_login", "tests.unit.test_deep", "test_outside"]
+            assert disc.modules.len() == 3
+            assert disc.modules[2].path == std.path.join(ext, "test_outside.py")
+            assert disc.modules[2].test_count == 1
+            match resolve_modules(repo, ["test_login", "test_lgoin", "test_outsid"], "darwin", mut disc) {
+                .Ok(_) => assert false,
+                .Err(msg) => {
+                    assert msg.contains("module not found: test_lgoin. Did you mean test_login?")
+                    assert msg.contains("module not found: test_outsid. Did you mean test_outside?")
+                    assert msg.contains("No test ran")
+                }
+            }
+            let before = python_path_identity(repo)
+            assert before.len() == 16
+            std.sys.write_text(std.path.join(ext, "helper.py"), "x = 1\n")?
+            assert python_path_identity(repo) != before
+        }
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("PYTHONPATH", repo.clone())])?) } {
+            assert python_path_identity(repo) == ""
+        }
+    }
+}
