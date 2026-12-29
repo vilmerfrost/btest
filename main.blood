@@ -1106,7 +1106,9 @@ priv struct FlakeOnlyOpts {
 priv fn cmd_run_flake_only(
     opts: FlakeOnlyOpts
 ) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
-    let disc = btest.discover.discover_repo_parallel(opts.repo, opts.platform)?
+    let disc = if std.sys.Fs.exists(std.path.join(opts.repo, "tests"))? {
+        btest.discover.discover_repo_parallel(opts.repo, opts.platform)?
+    } else { btest.discover.empty_report(opts.repo, opts.platform) }
     let names = match resolve_modules(opts.repo, opts.modules, opts.platform, mut disc) {
         .Ok(n) => n,
         .Err(msg) => { std.sys.Stdio.eprintln(msg); return 2 }
@@ -2044,10 +2046,10 @@ fn cmd_run(args: Vec<str>) -> u8 needs { std.sys.Clock, btest.shim.Shim, std.sys
         })?
     }
 
-    // Native `blood test` passthrough: explicit `--blood-pkg PATH`, or auto-detect `package.blood` when no Python test suite exists
+    // An explicit module always selects Python, even in a package with only root or PYTHONPATH tests.
     let blood_target = if !blood_pkg_flag.is_empty() {
         blood_pkg_flag.clone()
-    } else if btest.blood_runner.is_blood_package_dir(repo) && !has_python_tests_dir(repo) {
+    } else if requested.is_empty() && btest.blood_runner.is_blood_package_dir(repo) && !has_python_tests_dir(repo) {
         repo.clone()
     } else {
         ""
@@ -3621,15 +3623,21 @@ priv fn execute_pytest_units(
     let env_contract = "$base_env|mig=$mig_hash|pgimg=${pg.image_digest}"
 
     let use_cache = !no_cache && !verify_parity && !change.fallback_full
-    std.sys.Fs.make_dir_all(cache_dir)?
+    if use_cache || use_bpython { std.sys.Fs.make_dir_all(cache_dir)? }
     let cache_file = std.path.join(cache_dir, "btest-cache.sqlite")
-    let cache_db = btest.graph.CacheDb.open_for_run(cache_file) catch {
-        e => {
-            std.sys.Stdio.eprintln("btest pytest: cache open failed: ${bsqlite.error_text(e)}")
-            return 1
+    // Uncached runs need SQLite only to invalidate a previous pass after a failure.
+    // A zero-or-one linear slot permits mutable access to the open handle.
+    let cache = Vec.new_linear<btest.graph.CacheDb>()
+    defer { std.Vec.drain_with(move cache) { move db => btest.graph.CacheDb.close(move db) } }
+    if use_cache {
+        let db = btest.graph.CacheDb.open_for_run(cache_file) catch {
+            e => {
+                std.sys.Stdio.eprintln("btest pytest: cache open failed: ${bsqlite.error_text(e)}")
+                return 1
+            }
         }
+        cache.push_linear(move db)
     }
-    defer btest.graph.CacheDb.close(move cache_db)
 
     let cached_map = Map.new<u64, btest.py_embed.ModuleRunResult>()
     let uncached_items: Vec<btest.stock_pytest.Item> = []
@@ -3637,7 +3645,7 @@ priv fn execute_pytest_units(
     for (label, rel_path) in units {
         let (key, deps) = btest.graph.compute_module_deps(graph, rel_path, env_contract, os_fp)
         let proof = if use_cache && graph.files.contains(rel_path) {
-            cache_db.lookup_for_run(label, key, deps) catch {
+            cache[0].lookup_for_run(label, key, deps) catch {
                 e => {
                     std.sys.Stdio.eprintln("btest pytest: cache lookup warning ($label): ${bsqlite.error_text(e)}")
                     btest.graph.CacheProof { module: label.clone(), cache_key: key.clone(), hit: false, test_count: 0, invalidated_by: ["cache_error"], dep_count: deps.len(), deps }
@@ -3798,7 +3806,9 @@ priv fn execute_pytest_units(
 
     // Index deps by orig_idx for cache recording
     let deps_map = Map.new<u64, Vec<btest.graph.DepEntry>>()
-    for it in uncached_items { deps_map.insert(it.orig_idx, it.deps.clone()) }
+    if use_cache {
+        for it in uncached_items { deps_map.insert(it.orig_idx, it.deps.clone()) }
+    }
 
     for i in 0u64..units.len() {
         if cached_map.remove(i) is .Some(cr) {
@@ -3824,12 +3834,23 @@ priv fn execute_pytest_units(
             if !res.ok {
                 any_fail = true
                 emit_live_failure(res, extra.out)
-                cache_db.invalidate(res.module) catch {
-                    e => std.sys.Stdio.eprintln("btest pytest: cache invalidate warning (${res.module}): ${bsqlite.error_text(e)}")
+                if cache.is_empty() && std.sys.Fs.exists(cache_file)? {
+                    let db = btest.graph.CacheDb.open_for_run(cache_file) catch {
+                        e => {
+                            std.sys.Stdio.eprintln("btest pytest: cache open failed: ${bsqlite.error_text(e)}")
+                            return 1
+                        }
+                    }
+                    cache.push_linear(move db)
+                }
+                if !cache.is_empty() {
+                    cache[0].invalidate(res.module) catch {
+                        e => std.sys.Stdio.eprintln("btest pytest: cache invalidate warning (${res.module}): ${bsqlite.error_text(e)}")
+                    }
                 }
             } else if use_cache && graph.files.contains(units[i].1) && res.passed + res.skipped > 0 {
                 let d_list = deps_map.lookup(i) ?? []
-                cache_db.record_pass_for_run(res.module, res.cache_key, d_list, res.passed + res.skipped, res.duration_us, std.sys.Clock.wall().ns) catch {
+                cache[0].record_pass_for_run(res.module, res.cache_key, d_list, res.passed + res.skipped, res.duration_us, std.sys.Clock.wall().ns) catch {
                     e => std.sys.Stdio.eprintln("btest pytest: cache record warning (${res.module}): ${bsqlite.error_text(e)}")
                 }
             }

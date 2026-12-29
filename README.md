@@ -16,7 +16,9 @@ btest pytest tests/test_login.py::test_ok
 btest run --help                                    # each command has its own help page
 ```
 
-`run` executes every requested module. If one name does not exist, no test runs, the exit code is `2` and the message names the module and close matches. Directories in `PYTHONPATH` count for imports and for `--module`.
+`run` executes every requested module. If one name does not exist, no test runs and the exit code is `2`. The message lists close matches or names the nearest available module. Directories in `PYTHONPATH` count for imports and for `--module`.
+
+An explicit module selects Python even in a Blood package with no `tests/` directory. Run `btest run --blood-pkg .` separately to test the Blood package.
 
 | Engine | Python | Use it for | Limits |
 |---|---|---|---|
@@ -41,8 +43,8 @@ Failures go to stderr. Tests with the same root cause share one block with a cou
 |---:|---|
 | `0` | all tests passed |
 | `1` | a test failed |
-| `2` | unknown, repeated or incomplete flag, or unknown module |
-| `4` | path not found |
+| `2` | invalid flag or value, including a missing `--repo` or `--blood-pkg` directory, or unknown module |
+| `4` | missing pytest test path or invalid collection target |
 | `5` | no tests collected |
 | `78` | no stock runner for `BTEST_OFF=1` |
 
@@ -52,7 +54,9 @@ Failures go to stderr. Tests with the same root cause share one block with a cou
 
 `btest pytest tests`, `btest shard` and `btest run --engine bpython` collect functions and methods starting with `test`, inherited methods, nested `Test*` classes and `unittest.TestCase` subclasses of any name. Plain test classes with custom constructors are excluded. Module and class hooks, fixture teardown, subtests, unexpected successes and failing cleanups affect the exit status. A new collection version invalidates older cached results. Empty modules cannot produce cached passes.
 
-For example, select one test with `btest pytest FILE.py::LoginTests::testLogin` or `btest pytest FILE.py::testLogin`. Paths are relative to `--repo` when supplied, otherwise to the process working directory. The `run` command rejects node IDs with exit `2`, as does `btest pytest` for individual parameter IDs. Missing paths exit `4`. Ordinary empty selections exit `5`. Use `BTEST_GATE_UNITS` for the comma-separated shard and selftest filter.
+For example, select one test with `btest pytest FILE.py::LoginTests::testLogin` or `btest pytest FILE.py::testLogin`. Paths are relative to `--repo` when supplied, otherwise to the process working directory. The `run` command rejects node IDs with exit `2`, as does `btest pytest` for individual parameter IDs. Missing pytest test paths exit `4`. Ordinary empty selections exit `5`. Use `BTEST_GATE_UNITS` for the comma-separated shard and selftest filter.
+
+`btest pytest --no-cache` skips opening the results database on a passing run. A failure still invalidates earlier passes in an existing database.
 
 Torture check #31 uses stock pytest, Python 3 and bpython to compare failing fixtures, passing controls, node IDs, relative paths and bypass behavior. It checks which engine ran and validates error details and warm cache counts. The virtual clock, watch and doctor checks allow five seconds of wall time to detect hangs. Their measured timings and the AOT speedup are diagnostic. The AOT check requires correct cold and warm outcomes, binary reuse and detection of a deliberate defect.
 
