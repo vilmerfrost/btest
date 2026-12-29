@@ -59,37 +59,108 @@ def _wanted(test, plan, index, shared):
         return False
     return _keyword_matches(test, plan, shared)
 
+_MUTATORS = frozenset("append appendleft add update extend extendleft insert pop popleft popitem remove discard clear setdefault sort reverse __setitem__ __delitem__".split())
+_CONTAINERS = (list, dict, set, bytearray)
+
+def _codes(value):
+    # Every code object of a function, also of the functions inside it and behind a decorator.
+    import types
+    todo, seen = [value], set()
+    while todo:
+        v = todo.pop()
+        if isinstance(v, (staticmethod, classmethod)):
+            v = v.__func__
+        if isinstance(v, property):
+            todo += [f for f in (v.fget, v.fset, v.fdel) if f]
+        elif isinstance(v, types.FunctionType):
+            todo.append(v.__code__)
+            if "__wrapped__" in v.__dict__:
+                todo.append(v.__dict__["__wrapped__"])
+        elif isinstance(v, types.CodeType) and v not in seen:
+            seen.add(v)
+            todo += [c for c in v.co_consts if isinstance(c, types.CodeType)]
+            yield v
+
+def _is_store(value):
+    return isinstance(value, _CONTAINERS) or type(value).__name__ == "deque" or hasattr(type(value), "__next__")
+
+def _changes(code, stores, owners):
+    """True when `code` can change state that other tests see: a global, a class attribute, or the
+    content of one of `stores`."""
+    import dis
+    names = set(code.co_names) | set(code.co_freevars)
+    changed = bool(names & _MUTATORS) or "next" in names
+    by_class = bool(names & owners) or "cls" in code.co_varnames + code.co_freevars
+    if by_class and names & {"setattr", "delattr"}:
+        return True
+    me = code.co_varnames[:1]
+    prev = None
+    for ins in dis.get_instructions(code):
+        if ins.opname in ("STORE_GLOBAL", "DELETE_GLOBAL"):
+            return True
+        if ins.opname in ("STORE_SUBSCR", "DELETE_SUBSCR"):
+            changed = True
+        if ins.opname in ("STORE_ATTR", "DELETE_ATTR") and by_class:
+            arg = prev.argval if prev is not None and "LOAD_FAST" in prev.opname else None
+            if (arg[-1:] if isinstance(arg, tuple) else (arg,)) != me:
+                return True
+        prev = ins
+    return changed and bool(names & stores)
+
+def _class_functions(cls):
+    for base in cls.__mro__:
+        if base.__module__.partition(".")[0] not in ("unittest", "builtins"):
+            yield base, base.__dict__
+
 def _has_class_fixture(cls):
-    if not isinstance(cls, type) or not issubclass(cls, unittest.TestCase):
-        return True
-    if cls.setUpClass.__func__ is not unittest.TestCase.setUpClass.__func__:
-        return True
-    if cls.tearDownClass.__func__ is not unittest.TestCase.tearDownClass.__func__:
-        return True
+    for name in ("setUpClass", "tearDownClass"):
+        if getattr(getattr(cls, name, None), "__func__", None) is not getattr(unittest.TestCase, name).__func__:
+            return True
     if getattr(cls, "_class_cleanups", None):
         return True
-    for base in cls.__mro__:
-        if base is unittest.TestCase or base is object:
-            break
-        for val in base.__dict__.values():
-            fn = getattr(val, "__func__", val)
-            code = getattr(fn, "__code__", None)
-            if code is not None:
-                names = code.co_names
-                if "addClassCleanup" in names or "_class_cleanups" in names or "enterClassContext" in names:
+    stores, owners = set(), {"type", "__class__"}
+    for base, attrs in _class_functions(cls):
+        owners.add(base.__name__)
+        stores.update(k for k, v in attrs.items() if not k.startswith("__") and _is_store(v))
+    for _, attrs in _class_functions(cls):
+        for val in list(attrs.values()):
+            for code in _codes(val):
+                if {"addClassCleanup", "_class_cleanups", "enterClassContext"} & set(code.co_names):
+                    return True
+                if _changes(code, stores, owners):
                     return True
     return False
 
-def _module_has_fixture(suite):
+def _module_shares_state(mod):
+    stores = {k for k, v in vars(mod).items() if not k.startswith("__") and _is_store(v)}
+    for val in list(vars(mod).values()):
+        if getattr(val, "__module__", None) != mod.__name__:
+            continue
+        for part in list(vars(val).values()) if isinstance(val, type) else [val]:
+            if any(_changes(code, stores, frozenset()) for code in _codes(part) if set(code.co_names) & stores or _sets_global(code)):
+                return True
+    return False
+
+def _sets_global(code):
+    import dis
+    return any(i.opname in ("STORE_GLOBAL", "DELETE_GLOBAL") for i in dis.get_instructions(code))
+
+def _module_has_fixture(suite, seen):
     import sys
+    if type(suite) is not unittest.TestSuite:
+        return True  # a suite of the test's own can wrap every test in its `run`
     for test in suite:
         if isinstance(test, unittest.BaseTestSuite):
-            if _module_has_fixture(test):
+            if _module_has_fixture(test, seen):
                 return True
-        else:
-            mod = sys.modules.get(type(test).__module__)
-            if mod is not None and (getattr(mod, "setUpModule", None) is not None or getattr(mod, "tearDownModule", None) is not None):
-                return True
+            continue
+        name = type(test).__module__
+        mod = sys.modules.get(name)
+        if name in seen or mod is None or name == "unittest.loader":
+            continue
+        seen.add(name)
+        if getattr(mod, "setUpModule", None) is not None or getattr(mod, "tearDownModule", None) is not None or _module_shares_state(mod):
+            return True
     return False
 
 def _select_fixture_safe(suite, plan, state, shared, mod_fixed):
@@ -103,26 +174,27 @@ def _select_fixture_safe(suite, plan, state, shared, mod_fixed):
                 kept.append(test)
             continue
         if type(test).__module__ == "unittest.loader":
+            state["ids"].append(test.id())
             if part == 0:
                 kept.append(test)
             continue
         if mod_fixed:
-            if part == 0 and _keyword_matches(test, plan, shared):
-                kept.append(test)
-            continue
-        cls = type(test)
-        cfix = state["cfix"]
-        if cls not in cfix:
-            cfix[cls] = _has_class_fixture(cls)
-        if cfix[cls]:
-            cb = state["cb"]
-            if cls not in cb:
-                cb[cls] = state["next"]
-                state["next"] += 1
-            bucket = cb[cls]
+            bucket = 0
         else:
-            bucket = state["next"]
-            state["next"] += 1
+            cls = type(test)
+            cfix = state["cfix"]
+            if cls not in cfix:
+                cfix[cls] = _has_class_fixture(cls)
+            if cfix[cls]:
+                cb = state["cb"]
+                if cls not in cb:
+                    cb[cls] = state["next"]
+                    state["next"] += 1
+                bucket = cb[cls]
+            else:
+                bucket = state["next"]
+                state["next"] += 1
+        state["ids"].append(f"{bucket} {test.id()}")
         if bucket % parts == part and _keyword_matches(test, plan, shared):
             kept.append(test)
     suite._tests = kept
@@ -140,9 +212,16 @@ def _select(suite, plan, seen, shared):
     suite._tests = kept
 
 def _apply_plan(suite, result, plan):
+    result.plan_sig = ""
     if plan.get("split_mode") == "fixture_safe" and plan["parts"] > 1:
-        mod_fixed = _module_has_fixture(suite)
-        _select_fixture_safe(suite, plan, {"next": 0, "cb": {}, "cfix": {}}, {}, mod_fixed)
+        import zlib
+        import unittest.case
+        state = {"next": 0, "cb": {}, "cfix": {}, "ids": []}
+        mod_fixed = bool(getattr(unittest.case, "_module_cleanups", None)) or _module_has_fixture(suite, set())
+        _select_fixture_safe(suite, plan, state, {}, mod_fixed)
+        # Each part loads the module again. btest compares this value: a test list that differs
+        # between processes would lose tests.
+        result.plan_sig = "%d:%08x" % (len(state["ids"]), zlib.crc32("\n".join(state["ids"]).encode("utf-8", "replace")))
     elif plan["parts"] > 1 or plan["selection"]["program"]:
         _select(suite, plan, [0], {})
     result.failfast = plan["selection"]["exitfirst"]
@@ -2012,6 +2091,7 @@ sys.stdout = io.TextIOWrapper(io.BytesIO(), encoding="utf-8", errors="replace", 
 sys.stderr = io.TextIOWrapper(io.BytesIO(), encoding="utf-8", errors="replace", write_through=True)
 p = f = er = sk = 0
 outcomes = []
+res = None
 try:
     suite = unittest.TestLoader().loadTestsFromName(m)
     res = R()
@@ -2042,6 +2122,7 @@ print("__BTEST_ISO_MOD__ " + json.dumps({
     "duration_us": dur_us,
     "path_mutated": False,
     "sig_leaked": False,
+    "plan_sig": getattr(res, "plan_sig", ""),
     "tests": outcomes,
 }))
 '''
@@ -2151,6 +2232,7 @@ def _handle_run_module(req):
     path_mutated = False
     sig_leaked = False
     outcomes = []
+    plan_sig = ""
     passed = 0
     failed = 0
     errors = 0
@@ -2176,6 +2258,7 @@ def _handle_run_module(req):
         suite = loader.loadTestsFromName(mod_name)
         res = _BTestResult()
         _apply_plan(suite, res, req["filter"])
+        plan_sig = res.plan_sig
         suite.run(res)
 
         if os.environ.get("PATH", "") != saved_path_env:
@@ -2295,6 +2378,7 @@ def _handle_run_module(req):
         "vexec_real": _BTEST_STATS["real_spawns"] - stats_before["real_spawns"],
         "vexec_python_real": _BTEST_STATS["python_real_spawns"] - stats_before["python_real_spawns"],
         "vexec_sandbox_pool_hits": _BTEST_STATS["sandbox_pool_hits"] - stats_before["sandbox_pool_hits"],
+        "plan_sig": plan_sig,
         "tests": outcomes,
     }
 

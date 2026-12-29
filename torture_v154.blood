@@ -9,7 +9,7 @@ namespace btest.torture
 //       addClassCleanup/setUpModule preservation, sibling split, rerun preservation, default unchanged).
 
 const TORTURE_38_PY: str = r##"
-import hashlib, json, os, re, subprocess, sys, tempfile
+import hashlib, json, os, re, subprocess, sys, tempfile, time
 from pathlib import Path
 
 exe = sys.argv[1]
@@ -199,6 +199,51 @@ with tempfile.TemporaryDirectory(prefix="btest-t38-") as tmp:
                 "--shard", "4/4", "--shard-protocol", "mem-step", code=0)
     need("gate-shard: mem-step 4/4 empty" in r.stdout and "memory-shard:" not in r.stdout, r.stdout)
 
+    # A name outside ASCII, a plan line from `shard`, live selftest lines, strict STEP and weights
+    odd = root / "odd"
+    (odd / "tests").mkdir(parents=True)
+    (odd / "evals").mkdir()
+    (odd / "pyproject.toml").write_text("[project]\nname = 'demo'\n")
+    one = "import unittest\nclass T(unittest.TestCase):\n    def test_1(self): pass\n"
+    for n in ("a", "b", "c", "\u00e5\u00e4\u00f6"):
+        (odd / "tests" / f"test_{n}.py").write_text(one)
+        (odd / "evals" / f"selftest-{n}").write_text("#!/usr/bin/env bash\nexit 0\n")
+    names = ("a", "b", "c", "\u00e5\u00e4\u00f6")
+    files = py_plan_digest([(f"tests/test_{n}.py", 1) for n in names])
+    base = ("--no-cache", "--cache-dir", str(cache), "--shard-protocol", "odd")
+    for args, want in (
+        (("run", "--repo", str(odd)), py_plan_digest([(f"test_{n}", 1) for n in names])),
+        (("selftests", "evals"), py_plan_digest([(f"selftest-{n}", 1) for n in names])),
+        (("pytest", "tests"), files),
+        (("pytest", "tests", "tests/test_a.py", "./tests/test_a.py"), files),
+        (("shard", "--repo", str(odd)), files),
+    ):
+        got = []
+        for k in (1, 2):
+            r = run_cli(odd, *args, *base, "--shard", f"{k}/2")
+            line = next((l for l in r.stdout.splitlines() if l.startswith(f"gate-shard: odd {k}/2 ")), "")
+            need(f" plan={want} total=4 items=" in line, f"{args} plan of names outside ASCII: {line!r}, want {want}")
+            got += line.split(" items=")[1].split(",")
+        need(len(got) == 4 and len(set(got)) == 4, f"{args}: every item in one shard: {got}")
+        r = run_cli(odd, *args, *base, "--shard", "9/9")
+        need("gate-shard: odd 9/9 empty" in r.stdout.splitlines(), f"{args} empty shard: {r.stdout}")
+        r = run_cli(odd, *args, *base, "--shard", "9000000000000000000/9000000000000000000")
+        need(r.stdout.count(" empty") == 1, f"{args} huge shard count: {r.stdout}")
+    for text in ('{"test_a":1e999}', '{"test_a":-1}', '{"test_a":NaN}', '{"test_a":true}', '{"test_a":', "[]"):
+        (odd / "bad.json").write_text(text)
+        for args in (("run", "--repo", str(odd)), ("pytest", "tests"), ("selftests", "evals"), ("shard", "--repo", str(odd))):
+            need("--timings" in run_cli(odd, *args, "--timings", "bad.json", code=2).stderr, f"{args} {text}")
+    for step in ("a b", "a\nb"):
+        for args in (("run", "--repo", str(odd)), ("pytest", "tests"), ("selftests", "evals")):
+            need("--shard-protocol" in run_cli(odd, *args, "--shard-protocol", step, code=2).stderr, f"{args} {step!r}")
+    (odd / "evals" / "selftest-c").write_text("#!/usr/bin/env bash\nsleep 1.5\n")
+    p = subprocess.Popen([exe, "selftests", "evals", "--jobs", "4", *base], cwd=odd, env=env, stdout=subprocess.PIPE, text=True)
+    t0, seen = time.monotonic(), 0
+    for line in p.stdout:
+        if " selftests PASS " in line and "selftest-c" not in line:
+            seen = time.monotonic() - t0
+    need(p.wait(30) == 0 and 0 < seen < 1.4, f"a finished selftest is reported at once, not at the end: {seen:.2f}s")
+
 print(f"{checks} shard/protocol checks across run, selftests and pytest (exact SHA-256, 3 timing shapes, skip invariance, empty shards)")
 "##
 
@@ -259,16 +304,19 @@ class Bench(unittest.TestCase):
 """)
 
     # Measure cold (BTEST_NO_CHILD_ZYGOTE=1) vs warm child-zygote (--child-zygote)
-    t0 = time.monotonic()
-    r_cold = run_btest(root, "run", "--repo", str(root), "--module", "test_cz_bench", "--engine", "embed", "--no-cache", "--json", "--cache-dir", str(cache),
-                       extra={"BTEST_NO_CHILD_ZYGOTE": "1"})
-    cold_s = time.monotonic() - t0
+    # The best of three for both sides: one slow moment of the machine says nothing about btest.
+    def best(*args, extra=None):
+        times = []
+        for _ in range(3):
+            t0 = time.monotonic()
+            r = run_btest(root, "run", "--repo", str(root), "--module", "test_cz_bench", "--engine", "embed", *args, "--no-cache", "--json", "--cache-dir", str(cache), extra=extra)
+            times.append(time.monotonic() - t0)
+        return r, min(times)
+    r_cold, cold_s = best(extra={"BTEST_NO_CHILD_ZYGOTE": "1"})
     d_cold = json.loads(r_cold.stdout)
     need(d_cold["tests_passed"] == 1 and d_cold["vexec_inproc"] == 0, f"cold run unexpected: {d_cold}")
 
-    t1 = time.monotonic()
-    r_warm = run_btest(root, "run", "--repo", str(root), "--module", "test_cz_bench", "--engine", "embed", "--child-zygote", "--no-cache", "--json", "--cache-dir", str(cache))
-    warm_s = time.monotonic() - t1
+    r_warm, warm_s = best("--child-zygote")
     d_warm = json.loads(r_warm.stdout)
     need(d_warm["tests_passed"] == 1 and d_warm["vexec_inproc"] >= 60, f"warm run unexpected: {d_warm}")
     speedup = cold_s / max(warm_s, 0.001)
@@ -358,6 +406,138 @@ class Red(unittest.TestCase):
     r_red = run_btest(root, "run", "--repo", str(root), "--module", "test_cz_red", "--engine", "embed", "--child-zygote", "--no-cache", "--json", "--cache-dir", str(cache), code=1)
     d_red = json.loads(r_red.stdout)
     need(d_red["tests_passed"] == 0 and (d_red["tests_failed"] + d_red["tests_errors"]) == 3, f"red defects: {d_red}")
+
+    # 4. The child cannot tell a fork from a start: each program runs both ways and must give the same
+    # bytes and exit code. `close_fds=False` forces the real interpreter.
+    (tests / "test_cz_same.py").write_text(r'''
+import atexit, builtins, gc, os, pathlib, signal, subprocess, sys, tempfile, unittest
+from unittest import mock
+PY = sys.executable
+
+def go(argv, real, **kw):
+    kw.setdefault("stdin", subprocess.DEVNULL)
+    r = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20, close_fds=not real, **kw)
+    return r.returncode, r.stdout, r.stderr
+
+class Same(unittest.TestCase):
+    maxDiff = None
+    def same(self, code, **kw):
+        self.assertEqual(go([PY, "-c", code], False, **kw), go([PY, "-c", code], True, **kw), code)
+
+    def test_end(self):
+        for code in (
+            "import sys;sys.stdout.write('a'*3000000);sys.stderr.write('b'*3000000)",
+            "import sys;sys.stdout.buffer.write(bytes(range(256)))",
+            "import os,sys;sys.stdout.write('lost');os._exit(0)", "import os;os._exit(7)",
+            "import sys;sys.exit('boom')", "import sys;sys.exit(-1)", "import sys;sys.exit((1,2))",
+            "def f():\n  raise ValueError('x')\nf()", "def (", "raise KeyboardInterrupt",
+            "import sys;sys.excepthook=lambda *a:print('HOOK',a[0].__name__);raise ValueError",
+            "print('\\udc80')", "import sys;sys.stderr.write('\\udc80')",
+            "import sys;print([(s.encoding,s.errors,s.name,s.mode,s.line_buffering) for s in (sys.stdin,sys.stdout,sys.stderr)])",
+            "import threading,time\ndef f():\n  time.sleep(.2);print('done')\nthreading.Thread(target=f).start()",
+            "class A:\n  def __del__(s): print('del')\na=A()",
+            "import atexit\natexit.register(print,1);atexit.register(print,2)",
+            "import sys;print(sorted(globals()),sys.argv,sys.path[0],__spec__)",
+            "import sys;print(sorted(sys.modules))", "import importlib;importlib.util", "import unittest;unittest.mock",
+            "def f(n):\n  return n and f(n-1)\nprint(f(950))",
+            "import os,sys\npid=os.fork()\nif pid==0:\n  print('c');sys.exit(3)\nprint(os.waitpid(pid,0)[1]>>8)",
+            "import json,re,decimal,datetime,hashlib,subprocess,enum,asyncio,tempfile,sqlite3;print(json.dumps([1]),decimal.Decimal(1)/3)",
+        ):
+            self.same(code)
+        with tempfile.TemporaryDirectory() as td:
+            f = os.path.join(td, "f")
+            go([PY, "-c", f"h=open({f!r},'w');h.write('hello')"], False)
+            self.assertEqual(pathlib.Path(f).read_text(), "hello")
+
+    def test_script(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td).resolve()
+            (d / "sub").mkdir()
+            (d / "sub" / "helper_x.py").write_text("V = 1")
+            (d / "sub" / "real.py").write_text("import helper_x, sys\nprint(helper_x.V, __file__, sys.argv, sys.path[0], sorted(globals()))\n1/0")
+            os.symlink(d / "sub" / "real.py", d / "link.py")
+            for argv, cwd in (([str(d / "link.py")], None), (["real.py", "x"], d / "sub"), (["./real.py"], str(d / "sub"))):
+                self.assertEqual(go([PY, *argv], False, cwd=cwd), go([PY, *argv], True, cwd=cwd), argv)
+
+    def test_parent_state(self):
+        for target, value, code in (
+            ("time.time", 0, "import time;print(time.time()>5)"),
+            ("json.dumps", "{}", "import json;print(json.dumps([1]))"),
+            ("os.path.exists", True, "import os;print(os.path.exists('/nope'))"),
+            ("pathlib.Path.exists", True, "import pathlib;print(pathlib.Path('/nope').exists())"),
+            ("builtins.print", None, "print('real')"),
+        ):
+            with mock.patch(target, return_value=value):
+                self.same(code)
+        with mock.patch("sys.platform", "win32"):
+            self.same("import sys;print(sys.platform)")
+        builtins.LEAKED = 1
+        self.same("print(LEAKED)")
+        del builtins.LEAKED
+        old = os.umask(0o077)
+        self.same("import os;print(os.umask(0))")
+        os.umask(old)
+        limit = sys.getrecursionlimit()
+        sys.setrecursionlimit(5000)
+        gc.disable()
+        self.same("import gc,sys;print(gc.isenabled())")
+        gc.enable()
+        sys.setrecursionlimit(limit)
+        for sig, handler in ((signal.SIGUSR2, signal.SIG_IGN), (signal.SIGWINCH, lambda *a: None)):
+            old = signal.signal(sig, handler)
+            self.same(f"import signal;print(signal.getsignal({int(sig)}))")
+            signal.signal(sig, old)
+        try:
+            1 / 0
+        except ZeroDivisionError:
+            self.same("import sys;print(sys.exc_info());raise ValueError('q')")
+
+    def test_env(self):
+        for k, v in dict(PYTHONHASHSEED="0", PYTHONWARNINGS="error", PYTHONOPTIMIZE="1", PYTHONIOENCODING="ascii:strict", PYTHONDEVMODE="1", TZ="Asia/Tokyo", LC_ALL="C").items():
+            code = f"import sys,time;print(hash('a') if {k!r}=='PYTHONHASHSEED' else 0,sys.flags.optimize,sys.stdout.encoding,sys.flags.dev_mode,sys.warnoptions,time.strftime('%Z'))"
+            self.same(code, env=dict(os.environ, **{k: v}))
+        for argv in ([PY, "-c", "pass\0"], [PY, "-c", "#" + "x" * 4000000]):
+            with self.assertRaises((ValueError, OSError)):
+                go(argv, False)
+        self.assertGreater(len({go([PY, "-c", "print(hash('abc'))"], False)[1] for _ in range(3)}), 1, "one hash seed for all")
+
+    def test_parent_is_safe(self):
+        tmp = tempfile.TemporaryDirectory()
+        name = tmp.name
+        atexit.register(tmp.cleanup)
+        del tmp
+        with tempfile.TemporaryDirectory() as td:
+            f = pathlib.Path(td) / "f"
+            fh = open(f, "w")
+            fh.write("once")
+            self.assertEqual(go([PY, "-c", "import gc;gc.collect()"], False)[0], 0)
+            fh.close()
+            self.assertEqual(f.read_text(), "once")
+            self.assertTrue(os.path.isdir(name), "a child removed the temporary directory of its parent")
+            hit = pathlib.Path(td) / "handler"
+            old = signal.signal(signal.SIGTERM, lambda *a: hit.write_text("x"))
+            for _ in range(8):
+                p = subprocess.Popen([PY, "-c", "import time;time.sleep(3)"])
+                p.terminate()
+                self.assertEqual(p.wait(10), -signal.SIGTERM)
+            signal.signal(signal.SIGTERM, old)
+            self.assertFalse(hit.exists(), "a handler of the parent ran in the child")
+
+    def test_other_interpreter(self):
+        with mock.patch("sys.executable", "/bin/echo"):
+            self.assertEqual(go(["/bin/echo", "-c", "print(1)"], False)[1], b"-c print(1)\n")
+        with tempfile.TemporaryDirectory() as td:
+            td = os.path.realpath(td)
+            other = os.path.join(td, "python")
+            os.symlink(PY, other)
+            pathlib.Path(td, "pyvenv.cfg").write_text("home = " + os.path.dirname(PY) + "\n")
+            self.assertEqual(go([other, "-c", "import sys;print(sys.executable)"], False)[1].decode().strip(), other)
+        for flag, code in (("-IB", "sys.flags.isolated"), ("-uI", "sys.flags.isolated"), ("-BO", "not __debug__"), ("-S", "'site' not in sys.modules")):
+            self.assertIn(go([PY, flag, "-c", f"import sys;print(int({code}))"], False)[1], (b"1\n",), flag)
+''')
+    r_same = run_btest(root, "run", "--repo", str(root), "--module", "test_cz_same", "--engine", "embed", "--no-cache", "--json", "--cache-dir", str(cache))
+    d_same = json.loads(r_same.stdout)
+    need(d_same["tests_passed"] == 6 and d_same["vexec_inproc"] >= 40, f"fork and start differ, or nothing was forked: {d_same}")
 
 print(f"{checks} child-zygote checks: 60 calls cold={cold_s*1000:.0f}ms -> warm={warm_s*1000:.0f}ms ({speedup:.2f}x), 6/6 bypasses, 0 false greens")
 "##
@@ -522,6 +702,32 @@ class M(unittest.TestCase):
     # 6. BTEST_OFF=1 cleanly drops --split-tests
     r_off = run_btest(root, "run", "--repo", str(root), "--module", "test_mod_fixture", "--split-tests", extra={"BTEST_OFF": "1"}, code=0)
     need("Ran 6 tests" in r_off.stderr, r_off.stderr)
+
+    # 7. A split never hides a red module, never loses a test and never feeds the cache of a normal run
+    head = "import os, random, unittest\n"
+    four = "".join(f"    def test_{i}(self): pass\n" for i in range(4))
+    (tests / "basemod.py").write_text(head + "class Base(unittest.TestCase):\n    @classmethod\n    def setUpClass(cls): cls.seen = []\n    @classmethod\n    def tearDownClass(cls): assert len(cls.seen) == 4, cls.seen\n")
+    cases = {
+        # name: (code, exit code, results)
+        "class_list": (head + "class A(unittest.TestCase):\n    items = []\n    def test_1(self): self.items.append(1)\n    def test_2(self): self.assertEqual(self.items, [])\n    def test_3(self): pass\n", 1, "pass=2  fail=1"),
+        "module_list": (head + "SEEN = []\nclass A(unittest.TestCase):\n    def test_1(self): SEEN.append(1)\n    def test_2(self): self.assertEqual(SEEN, [])\n    def test_3(self): pass\n", 1, "pass=2  fail=1"),
+        "global": (head + "N = 0\nclass A(unittest.TestCase):\n    def test_1(self):\n        global N\n        N = 1\n    def test_2(self): self.assertEqual(N, 0)\n    def test_3(self): pass\n", 1, "pass=2  fail=1"),
+        "counter": (head + "class A(unittest.TestCase):\n    n = 0\n" + "".join(f"    def test_{i}(self):\n        A.n += 1\n        self.assertEqual(A.n, {i + 1})\n" for i in range(4)), 0, "pass=4  fail=0"),
+        "imported_base": (head + "from basemod import Base\nclass A(Base):\n" + "".join(f"    def test_{i}(self): type(self).seen.append(1)\n" for i in range(4)), 0, "pass=4  fail=0"),
+        "static_setup": (head + "class A(unittest.TestCase):\n    @staticmethod\n    def setUpClass(): pass\n" + four + "class B(unittest.TestCase):\n" + four, 0, "pass=8  fail=0"),
+        "random_names": (head + "class A(unittest.TestCase):\n" + four + "for i in range(12): setattr(A, f'test_{random.random()}', lambda self: None)\n", 1, "error=1"),
+        "skipped": (head + "@unittest.skip('no')\nclass A(unittest.TestCase):\n" + four + "class B(unittest.TestCase):\n" + four, 0, "pass=4  fail=0  error=0  skip=4"),
+    }
+    for name, (code, want, text) in cases.items():
+        (tests / f"test_s_{name}.py").write_text(code)
+        args = ("run", "--repo", str(root), "--module", f"test_s_{name}", "--engine", "embed", "--jobs", "4", "--cache-dir", str(root / "cache2"))
+        r = run_btest(root, *args, "--split-tests", code=want)
+        need(text in r.stdout, f"{name} under --split-tests: {r.stdout}{r.stderr}")
+        r = run_btest(root, *args, code=0 if name == "random_names" else want)
+        need("(from cache)" not in r.stdout and "executed=1" in r.stdout, f"{name}: a split result was used for a normal run: {r.stdout}")
+    for bad in (("--split-tests", "--split-tests"), ("--child-zygote", "--child-zygote"), ("--split-threshold", "1"), ("--split-tests", "--split-threshold", "1"), ("--split-tests", "--split-threshold", "inf")):
+        r = run_btest(root, "run", "--repo", str(root), *bad, code=2)
+        need(bad[0] in r.stderr or bad[-2] in r.stderr, f"{bad}: {r.stderr}")
 
 print(f"{checks} --split-tests checks: 12-test parallel split ({sp_s*1000:.0f}ms), setUpClass/addClassCleanup/setUpModule preserved, threshold, rerun, BTEST_OFF=1")
 "##

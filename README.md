@@ -27,13 +27,31 @@ Explicit module names go directly to their files. Missing names trigger a direct
 
 With spare workers, `run` in `embed` or `auto` can divide 24 or more independent, ordinary `unittest.TestCase` methods among up to four workers. A file splits only if btest can prove from its source that no test sees another test's state. It must import nothing but `unittest` and a short list of standard modules that hold no process state (`PURE_MODULES` in `sharding.blood`). Fixtures, module or class state, other base classes, repeated names, assignments to imported modules, `open`, `type(self)`, `subTest` and non-ASCII names all keep the file in one worker. So does a repository file that replaces one of those modules. Each worker imports the module. Very short tests can finish sooner with `--jobs 1`. Results, failures and progress merge into one module.
 
-For large integration or subprocess-heavy `unittest` modules, pass opt-in `--split-tests` (and optional `--split-threshold SEC` with `--timings`) to `btest run`: modules with `setUpModule`/`tearDownModule` stay whole, `TestCase` subclasses with custom `setUpClass`/`tearDownClass`/`addClassCleanup`/`_class_cleanups` stay whole as one atomic unit, and fixture-free `TestCase` methods split across isolated OS processes in the warm `os.fork()` zygote pool (merging back into the single module contract and preserving `--split-tests` in `rerun:`).
+For large integration or subprocess-heavy `unittest` modules, pass opt-in `--split-tests` to `btest run`. Add `--split-threshold SEC` and `--timings` together to split only slow modules; the threshold without both exits `2`. The rules:
 
-Inside the warm `embed` zygote pool (`--child-zygote`, enabled by default in `embed`; disable with `BTEST_NO_CHILD_ZYGOTE=1`, `--no-vexec`, `--strict-blood`, or `BTEST_OFF=1`), safe `[sys.executable, script.py | -c]` `subprocess.Popen`/`subprocess.run` calls fork directly from the warm zygote with real OS child PID, pipe, timeout, signal, and exit-code semantics (parent `atexit` handlers never run in the child). Non-Python binaries/wrappers (`sandbox-exec`, `bwrap`, `env`, `timeout`, `nice`, `sudo`, `systemd-run`), isolation/interpreter flags (`-I`, `-S`, `-E`, `-s`, `-O`, `-OO`, `-W`, `-X`, `-m`), Python environment overrides (`PYTHONHOME`, `PYTHONPATH`, `PYTHONSTARTUP`, `PYTHONNOUSERSITE`, `PYTHONSAFEPATH`, `PYTHONINSPECT`), and unsafe `Popen` options (`preexec_fn`, `pass_fds`, `close_fds=False`, `start_new_session=True`, `process_group`, `umask`, `user`/`group`/`extra_groups`, `shell=True`, non-pipe/interactive FDs) bypass immediately to real `subprocess.Popen`.
+- A module stays whole if it has `setUpModule`, `tearDownModule`, module cleanups, a suite class of its own, or a function that changes a module global.
+- A class stays whole if it (or a base class, also from another file) has `setUpClass`, `tearDownClass` or class cleanups, or if a method changes a class attribute or a list, dict or set of the class.
+- All other `TestCase` methods run in separate OS processes and merge back into one module result.
+- Every process must see the same test list. If test names are random, the module is red with a reason, because tests could get lost.
+- A pass from a split run is cached apart from normal runs. Files, databases and other state outside the process are not checked.
+
+Inside the warm `embed` zygote pool, `subprocess` calls of `[sys.executable, script.py | -c code]` fork from the test process instead of starting a new interpreter. This is **on by default** in `embed`; `--child-zygote` also uses the pool for a single module. Turn it off with `BTEST_NO_CHILD_ZYGOTE=1`, `--no-vexec` or `--strict-blood`; `--time-scale` above `1` and `BTEST_OFF=1` do not use it. The child gets a real PID, and the state of a fresh interpreter: modules, `builtins`, signals, warnings, streams, `sys.path`. It ends like one too: threads are joined, its own `atexit` handlers run, open files are written. Nothing of the parent (mocks, `atexit` handlers, temporary directories, buffered files) reaches it.
+
+btest uses the real `Popen` whenever it cannot prove that the result is the same:
+
+- Another executable path (also a symlink or venv of the same Python), or a wrapper such as `env`, `timeout`, `sandbox-exec` or `bwrap`.
+- Any interpreter flag except `-B`, `-u` and `-c`, also combined ones such as `-IB`.
+- Any `PYTHON*` variable except `PYTHONDONTWRITEBYTECODE` and `PYTHONUNBUFFERED`, or a changed locale or loader variable.
+- `preexec_fn`, `pass_fds`, `close_fds=False`, `start_new_session`, `process_group`, `umask`, `user`, `group`, `shell=True`, a file as stream, or a terminal.
+- A parent with threads, a running event loop, an exception in flight, a patched `os` or `builtins`, or a third-party C extension such as numpy.
+
+Limits: a forked child has the hash seed of its parent. btest runs the second identical command for real, so a test that compares two runs sees two seeds, but a comparison between different commands does not. Process listings show the command line of the pool. A module that inspects the call stack at import can see the fork; use the kill switch for such a test.
 
 ### Universal sharding and CI shard protocol
 
 `run`, `selftests`, `pytest`, and `shard` all support deterministic LPT `--shard K/M` (`1 <= K <= M`), repeatable `--timings PATH` (accepting a JSON file or directory of `*.json`, ignoring `.gitkeep`, rejecting duplicate keys with exit `2`, auto-detecting `modules`/`tests`, `units`, and flat `{"name": seconds}` shapes, and falling back to file size `st_size` when omitted or `20.0` for unlisted selftest units), and opt-in `--shard-protocol STEP`. `run` and `selftests` also support `--shard-skip CSV` (comma-separated distinct bare item names from the current shard; LPT runs on the full item list first so `plan=<sha256>`, `total=<sum>`, and `items=<mine>` stay byte-identical across retries, with `skipped=...` appended).
+
+The plan digest is `sha256` of Python's `json.dumps(sorted([name, count]), separators=(",", ":"))`, also for names outside ASCII. `STEP` must be one word without spaces. Weights must be finite and not negative. One timings file can hold both `modules` and `units`. An empty shard prints `gate-shard: STEP K/M empty` and exits `0`; without `--shard-protocol` an empty shard exits `5` (`0` for `selftests`). `selftests` prints each result line when the unit ends, so the log of a killed job shows what to pass to `--shard-skip`.
 
 ```sh
 btest run --repo . --shard 1/4 --timings timings/ --shard-protocol unit --split-tests --jobs auto

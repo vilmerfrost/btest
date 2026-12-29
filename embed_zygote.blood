@@ -8,6 +8,9 @@ namespace btest
 // module gets 100% real OS process isolation (isolated `sys.modules`, `os.chdir`,
 // `os.environ`, signal handlers, `os._exit(0)` detection, zero cross-module bleed)
 // without paying N cold CPython boots or N× RSS.
+//
+// Child Python processes of a test fork from the test process too, when `_cz_classify` can prove that
+// the program cannot tell.
 
 @derive(std.Json)
 struct ZygoteInitReq {
@@ -57,50 +60,58 @@ struct ZygoteTaskResp {
 fn zygote_python_child_source() -> str {
     let head = r##"
 import sys
-# Boot from the standard library only: a `json.py` or `resource.py` in the current directory or on
-# PYTHONPATH belongs to the tests, not to this process.
 import os
+# What a fresh interpreter has loaded, taken before anything else runs. A child Python process that
+# is forked instead of started goes back to exactly this state (`_cz_reset_process`).
+_BASE_MODS = {k: m for k, m in sys.modules.items() if k not in ("__main__", "linecache")}
+_BASE_VARS = {k: dict(vars(m)) for k, m in _BASE_MODS.items() if type(m) is type(sys)}
+_START_ENV = dict(os.environ)
+_ENVIRON_FIELDS = len(vars(os.environ))
+_START_PATH = [p for p in sys.path if p]
+_START_META = list(sys.meta_path)
+_START_HOOKS = list(sys.path_hooks)
+_START_FINDERS = dict(sys.path_importer_cache)
+_START_STD = [s and (s.encoding, s.errors) for s in (sys.stdin, sys.stdout, sys.stderr)]
+_START_RECURSION = sys.getrecursionlimit()
+_START_SWITCH = sys.getswitchinterval()
+import _locale
+import _signal
+import _warnings
+import gc
+import posix
+_START_FILTERS = list(_warnings.filters)
+_START_LOCALE = _locale.setlocale(_locale.LC_ALL)
+_START_GC = gc.get_threshold()
+_SELF_EXE = sys.executable
 _USER_PATH = [p for p in sys.path if p]
 _FRONT = {os.path.abspath(p) for p in os.environ.get("PYTHONPATH", "").split(os.pathsep)}
 sys.path[:] = [p for p in _USER_PATH if os.path.abspath(p) not in _FRONT]
 import unittest
 _PLAIN = set(sys.modules)
-import atexit
-import builtins
-import importlib
+import contextvars
 import io
 import json
-import linecache
-import logging
 import pathlib
 import re
 import resource
-import runpy
 import select
 import selectors
 import shutil
 import signal
 import subprocess
 import tempfile
+import textwrap
 import time
 import traceback
 import types
-import warnings
 sys.path[:] = _USER_PATH
 _EXTRA = {n.split(".")[0] for n in set(sys.modules) - _PLAIN}
-_EXTRA_CHECK = _EXTRA | {n + ".py" for n in _EXTRA}
 _mono_ns = getattr(time, "_btest_real_monotonic_ns", time.monotonic_ns)
-_ORIG_OS_EXECV = os.execv
-_ORIG_OS_EXECVE = os.execve
+# Private copies: a test may patch `os` or `signal`, and the fork must not go through a mock.
+_P = types.SimpleNamespace(**vars(posix))
+_S = types.SimpleNamespace(**vars(_signal))
 _ORIG_POPEN_INIT = subprocess.Popen.__init__
 _ORIG_POPEN_EXEC = subprocess.Popen._execute_child
-_ORIG_UMASK = os.umask(0)
-os.umask(_ORIG_UMASK)
-_ORIG_WARNINGS_FILTERS = list(warnings.filters)
-_SELF_PY_REALPATH = os.path.realpath(sys.executable)
-_IN_VENV = (sys.prefix != sys.base_prefix)
-_CLEAN_CHILD_SYSPATH = [p for p in sys.path if p]
-_CLEAN_ZYGOTE_MODULES = None
 _CHILD_ZYGOTE_ENABLED = True
 _ZYGOTE_CHILD_HITS = 0
 _ZYGOTE_CHILD_BYPASS = 0
@@ -307,6 +318,7 @@ def _run_child_task(repo, task, wfd):
     path_mutated = False
     sig_leaked = False
     outcomes = []
+    plan_sig = ""
 
     try:
         if kind == "selftest":
@@ -346,6 +358,7 @@ def _run_child_task(repo, task, wfd):
             suite = unittest.TestLoader().loadTestsFromName(mod_name)
             res = _ZygoteResult()
             _apply_plan(suite, res, task["filter"])
+            plan_sig = res.plan_sig
             suite.run(res)
             if os.environ.get("PATH", "") != saved_path_env:
                 path_mutated = True
@@ -401,6 +414,7 @@ def _run_child_task(repo, task, wfd):
             "cached_pass": False,
             "cache_key": task["cache_key"],
             "invalidated_by": task["invalidated_by"],
+            "plan_sig": plan_sig,
             "tests": outcomes,
         },
     }
@@ -418,322 +432,527 @@ def _run_child_task(repo, task, wfd):
     out
 }
 
-fn zygote_child_hook_source() -> str {
+fn zygote_child_classify_source() -> str {
     r##"
 
-_CZ_FORBIDDEN_ENV = frozenset((
-    "PYTHONHOME",
-    "PYTHONPATH",
-    "PYTHONSTARTUP",
-    "PYTHONNOUSERSITE",
-    "PYTHONSAFEPATH",
-    "PYTHONINSPECT",
-))
-_CZ_WRAPPER_BINS = frozenset((
-    "sandbox-exec",
-    "bwrap",
-    "env",
-    "timeout",
-    "nice",
-    "sudo",
-    "systemd-run",
-))
-_CZ_RESET_SIGNALS = tuple(
-    getattr(signal, n)
-    for n in ("SIGTERM", "SIGHUP", "SIGQUIT", "SIGUSR1", "SIGUSR2", "SIGALRM", "SIGCHLD", "SIGTSTP", "SIGCONT")
-    if hasattr(signal, n)
-)
+# A child `[sys.executable, script.py | -c code]` is forked from the test process instead of started.
+# The rule: the child must not be able to tell. `_cz_classify` sends everything that is not proven
+# equal to the real `Popen`, `_cz_reset_process` rebuilds the state of a fresh interpreter, and
+# `_cz_finish` ends like one.
+
+# Environment that an interpreter or the dynamic loader reads once, at its start.
+_CZ_ENV_PREFIX = ("PYTHON", "__PYVENV", "LC_", "LANG", "LD_", "DYLD_", "MALLOC", "GLIBC_", "OPENSSL", "OBJC_", "COVERAGE", "COV_CORE")
+_CZ_ENV_OK = ("PYTHONDONTWRITEBYTECODE", "PYTHONUNBUFFERED")
+# Code that looks at the stack or at the command line sees the fork.
+_CZ_SOURCE = re.compile(rb"_getframe|currentframe|inspect\.stack|extract_stack|print_stack|stacklevel|getrecursionlimit|orig_argv|faulthandler|tracemalloc")
+# These keep threads, handles or C state that a second import in the same process cannot renew.
+_CZ_NO_RELOAD = frozenset(("_ctypes", "_scproxy", "_tkinter", "_curses", "readline", "faulthandler", "_tracemalloc"))
+_CZ_FIXED = frozenset(("builtins", "os", "posixpath", "genericpath", "stat", "io", "codecs"))
+_CZ_WATCH = []
+_CZ_SEEN = set()
+_CZ_MODULES = None
+_CZ_RUNS = {}
+# [what atexit and codecs own, what the next child replaces]
+_CZ_KEEP = [[]]
+_CZ_TAINTED = False
 
 
-def _cz_close_fds_from(min_fd):
-    for d in ("/dev/fd", "/proc/self/fd"):
-        try:
-            names = os.listdir(d)
-        except OSError:
-            continue
-        for nm in names:
-            try:
-                fd = int(nm)
-            except ValueError:
-                continue
-            if fd >= min_fd:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-        return
-    os.closerange(min_fd, 4096)
+def _cz_site_ok():
+    # A sitecustomize of the user can read the environment at the start of each interpreter.
+    # The one next to `os` comes with Python itself.
+    stdlib = os.path.realpath(os.path.dirname(os.__file__))
+    for name in ("sitecustomize", "usercustomize"):
+        path = getattr(_BASE_MODS.get(name), "__file__", None)
+        if path and os.path.realpath(os.path.dirname(path)) != stdlib:
+            return False
+    return not (sys.flags.safe_path if hasattr(sys.flags, "safe_path") else False)
 
 
-def _cz_is_same_python(exe):
-    if exe == sys.executable:
+def _cz_diff(name):
+    """What a module from the start needs to be as it was: (its dict, old values, new names)."""
+    now, saved = vars(_BASE_MODS[name]), _BASE_VARS[name]
+    missing = _CZ_WATCH
+    return now, {k: v for k, v in saved.items() if now.get(k, missing) is not v}, [k for k in now if k not in saved]
+
+
+def _cz_changes():
+    """The repairs for a child, or None when a test replaced something that this code or a class uses.
+    The parent looks for them: in the child each object that is only looked at costs a page copy."""
+    out = [_cz_diff("sys")]
+    for name, now, before, fix in _CZ_WATCH:
+        if now == before:
+            if fix is not None:
+                out.append(fix)
+        elif name in _CZ_FIXED or name not in _BASE_VARS:
+            return None
+        else:
+            out.append(_cz_diff(name))
+    return out
+
+
+def _cz_reloadable():
+    """False when the process holds a module that cannot be imported again, such as numpy."""
+    global _CZ_MODULES
+    last = (len(sys.modules), next(reversed(sys.modules), None))
+    if last == _CZ_MODULES:
         return True
-    if os.path.basename(exe) in _CZ_WRAPPER_BINS:
+    for name, mod in list(sys.modules.items()):
+        if name in _CZ_SEEN or name in _BASE_MODS:
+            continue
+        if name in _CZ_NO_RELOAD:
+            return False
+        d = getattr(mod, "__dict__", None) or {}
+        path = getattr(d.get("__spec__"), "origin", None) or d.get("__file__")
+        if isinstance(path, str) and path.endswith((".so", ".dylib")) and os.path.basename(os.path.dirname(path)) != "lib-dynload":
+            return False
+        _CZ_SEEN.add(name)
+    _CZ_MODULES = last
+    return True
+
+
+def _cz_env_ok(env):
+    size = 0
+    for k, v in env.items():
+        if not isinstance(k, str) or not isinstance(v, str) or not k or "=" in k or "\0" in k or "\0" in v:
+            return False
+        size += len(k) + len(v)
+    if size > 100_000:
         return False
-    if _IN_VENV:
-        return os.path.abspath(exe) == os.path.abspath(sys.executable)
-    try:
-        return os.path.realpath(exe) == _SELF_PY_REALPATH
-    except OSError:
-        return False
+    for k in env.keys() | _START_ENV.keys():
+        if k.startswith(_CZ_ENV_PREFIX) and k not in _CZ_ENV_OK:
+            if k.startswith("PYTHON") or env.get(k) != _START_ENV.get(k):
+                return False
+    home, start_home = env.get("HOME"), _START_ENV.get("HOME")
+    site = _BASE_MODS.get("site")
+    if home != start_home and getattr(site, "ENABLE_USER_SITE", None):
+        user = getattr(site, "USER_SITE", None) or ""
+        if not home or not start_home or not user.startswith(start_home) or user in _START_PATH:
+            return False
+        return not os.path.isdir(home + user[len(start_home):])
+    return True
+
+
+def _cz_command(argv, cwd):
+    """(mode, target, source, sys.argv, -u, -B) of a plain Python command, else None."""
+    unbuffered = no_bytecode = False
+    i = 1
+    while i < len(argv) and argv[i].startswith("-"):
+        tok = argv[i]
+        if tok == "-c":
+            if i + 1 >= len(argv):
+                return None
+            src = argv[i + 1]
+            # Python 3.14 removes a common indent from the code of `-c`.
+            if src[:1].isspace() and textwrap.dedent(src) != src:
+                return None
+            return "c", src, src, ["-c"] + argv[i + 2:], unbuffered, no_bytecode
+        if tok not in ("-B", "-u", "-Bu", "-uB"):
+            return None
+        no_bytecode = no_bytecode or "B" in tok
+        unbuffered = unbuffered or "u" in tok
+        i += 1
+    if i >= len(argv) or not argv[i]:
+        return None
+    path = os.path.join(cwd if cwd is not None else os.getcwd(), argv[i])
+    if not os.path.isfile(path) or path.endswith((".pyc", ".pyo")):
+        return None
+    with open(path, "rb") as fh:
+        src = fh.read()
+    # An archive with a `__main__.py`, or byte code under another name.
+    if b"PK\x05\x06" in src[-65600:] or b"\0" in src:
+        return None
+    return "script", argv[i], src, argv[i:], unbuffered, no_bytecode
 
 
 def _cz_classify(popen_obj, args, executable, preexec_fn, close_fds, pass_fds, cwd, env, shell, restore_signals, gid, gids, uid, umask, start_new_session, process_group):
-    if os.environ.get("BTEST_NO_CHILD_ZYGOTE") == "1":
-        return None
-    try:
-        if int(os.environ.get("BTEST_TIME_SCALE", "1") or "1") > 1:
-            return None
-    except ValueError:
-        pass
-    # Never os.fork() from a multi-threaded test process.
-    if len(sys._current_frames()) > 1:
-        return None
     if (shell or preexec_fn is not None or not close_fds or pass_fds or start_new_session
             or (process_group is not None and process_group != -1)
             or (umask is not None and umask != -1)
             or gid is not None or gids is not None or uid is not None
             or not restore_signals):
         return None
+    if _P.getpid() != _CHILD_PID or _CZ_TAINTED or len(vars(os.environ)) != _ENVIRON_FIELDS:
+        return None
+    changes = _cz_changes()
+    if changes is None:
+        return None
+    if os.environ.get("BTEST_NO_CHILD_ZYGOTE") == "1" or os.environ.get("BTEST_TIME_SCALE", "1") not in ("", "1"):
+        return None
+    # Never fork a process with threads. An exception in flight would become the context of the child's own.
+    if len(sys._current_frames()) > 1 or sys.exc_info()[0] is not None:
+        return None
+    loop = getattr(sys.modules.get("asyncio.events"), "_get_running_loop", None)
+    if loop is not None and loop() is not None:
+        return None
     st_in, st_out, st_err = getattr(popen_obj, "_btest_stdio_args", (object(), object(), object()))
-    if st_in not in (None, subprocess.PIPE, subprocess.DEVNULL):
-        return None
-    if st_out not in (None, subprocess.PIPE, subprocess.DEVNULL):
-        return None
-    if st_err not in (None, subprocess.PIPE, subprocess.DEVNULL, subprocess.STDOUT):
-        return None
-    if ((st_in is None and os.isatty(0)) or (st_out is None and os.isatty(1)) or (st_err is None and os.isatty(2))):
-        return None
+    for fd, st in ((0, st_in), (1, st_out), (2, st_err)):
+        if st is None:
+            if os.isatty(fd):
+                return None
+        elif st is not subprocess.PIPE and st is not subprocess.DEVNULL and not (fd == 2 and st is subprocess.STDOUT):
+            return None
     if not isinstance(args, (list, tuple)) or len(args) < 2:
         return None
-    argv = []
-    for a in args:
-        try:
-            fa = os.fspath(a)
-        except TypeError:
-            return None
-        if not isinstance(fa, str):
-            return None
-        argv.append(fa)
-    if os.path.basename(argv[0]) in _CZ_WRAPPER_BINS:
+    argv = [os.fspath(a) for a in args]
+    if not all(isinstance(a, str) and "\0" not in a for a in argv) or sum(map(len, argv)) > 25_000:
+        return None  # the kernel refuses an argument that is too long
+    # Only this interpreter under this path: the same binary under another path is another venv.
+    if (argv[0] if executable is None else os.fspath(executable)) != _SELF_EXE:
         return None
-    if executable is not None:
-        try:
-            exe = os.fspath(executable)
-        except TypeError:
-            return None
-        if not isinstance(exe, str) or not _cz_is_same_python(exe):
-            return None
-    elif not _cz_is_same_python(argv[0]):
-        return None
-
-    unbuffered = False
-    dont_write_bytecode = False
-    mode = None
-    target = None
-    child_argv = None
-    i = 1
-    while i < len(argv) and argv[i].startswith("-"):
-        tok = argv[i]
-        if tok in ("-B", "-u", "-Bu", "-uB"):
-            if "B" in tok:
-                dont_write_bytecode = True
-            if "u" in tok:
-                unbuffered = True
-            i += 1
-        elif tok == "-c":
-            if i + 1 >= len(argv):
-                return None
-            mode = "c"
-            target = argv[i + 1]
-            child_argv = ["-c"] + argv[i + 2:]
-            break
-        else:
-            return None
-
-    resolved_cwd = None
     if cwd is not None:
+        cwd = os.fspath(cwd)
+        if not isinstance(cwd, str) or not os.path.isdir(cwd) or not os.access(cwd, os.X_OK):
+            return None
+    current = dict(os.environ)
+    env = current if env is None else dict(env)
+    if not _cz_env_ok(env) or _locale.setlocale(_locale.LC_ALL) != _START_LOCALE or not _cz_reloadable():
+        return None
+    cmd = _cz_command(argv, cwd)
+    if cmd is None:
+        return None
+    mode, target, src, child_argv, unbuffered, no_bytecode = cmd
+    unbuffered = unbuffered or bool(env.get("PYTHONUNBUFFERED"))
+    no_bytecode = no_bytecode or bool(env.get("PYTHONDONTWRITEBYTECODE"))
+    raw = src.encode("utf-8", "surrogatepass") if isinstance(src, str) else src
+    if _CZ_SOURCE.search(raw):
+        return None
+    if b"flags" in raw and (unbuffered, no_bytecode) != (bool(sys.flags.unbuffered), bool(sys.flags.dont_write_bytecode)):
+        return None
+    # A fork keeps the hash seed. A test that runs one command twice to compare the output must see
+    # two seeds, so the second run is a real one.
+    key = hash((tuple(argv), cwd, tuple(sorted(env.items()))))
+    _CZ_RUNS[key] = _CZ_RUNS.get(key, 0) + 1
+    if _CZ_RUNS[key] == 2:
+        return None
+    env_changes = [k for k in current if k not in env], {k: v for k, v in env.items() if current.get(k) != v}
+    old = [now.copy() if now is vars(sys) else {k: now.get(k) for k in [*values, *names]} for now, values, names in changes]
+    _CZ_KEEP[1:] = [old]
+    return (mode, target, src, child_argv, argv, unbuffered, no_bytecode, env, cwd, st_err is subprocess.STDOUT,
+            changes, env_changes)
+"##
+}
+
+fn zygote_child_run_source() -> str {
+    r##"
+
+def _cz_wire_fds(p2cread, c2pwrite, errwrite, err_to_out):
+    fds = [p2cread, c2pwrite, errwrite]
+    for i, fd in enumerate(fds):
+        while 0 <= fd <= 2:
+            fd = _P.dup(fd)
+        fds[i] = fd
+    for i, fd in enumerate(fds):
+        if i == 2 and err_to_out:
+            _P.dup2(1, 2)
+        elif fd != -1:
+            _P.dup2(fd, i)
+    for d in ("/dev/fd", "/proc/self/fd"):
         try:
-            resolved_cwd = os.fspath(cwd)
-        except TypeError:
-            return None
-        if not isinstance(resolved_cwd, str) or not os.path.isdir(resolved_cwd):
-            return None
-
-    if mode is None:
-        if i >= len(argv):
-            return None
-        script_arg = argv[i]
-        base_dir = resolved_cwd if resolved_cwd is not None else os.getcwd()
-        script_check = script_arg if os.path.isabs(script_arg) else os.path.join(base_dir, script_arg)
-        if not os.path.isfile(script_check) or script_check.endswith((".pyc", ".pyo", ".zip")):
-            return None
-        mode = "script"
-        target = script_arg
-        child_argv = argv[i:]
-
-    eff_env = os.environ if env is None else env
-    child_env = {}
-    for k, v in eff_env.items():
-        if not isinstance(k, str) or not isinstance(v, str):
-            return None
-        if k in _CZ_FORBIDDEN_ENV:
-            return None
-        child_env[k] = v
-    if child_env.get("PYTHONUNBUFFERED"):
-        unbuffered = True
-    return (mode, target, child_argv, unbuffered, dont_write_bytecode, child_env, resolved_cwd, st_err is subprocess.STDOUT)
-
-
-def _cz_run_grandchild(plan, p2cread, c2pwrite, errwrite):
-    mode, target, child_argv, unbuffered, dont_write_bytecode, child_env, resolved_cwd, err_to_out = plan
-    rc = 0
-    try:
-        # Move any target pipe FDs out of {0, 1, 2} before dup2.
-        fds = [p2cread, c2pwrite, errwrite]
-        for idx in range(3):
-            fd = fds[idx]
-            while 0 <= fd <= 2:
-                fd = os.dup(fd)
-            fds[idx] = fd
-        p2cread, c2pwrite, errwrite = fds
-        if p2cread != -1:
-            os.dup2(p2cread, 0)
-        if c2pwrite != -1:
-            os.dup2(c2pwrite, 1)
-        if err_to_out:
-            os.dup2(1, 2)
-        elif errwrite != -1:
-            os.dup2(errwrite, 2)
-        for std_fd in (0, 1, 2):
-            try:
-                os.set_blocking(std_fd, True)
-            except OSError:
-                pass
-        _cz_close_fds_from(3)
-
-        # Restore original OS & subprocess hooks so grandchild behaves like fresh CPython.
-        os._exit = _ORIG_OS__EXIT
-        os.execv = _ORIG_OS_EXECV
-        os.execve = _ORIG_OS_EXECVE
-        subprocess.Popen.__init__ = _ORIG_POPEN_INIT
-        subprocess.Popen._execute_child = _ORIG_POPEN_EXEC
-
-        for sig in _CZ_RESET_SIGNALS:
-            try:
-                if signal.getsignal(sig) != signal.SIG_DFL:
-                    signal.signal(sig, signal.SIG_DFL)
-            except (OSError, ValueError):
-                pass
-        try:
-            if signal.getsignal(signal.SIGINT) != signal.default_int_handler:
-                signal.signal(signal.SIGINT, signal.default_int_handler)
-        except (OSError, ValueError):
-            pass
-        if hasattr(signal, "SIGPIPE"):
-            try:
-                if signal.getsignal(signal.SIGPIPE) != signal.SIG_IGN:
-                    signal.signal(signal.SIGPIPE, signal.SIG_IGN)
-            except (OSError, ValueError):
-                pass
-        os.umask(_ORIG_UMASK)
-
-        atexit._clear()
-        if logging.getLogger().handlers:
-            logging.getLogger().handlers.clear()
-        if warnings.filters != _ORIG_WARNINGS_FILTERS:
-            warnings.filters[:] = list(_ORIG_WARNINGS_FILTERS)
-        if linecache.cache:
-            linecache.cache.clear()
-
-        if _CLEAN_ZYGOTE_MODULES is not None:
-            for k in set(sys.modules).difference(_CLEAN_ZYGOTE_MODULES):
-                sys.modules.pop(k, None)
-        sys.modules.pop("__main__", None)
-        if "random" in sys.modules:
-            sys.modules["random"].seed()
-
-        # Fast env sync: semantically identical to clear()+update(), avoiding O(N) unsetenv/setenv.
-        for k in [k for k in os.environ if k not in child_env]:
-            del os.environ[k]
-        for k, v in child_env.items():
-            if os.environ.get(k) != v:
-                os.environ[k] = v
-        if resolved_cwd is not None:
-            os.chdir(resolved_cwd)
-
-        sys.stdin = io.TextIOWrapper(io.BufferedReader(io.FileIO(0, "rb", closefd=False)), encoding="utf-8", errors="surrogateescape")
-        if unbuffered:
-            sys.stdout = io.TextIOWrapper(io.FileIO(1, "wb", closefd=False), encoding="utf-8", errors="surrogateescape", write_through=True)
-            sys.stderr = io.TextIOWrapper(io.FileIO(2, "wb", closefd=False), encoding="utf-8", errors="surrogateescape", write_through=True)
-        else:
-            sys.stdout = io.TextIOWrapper(io.BufferedWriter(io.FileIO(1, "wb", closefd=False)), encoding="utf-8", errors="surrogateescape")
-            sys.stderr = io.TextIOWrapper(io.BufferedWriter(io.FileIO(2, "wb", closefd=False)), encoding="utf-8", errors="surrogateescape", line_buffering=True)
-        sys.__stdin__, sys.__stdout__, sys.__stderr__ = sys.stdin, sys.stdout, sys.stderr
-
-        sys.dont_write_bytecode = bool(dont_write_bytecode or child_env.get("PYTHONDONTWRITEBYTECODE"))
-        sys.argv = child_argv
-        first_dir = "" if mode == "c" else os.path.dirname(os.path.abspath(target))
-        sys.path[:] = [first_dir] + _CLEAN_CHILD_SYSPATH
-        # Fast O(1) directory check for shadowed stdlib names (avoids 160 stat() calls per fork).
-        check_dir = os.getcwd() if not first_dir else first_dir
-        try:
-            dir_entries = set(os.listdir(check_dir))
+            names = _P.listdir(d)
         except OSError:
-            dir_entries = ()
-        if dir_entries and _EXTRA_CHECK.intersection(dir_entries):
-            _drop_shadowed([check_dir])
-        sys.path_importer_cache.pop("", None)
-        sys.path_importer_cache.pop(check_dir, None)
-        if first_dir:
-            sys.path_importer_cache.pop(first_dir, None)
-
-        try:
-            main_mod = types.ModuleType("__main__")
-            main_mod.__builtins__ = builtins
-            main_mod.__package__ = None
-            main_mod.__spec__ = None
-            sys.modules["__main__"] = main_mod
-            if mode == "c":
-                exec(compile(target, "<string>", "exec"), main_mod.__dict__)
-            else:
-                main_mod.__file__ = target
-                main_mod.__cached__ = None
-                with open(target, "rb") as _fh:
-                    _src = _fh.read()
-                exec(compile(_src, target, "exec"), main_mod.__dict__)
-        except SystemExit as se:
-            c = se.code
-            if c is None:
-                rc = 0
-            elif isinstance(c, int):
-                rc = int(c)
-            else:
+            continue
+        for fd in [int(n) for n in names if n.isdigit()]:
+            if fd > 2:
                 try:
-                    sys.stderr.write(str(c) + "\n")
+                    _P.close(fd)
+                except OSError:
+                    pass
+        return
+    _P.closerange(3, 65536)
+
+
+def _cz_reset_signals(mask):
+    # The rules of exec: a handler becomes the default, an ignored signal stays ignored.
+    for sig in _S.valid_signals():
+        if _S.getsignal(sig) not in (_S.SIG_DFL, _S.SIG_IGN):
+            try:
+                _S.signal(sig, _S.default_int_handler if sig == _S.SIGINT else _S.SIG_DFL)
+            except (OSError, ValueError):
+                pass
+    _S.set_wakeup_fd(-1)
+    for name in ("SIGPIPE", "SIGXFSZ", "SIGXFZ"):
+        if hasattr(_S, name):
+            _S.signal(getattr(_S, name), _S.SIG_IGN)
+    _S.pthread_sigmask(_S.SIG_SETMASK, mask)
+
+
+def _cz_std(fd, unbuffered):
+    try:
+        _P.fstat(fd)
+    except OSError:
+        return None
+    write = fd != 0
+    enc, err = _START_STD[fd] or ("utf-8", "strict")
+    buf = io.open(fd, "wb" if write else "rb", 0 if unbuffered and write else -1, closefd=False)
+    raw = getattr(buf, "raw", buf)
+    raw.name = ("<stdin>", "<stdout>", "<stderr>")[fd]
+    out = io.TextIOWrapper(buf, enc, err, "\n", fd == 2 and not unbuffered, unbuffered and write)
+    out.mode = "w" if write else "r"
+    return out
+
+
+def _cz_reset_process(plan):
+    """Puts back what `exec` and a new interpreter would. Returns the new `__main__`."""
+    mode, target, src, child_argv, argv, unbuffered, no_bytecode, env, cwd, _, changes, (env_gone, env_new) = plan
+    # Nothing that the parent owns may be finalized here: its temporary directories and its open
+    # files would be removed or written twice. `_CZ_KEEP` holds what is replaced below.
+    gc.freeze()
+    mods = _BASE_VARS["sys"]["modules"]
+    _CZ_KEEP.append((dict(mods), sys.modules, list(sys.path_importer_cache.values())))
+    sys.settrace(None)
+    sys.setprofile(None)
+    if hasattr(sys, "monitoring"):
+        for tool in range(6):
+            if sys.monitoring.get_tool(tool):
+                sys.monitoring.set_events(tool, 0)
+                sys.monitoring.free_tool_id(tool)
+    old_atexit = mods.get("atexit")
+    if old_atexit is not None:
+        old_atexit._clear()
+    subprocess.Popen.__init__ = _ORIG_POPEN_INIT
+    subprocess.Popen._execute_child = _ORIG_POPEN_EXEC
+    for k in [k for k in mods if k not in _BASE_MODS]:
+        del mods[k]
+    for k, m in _BASE_MODS.items():
+        if mods.get(k) is not m:
+            mods[k] = m
+    for now, values, names in changes:
+        now.update(values)
+        for k in names:
+            now.pop(k, None)
+    sys.meta_path[:] = _START_META
+    sys.path_hooks[:] = _START_HOOKS
+    sys.path_importer_cache.clear()
+    sys.path_importer_cache.update(_START_FINDERS)
+    for finder in _START_FINDERS.values():
+        if hasattr(finder, "invalidate_caches"):
+            finder.invalidate_caches()
+    _warnings.filters[:] = _START_FILTERS
+    getattr(_warnings, "_onceregistry", {}).clear()
+    if hasattr(_warnings, "_filters_mutated"):
+        _warnings._filters_mutated()
+    elif hasattr(_warnings, "_filters_mutated_lock_held"):
+        _warnings._acquire_lock()
+        _warnings._filters_mutated_lock_held()
+        _warnings._release_lock()
+    gc.enable()
+    gc.set_threshold(*_START_GC)
+    gc.set_debug(0)
+    gc.callbacks.clear()
+    depth, frame = 0, sys._getframe()
+    while frame is not None:
+        depth, frame = depth + 1, frame.f_back
+    sys.setrecursionlimit(_START_RECURSION + depth)
+    sys.setswitchinterval(_START_SWITCH)
+    if hasattr(sys, "set_int_max_str_digits"):
+        sys.set_int_max_str_digits(sys.int_info.default_max_str_digits)
+    sys.set_asyncgen_hooks(None, None)
+    sys.set_coroutine_origin_tracking_depth(0)
+    if "random" in _BASE_MODS:
+        _BASE_MODS["random"].seed()
+
+    for k in env_gone:
+        del os.environ[k]
+    for k, v in env_new.items():
+        os.environ[k] = v
+    time.tzset()
+    if cwd is not None:
+        _P.chdir(cwd)
+    sys.stdin = sys.__stdin__ = _cz_std(0, unbuffered)
+    sys.stdout = sys.__stdout__ = _cz_std(1, unbuffered)
+    sys.stderr = sys.__stderr__ = _cz_std(2, unbuffered)
+    sys.dont_write_bytecode = no_bytecode
+    sys.argv = list(child_argv)
+    if hasattr(sys, "orig_argv"):
+        sys.orig_argv = list(argv)
+
+    main = types.ModuleType("__main__")
+    main.__builtins__ = _BASE_MODS["builtins"]
+    if sys.version_info < (3, 14):
+        main.__annotations__ = {}
+    if mode == "c":
+        main.__loader__ = _BASE_VARS["_frozen_importlib"]["BuiltinImporter"]
+        first = ""
+    else:
+        path = target if target.startswith("/") else _P.getcwd().rstrip("/") + "/" + target
+        main.__file__ = path
+        if sys.version_info < (3, 15):
+            main.__cached__ = None
+        main.__loader__ = _BASE_VARS["_frozen_importlib_external"]["SourceFileLoader"]("__main__", path)
+        first = os.path.dirname(os.path.realpath(path))
+    sys.path[:] = [first] + _START_PATH
+    mods["__main__"] = main
+    return main
+
+
+def _cz_exec(mode, src, d):
+    if mode == "c":
+        code = compile(src, "<string>", "exec", 0, True)
+        if sys.version_info >= (3, 13):
+            import linecache
+            linecache._register_code(code, src, "<string>")
+    else:
+        code = compile(src, d["__file__"], "exec", 0, True)
+    exec(code, d)
+
+
+def _cz_exit_code(exc):
+    code = exc.code
+    if code is None:
+        return 0
+    if isinstance(code, int):
+        return int(code) & 0xFF
+    if sys.stderr is not None:
+        sys.stderr.write(str(code) + "\n")
+    return 1
+
+
+def _cz_report(exc, d):
+    """An exception that the program did not catch: `sys.excepthook` gets it, without our frames."""
+    tb = exc.__traceback__
+    while tb is not None and tb.tb_frame.f_globals is not d:
+        tb = tb.tb_next
+    exc.__traceback__ = tb
+    sys.last_type, sys.last_value, sys.last_traceback = type(exc), exc, tb
+    if sys.version_info >= (3, 12):
+        sys.last_exc = exc
+    hook = getattr(sys, "excepthook", None)
+    if hook is None:
+        return
+    try:
+        hook(type(exc), exc, tb)
+    except SystemExit:
+        raise
+    except BaseException as bad:
+        if sys.stderr is not None:
+            sys.stderr.write("Error in sys.excepthook:\n")
+            sys.__excepthook__(type(bad), bad, bad.__traceback__.tb_next)
+            sys.stderr.write("\nOriginal exception was:\n")
+            sys.__excepthook__(type(exc), exc, tb)
+
+
+def _cz_flush(report):
+    ok = True
+    for name in ("stdout", "stderr"):
+        stream = getattr(sys, name, None)
+        try:
+            if stream is not None and not getattr(stream, "closed", False):
+                stream.flush()
+        except BaseException as exc:
+            ok = False
+            if report and name == "stdout" and sys.stderr is not None:
+                v = sys.version_info
+                head = "while flushing sys.stdout:" if v >= (3, 14) else "on flushing sys.stdout:" if v >= (3, 13) else f"in: {stream!r}"
+                try:
+                    sys.stderr.write(f"Exception ignored {head}\n{type(exc).__name__}: {exc}\n")
                 except Exception:
                     pass
-                rc = 1
-        except BaseException:
-            try:
-                traceback.print_exc(file=sys.stderr)
-            except Exception:
-                pass
-            rc = 1
+    return ok
+
+
+def _cz_finish(main):
+    """The end of an interpreter: threads, atexit handlers, streams, then the objects. False: exit 120."""
+    threading = sys.modules.get("threading")
+    if threading is not None:
         try:
-            atexit._run_exitfuncs()
+            threading._shutdown()
+        except BaseException as exc:
+            sys.__excepthook__(type(exc), exc, exc.__traceback__)
+    try:
+        import atexit
+        atexit._run_exitfuncs()
+    except BaseException:
+        pass
+    ok = _cz_flush(True)
+    # A file that the program left open is written when its object goes away.
+    for name in ("last_type", "last_value", "last_traceback", "last_exc"):
+        vars(sys).pop(name, None)
+    d = vars(main)
+    for private in (True, False):
+        for k in list(d):
+            if k != "__builtins__" and (k[:1] == "_" and k[1:2] != "_") == private:
+                d[k] = None
+    for k in [k for k in sys.modules if k not in _BASE_MODS]:
+        del sys.modules[k]
+    gc.collect()
+    return _cz_flush(ok) and ok
+
+
+def _cz_run_main(plan, main):
+    rc, interrupted = 0, False
+    try:
+        try:
+            _cz_exec(plan[0], plan[2], vars(main))
+        except SystemExit:
+            raise
+        except BaseException as exc:
+            rc, interrupted = 1, type(exc) is KeyboardInterrupt
+            _cz_report(exc, vars(main))
+    except SystemExit as exc:
+        rc = _cz_exit_code(exc)
+    if not _cz_finish(main):
+        rc = 120
+    if interrupted:
+        _S.signal(_S.SIGINT, _S.SIG_DFL)
+        _P.kill(_P.getpid(), _S.SIGINT)
+    return rc
+
+
+def _cz_run_grandchild(plan, p2cread, c2pwrite, errwrite, mask):
+    rc = 1
+    try:
+        try:
+            _cz_wire_fds(p2cread, c2pwrite, errwrite, plan[9])
+            _cz_reset_signals(mask)
+            main = _cz_reset_process(plan)
         except BaseException:
-            pass
+            # Not a clean start: become the real interpreter instead of a wrong result.
+            if plan[8] is not None:
+                _P.chdir(plan[8])
+            _P.execve(_SELF_EXE, plan[4], plan[7])
+        rc = contextvars.Context().run(_cz_run_main, plan, main)
     finally:
-        for stream in (sys.stdout, sys.stderr):
-            try:
-                stream.flush()
-            except Exception:
-                pass
-        _ORIG_OS__EXIT(rc & 0xFF)
+        _ORIG_OS__EXIT(rc)
+
+
+def _cz_note(mod, name, taints):
+    orig = getattr(mod, name)
+
+    def noted(*args, **kw):
+        global _CZ_TAINTED
+        _CZ_KEEP[0].append((args, kw))
+        if taints:
+            caller = sys._getframe(1).f_globals.get("__name__") or ""
+            known = getattr(sys, "stdlib_module_names", ("asyncio", "concurrent", "logging", "random", "threading", "weakref"))
+            if caller.partition(".")[0] not in known or caller == "__main__":
+                _CZ_TAINTED = True
+        return orig(*args, **kw)
+    setattr(mod, name, noted)
 
 
 def _install_child_zygote_hook():
+    import atexit
+    import codecs
+    if not _cz_site_ok():
+        return
+    # Keeps what atexit owns alive in a child, and sees state in C that a child cannot put back.
+    _cz_note(atexit, "register", False)
+    for mod, name in ((os, "register_at_fork"), (sys, "addaudithook"), (codecs, "register"), (codecs, "register_error")):
+        _cz_note(mod, name, True)
+    watch, seen = [], set()
+    for name, saved in _BASE_VARS.items():
+        # Not the private and C parts behind the public modules: nobody patches those, and each
+        # comparison costs time.
+        if name != "sys" and not name.startswith(("_", "posix", "marshal", "zipimport", "encodings", "errno")) or name == "posixpath":
+            fix = _cz_diff(name)
+            watch.append((name, fix[0], dict(fix[0]), fix if fix[1] or fix[2] else None))
+        # Nobody patches the abstract collections, and they are half of all classes.
+        for v in () if name == "_collections_abc" else saved.values():
+            if isinstance(v, type) and v.__module__ in _BASE_MODS and v.__module__ not in ("builtins", "collections.abc") and id(v) not in seen:
+                seen.add(id(v))
+                watch.append(("", vars(v), dict(vars(v)), None))
+    _CZ_WATCH[:] = watch
+
     def _wrapped_init(self, args, bufsize=-1, executable=None, stdin=None, stdout=None, stderr=None, *a, **kw):
         self._btest_stdio_args = (stdin, stdout, stderr)
         return _ORIG_POPEN_INIT(self, args, bufsize, executable, stdin, stdout, stderr, *a, **kw)
@@ -750,11 +969,13 @@ def _install_child_zygote_hook():
         start_new_session, *extra
     ):
         global _ZYGOTE_CHILD_HITS, _ZYGOTE_CHILD_BYPASS
-        process_group = extra[0] if extra else -1
-        plan = _cz_classify(
-            self, args, executable, preexec_fn, close_fds, pass_fds, cwd, env,
-            shell, restore_signals, gid, gids, uid, umask, start_new_session, process_group
-        )
+        try:
+            plan = _cz_classify(
+                self, args, executable, preexec_fn, close_fds, pass_fds, cwd, env, shell,
+                restore_signals, gid, gids, uid, umask, start_new_session, extra[0] if extra else -1
+            )
+        except Exception:
+            plan = None
         if plan is None:
             _ZYGOTE_CHILD_BYPASS += 1
             return _ORIG_POPEN_EXEC(
@@ -768,9 +989,17 @@ def _install_child_zygote_hook():
                 gid, gids, uid, umask,
                 start_new_session, *extra
             )
-        pid = os.fork()
-        if pid == 0:
-            _cz_run_grandchild(plan, p2cread, c2pwrite, errwrite)
+        sys.audit("subprocess.Popen", _SELF_EXE, args, cwd, env)
+        # Signals wait until the child has its own handlers: `terminate()` right after the start must
+        # end the child, not call a handler of the parent in it.
+        mask = _S.pthread_sigmask(_S.SIG_BLOCK, _S.valid_signals())
+        try:
+            pid = _P.fork()
+            if pid == 0:
+                _cz_run_grandchild(plan, p2cread, c2pwrite, errwrite, mask)
+        finally:
+            _S.pthread_sigmask(_S.SIG_SETMASK, mask)
+            del _CZ_KEEP[1:]
         self.pid = pid
         self._child_created = True
         self._close_pipe_fds(p2cread, p2cwrite, c2pread, c2pwrite, errread, errwrite)
@@ -826,7 +1055,7 @@ def _peak_rss_kb():
 
 
 def _main():
-    global _NO_NETWORK, _CHILD_ZYGOTE_ENABLED, _CLEAN_ZYGOTE_MODULES
+    global _NO_NETWORK, _CHILD_ZYGOTE_ENABLED
     stdin_fd = sys.stdin.fileno()
     init_raw, in_buf = _read_init_line(stdin_fd)
     if not init_raw.strip():
@@ -845,7 +1074,6 @@ def _main():
         sys.path[:] = dirs + [p for p in sys.path if p not in dirs]
     if _NO_NETWORK:
         _install_no_network()
-    _CLEAN_ZYGOTE_MODULES = set(sys.modules.keys())
 
     # A thread (from a `.pth` file or a sitecustomize) can hold a lock at the fork and block a child.
     can_fork = hasattr(os, "fork") and len(sys._current_frames()) == 1
@@ -1056,7 +1284,8 @@ _main()
 
 fn zygote_python_source() -> str {
     let out = zygote_python_child_source()
-    out.push(zygote_child_hook_source())
+    out.push(zygote_child_classify_source())
+    out.push(zygote_child_run_source())
     out.push(zygote_python_main_source())
     out
 }

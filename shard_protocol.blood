@@ -33,7 +33,8 @@ fn json_val_to_f64(v: std.json.Value) -> Option<f64> {
     match v {
         std.json.Value.Number { value } => {
             let f_opt: Option<f64> = try std.num.parse_f64(value.text)
-            if f_opt is .Some(f) && f >= 0.0 && f == f {
+            // `f - f` is not 0 for an infinite number, which `1e999` becomes.
+            if f_opt is .Some(f) && f >= 0.0 && f - f == 0.0 {
                 .Some(f)
             } else {
                 .None
@@ -118,10 +119,7 @@ fn load_timings_json_file(path: str, mut out: Map<str, f64>) -> Result<(), str> 
                 insert_unique_timing(mut out, mod_name, w, path)?
             }
         }
-        return .Ok(())
-    }
-
-    if tests_idx is .Some(ti) {
+    } else if tests_idx is .Some(ti) {
         if values[ti] is std.json.Value.Object { keys: tkeys, values: tvals } {
             let tn = std.num.min(tkeys.len(), tvals.len())
             let seen_tests = Set.new<str>()
@@ -143,7 +141,6 @@ fn load_timings_json_file(path: str, mut out: Map<str, f64>) -> Result<(), str> 
                 insert_unique_timing(mut out, mk, sum, path)?
             }
         }
-        return .Ok(())
     }
 
     if units_idx is .Some(ui) {
@@ -156,8 +153,9 @@ fn load_timings_json_file(path: str, mut out: Map<str, f64>) -> Result<(), str> 
                 insert_unique_timing(mut out, ukeys[j].clone(), w, path)?
             }
         }
-        return .Ok(())
     }
+    // One file can hold module times and unit times.
+    if modules_idx.is_some() || tests_idx.is_some() || units_idx.is_some() { return .Ok(()) }
 
     // Shape 3: flat {"name": 12.5}
     for i in 0u64..n {
@@ -238,6 +236,35 @@ pub fn file_size_or_zero(path: str) -> u64 needs { std.sys.Fs } {
     st.len
 }
 
+fn push_u_escape(mut buf: std.bytes.Bytes, unit: u32) {
+    let digits = std.bytes.of_str("0123456789abcdef")
+    buf.push_str("\\u")
+    for shift in [12u32, 8u32, 4u32, 0u32] { buf.push_byte(digits.view_of()[((unit >> shift) & 15).to_u64()]) }
+}
+
+/// A JSON string exactly as Python's `json.dumps` writes it: ASCII only, with UTF-16 surrogate pairs.
+/// CI tools compute the plan digest in Python, so one byte of difference breaks every shard.
+fn push_ascii_json(mut buf: std.bytes.Bytes, s: str) {
+    buf.push_byte('"')
+    for u in s.chars() {
+        if u == 34 { buf.push_str("\\\"") }
+        else if u == 92 { buf.push_str("\\\\") }
+        else if u == 10 { buf.push_str("\\n") }
+        else if u == 13 { buf.push_str("\\r") }
+        else if u == 9 { buf.push_str("\\t") }
+        else if u == 8 { buf.push_str("\\b") }
+        else if u == 12 { buf.push_str("\\f") }
+        else if u >= 32 && u < 127 { buf.push_byte(u.to_u8()) }
+        else if u < 65536 { push_u_escape(mut buf, u) }
+        else {
+            let v = u - 65536
+            push_u_escape(mut buf, 55296 + (v >> 10))
+            push_u_escape(mut buf, 56320 + (v & 1023))
+        }
+    }
+    buf.push_byte('"')
+}
+
 pub fn compute_plan_digest(items: Vec<LptItem>) -> (str, u64) {
     let pairs: Vec<(str, u64)> = []
     let total: u64 = 0
@@ -257,7 +284,7 @@ pub fn compute_plan_digest(items: Vec<LptItem>) -> (str, u64) {
     for i in 0u64..pairs.len() {
         if i > 0 { buf.push_byte(',') }
         buf.push_byte('[')
-        buf.push_str(std.json.encode(pairs[i].0))
+        push_ascii_json(mut buf, pairs[i].0)
         buf.push_byte(',')
         buf.push_u64(pairs[i].1)
         buf.push_byte(']')
@@ -313,14 +340,16 @@ pub fn build_lpt_shard_plan(
         else { std.bytes.cmp(items[a].name, items[b].name) }
     })
 
-    let loads = Vec.filled<f64>(shard_m, 0.0)
+    // Only the first `items.len()` shards can get an item, so a huge M needs no memory.
+    let bins = std.num.min(shard_m, std.num.max(items.len(), 1))
+    let loads = Vec.filled<f64>(bins, 0.0)
     let owner = Map.new<str, u64>()
     let counts = Map.new<str, u64>()
     let mine: Vec<(str, u64)> = []
     let mine_names = Set.new<str>()
     for idx in order {
         let best: u64 = 0
-        for s in 1u64..shard_m {
+        for s in 1u64..bins {
             if loads[s] < loads[best] { best = s }
         }
         let it = items[idx]
@@ -388,6 +417,13 @@ pub fn format_plan_line(step: str, plan: ShardPlanResult) -> str {
     } else {
         base
     }
+}
+
+/// The plan line for a partition that was made elsewhere (`btest shard`).
+pub fn format_shard_line(step: str, k: u64, m: u64, all: Vec<LptItem>, mine: Vec<(str, u64)>) -> str {
+    if mine.is_empty() { return "gate-shard: $step $k/$m empty" }
+    let (sha, total) = compute_plan_digest(all)
+    "gate-shard: $step $k/$m plan=$sha total=$total items=${format_pairs(mine)}"
 }
 
 pub fn format_run_unit_done(step: str, module: str, tests: u64) -> str {
@@ -512,6 +548,21 @@ test "LPT shard plan, 3 timing shapes, duplicate rejection, skip invariance and 
         assert build_lpt_shard_plan(items, 1, 2, "test_unknown").is_err()
         assert build_lpt_shard_plan(items, 1, 2, "test_a,test_a").is_err()
         assert build_lpt_shard_plan(items, 1, 2, "tests/test_a.py").is_err()
+
+        // Python: hashlib.sha256(json.dumps([...], separators=(",", ":")).encode()).hexdigest()
+        let odd: Vec<LptItem> = [
+            LptItem { name: "test_\u{e5}", count: 1, weight: 1.0 },
+            LptItem { name: "t\u{1f600}\"\\\n\u{1}\u{7f}", count: 2, weight: 1.0 },
+        ]
+        assert compute_plan_digest(odd).0 == "e08d09cd70003924a890cc36e01c33f2f7c6bb71e86f07e63e5eb919455789e0"
+
+        // A huge M needs no memory; an infinite weight is refused; both sections of a file count
+        assert build_lpt_shard_plan(items, 1, 18000000000000000000, "").is_ok()
+        std.sys.write_text(std.path.join(dir, "inf.json"), "{\"test_a\":1e999}")?
+        assert load_timings_paths([std.path.join(dir, "inf.json")]).is_err()
+        std.sys.write_text(std.path.join(dir, "both.json"), "{\"modules\":[{\"module\":\"test_a\",\"seconds\":5}],\"units\":{\"selftest-a\":9}}")?
+        let .Ok(both) = load_timings_paths([std.path.join(dir, "both.json")]) else { assert false; return () }
+        assert both.len() == 2
 
         // Empty shard
         let .Ok(p_empty) = build_lpt_shard_plan(items, 5, 5, "") else { assert false; return () }
