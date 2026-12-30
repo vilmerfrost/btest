@@ -193,6 +193,33 @@ fn t45_cli(base: T45) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sy
     }
 }
 
+fn t45_errno(base: T45) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let c = t45_case(base, "errno")?
+    let invalid = r#"import errno, os, unittest
+class Descriptor(unittest.TestCase):
+    def test_bad_fd(self):
+        with self.assertRaises(OSError) as cm:
+            os.fchmod(-1, 0o600)
+        self.assertEqual(cm.exception.errno, errno.EBADF)
+"#
+    let good = "$invalid\n"
+    good.push(r#"
+    def test_closed_fd(self):
+        fd = os.open(__file__, os.O_RDONLY)
+        os.close(fd)
+        with self.assertRaises(OSError) as cm:
+            os.fchmod(fd, 0o600)
+        self.assertEqual(cm.exception.errno, errno.EBADF)
+"#)
+    let bad = invalid.replace("errno.EBADF", "errno.EPERM")
+    t45_write(c, [("tests/test_good.py", good), ("tests/test_wrong.py", bad)])?
+    t45_all(c, [
+        s45(["run", "test_good", "--engine", "bpy", "--strict-blood"], 0, ["tests: pass=2  fail=0  error=0"]),
+        s45(["run", "test_wrong", "--engine", "bpy"], 1, ["test_bad_fd", "tests: pass=0  fail=1  error=0"]),
+        s45(["run", "test_wrong", "--engine", "auto"], 1, ["test_bad_fd", "tests: pass=0  fail=1  error=0"]),
+    ])?
+}
+
 fn t45_pause() needs { std.sys.Process } fails { std.sys.IoError } {
     let _st = std.sys.Process.run_status(std.sys.argv_command(["sleep", "0.1"]))?
 }
@@ -308,7 +335,15 @@ exec)
     [ "$FAKE_MODE" = lost ] && [ "$box" = bx_2 ] && { echo '{"processId":1,"type":"attached"}'; echo '{"error":"HTTP error! status: 404","event":"error"}'; exit 1; }
     [ "$FAKE_MODE" = hang ] && { touch "$root/hanging"; sleep 30; }
     HOME=$root/box/$box FAKE_BOX=$box python3 - "$@" <<'PY'
-import base64, json, os, subprocess, sys
+import base64, json, os, subprocess, sys, tarfile
+with tarfile.open(os.path.expanduser("~/btest-src.tgz")) as archive:
+    names = set(archive.getnames())
+    assert "repo/data.txt" in names
+    for path in (".ssh/config", ".ssh/my_deploy_key", ".aws/config", ".gnupg/secring.gpg",
+                 ".gnupg/trustdb.gpg", "sub/.ssh/config", ".kube/config", ".docker/config.json"):
+        assert "repo/" + path not in names, path
+    if os.environ.get("CHECK_TIMINGS"):
+        assert sorted(n for n in names if n.startswith("timings/")) == ["timings/0.json", "timings/1.json"]
 argv = sys.argv[1:]
 mode = os.environ.get("FAKE_MODE", "") if os.environ["FAKE_BOX"] == "bx_2" else ""
 if mode == "skew":
@@ -339,13 +374,16 @@ esac
 /// The fan-out with every exit code, eight transport faults, a refused command that runs again, no secrets in the upload, and no sandbox left after SIGKILL.
 fn t45_boat(base: T45) -> Result<(), str> needs { btest.shim.Shim, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let c = t45_case(base, "boat")?
-    let files: Vec<(str, str)> = [("data.txt", "x"), (".env", "DUMMY=1\n"), (".gitignore", "junk\n"), ("junk", "x")]
+    let files: Vec<(str, str)> = [("data.txt", "x"), (".env", "DUMMY=1\n"), (".gitignore", "junk\nci/\n"), ("junk", "x"),
+        ("ci/timings.d/a.json", "{\"test_0\":5}"), ("ci/timings.d/b.json", "{\"test_1\":1}"), ("ci/timings.d/.gitkeep", "skip")]
+    for p in [".ssh/config", ".ssh/my_deploy_key", ".aws/config", ".gnupg/secring.gpg", ".gnupg/trustdb.gpg",
+        "sub/.ssh/config", ".kube/config", ".docker/config.json"] { files.push((p.clone(), "dummy")) }
     for i in 0u64..5 {
         files.push(("tests/test_$i.py", "import os, unittest\nclass T(unittest.TestCase):\n    def test_files(self): self.assertEqual([os.path.exists(p) for p in ('data.txt', '.env', 'junk')], [True, False, False])\n    def test_b(self): pass\n"))
     }
     t45_write(c, files)?
     // All of it is committed: an untracked file that a test can read makes `--changed-from` select everything.
-    if !t45_git(c, ["tests", "data.txt", ".env", ".gitignore"])? { return .Err("git fixture") }
+    if !t45_git(c, ["-f", "tests", "data.txt", ".env", ".gitignore", ".ssh", ".aws", ".gnupg", "sub", ".kube", ".docker"])? { return .Err("git fixture") }
     let boat = "${c.root}/fake-boat"
     let state = "${c.root}/fake-state"
     std.sys.write_text(boat, T45_BOAT)?
@@ -353,10 +391,16 @@ fn t45_boat(base: T45) -> Result<(), str> needs { btest.shim.Shim, std.sys.Fs, s
     std.sys.Fs.make_dir_all(state)?
     let env: Vec<str> = ["BTEST_BOAT_BIN=$boat", "FAKE_BOAT_DIR=$state"]
     let run: Vec<str> = ["run", "--boat", "--boat-btest", c.exe.clone(), "--compact"]
+    let timed = run.clone()
+    timed.push("--timings")
+    timed.push("ci/timings.d")
+    let timed_env = env.clone()
+    timed_env.push("CHECK_TIMINGS=1")
     if t45_all(c, [
-        e45(env, run, 0, [
-            "shards=2", "ran 5 of 5 requested modules", "tests: pass=10  fail=0  error=0  skip=0", "\n  elapsed=", "1 file with the name of a secret", "deleted bx_1 bx_2",
+        e45(timed_env, timed, 0, [
+            "shards=2", "ran 5 of 5 requested modules", "tests: pass=10  fail=0  error=0  skip=0", "\n  elapsed=", "9 files with the name of a secret", "deleted bx_1 bx_2",
         ]),
+        e45(env, ["run", "--boat", "--timings", ".docker"], 2, ["private --timings file"]),
         e45(env, ["pytest", "tests", "--boat", "--boat-btest", c.exe.clone(), "--boat-shards", "3", "--compact"], 0, [
             "shards=3", "ran 5 of 5 requested files", "tests: pass=10  fail=0  error=0  skip=0",
         ]),
@@ -401,6 +445,7 @@ fn run_torture_45(exe: str) -> Result<str, str> needs { btest.shim.Shim, std.sys
     if t45_bisect(base)? is .Err(m) { return .Err("--bisect-order: $m") }
     if t45_affected(base)? is .Err(m) { return .Err("affected: $m") }
     if t45_cli(base)? is .Err(m) { return .Err("command line: $m") }
+    if t45_errno(base)? is .Err(m) { return .Err("errno: $m") }
     if t45_boat(base)? is .Err(m) { return .Err("--boat: $m") }
     match t45_postgres(base)? {
         .Err(m) => .Err("postgres: $m"),

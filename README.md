@@ -79,7 +79,8 @@ btest pytest tests --boat --boat-shards 4 --boat-btest ./btest-linux
 
 `--boat` runs the tests on Linux x86-64, one Boat sandbox per shard (`--boat-shards`, default 2), and merges the reports. It needs the `boat` CLI (`PATH`, `~/.ascii/bin/boat` or `BTEST_BOAT_BIN`). `--from NAME` selects the snapshot. The snapshot needs the same `btest` version, or pass a Linux binary with `--boat-btest`.
 
-- **What leaves your computer:** the files that Git lists, untracked ones included. Ignored files stay, and so do files with the name of a secret (`.env*`, `*.pem`, `*.key`, SSH keys, `credentials.json` and the like), even if Git tracks them. Contents are not checked. No local variable is forwarded.
+- **Source files** come from Git's list of tracked and untracked files. Ignored untracked files stay local. btest withholds private names even when tracked. These include `.env*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.gpg`, `*.asc`, SSH keys and `credentials.json`. It also withholds every path containing a `.ssh`, `.aws`, `.gnupg`, `.kube` or `.docker` component at any depth, ignoring case and accepting both slash styles. It checks names only and forwards no local environment variables.
+- **Timing inputs** are uploaded separately, even when ignored by Git. With `--boat --timings DIR`, btest takes the directory's immediate `*.json` files in name order. It skips `.gitkeep` and rejects private timing files before creating a sandbox.
 - **The sandboxes always go away,** also after Ctrl-C or SIGKILL. btest deletes them by the label of the run and checks that none is left.
 - **No false pass.** Exit code `0` needs a complete report of every shard, the same test plan everywhere and matching totals. A lost connection, a missing report or a crash gives exit code `3`: no verdict. Only a command that Boat refuses before it starts is sent again.
 
@@ -156,7 +157,7 @@ Failures go to stderr. Tests with the same root cause share one block with a cou
 | `5` | no tests collected |
 | `78` | no stock runner for `BTEST_OFF=1` |
 
-`BTEST_BPY_MAX_STEPS` sets the step limit of the `bpy` engine per file or per shared ordered VM (`0`: no limit). Tests in `bpy` write files as CPython does: in place, through symlinks, with the normal file mode and the same error classes. `os.chmod` and `os.fchmod` change the real mode there and need no fallback to `embed`.
+`BTEST_BPY_MAX_STEPS` sets the step limit of the `bpy` engine per file or per shared ordered VM (`0`: no limit). Tests in `bpy` write files as CPython does: in place, through symlinks, with the normal file mode and the same error classes. `os.chmod` and `os.fchmod` change the real mode there and need no fallback to `embed`. The VM preserves the system error number on exceptions from these calls. A bad descriptor gives `errno.EBADF`. Both `errno.EPERM` and `errno.EACCES` raise `PermissionError` with their original numbers.
 
 ### Virtual time dilation (`--time-scale`)
 
@@ -224,7 +225,7 @@ In `--engine bpy`, `import psycopg` is a Postgres Wire v3 client in Blood. It co
 
 The loopback Postgres server in `btest`'s own tests also knows `CREATE EXTENSION vector`, `vector(N)` columns, `<->`, `<=>`, `<#>` and `<+>`, roles, `GRANT`/`REVOKE`, `SET LOCAL ROLE`, `set_config`/`current_setting`, and row security with permissive and restrictive policies. It enforces foreign keys. It stores rows in `bsqlite` and is a test server, not PostgreSQL; `btest pg compare` shows where the two differ. Known differences: `DROP TABLE` of a referenced table works (PostgreSQL: `2BP01`), `avg` and `sum` do not return `numeric`, `numeric(p,s)` columns do not pad the scale, and `version()` differs. Other limits: roles belong to one database, and policies with subqueries, column privileges, arrays and functions return SQLSTATE `0A000`.
 
-All execution stages (Stages 1–3 + Stage 4A/4B/4C + Stage 5 + Stage 6 + Stage 7B) are live in `btest` `1.6.0` on Blood `0.0.28` (`0` lint findings, `136/136` Blood tests, `50/50` mutation detection, `45/45` adversarial torture checks):
+All execution stages (Stages 1–3 + Stage 4A/4B/4C + Stage 5 + Stage 6 + Stage 7B) are live in `btest` `1.6.0` on Blood `0.0.28` (`0` lint findings, `137/137` Blood tests, `50/50` mutation detection, `45/45` adversarial torture checks):
 
 - **Stage 1 (`--engine embed`):** Single embedded `libpython` with `VExec` in-process subprocess virtualization, persistent macOS Seatbelt micro-child pool (`~17–75 µs/probe`), APFS `clonefile` / Linux reflink CoW fixtures, parallel AST discovery, transitive `bsqlite` skip cache, and native `--blood-pkg` passthrough. Verified at **100% parity across 1,271 real modules (`22,494` test/subtest outcomes)** with **0 false greens, 0 false reds** and **3.8x** aggregate cold speedup (**141.6x** warm).
 - **Stage 2 (`--engine bpy`, default via `--engine auto`):** Pure-Blood Python `.py` compiler, CPython `.pyc` `marshal` v4 decoder, zero-GC bytecode VM, and Blood-native stdlib (`unittest`/`mock`, `json`, `re`->`regex`, `sqlite3`->`bsqlite`, `os`/`pathlib`/`tempfile`/`io`, `hashlib`/`base64`/`collections`/`itertools`/`functools`/`dataclasses`/`datetime`). Runs pure-Python suites with **`libpython_loaded=false`**, `0` `python3` spawns, and **`9–10 MB` RSS** (`3.1x` batch / up to `8.1x` per-module speedup), falling back transparently to Stage 1 only on C extensions.

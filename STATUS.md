@@ -3,7 +3,8 @@
 - **Version:** `1.6.0`
 - **Toolchain:** Blood `0.0.28` + `bsqlite 0.1.0` + `regex 0.1.0` + `watch 0.1.0` + `btelemetry 0.2.0`
 - **Checks & lint:** `blood check` passed, `blood lint` reported zero findings and `blood build --release` succeeded on macOS arm64 and Linux x86_64.
-- **Unit tests:** `136/136` passed on both hosts, including the `bpython` tests.
+- **Unit tests:** `137/137` passed on both hosts, including the `bpython` tests.
+- **1.6.0 follow-up** preserves the original syscall number on Python exceptions. Cache revision 3 discards older passes that could accept a wrong error number. Boat excludes credential directories at any depth and stages the JSON files in a timing directory.
 - **v1.6.0** moves to Blood `0.0.28` and adds failure selection, order bisection, change explanations, disposable PostgreSQL servers, a simulator comparison and Linux runs on Boat:
   - **Failures and order (`last_failed.blood`, `cache_failed.blood`, `bisect.blood`):** `--lf`, `--ff` and `--bisect-order`. A suite of 131 tests needs 12 warm runs to name the polluter (`0.09 s` for `run`, `0.69 s` for `pytest` on Linux). A green run of a repository without recorded failures does not open SQLite, which saves about 4 MB of peak memory.
   - **Changes (`affected.blood`):** `btest affected --explain` names the import path, the fixture or the data file behind each selected test.
