@@ -304,13 +304,15 @@ fn send_one_module(
     mut child: std.sys.IoChild,
     mut out_buf: std.bytes.Bytes,
     req: WorkerJsonReq
-) -> Result<WorkerJsonResp, str> {
+) -> Result<WorkerJsonResp, str> needs { btest.shim.Shim, std.sys.Env } {
+    let deadline = btest.shim.Shim.now_ns() + btest.module_budget().to_i64()
     let line = "${std.json.encode(req)}\n"
     let wr = try child.write_all(std.bytes.of_str(line).view_of())
     if wr is .Err(e) {
         return .Err("bpython worker stdin write error: ${e.kind.message()}")
     }
-    let rl = try read_worker_line(mut child, mut out_buf)
+    let rl = try btest.worker_line(mut child, mut out_buf, deadline)
+    if rl is .Err(e) && e.kind == .TimedOut { return .Err(btest.timeout_detail()) }
     let .Ok(opt_line) = rl else {
         return .Err("bpython worker stdout read error")
     }
@@ -332,7 +334,7 @@ fn run_single_worker(
     items: [BpythonWorkItem],
     next_slot: std.sync.Atomic<u64>,
     pool_mtx: std.sync.Mutex<Option<btest.pg.PgTemplatePool>>
-) -> Vec<BpythonItemOutcome> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, btest.shim.Shim, std.sys.Net, std.sys.Process, std.tasks.Tasks } {
+) -> Vec<BpythonItemOutcome> needs { btest.progress.Live, std.sys.Env, std.sys.Fs, std.sys.Stdio, btest.shim.Shim, std.sys.Net, std.sys.Process, std.tasks.Tasks } {
     let abs_repo = btest.shim.get_realpath(cfg.repo)
     let use_bridge = cfg.pg_pool_flag || !cfg.pg_dsn.is_empty() || !worker_dsn.is_empty()
     let pid = btest.shim.Shim.proc_getpid()
@@ -383,13 +385,15 @@ fn worker_exec_loop(
     items: [BpythonWorkItem],
     next_slot: std.sync.Atomic<u64>,
     pool_mtx: std.sync.Mutex<Option<btest.pg.PgTemplatePool>>
-) -> Vec<BpythonItemOutcome> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, btest.shim.Shim, std.sys.Net, std.sys.Process } {
+) -> Vec<BpythonItemOutcome> needs { btest.progress.Live, std.sys.Env, std.sys.Fs, std.sys.Stdio, btest.shim.Shim, std.sys.Net, std.sys.Process } {
     let child_opt: Vec<std.sys.IoChild> = []
     defer {
         std.Vec.drain_with(move child_opt) { move ch =>
             let q = "${std.json.encode(QuitCmd { cmd: "quit" })}\n"
-            let _ = try ch.write_all(std.bytes.of_str(q).view_of())
-            let _ = try ch.close()
+            let _ = ch.write_all(std.bytes.of_str(q).view_of()) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("btest: worker quit pipe closed") }
+            ch.close_stdin()
+            let _ = ch.wait_within(1000000000) catch { std.sys.IoError { .. } => .None }
+            ch.abort()
         }
     }
     let out_buf = std.bytes.Bytes.new()
@@ -400,6 +404,7 @@ fn worker_exec_loop(
         let slot = next_slot.fetch_add(1u64, std.sync.Ordering.AcqRel)
         if slot >= items.len() { break }
         let item = items[slot]
+        btest.progress.Live.start(item.label)
 
         if child_opt.is_empty() {
             match spawn_bpython_child(cfg.bpython_bin, layout, extra_paths, sock_path) {
@@ -411,7 +416,7 @@ fn worker_exec_loop(
                         fallback_reason: "",
                         clone_fallback_ran: false,
                     }
-                    if finished.fallback_reason.is_empty() { btest.progress.module(cfg.progress, finished.result) }
+                    if finished.fallback_reason.is_empty() { btest.progress.module(cfg.progress, finished.result) } else { btest.progress.Live.leave(item.label) }
                     out.push(move finished)
                     continue
                 }
@@ -435,7 +440,7 @@ fn worker_exec_loop(
                         fallback_reason: "",
                         clone_fallback_ran: false,
                     }
-                    if finished.fallback_reason.is_empty() { btest.progress.module(cfg.progress, finished.result) }
+                    if finished.fallback_reason.is_empty() { btest.progress.module(cfg.progress, finished.result) } else { btest.progress.Live.leave(item.label) }
                     out.push(move finished)
                     continue
                 }
@@ -465,6 +470,7 @@ fn worker_exec_loop(
                 if r.is_ok() {
                     child_opt.push(move ch)
                 } else {
+                    out_buf.clear()
                     ch.abort()
                 }
                 r
@@ -482,10 +488,10 @@ fn worker_exec_loop(
                 let finished = BpythonItemOutcome {
                     orig_idx: item.orig_idx,
                     result: make_crash_result(item, emsg),
-                    fallback_reason: if cfg.can_fall_back { "$WORKER_LOST$emsg" } else { "" },
+                    fallback_reason: if cfg.can_fall_back && emsg != btest.timeout_detail() { "$WORKER_LOST$emsg" } else { "" },
                     clone_fallback_ran: false,
                 }
-                if finished.fallback_reason.is_empty() { btest.progress.module(cfg.progress, finished.result) }
+                if finished.fallback_reason.is_empty() { btest.progress.module(cfg.progress, finished.result) } else { btest.progress.Live.leave(item.label) }
                 out.push(move finished)
             }
             .Ok(resp) => {
@@ -499,7 +505,7 @@ fn worker_exec_loop(
                                 fallback_reason: "",
                                 clone_fallback_ran: true,
                             }
-                            if finished.fallback_reason.is_empty() { btest.progress.module(cfg.progress, finished.result) }
+                            if finished.fallback_reason.is_empty() { btest.progress.module(cfg.progress, finished.result) } else { btest.progress.Live.leave(item.label) }
                             out.push(move finished)
                         }
                         .Ok((fb_db, fb_dsn)) => {
@@ -543,7 +549,7 @@ fn worker_exec_loop(
                                         fallback_reason: fr.fallback_reason,
                                         clone_fallback_ran: true,
                                     }
-                                    if finished.fallback_reason.is_empty() { btest.progress.module(cfg.progress, finished.result) }
+                                    if finished.fallback_reason.is_empty() { btest.progress.module(cfg.progress, finished.result) } else { btest.progress.Live.leave(item.label) }
                                     out.push(move finished)
                                 }
                                 .Err(fe) => {
@@ -553,7 +559,7 @@ fn worker_exec_loop(
                                         fallback_reason: "",
                                         clone_fallback_ran: true,
                                     }
-                                    if finished.fallback_reason.is_empty() { btest.progress.module(cfg.progress, finished.result) }
+                                    if finished.fallback_reason.is_empty() { btest.progress.module(cfg.progress, finished.result) } else { btest.progress.Live.leave(item.label) }
                                     out.push(move finished)
                                 }
                             }
@@ -567,7 +573,7 @@ fn worker_exec_loop(
                         fallback_reason: fb_why,
                         clone_fallback_ran: false,
                     }
-                    if finished.fallback_reason.is_empty() { btest.progress.module(cfg.progress, finished.result) }
+                    if finished.fallback_reason.is_empty() { btest.progress.module(cfg.progress, finished.result) } else { btest.progress.Live.leave(item.label) }
                     out.push(move finished)
                 }
             }
@@ -583,6 +589,14 @@ pub fn run_bpython_pool(
     items: Vec<BpythonWorkItem>,
     pool_mtx: std.sync.Mutex<Option<btest.pg.PgTemplatePool>>
 ) -> Result<Vec<BpythonItemOutcome>, str> needs { std.sys.Stdio, btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.tasks.Tasks } {
+    provide { btest.progress.Quiet } { run_tracked_pool(cfg, items, pool_mtx) }
+}
+
+pub fn run_tracked_pool(
+    cfg: BpythonPoolConfig,
+    items: Vec<BpythonWorkItem>,
+    pool_mtx: std.sync.Mutex<Option<btest.pg.PgTemplatePool>>
+) -> Result<Vec<BpythonItemOutcome>, str> needs { btest.progress.Live, std.sys.Stdio, btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.tasks.Tasks } {
     if items.is_empty() {
         return .Ok([])
     }

@@ -13,6 +13,8 @@ namespace btest.live_watch
 // Honors `BTEST_OFF=1` cleanly.
 
 pub struct WatchOpts {
+    /// Set only by the CLI. A library caller's executable cannot speak the btest worker protocol.
+    pub supervise: bool = false
     pub repo: str
     pub engine: btest.engine.EngineKind
     pub platform: str
@@ -93,7 +95,8 @@ pub fn build_env_contract(opts: EnvContractOpts) -> str needs { btest.shim.Shim,
     let path_id = btest.python_path_identity(opts.repo)
     if !path_id.is_empty() { py_part.push("|pythonpath=$path_id") }
     // Revision 3 discards cached passes from before the syscall errno fix in 1.6.0.
-    "btest=${btest.BTEST_VERSION}|collection=3$py_part|py=${opts.py_tag}|eng=${btest.engine.engine_name(opts.engine)}|plat=${opts.platform}|darwin_only=${opts.darwin_only}|vexec=${!opts.no_vexec}|nonet=${opts.no_network}|sb=$sb_fp|env=$env_h"
+    let limits = "|timeout=${btest.module_seconds()}|depth=${std.sys.Env.var("BTEST_DEPTH") ?? "0"}"
+    "btest=${btest.BTEST_VERSION}|collection=3$limits$py_part|py=${opts.py_tag}|eng=${btest.engine.engine_name(opts.engine)}|plat=${opts.platform}|darwin_only=${opts.darwin_only}|vexec=${!opts.no_vexec}|nonet=${opts.no_network}|sb=$sb_fp|env=$env_h"
 }
 
 struct WatchFilter {
@@ -181,6 +184,8 @@ fn run_watch_cycle(
     mut embed_host: Option<btest.py_embed.PythonHostInfo>
 ) -> WatchStatus needs { std.sys.Clock, btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let t0 = btest.shim.Shim.now_ns()
+    let workers: Vec<std.sys.IoChild> = []
+    defer btest.stop_vm_workers(move workers)
 
     // 1. Discover & build exact transitive dependency graph
     let disc = btest.discover.discover_repo_parallel(repo_abs, opts.platform)?
@@ -265,13 +270,16 @@ fn run_watch_cycle(
         }
 
         if res_opt is .None && (opts.engine == btest.engine.EngineKind.Bpy || opts.engine == btest.engine.EngineKind.Auto || opts.engine == btest.engine.EngineKind.Aot) {
-            match btest.engine.bpy_run_module(btest.bpy.BpyRunRequest {
+            let req = btest.bpy.BpyRunRequest {
                 repo: repo_abs.clone(),
                 module_name: m.name.clone(),
                 rel_path: m.path.clone(),
                 cache_key: key.clone(),
                 invalidated_by: proof.invalidated_by.clone(),
-            }) {
+            }
+            let result = if opts.supervise { btest.watched_vm(mut workers, btest.VmCall { module: .Some(req) }) }
+                else { btest.engine.bpy_run_module(req) }
+            match move result {
                 btest.bpy.BpyModuleOutcome.Executed(r) => res_opt = .Some(r),
                 btest.bpy.BpyModuleOutcome.Fallback(why) => {
                     if opts.engine == btest.engine.EngineKind.Auto {
@@ -310,34 +318,40 @@ fn run_watch_cycle(
             if embed_host is .None {
                 embed_host = .Some(btest.py_embed.discover_python_host()?)
             }
-            if !embed_booted {
+            if opts.supervise {
                 if embed_host is .Some(h) {
-                    let booted = btest.py_embed.boot_embedded_python(btest.py_embed.EmbedConfig {
-                        host: btest.py_embed.PythonHostInfo {
-                            lib_path: h.lib_path.clone(),
-                            exe_path: h.exe_path.clone(),
-                            version: h.version.clone(),
-                        },
-                        repo: repo_abs.clone(),
-                        vexec_enabled: true,
-                        no_network: false,
-                    })
-                    if booted is .Ok(_) {
-                        embed_booted = true
+                    res_opt = .Some(btest.watch_embed(h, repo_abs, m, key, proof.invalidated_by)?)
+                }
+            } else {
+                if !embed_booted {
+                    if embed_host is .Some(h) {
+                        let booted = btest.py_embed.boot_embedded_python(btest.py_embed.EmbedConfig {
+                            host: btest.py_embed.PythonHostInfo {
+                                lib_path: h.lib_path.clone(),
+                                exe_path: h.exe_path.clone(),
+                                version: h.version.clone(),
+                            },
+                            repo: repo_abs.clone(),
+                            vexec_enabled: true,
+                            no_network: false,
+                        })
+                        if booted is .Ok(_) {
+                            embed_booted = true
+                        }
                     }
                 }
-            }
-            if embed_booted {
-                let r = btest.py_embed.run_module_inproc(btest.py_embed.RunTarget {
-                    repo: repo_abs.clone(),
-                    module_name: m.name.clone(),
-                    script_path: std.path.join(repo_abs, m.path),
-                    home_dir: "",
-                    cow_dir: repo_abs.clone(),
-                    cache_key: key.clone(),
-                    invalidated_by: proof.invalidated_by.clone(),
-                })
-                res_opt = .Some(r)
+                if embed_booted {
+                    let r = btest.py_embed.run_module_inproc(btest.py_embed.RunTarget {
+                        repo: repo_abs.clone(),
+                        module_name: m.name.clone(),
+                        script_path: std.path.join(repo_abs, m.path),
+                        home_dir: "",
+                        cow_dir: repo_abs.clone(),
+                        cache_key: key.clone(),
+                        invalidated_by: proof.invalidated_by.clone(),
+                    })
+                    res_opt = .Some(r)
+                }
             }
         }
 
@@ -469,6 +483,7 @@ pub fn run_watch_daemon(
 
     let prev_failed = Set.new<str>()
     let embed_booted = false
+    defer { if embed_booted { btest.py_embed.shutdown_embedded_python() } }
     let embed_host: Option<btest.py_embed.PythonHostInfo> = .None
 
     // Open kernel watcher BEFORE Cycle 0 so edits made right after Cycle 0 are never missed!
@@ -506,7 +521,6 @@ pub fn run_watch_daemon(
     let last_ok = st0.status == "pass"
 
     if opts.once || (opts.max_cycles > 0 && (cycle + 1) >= opts.max_cycles) {
-        if embed_booted { btest.py_embed.shutdown_embedded_python() }
         return if last_ok { 0 } else { 1 }
     }
 
@@ -558,7 +572,6 @@ pub fn run_watch_daemon(
         }
     }
 
-    if embed_booted { btest.py_embed.shutdown_embedded_python() }
     if last_ok { 0 } else { 1 }
 }
 

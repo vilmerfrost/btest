@@ -22,8 +22,8 @@ Replace multi-process Python test orchestration with **one native Blood `0.0.28+
   │      hash(test AST + transitive prod ASTs + fixtures + env + OS/kernel).│
   │    - Cryptographically skips unchanged tests in ~0.05 ms.               │
   │                                                                         │
-  │  LAYER 2: Zero-Spawn Execution (Stage 1 -> Stage 2 -> Stage 3)          │
-  │    - Stage 1: Embeds `libpython` ONCE in-process via C-FFI.             │
+  │  LAYER 2: Supervised Execution (Stage 1 -> Stage 2 -> Stage 3)          │
+  │    - Stage 1: Runs CPython in a fork pool or isolated worker.             │
   │      `VExec` intercepts `subprocess.run` for `python3` / repo CLIs and  │
   │      executes `main(argv)` in-process (~0.3 ms) with isolated           │
   │      stdin/stdout/stderr/env/cwd/argv.                                  │
@@ -79,7 +79,12 @@ btest/
     graph.blood          # Transitive AST + fixture hash cache (pkg/bsqlite)
     cow_fixture.blood    # APFS clonefile / Linux reflink fixture pool
     vexec.blood          # In-process subprocess router (Python CLI / git / shell)
-    py_embed.blood       # Stage 1: single in-process libpython C-FFI bridge
+    py_embed.blood       # Stage 1: libpython bridge inside the worker
+    vm_worker.blood      # Supervised VM execution and ordered replies
+                         # The CLI enables supervise in WatchOpts and SelftestOpts.
+                         # Library callers keep local execution (no worker protocol).
+    watchdog.blood       # Nesting guard and worker reply deadlines
+    heartbeat.blood      # Compact stderr progress
     darwin_shim.c        # Minimal C shim for libpython + sandbox_init + sigaction
     kernel_probe.blood   # Layer 3: 0.4 ms native Blood Seatbelt/bwrap/signal probes
     parity.blood         # Differential shadow verifier (0 false greens)

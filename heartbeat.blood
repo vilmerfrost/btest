@@ -1,0 +1,84 @@
+namespace btest.progress
+
+// Report only terminal module outcomes. Provisional VM results and split parts
+// can leave the active set without incrementing either counter.
+pub shareable service Live default Quiet {
+    fn plan(total: u64)
+    fn start(name: str)
+    fn leave(name: str)
+    fn finish(name: str, ok: bool)
+}
+
+pub layer Quiet: Live {
+    fn plan(_total: u64) {}
+    fn start(_name: str) {}
+    fn leave(_name: str) {}
+    fn finish(_name: str, _ok: bool) {}
+}
+
+pub struct State {
+    total: u64 = 0
+    passed: u64 = 0
+    failed: u64 = 0
+    active: Vec<str> = []
+}
+
+fn remove_active(mut state: State, name: str) {
+    for i in 0u64..state.active.len() {
+        if state.active[i] == name {
+            let _ = state.active.remove(i) catch { std.NotFound { .. } => return }
+            break
+        }
+    }
+}
+
+pub layer Track(state: std.sync.Mutex<State>): Live {
+    fn plan(total: u64) { state.with { mut s => s.total = total } }
+    fn start(name: str) { state.with { mut s => s.active.push(name.clone()) } }
+    fn leave(name: str) { state.with { mut s => remove_active(mut s, name) } }
+    fn finish(name: str, ok: bool) {
+        state.with { mut s =>
+            remove_active(mut s, name)
+            if ok { s.passed += 1 } else { s.failed += 1 }
+        }
+    }
+}
+
+// Oldest active module first. Never let a path inject another terminal line.
+fn heartbeat(s: State, tenths: u64) -> str {
+    let name = if s.active.is_empty() { "-" } else { s.active[0].clone() }
+    let label: Vec<u8> = []
+    for b in std.bytes.of_str(name).view_of() {
+        if label.len() >= 96 { break }
+        label.push(if b > 32 && b < 127 { b } else { 63u8 })
+    }
+    let slow = btest.discover.decode_utf8_ascii_fallback(label.view_of())
+    "[${s.passed + s.failed}/${s.total}] pass=${s.passed} fail=${s.failed} active=${s.active.len()} elapsed=${tenths / 10}.${tenths % 10}s slowest=$slow"
+}
+
+pub fn monitor(state: std.sync.Mutex<State>, done: std.sync.WaitFlag) needs { std.sys.Clock, std.sys.Stdio } {
+    let start = std.sys.Clock.now()
+    while !done.wait_timeout(15000000000) {
+        let age = (std.sys.Clock.now() - start) / 100000000
+        let line = state.with { mut s => heartbeat(s, age) }
+        std.sys.Stdio.eprintln(line)
+    }
+}
+
+test "compact heartbeat counts modules and bounds hostile names" {
+    let state = std.sync.Mutex.new(State {})
+    defer { let _ = std.sync.Mutex.into_inner(move state) }
+    exercise(state)
+}
+
+priv fn exercise(state: std.sync.Mutex<State>) {
+    provide { Track(state) } {
+        Live.plan(4)
+        Live.start("quick")
+        Live.start("slow\nfile")
+        Live.start("last")
+        Live.finish("quick", true)
+        Live.finish("cached", false)
+        assert state.with { mut s => heartbeat(s, 151) } == "[2/4] pass=1 fail=1 active=2 elapsed=15.1s slowest=slow?file"
+    }
+}

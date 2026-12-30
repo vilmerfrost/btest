@@ -1,0 +1,226 @@
+namespace btest
+
+// Keep one Blood process per slot. The next module still gets a fresh VM.
+// Requests, including any scoped database URL, stay on the private input pipe.
+@derive(std.Json)
+struct VmScript {
+    repo: str
+    label: str
+    script_path: str
+    home: str
+    tmp: str
+    log: str
+    cache_key: str
+    invalidated_by: Vec<str>
+}
+
+fn vm_script(script: VmScript) -> btest.bpy.BpyModuleOutcome
+    needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    btest.engine.bpy_run_script(btest.bpy.BpyScriptRequest {
+        repo: script.repo.clone(), label: script.label.clone(), script_path: script.script_path.clone(), argv: [script.script_path.clone()],
+        cache_key: script.cache_key.clone(), invalidated_by: script.invalidated_by.clone(),
+        env_overrides: [
+            ("HOME", .Some(script.home.clone())), ("TMPDIR", .Some(script.tmp.clone())), ("GUARD_DENIAL_LOG", .Some(script.log.clone())),
+            ("BTEST_GATE_UNITS", .None), ("SELFTEST_EXCLUDE", .None), ("GATE_FIRST_SELFTESTS", .None),
+        ],
+    })
+}
+
+@derive(std.Json)
+struct VmCall {
+    ordered: Vec<btest.bpy.BpyRunRequest> = []
+    ordered_files: Vec<btest.bpy.PytestFileRequest> = []
+    rollback: bool = false
+    script: Option<VmScript> = .None
+    module: Option<btest.bpy.BpyRunRequest> = .None
+    file: Option<btest.bpy.PytestFileRequest> = .None
+}
+
+@derive(std.Json)
+struct VmAnswer {
+    result: Option<btest.py_embed.ModuleRunResult> = .None
+    fallback: str = ""
+}
+
+fn vm_worker() -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let pool: Vec<btest.pg.PgConn> = []
+    defer { std.Vec.drain_with(move pool) { move c => btest.pg.PgConn.close(move c) } }
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let .Some(line) = read_stdin_line(mut buf)? else { break }
+        let call = std.json.decode<VmCall>(line) catch { std.json.Bad { .. } => return 2 }
+        if !call.ordered.is_empty() || !call.ordered_files.is_empty() {
+            let answer = provide { StreamResults } {
+                if !call.ordered.is_empty() { btest.bpy.run_ordered_modules(call.ordered) }
+                else { btest.bpy.run_ordered_pytest(call.ordered_files, call.rollback) }
+            }
+            if answer is .Err(reason) { std.sys.Stdio.write_out("__BTEST_FALLBACK__ ${std.json.encode(reason)}\n")? }
+            else { std.sys.Stdio.write_out("__BTEST_DONE__\n")? }
+            break
+        }
+        let outcome = if call.module is .Some(req) {
+            btest.engine.bpy_run_module(req)
+        } else if call.file is .Some(file) {
+            if call.rollback { pooled_file(file, mut pool) } else { btest.engine.bpy_run_pytest_file(file) }
+        } else if call.script is .Some(script) {
+            vm_script(script)
+        } else { return 2 }
+        let answer = match move outcome {
+            .Executed(r) => VmAnswer { result: .Some(move r) },
+            .Fallback(why) => VmAnswer { fallback: why },
+        }
+        std.sys.Stdio.write_out("__BTEST_VM__ ${std.json.encode(answer)}\n")?
+    }
+    0
+}
+
+fn pooled_file(file: btest.bpy.PytestFileRequest, mut pool: Vec<btest.pg.PgConn>) -> btest.bpy.BpyModuleOutcome
+    needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    if pool.is_empty() && btest.pg.parse_pg_dsn(file.pg_url) is .Ok(d) {
+        if btest.pg.PgConn.connect(d, false) is .Ok(c) { pool.push(move c) }
+    }
+    let conn: Option<btest.pg.PgConn> = match try pool.pop() {
+        .Ok(c) => .Some(move c),
+        .Err(_) => .None,
+    }
+    let (result, returned) = btest.engine.bpy_run_pytest_file_pooled(file, true, move conn)
+    match move returned {
+        .Some(c) => if c.closed { btest.pg.PgConn.close(move c) } else { pool.push(move c) },
+        .None => ()
+    }
+    match move result {
+        .Executed(r) => .Executed(move r),
+        .NeedsCloneFallback(why) => .Fallback("btest_tx_rollback_fallback:$why"),
+        .Fallback(why) => .Fallback(why),
+    }
+}
+
+fn vm_exchange(mut child: std.sys.IoChild, call: VmCall) -> btest.bpy.BpyModuleOutcome
+    needs { btest.shim.Shim, std.sys.Env } fails { std.sys.IoError } {
+    let line = "${std.json.encode(call)}\n"
+    child.write_all(std.bytes.of_str(line).view_of())?
+    let deadline = btest.shim.Shim.now_ns() + module_budget().to_i64()
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let .Some(raw) = worker_line(mut child, mut buf, deadline)? else { fail std.sys.io(.Invalid, "VM worker exited") }
+        let tag = "__BTEST_VM__ "
+        if !raw.starts_with(tag) { continue }
+        let answer = std.json.decode<VmAnswer>(raw[tag.len()..raw.len()]) catch {
+            std.json.Bad { .. } => fail std.sys.io(.Invalid, "invalid VM reply")
+        }
+        if answer.result is .Some(r) { return .Executed(r) }
+        return .Fallback(answer.fallback)
+    }
+}
+
+fn watched_vm(mut workers: Vec<std.sys.IoChild>, call: VmCall)
+    -> btest.bpy.BpyModuleOutcome needs { btest.shim.Shim, std.sys.Env, std.sys.Process } {
+    if workers.is_empty() {
+        let cmd = std.sys.argv_command([btest.shim.get_self_exe(), "_vm"])
+        cmd.env = .Some(child_vars())
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+            e => return .Fallback("cannot start VM worker: ${e.kind.message()}")
+        }
+        workers.push(move child)
+    }
+    let outcome = vm_exchange(mut workers[0], call) catch {
+        e => {
+            if (try workers.pop()) is .Ok(ch) { ch.abort() }
+            if e.kind == .TimedOut {
+                if call.script is .Some(s) { return .Executed(timeout_result(s.label, s.cache_key, s.invalidated_by)) }
+                if call.module is .Some(m) { return .Executed(timeout_result(m.module_name, m.cache_key, m.invalidated_by)) }
+                if call.file is .Some(f) { return .Executed(timeout_result(f.module_name, f.cache_key, f.invalidated_by)) }
+            }
+            return .Fallback("VM worker stopped: ${e.kind.message()}")
+        }
+    }
+    outcome
+}
+
+fn stop_vm_workers(move workers: Vec<std.sys.IoChild>) needs { std.sys.Process } {
+    std.Vec.drain_with(move workers) { move ch =>
+        ch.close_stdin()
+        let _ = ch.wait_within(1000000000) catch { std.sys.IoError { .. } => .None }
+        ch.abort()
+    }
+}
+
+pub service OrderedResults {
+    fn send(result: btest.py_embed.ModuleRunResult)
+}
+
+layer SilentResults: OrderedResults {
+    fn send(_result: btest.py_embed.ModuleRunResult) {}
+}
+
+layer StreamResults: OrderedResults needs { std.sys.Stdio } {
+    fn send(result: btest.py_embed.ModuleRunResult) {
+        std.sys.Stdio.write_out("__BTEST_ITEM__ ${std.json.encode(result)}\n") catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("ordered VM response write failed")
+        }
+    }
+}
+
+fn batch_has_timeout(batch: Vec<btest.py_embed.ModuleRunResult>) -> bool {
+    for r in batch { if timed_out(r) { return true } }
+    false
+}
+
+// A shared VM can only continue while the worker is healthy. Replies are provisional
+// until end hooks succeed, because fallback must replay the entire ordered sequence.
+fn ordered_vm(call: VmCall) -> Result<Vec<btest.py_embed.ModuleRunResult>, str>
+    needs { btest.progress.Live, btest.shim.Shim, std.sys.Env, std.sys.Process } {
+    let count = call.ordered.len() + call.ordered_files.len()
+    let cmd = std.sys.argv_command([btest.shim.get_self_exe(), "_vm"])
+    cmd.env = .Some(child_vars())
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        e => return .Err("cannot start ordered VM: ${e.kind.message()}")
+    }
+    let answers = ordered_replies(mut child, call, count)
+    child.abort()
+    answers
+}
+
+fn ordered_replies(mut child: std.sys.IoChild, call: VmCall, count: u64) -> Result<Vec<btest.py_embed.ModuleRunResult>, str>
+    needs { btest.progress.Live, btest.shim.Shim, std.sys.Env } {
+    let line = "${std.json.encode(call)}\n"
+    child.write_all(std.bytes.of_str(line).view_of()) catch { e => return .Err(e.kind.message()) }
+    let buf = std.bytes.Bytes.new()
+    let results: Vec<btest.py_embed.ModuleRunResult> = []
+    let item_tag = "__BTEST_ITEM__ "
+    let fallback_tag = "__BTEST_FALLBACK__ "
+    loop {
+        let i = std.num.min(results.len(), count - 1)
+        let (name, key, deps) = if !call.ordered.is_empty() {
+            let r = call.ordered[i]
+            (r.module_name.clone(), r.cache_key.clone(), r.invalidated_by.clone())
+        } else {
+            let f = call.ordered_files[i]
+            (f.module_name.clone(), f.cache_key.clone(), f.invalidated_by.clone())
+        }
+        btest.progress.Live.start(name)
+        defer btest.progress.Live.leave(name)
+        let deadline = btest.shim.Shim.now_ns() + module_budget().to_i64()
+        let reply = worker_line(mut child, mut buf, deadline) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => {
+                let failure = timeout_result(name, key, deps)
+                if results.len() == count { results[i] = failure } else { results.push(failure) }
+                return .Ok(results)
+            }
+            e => return .Err(e.kind.message())
+        }
+        let .Some(raw) = reply else { return .Err("ordered VM exited early") }
+        if raw == "__BTEST_DONE__" { return .Ok(results) }
+        if raw.starts_with(fallback_tag) {
+            let why = std.json.decode<str>(raw[fallback_tag.len()..raw.len()]) catch { std.json.Bad { .. } => "bad VM reason" }
+            return .Err(why)
+        }
+        if !raw.starts_with(item_tag) || results.len() >= count { return .Err("invalid ordered VM reply") }
+        let r = std.json.decode<btest.py_embed.ModuleRunResult>(raw[item_tag.len()..raw.len()]) catch {
+            std.json.Bad { .. } => return .Err("malformed ordered VM result")
+        }
+        if r.module != name { return .Err("ordered VM returned another module") }
+        results.push(r)
+    }
+}

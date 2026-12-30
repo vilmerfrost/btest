@@ -2,8 +2,8 @@ namespace btest
 
 // Warm CPython Zygote (`os.fork()`) Pool for `embed` (v1.5.3).
 //
-// Boots ONE persistent CPython process per `btest` run (when running >= 2
-// modules/shards in `embed`), pre-imports the standard unittest/runtime modules
+// Boots a persistent CPython process even for one isolated embed module,
+// pre-imports the standard unittest/runtime modules
 // once, and uses `os.fork()` (~0.3 ms Copy-on-Write) per module/shard so EVERY
 // module gets 100% real OS process isolation (isolated `sys.modules`, `os.chdir`,
 // `os.environ`, signal handlers, `os._exit(0)` detection, zero cross-module bleed)
@@ -17,6 +17,7 @@ struct ZygoteInitReq {
     op: str
     repo: str
     jobs: u64
+    timeout: u64
     no_network: bool
     child_zygote: bool = true
     /// Removed by the pool when btest dies.
@@ -1063,6 +1064,7 @@ def _main():
     init = json.loads(init_raw)
     repo = init.get("repo", "")
     jobs = max(1, int(init.get("jobs", 1)))
+    budget = init["timeout"] * 1_000_000_000
     _NO_NETWORK = bool(init.get("no_network", False))
     _CHILD_ZYGOTE_ENABLED = bool(init.get("child_zygote", True))
 
@@ -1177,7 +1179,8 @@ def _main():
             pass
         os.close(wfd)
         os.set_blocking(rfd, False)
-        active[rfd] = [pid, task, bytearray()]
+        active[rfd] = [pid, task, bytearray(), _mono_ns()]
+        _emit(b"__BTEST_ZYGOTE_START__", b"%d" % task["uidx"])
         sel.register(rfd, selectors.EVENT_READ)
 
     def _payload(buf):
@@ -1200,9 +1203,17 @@ def _main():
 
     def _settle(rfd):
         """Reports a test process that delivered its result or that is gone."""
-        pid, task, buf = active[rfd]
+        pid, task, buf, began = active[rfd]
         body = _payload(buf)
-        if body is None:
+        elapsed = _mono_ns() - began
+        if body is None and elapsed >= budget:
+            # Kill before reaping so the group id cannot be reused.
+            _kill_group(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+            body = json.dumps(_make_error_payload(
+                task, f"btest: module timeout after {init['timeout']}s", elapsed // 1000,
+            )).encode("utf-8")
+        elif body is None:
             status = _exit_status(pid)
             if status is None:
                 return
@@ -1339,7 +1350,7 @@ fn zygote_record_resp(
     progress: str,
     worker_opts: WorkerOpts,
     mut executed_map: Map<u64, btest.py_embed.ModuleRunResult>
-) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+) -> bool needs { btest.progress.Live, std.sys.Fs, std.sys.Stdio } {
     let uidx = resp.uidx
     let res = resp.result
     let u = units[uidx]
@@ -1392,7 +1403,7 @@ fn run_embed_zygote_pool(
     mut py_ver: str,
     mut worker_rss_sum: u64,
     mut executed_map: Map<u64, btest.py_embed.ModuleRunResult>
-) -> Result<(), str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+) -> Result<(), str> needs { btest.progress.Live, btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
     let scratch: Vec<str> = []
     let pool_opt: Vec<btest.cow_fixture.FixturePool> = []
     defer {
@@ -1422,6 +1433,7 @@ fn run_embed_zygote_pool(
         op: "init",
         repo: repo.clone(),
         jobs: embed_jobs,
+        timeout: module_seconds(),
         no_network: worker_opts.no_network,
         child_zygote: !worker_opts.no_vexec && ((std.sys.Env.var("BTEST_NO_CHILD_ZYGOTE") ?? "") != "1"),
         scratch: scratch.clone(),
@@ -1499,6 +1511,11 @@ fn run_embed_zygote_pool(
             let .Some(cand) = line_opt else {
                 break
             }
+            if cand.starts_with("__BTEST_ZYGOTE_START__ ") {
+                let idx = parse_u64_default(cand[23..cand.len()].trim(), units.len())
+                if idx < units.len() { btest.progress.Live.start(units[idx].name) }
+                continue
+            }
             if cand.starts_with("__BTEST_ZYGOTE_RESP__ ") {
                 resp_opt = .Some(cand[22..cand.len()].clone())
                 break
@@ -1526,6 +1543,7 @@ fn run_embed_zygote_pool(
             }
         }
         let uidx_seen = decoded.uidx
+        if units[uidx_seen].filter.parts > 1 { btest.progress.Live.leave(units[uidx_seen].name) }
         let prev_seen = match parts_seen.get_view(uidx_seen) { .Some(v) => v, .None => 0u64 }
         parts_seen.insert(uidx_seen, prev_seen + 1)
         if zygote_record_resp(move decoded, units, total, progress, worker_opts, mut executed_map) {
@@ -1591,7 +1609,7 @@ fn run_embed_zygote_pool(
 }
 
 test "warm CPython zygote isolates process state and catches os._exit(0)" {
-    provide { std.sys.Host, btest.shim.Shim } {
+    provide { std.sys.Host, btest.shim.Shim, btest.progress.Quiet } {
         let tmp = std.r#test.TempDir.with_prefix("btest-zygote-unit-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = std.path.resolve(tmp.path())?

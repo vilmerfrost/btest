@@ -74,6 +74,8 @@ pub struct SelftestLedger {
 }
 
 pub struct SelftestOpts {
+    /// Set only by the CLI. A library caller's executable cannot speak the btest worker protocol.
+    pub supervise: bool = false
     pub progress: str = ""
     pub shard_raw: str = ""
     pub timings_paths: Vec<str> = []
@@ -622,6 +624,8 @@ fn exec_selftest_os_process(
 
     let cmd = std.sys.argv_command(cmd_argv)
     cmd.cwd = dir.clone()
+    cmd.env = .Some(btest.child_vars())
+    cmd.timeout_ns = btest.module_budget()
     cmd.stdout = .Capture
     cmd.stderr = .Capture
 
@@ -636,14 +640,14 @@ fn exec_selftest_os_process(
             detail = if combined.is_empty() { "exited nonzero" } else { combined }
             output
         }
-        std.sys.IoError { .. } => {
+        std.sys.IoError { kind, .. } => {
             ok = false
             exit_code = 1
-            detail = "failed to spawn process for ${unit.label}"
+            detail = if kind == .TimedOut { btest.timeout_detail() } else { "failed to spawn process for ${unit.label}" }
             std.sys.Output { stdout: "", stderr: "", status: std.sys.Exit.Code { code: 1 } }
         }
     }
-    let _ = run_res
+    if run_res.timed_out { detail = btest.timeout_detail(); ok = false; exit_code = 1 }
     let end_ns = btest.shim.Shim.now_ns()
     let dur_us: u64 = if end_ns > start_ns { ((end_ns - start_ns) / 1000).to_u64() } else { 0 }
 
@@ -670,6 +674,7 @@ fn execute_one_selftest(
     unit: SelftestUnit,
     phase: str,
     engine: btest.engine.EngineKind,
+    supervise: bool,
     work_root: str,
     home_template: str,
     idx: u64,
@@ -701,23 +706,19 @@ fn execute_one_selftest(
 
     // Pure-Blood `bpy` first for Python selftests when engine is `bpy` or `auto`
     if unit.is_python && (engine == btest.engine.EngineKind.Bpy || engine == btest.engine.EngineKind.Auto) {
-        let env_ov: Vec<(str, Option<str>)> = [
-            ("HOME", .Some(iso.home_dir.clone())),
-            ("TMPDIR", .Some(iso.tmp_dir.clone())),
-            ("GUARD_DENIAL_LOG", .Some(iso.denial_log.clone())),
-            ("BTEST_GATE_UNITS", .None),
-            ("SELFTEST_EXCLUDE", .None),
-            ("GATE_FIRST_SELFTESTS", .None),
-        ]
-        let out = btest.engine.bpy_run_script(btest.bpy.BpyScriptRequest {
+
+        let workers: Vec<std.sys.IoChild> = []
+        defer btest.stop_vm_workers(move workers)
+        let script = btest.VmScript {
             repo: dir.clone(),
             label: unit.label.clone(),
             script_path: unit.full_path.clone(),
-            argv: [unit.full_path.clone()],
-            env_overrides: env_ov,
+            home: iso.home_dir.clone(), tmp: iso.tmp_dir.clone(), log: iso.denial_log.clone(),
             cache_key: cache_key.clone(),
             invalidated_by: invalidated_by.clone(),
-        })
+        }
+        let out = if supervise { btest.watched_vm(mut workers, btest.VmCall { script: .Some(script) }) }
+            else { btest.vm_script(script) }
         match out {
             btest.bpy.BpyModuleOutcome.Executed(res) => {
                 let end_ns = btest.shim.Shim.now_ns()
@@ -836,10 +837,11 @@ pub fn run_selftests(
     }
     defer btest.graph.CacheDb.close(move cache_db)
 
-    // Precompute cache keys and classify cached hits vs cache misses across all 3 phases.
-    let alone_items = build_phase_run_items(plan.alone, "alone", opts, os_fp, engine_str, mut cache_db)?
-    let parallel_items = build_phase_run_items(plan.parallel, "parallel", opts, os_fp, engine_str, mut cache_db)?
-    let quiet_items = build_phase_run_items(plan.quiet, "quiet", opts, os_fp, engine_str, mut cache_db)?
+    // Do not reuse a longer run's verdict under a shorter deadline.
+    let contract = "$engine_str|${btest.BTEST_VERSION}|timeout=${btest.module_seconds()}|depth=${std.sys.Env.var("BTEST_DEPTH") ?? "0"}"
+    let alone_items = build_phase_run_items(plan.alone, "alone", opts, os_fp, contract, mut cache_db)?
+    let parallel_items = build_phase_run_items(plan.parallel, "parallel", opts, os_fp, contract, mut cache_db)?
+    let quiet_items = build_phase_run_items(plan.quiet, "quiet", opts, os_fp, contract, mut cache_db)?
 
     // Create isolated work root + APFS CoW home template only if we actually have cache misses to execute!
     let miss_count: u64 = 0
@@ -921,7 +923,7 @@ pub fn run_selftests(
         }
         uid_counter += 1
         let r = execute_one_selftest(
-            opts.dir, it.unit, "alone", opts.engine, work_root, home_template, uid_counter, it.cache_key, it.invalidated_by
+            opts.dir, it.unit, "alone", opts.engine, opts.supervise, work_root, home_template, uid_counter, it.cache_key, it.invalidated_by
         )
         btest.progress.emit(opts.progress, btest.progress.Event { module: r.label.clone(), status: r.status.clone(), duration_us: r.duration_us, cached: false })
         emit_selftest_protocol_unit(opts.shard_protocol, opts.as_json, r.ok, r.label, r.exit_code)
@@ -1000,7 +1002,7 @@ pub fn run_selftests(
                 }
                 uid_counter += 1
                 let r = execute_one_selftest(
-                    opts.dir, it.unit, "parallel", opts.engine, work_root, home_template, uid_counter, it.cache_key, it.invalidated_by
+                    opts.dir, it.unit, "parallel", opts.engine, opts.supervise, work_root, home_template, uid_counter, it.cache_key, it.invalidated_by
                 )
                 btest.progress.emit(opts.progress, btest.progress.Event { module: r.label.clone(), status: r.status.clone(), duration_us: r.duration_us, cached: false })
                 emit_selftest_protocol_unit(opts.shard_protocol, opts.as_json, r.ok, r.label, r.exit_code)
@@ -1017,6 +1019,7 @@ pub fn run_selftests(
             let wr_s = work_root.clone()
             let ht_s = home_template.clone()
             let eng = opts.engine
+            let supervise = opts.supervise
             let ff = opts.fail_fast
 
             let env_snap = std.sys.Env.snapshot()
@@ -1042,6 +1045,7 @@ pub fn run_selftests(
                                     item.unit,
                                     "parallel",
                                     eng,
+                                    supervise,
                                     wr_s,
                                     ht_s,
                                     base_uid + idx + 1,
@@ -1130,7 +1134,7 @@ pub fn run_selftests(
         }
         uid_counter += 1
         let r = execute_one_selftest(
-            opts.dir, it.unit, "quiet", opts.engine, work_root, home_template, uid_counter, it.cache_key, it.invalidated_by
+            opts.dir, it.unit, "quiet", opts.engine, opts.supervise, work_root, home_template, uid_counter, it.cache_key, it.invalidated_by
         )
         btest.progress.emit(opts.progress, btest.progress.Event { module: r.label.clone(), status: r.status.clone(), duration_us: r.duration_us, cached: false })
         emit_selftest_protocol_unit(opts.shard_protocol, opts.as_json, r.ok, r.label, r.exit_code)
@@ -1245,6 +1249,7 @@ priv fn run_btest_off_selftests(
 
     if st.kind == .File {
         let cmd = std.sys.argv_command([bash_bin, opts.dir.clone()])
+        cmd.env = .Some(btest.child_vars())
         cmd.stdout = .Inherit
         cmd.stderr = .Inherit
         let out = std.sys.Process.run_status(cmd) catch {
@@ -1295,6 +1300,7 @@ priv fn run_btest_off_selftests(
         }
         let cmd = std.sys.argv_command(argv)
         cmd.cwd = opts.dir.clone()
+        cmd.env = .Some(btest.child_vars())
         cmd.stdout = .Inherit
         cmd.stderr = .Inherit
         let out = std.sys.Process.run_status(cmd) catch {

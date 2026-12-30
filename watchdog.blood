@@ -1,0 +1,163 @@
+namespace btest
+
+// Only test entry points consume a level. Internal workers inherit the level of their caller.
+fn test_command(sub: str) -> bool {
+    sub == "run" || sub == "pytest" || sub == "shard" || sub == "selftests" || sub == "watch"
+}
+
+fn run_entry(args: Vec<str>) -> u8
+    needs { btest.progress.Live, std.sys.Clock, btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    if args[0] == "shard" { cmd_shard(args)? } else { cmd_python(args)? }
+}
+
+fn tracked_run(args: Vec<str>, state: std.sync.Mutex<btest.progress.State>) -> u8
+    needs { std.sys.Clock, btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    provide { btest.progress.Track(state) } { run_entry(args)? }
+}
+
+fn supervised_run(args: Vec<str>) -> u8
+    needs { std.sys.Clock, btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    if !has_flag(args, "--compact") || (std.sys.Env.var("BTEST_OFF") ?? "") == "1" {
+        provide { btest.progress.Quiet } { return run_entry(args)? }
+    }
+    let state = std.sync.Mutex.new(btest.progress.State {})
+    defer { let _ = std.sync.Mutex.into_inner(move state) }
+    let done = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move done)
+    scope {
+        let task = fork {
+            defer done.notify_all()
+            tracked_run(args, state)?
+        }
+        btest.progress.monitor(state, done)
+        match std.tasks.Task.join(move task) {
+            .Ok(status) => status,
+            .Err(e) => fail e,
+        }
+    }
+}
+
+fn active_repo(args: Vec<str>) -> str needs { btest.shim.Shim, std.sys.Fs } {
+    for name in ["--blood-pkg", "--repo"] {
+        if find_flag(args, name) is .Some(path) { return btest.shim.get_realpath(path) }
+        let prefix = "$name="
+        for a in args {
+            if a.starts_with(prefix) { return btest.shim.get_realpath(a[prefix.len()..a.len()].clone()) }
+        }
+    }
+    let base = btest.shim.get_realpath(".")
+    if args[0] != "pytest" { return base }
+    let paths = collect_pytest_paths_from_args(args)
+    let start = if paths.is_empty() { base.clone() } else { btest.shim.get_realpath(paths[0].split("::")[0]) }
+    pytest_root(base, start)
+}
+
+fn pytest_root(base: str, start: str) -> str needs { btest.shim.Shim, std.sys.Fs } {
+    btest.bpy.detect_python_project_root(start) ?? (if start.starts_with("$base/") { base.clone() }
+        else if start.ends_with(".py") { btest.bpy.path_parent_str(start) } else { start.clone() })
+}
+
+fn nesting_depth() -> u64 needs { std.sys.Env } {
+    parse_u64_default(std.sys.Env.var("BTEST_DEPTH") ?? "0", 3)
+}
+
+// Before telemetry, Python discovery, cache setup, progress truncation or a worker pool.
+fn recursive_run(args: Vec<str>) -> bool needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+    if args.is_empty() || !test_command(args[0]) || has_flag(args, "--allow-nested-self") { return false }
+    if nesting_depth() >= 3 { return true }
+    let parent = std.sys.Env.var("BTEST_ACTIVE_REPO") ?? ""
+    !parent.is_empty() && active_repo(args) == btest.shim.get_realpath(parent)
+}
+
+test "the recursion check works without discovery or Python" {
+    provide { std.sys.Host, btest.shim.Shim } {
+        let repo = btest.shim.get_realpath(".")
+        let env = std.sys.EnvMap.from([("BTEST_ACTIVE_REPO", repo.clone()), ("BTEST_DEPTH", "1")])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let args: Vec<str> = ["run", "--repo", "./.", "test_missing"]
+            let start = std.sys.Clock.now()
+            for _ in 0u64..1000 { assert recursive_run(args) }
+            let ns = (std.sys.Clock.now() - start) / 1000
+            std.sys.Stdio.eprintln("same-repo guard mean: $ns ns")
+            assert !recursive_run(["run", "--allow-nested-self"])
+            assert !recursive_run(["_worker", "--repo", repo.clone()])
+        }
+    }
+}
+
+fn test_env(move env: std.sys.EnvMap, args: Vec<str>) -> Option<std.sys.EnvMap>
+    needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+    let depth = std.num.min(nesting_depth(), std.u64.MAX - 1) + 1
+    try {
+        env = std.sys.EnvMap.set(move env, "BTEST_ACTIVE_REPO", active_repo(args))?
+        env = std.sys.EnvMap.set(move env, "BTEST_DEPTH", "$depth")?
+        let seconds = find_flag(args, "--module-timeout") ?? "120"
+        .Some(std.sys.EnvMap.set(move env, "BTEST_MODULE_TIMEOUT", seconds)?)
+    } catch { std.Malformed { .. } => .None }
+}
+
+pub fn module_seconds() -> u64 needs { std.sys.Env } {
+    let n = parse_u64_default(std.sys.Env.var("BTEST_MODULE_TIMEOUT") ?? "", 120)
+    if n > 0 && n <= 86400 { n } else { 120 }
+}
+
+pub fn module_budget() -> u64 needs { std.sys.Env } { module_seconds() * 1000000000 }
+
+pub fn timeout_detail() -> str needs { std.sys.Env } { "btest: module timeout after ${module_seconds()}s" }
+
+pub fn timeout_result(name: str, key: str, invalidated: Vec<str>) -> btest.py_embed.ModuleRunResult needs { std.sys.Env } {
+    let elapsed = module_budget() / 1000
+    btest.py_embed.ModuleRunResult {
+        module: name.clone(), ok: false, passed: 0, failed: 0, errors: 1, skipped: 0, duration_us: elapsed,
+        path_mutated: false, sigaction_leaked: false, vexec_inproc: 0, vexec_real: 0, vexec_python_real: 0,
+        vexec_sandbox_pool_hits: 0, cached_pass: false, cache_key: key.clone(), invalidated_by: invalidated.clone(),
+        tests: [btest.py_embed.TestCaseOutcome { id: name.clone(), status: "error", duration_us: elapsed, detail: timeout_detail() }],
+    }
+}
+
+pub fn timed_out(r: btest.py_embed.ModuleRunResult) -> bool {
+    !r.ok && r.tests.len() == 1 && r.tests[0].detail.starts_with("btest: module timeout after ")
+}
+
+// One absolute deadline for the entire reply. Stray stdout and partial frames cannot buy more time.
+pub fn worker_line(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes, deadline: i64) -> Option<str>
+    needs { btest.shim.Shim } fails { std.sys.IoError } {
+    let scan: u64 = 0
+    loop {
+        let left = deadline - btest.shim.Shim.now_ns()
+        if left <= 0 { fail std.sys.io(.TimedOut, "module") }
+        if take_line_from_buf(mut buf, mut scan) is .Some(line) { return .Some(line) }
+        if child.read_stdout_within(mut buf, left.to_u64())? == 0 { return take_rest(mut buf) }
+    }
+}
+
+fn watch_embed(host: btest.py_embed.PythonHostInfo, repo: str, m: btest.discover.ModuleInfo, key: str, invalidated: Vec<str>)
+    -> btest.py_embed.ModuleRunResult needs { btest.shim.Shim, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let opts = WorkerOpts { no_vexec: false, no_network: false, isolate_home: false, as_json: true, verbose: false, out: out_mode(["--json"]) }
+    let units: Vec<WorkUnit> = [WorkUnit {
+        kind: "module", name: m.name.clone(), rel_path: m.path.clone(), full_path: std.path.join(repo, m.path),
+        test_count: 0, priority: 0, cache_key: key.clone(), cache_hit: false, invalidated_by: invalidated.clone(), deps: [],
+    }]
+    let slots: Vec<EmbedSlot> = [EmbedSlot { index: 0, part: 0 }]
+    let next = std.sync.Atomic.new(0u64)
+    let batch = provide { btest.progress.Quiet } {
+        run_parallel_worker_task(btest.shim.get_self_exe(), host, repo, "", opts, units.view_of(), slots.view_of(), next)?
+    }
+    if batch.items.is_empty() { fail std.sys.io(.Invalid, "watch worker exited") }
+    batch.items[0].1.clone()
+}
+
+test "runner watchdog flags have one positive bounded value" {
+    for sub in ["run", "pytest", "shard", "selftests"] {
+        assert check_args([sub.clone(), "--module-timeout=1", "--allow-nested-self"]).is_ok()
+        for bad in ["0", "-1", "86401", "oops", "1.5"] {
+            assert check_args([sub.clone(), "--module-timeout", bad.clone()]).is_err()
+        }
+        assert check_args([sub.clone(), "--module-timeout", "2", "--module-timeout=3"]).is_err()
+        assert check_args([sub.clone(), "--allow-nested-self", "--allow-nested-self"]).is_err()
+    }
+}

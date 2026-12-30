@@ -39,7 +39,7 @@
 - [x] Editing 1 helper file invalidates ONLY the tests that transitively depend on it; warm hits skip booting `libpython` entirely (`93.7 ms` total / `21 MB` RSS).
 
 ### 1A.3 Single Embedded `libpython` + `VExec` Subprocess Virtualizer (`py_embed.blood`, `vexec.blood`) — CORE DONE
-- [x] Dynamically loads `libpython` **once** inside `btest` via `dlopen(..., RTLD_NOW | RTLD_GLOBAL)` (zero hardcoded machine paths) and executes discovered `unittest` modules in-process with:
+- [x] The embedded worker dynamically loads `libpython` **once** via `dlopen(..., RTLD_NOW | RTLD_GLOBAL)` (zero hardcoded machine paths) and executes discovered `unittest` modules in-process with:
   - per-module `PATH` mutation guard,
   - direct Blood `sigaction_hash()` check before/after each unit (`SIGTERM`/`SIGHUP` leak detection),
   - `NetworkDisabled` socket guard (`--no-network`),

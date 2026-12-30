@@ -3,7 +3,7 @@
   <img src="logo/wordmark-light.svg" alt="btest" height="56">
 </picture>
 
-btest runs Python and Blood test suites in a single native [Blood](https://blood-lang.org) binary without spawning child `python3` processes, keeping real OS kernel probes (macOS Seatbelt, Linux namespaces/`bwrap`, `sigaction`) and copy-on-write fixtures intact. With `BTEST_OFF=1`, `run`, `pytest` and `selftests` pass through stdout, stderr and the exit status of stock Python, pytest and Bash respectively. Flags that only btest knows are left out. For `run`, `-x` becomes the `-f` of `unittest`; `unittest` has no equal of `-k`, so all tests of the selected modules run and a notice says so. An unavailable runner, `shard` or `canary` exits `78`.
+btest runs Python and Blood test suites with a native [Blood](https://blood-lang.org) runner and supervised workers, keeping real OS kernel probes (macOS Seatbelt, Linux namespaces/`bwrap`, `sigaction`) and copy-on-write fixtures intact. With `BTEST_OFF=1`, `run`, `pytest` and `selftests` pass through stdout, stderr and the exit status of stock Python, pytest and Bash respectively. Flags that only btest knows are left out. For `run`, `-x` becomes the `-f` of `unittest`; `unittest` has no equal of `-k`, so all tests of the selected modules run and a notice says so. An unavailable runner, `shard` or `canary` exits `78`.
 
 ### Quick start
 
@@ -84,6 +84,19 @@ btest pytest tests --boat --boat-shards 4 --boat-btest ./btest-linux
 - **The sandboxes always go away,** also after Ctrl-C or SIGKILL. btest deletes them by the label of the run and checks that none is left.
 - **No false pass.** Exit code `0` needs a complete report of every shard, the same test plan everywhere and matching totals. A lost connection, a missing report or a crash gives exit code `3`: no verdict. Only a command that Boat refuses before it starts is sent again.
 
+### Nested runs, timeouts and progress
+
+Child tests inherit `BTEST_ACTIVE_REPO` (canonical path) and incremented `BTEST_DEPTH`. Test commands refuse the same repo or inherited depth 3 or higher with exit 2 before setup. `--allow-nested-self` permits one invocation. Keep internal workers at the same depth. `--module-timeout SECS` defaults to 120 and accepts whole seconds from 1 through 86400. Keep timeouts red and kill the process group. `--compact` reports live progress every 15 seconds on stderr only. `BTEST_OFF=1` keeps the recursion check and drops the runner flags.
+
+```sh
+btest run --module-timeout 30 --compact test_login test_cart
+btest pytest tests/ --module-timeout 300
+```
+
+The watchdog uses real elapsed time even with `--time-scale`. A timeout is a module error and exits 1. An isolated worker can be replaced so other tests continue. An ordered session cannot resume after its interpreter dies. Ordered stock pytest writes JUnit results at session end, so an interrupted session reports the timed-out file and marks the other results unconfirmed. A split module has one budget per running part. A Blood package and a bisection probe each run as one unit. Stock runners under `BTEST_OFF=1` own their time limits and output.
+
+A compact heartbeat looks like `[1/2] pass=1 fail=0 active=1 elapsed=15.0s slowest=test_cart`. Counts refer to completed modules, including cached results. The oldest active worker supplies the name, capped at 96 printable bytes. Stdout, ledgers and `--progress-jsonl` keep their existing formats.
+
 ### Worker count and discovery
 
 The default `--jobs auto` subtracts the one-minute load average from the online CPU count and rounds down. It keeps at least one worker and respects container and memory limits. Ten CPUs at load 1.5 leave eight workers. At load 8 they leave two. Use `--jobs N` for a fixed positive limit.
@@ -100,7 +113,7 @@ For large integration or subprocess-heavy `unittest` modules, pass opt-in `--spl
 - Every process must see the same test list. If test names are random, the module is red with a reason, because tests could get lost.
 - A pass from a split run is cached apart from normal runs. Files, databases and other state outside the process are not checked.
 
-Inside the warm `embed` zygote pool, `subprocess` calls of `[sys.executable, script.py | -c code]` fork from the test process instead of starting a new interpreter. This is **on by default** in `embed`; `--child-zygote` also uses the pool for a single module. Turn it off with `BTEST_NO_CHILD_ZYGOTE=1`, `--no-vexec` or `--strict-blood`; `--time-scale` above `1` and `BTEST_OFF=1` do not use it. The child gets a real PID, and the state of a fresh interpreter: modules, `builtins`, signals, warnings, streams, `sys.path`. It ends like one too: threads are joined, its own `atexit` handlers run, open files are written. Nothing of the parent (mocks, `atexit` handlers, temporary directories, buffered files) reaches it.
+Inside the warm `embed` zygote pool, `subprocess` calls of `[sys.executable, script.py | -c code]` fork from the test process instead of starting a new interpreter. This is **on by default** in `embed`; single isolated modules use the pool too, and `--child-zygote` remains accepted. Turn it off with `BTEST_NO_CHILD_ZYGOTE=1`, `--no-vexec` or `--strict-blood`; `--time-scale` above `1` and `BTEST_OFF=1` do not use it. The child gets a real PID, and the state of a fresh interpreter: modules, `builtins`, signals, warnings, streams, `sys.path`. It ends like one too: threads are joined, its own `atexit` handlers run, open files are written. Nothing of the parent (mocks, `atexit` handlers, temporary directories, buffered files) reaches it.
 
 btest uses the real `Popen` whenever it cannot prove that the result is the same:
 
@@ -130,8 +143,8 @@ An explicit module selects Python even in a Blood package with no `tests/` direc
 |---|---|---|---|
 | `auto` (default of `run`) | as below | everyday runs | plain Python runs in `bpy`; modules that use processes, threads, `asyncio`, signals, `datetime.now()`, kernel APIs or heavy stdlib, and filtered or sharded modules, go straight to warm-zygote `embed`. Text in comments and strings does not count. Unsupported `bpy` files fall back to `embed` with a notice. Without a CPython, `run` uses `bpython` or `bpy`; without stock pytest, `pytest --engine auto` uses `bpython`. Under `--strict-blood`, uses `bpython` (else `bpy`) with no CPython fallback |
 | `bpython` | 3.12, VM in Blood | whole standard library, `conftest.py` | no native `ctypes` calls, no C extensions |
-| `embed` | your own CPython | any version, any package | Ordered targets share a single worker. Other runs use a warm `os.fork()` zygote pool for `>= 2` modules/shards (each in its own process and process group, ~0.3 ms CoW fork). A crash, a `BaseException`, `os.killpg` or a leftover process of one module cannot change or delay another. Ctrl-C, SIGTERM, SIGHUP and SIGKILL of `btest` end every test process. Without fork, or with a thread running before it, separate workers run the modules and a notice says so |
-| `bpy` | small Python 3 VM | fastest start, least memory | a subset of the standard library |
+| `embed` | your own CPython | any version, any package | Ordered targets share a single worker. Isolated runs use a warm `os.fork()` zygote pool even for one module (each in its own process and process group, ~0.3 ms CoW fork). A crash, a `BaseException`, `os.killpg` or a leftover process of one module cannot change or delay another. Ctrl-C, SIGTERM, SIGHUP and SIGKILL of `btest` end every test process. Without fork, or with a thread running before it, separate workers run the modules and a notice says so |
+| `bpy` | small Python 3 VM | isolated Blood workers | a subset of the standard library |
 | `aot` | native code | heavy computation in simple `unittest` files | else `bpy` |
 
 These two lines on stdout are a contract. Scripts can parse them:
@@ -151,7 +164,7 @@ Failures go to stderr. Tests with the same root cause share one block with a cou
 |---:|---|
 | `0` | all tests passed |
 | `1` | a test failed |
-| `2` | invalid flag or value, including a missing `--repo` or `--blood-pkg` directory, or unknown module |
+| `2` | refused recursion, invalid flag or value, including a missing `--repo` or `--blood-pkg` directory, or unknown module |
 | `3` | `--boat`: no verdict, because a shard did not answer completely |
 | `4` | missing pytest test path or invalid collection target |
 | `5` | no tests collected |
@@ -225,9 +238,9 @@ In `--engine bpy`, `import psycopg` is a Postgres Wire v3 client in Blood. It co
 
 The loopback Postgres server in `btest`'s own tests also knows `CREATE EXTENSION vector`, `vector(N)` columns, `<->`, `<=>`, `<#>` and `<+>`, roles, `GRANT`/`REVOKE`, `SET LOCAL ROLE`, `set_config`/`current_setting`, and row security with permissive and restrictive policies. It enforces foreign keys. It stores rows in `bsqlite` and is a test server, not PostgreSQL; `btest pg compare` shows where the two differ. Known differences: `DROP TABLE` of a referenced table works (PostgreSQL: `2BP01`), `avg` and `sum` do not return `numeric`, `numeric(p,s)` columns do not pad the scale, and `version()` differs. Other limits: roles belong to one database, and policies with subqueries, column privileges, arrays and functions return SQLSTATE `0A000`.
 
-All execution stages (Stages 1–3 + Stage 4A/4B/4C + Stage 5 + Stage 6 + Stage 7B) are live in `btest` `1.6.0` on Blood `0.0.28` (`0` lint findings, `137/137` Blood tests, `50/50` mutation detection, `45/45` adversarial torture checks):
+`btest` `1.6.1` uses Blood `0.0.28`. The following stage measurements come from earlier releases.
 
-- **Stage 1 (`--engine embed`):** Single embedded `libpython` with `VExec` in-process subprocess virtualization, persistent macOS Seatbelt micro-child pool (`~17–75 µs/probe`), APFS `clonefile` / Linux reflink CoW fixtures, parallel AST discovery, transitive `bsqlite` skip cache, and native `--blood-pkg` passthrough. Verified at **100% parity across 1,271 real modules (`22,494` test/subtest outcomes)** with **0 false greens, 0 false reds** and **3.8x** aggregate cold speedup (**141.6x** warm).
+- **Stage 1 (`--engine embed`):** Supervised CPython with `VExec` in-process subprocess virtualization, persistent macOS Seatbelt micro-child pool (`~17–75 µs/probe`), APFS `clonefile` / Linux reflink CoW fixtures, parallel AST discovery, transitive `bsqlite` skip cache, and native `--blood-pkg` passthrough. Verified at **100% parity across 1,271 real modules (`22,494` test/subtest outcomes)** with **0 false greens, 0 false reds** and **3.8x** aggregate cold speedup (**141.6x** warm).
 - **Stage 2 (`--engine bpy`, default via `--engine auto`):** Pure-Blood Python `.py` compiler, CPython `.pyc` `marshal` v4 decoder, zero-GC bytecode VM, and Blood-native stdlib (`unittest`/`mock`, `json`, `re`->`regex`, `sqlite3`->`bsqlite`, `os`/`pathlib`/`tempfile`/`io`, `hashlib`/`base64`/`collections`/`itertools`/`functools`/`dataclasses`/`datetime`). Runs pure-Python suites with **`libpython_loaded=false`**, `0` `python3` spawns, and **`9–10 MB` RSS** (`3.1x` batch / up to `8.1x` per-module speedup), falling back transparently to Stage 1 only on C extensions.
 - **Stage 3 (`--engine aot` + `--chaos` / `--replay` + `btest watch`):**
   - **`bpy-aot` (`--engine aot`):** Lowers eligible pure-Python `unittest` suites directly from Python AST -> Blood source -> cached native ARM64/x86_64 binaries (`<cache-dir>/aot/<sha256>/`), running compute-heavy suites in **`2.8–11.7 ms`** at **`7–8 MB` RSS** (**`13.4x–31.3x`** faster than stock `python3`, **`233.3x`** faster than `bpy`) with clean fallback and **0 false greens**.
