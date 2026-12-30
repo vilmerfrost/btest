@@ -97,7 +97,7 @@ btest --lf-only
 btest status --repo . --json
 ```
 
-Use `run` for unittest modules or a Blood package and `pytest` for pytest paths and quoted node IDs. Use the project's Vitest command for JavaScript and Vue. `--plan` previews selected modules, interpreter, initial engine, fixtures, estimates and job limits. It does not execute tests. `--max-modules` returns 2 above the cap. Jobs start longest first using timings or a file size estimate. Explicit serial and ordered runs keep their order. The default pool budget is 500 MiB. `--max-pool-rss-mb` also limits admission to one worker per 32 MiB with a minimum of one. The supervisor samples direct worker RSS every 250 ms. A detected aggregate overrun stops the run with exit 3. VM replies also carry peak RSS. An individual worker over budget produces an error. Sampling can miss a short spike between checks.
+Use `run` for unittest modules or a Blood package and `pytest` for pytest paths and quoted node IDs. Use the project's Vitest command for JavaScript and Vue. `--plan` previews selected modules, interpreter, initial engine, fixtures, estimates and job limits. It does not execute tests. `--max-modules` returns 2 above the cap. Jobs start longest first using timings or a file size estimate. Explicit serial and ordered runs keep their order. The default pool budget is 500 MiB. `--max-pool-rss-mb` also limits admission to one worker per 32 MiB with a minimum of one. The supervisor samples the full descendant tree every 250 ms. It sums RSS across workers, forked tests and their children. On a pool overrun or total timeout it stops descendant groups and individual processes, then checks again. It protects the runner’s own group. A detected aggregate overrun stops the run with exit 3. VM replies also carry peak RSS. An individual worker over budget produces an error. Sampling can miss a short spike between checks.
 
 `btest --lf` means `btest run --lf`. Use `--lf-only` for exit 5 when no recorded files match. A unittest subtest reruns its enclosing method. Quote node IDs with spaces or brackets. `-k` still applies.
 
@@ -327,7 +327,7 @@ blood build --release -o btest            # builds the native release binary (22
 ./btest torture-check --all               # 46/46 adversarial torture suite
 ```
 
-Run `btest --help` for engines, exit codes and environment variables, and `btest COMMAND --help` for the flags of one command (`run`, `pytest`, `shard`, `selftests`, `canary`, `cache`, `doctor`, `watch`, `discover`, `graph`, `affected`, `pg`, `verify-parity`, `mutate-check`, `torture-check`, `probe-darwin`, `sandbox-pool-bench`, `clone-bench`, `sig-check`).
+Run `btest --help` for engines, exit codes and environment variables, and `btest COMMAND --help` for the flags of one command (`run`, `pytest`, `shard`, `selftests`, `canary`, `cache`, `doctor`, `watch`, `discover`, `graph`, `affected`, `status`, `merge-ledgers`, `pg`, `verify-parity`, `mutate-check`, `torture-check`, `probe-darwin`, `sandbox-pool-bench`, `clone-bench`, `sig-check`).
 
 `--platform` defaults to `linux` on Linux and `darwin` on macOS. An explicit value selects the platform rules and appears in the run ledger. In `bpy`, `sys.platform`, `platform.system()` and `platform.machine()` always describe the host running the tests.
 

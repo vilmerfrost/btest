@@ -28,29 +28,105 @@ fn status_command(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, st
     0
 }
 
-// Read process metadata only, never arguments or the environment. The caller
-// owns the worker groups. Test processes below a zygote are short lived.
-fn pool_sample() -> (u64, Vec<i32>) needs { btest.shim.Shim, std.sys.Process } {
-    let me = btest.shim.Shim.proc_getpid()
-    let cmd = std.sys.argv_command(["/bin/ps", "-axo", "pid=,ppid=,rss=,comm="])
-    cmd.stdout = .Capture
-    cmd.stderr = .Null
-    cmd.timeout_ns = 200000000
-    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return (0, []) }
-    let kb: u64 = 0
-    let ids: Vec<i32> = []
-    for line in out.stdout.lines() {
+@derive(Copy)
+struct ProcessRow { pid: i32, parent: i32, group: i32, rss: u64 }
+
+struct PoolSample {
+    kb: u64 = 0
+    pids: Vec<i32> = []
+    groups: Set<i32> = Set.new<i32>()
+}
+
+// ps does not guarantee parent-before-child order. Index by parent, then
+// visit each reachable PID once, even across forks, execs and new sessions.
+fn descendants(table: str, root: i32, sampler: i32) -> PoolSample {
+    let children = Map.new<i32, Vec<ProcessRow>>()
+    let rows: Vec<ProcessRow> = []
+    let own_group: i32 = 0
+    for line in table.lines() {
         let cols = line.trim().split(" ")
         cols.retain(|v| !v.is_empty())
-        if cols.len() < 4 || cols[1] != "$me" { continue }
-        let name = std.path.file_name(cols[3]) ?? ""
-        if name != "btest" && !name.starts_with("python") && !name.starts_with("Python") && name != "bpython" { continue }
-        let pid = parse_u64_default(cols[0], 0)
-        if pid < 2 || pid > 2147483647 { continue }
-        kb += parse_u64_default(cols[2], 0)
-        ids.push(pid.to_i32())
+        if cols.len() != 4 { continue }
+        let pid_value: Option<i32> = try std.num.parse_i32(cols[0])
+        let .Some(pid) = pid_value else { continue }
+        let parent_value: Option<i32> = try std.num.parse_i32(cols[1])
+        let .Some(parent) = parent_value else { continue }
+        let group_value: Option<i32> = try std.num.parse_i32(cols[2])
+        let .Some(group) = group_value else { continue }
+        if pid == root { own_group = group }
+        let row = ProcessRow { pid, parent, group, rss: parse_u64_default(cols[3], 0) }
+        rows.push(row)
+        if pid <= 1 || pid == sampler || pid == root { continue }
+        let siblings = children.remove(parent) ?? []
+        siblings.push(row)
+        children.insert(parent, siblings)
     }
-    (kb, ids)
+    let sample = PoolSample {}
+    let seen = Set.new<i32>()
+    let queue: Vec<i32> = [root]
+    let next: u64 = 0
+    while next < queue.len() {
+        let parent = queue[next]
+        next += 1
+        let .Some(batch) = children.remove(parent) else { continue }
+        for row in batch {
+            if !seen.insert(row.pid) { continue }
+            sample.kb += row.rss
+            sample.pids.push(row.pid)
+            queue.push(row.pid)
+            if own_group > 0 && row.group > 1 && row.group != own_group {
+                let _ = sample.groups.insert(row.group)
+            }
+        }
+    }
+    // A worker can share a process group with an unrelated process. In that
+    // case target the worker individually. Never signal the caller's group.
+    for row in rows {
+        if !seen.contains(row.pid) { let _ = sample.groups.remove(row.group) }
+    }
+    sample
+}
+
+fn pool_sample() -> PoolSample needs { btest.shim.Shim, std.sys.Process } {
+    let cmd = std.sys.argv_command(["/bin/ps", "-axo", "pid=,ppid=,pgid=,rss="])
+    cmd.timeout_ns = 200000000
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch { std.sys.IoError { .. } => return PoolSample {} }
+    // Exclude only this exact ps, even if a test itself starts another ps.
+    let sampler = child.pid().to_i32()
+    let out = std.sys.IoChild.close(move child) catch { std.sys.IoError { .. } => return PoolSample {} }
+    if out.status != (std.sys.Exit.Code { code: 0 }) { return PoolSample {} }
+    descendants(out.stdout, btest.shim.Shim.proc_getpid(), sampler)
+}
+
+fn signal_pool(pool: PoolSample, sig: i32) needs { btest.shim.Shim } {
+    for group in pool.groups.items_view() { let _ = btest.shim.Shim.proc_kill(-group, sig) }
+    for pid in pool.pids { let _ = btest.shim.Shim.proc_kill(pid, sig) }
+}
+
+fn stop_pool(first: PoolSample) needs { btest.shim.Shim, std.sys.Process } {
+    if first.pids.is_empty() { return }
+    // Keep parent links intact for a second scan. Killing the zygote first
+    // would reparent its children and hide any new group from that scan.
+    signal_pool(first, std.os.SIGSTOP)
+    let frozen = pool_sample()
+    signal_pool(frozen, std.sys.SIGKILL)
+    signal_pool(first, std.sys.SIGKILL)
+    // Catch a replacement worker started by the runner during teardown.
+    signal_pool(pool_sample(), std.sys.SIGKILL)
+}
+
+test "pool counts a forked 150 MiB test and its grandchild in separate groups" {
+    let s = descendants("  44 43 44 512\n43 42 43 153600\n42 41 42 12288\n41 1 11 7000\n45 41 45 1000\n", 41, 45)
+    assert s.kb == 166400 && s.kb > 60 * 1024
+    assert s.pids == [42, 43, 44]
+    assert s.groups.len() == 3 && s.groups.contains(43) && s.groups.contains(44)
+}
+
+test "pool protects the runner, shared groups and unrelated processes" {
+    let s = descendants("10 1 9 10\n11 10 9 1\n12 11 12 2\n13 12 12 4\n14 10 14 8\n15 1 14 16\n16 1 16 32\n", 10, 90)
+    assert s.kb == 15 && s.pids.len() == 4 && s.pids.contains(11) && s.pids.contains(14)
+    assert s.groups.len() == 1 && s.groups.contains(12)
+    assert descendants("bad row\n1 10 1 180\n13 10 13 1\n", 10, 90).groups.is_empty()
 }
 
 fn monitor_run(args: Vec<str>, state: std.sync.Mutex<btest.progress.State>, done: std.sync.WaitFlag)
@@ -72,15 +148,14 @@ fn monitor_run(args: Vec<str>, state: std.sync.Mutex<btest.progress.State>, done
     }
     while !done.wait_timeout(std.num.min(250000000u64, std.num.max(10000000u64, run_remaining()))) {
         let elapsed_ms = (std.sys.Clock.now() - start) / 1000000
-        let (pool_rss_kb, ids) = pool_sample()
+        let pool = pool_sample()
+        let pool_rss_kb = pool.kb
         if refusal == 0 && pool_rss_kb > limit {
             refusal = 3
             std.sys.Stdio.eprintln("btest: worker pool RSS $pool_rss_kb KiB exceeds --max-pool-rss-mb ${pool_mb(args)}")
         }
-        if run_remaining() == 0 { refusal = 124 }
-        if refusal != 0 {
-            for id in ids { let _ = btest.shim.Shim.proc_kill(-id, 9) }
-        }
+        if refusal == 0 && run_remaining() == 0 { refusal = 124 }
+        if refusal != 0 { stop_pool(pool) }
         let (line, active, completed, total) = btest.progress.sample(state, elapsed_ms / 100)
         let rss_kb = btest.shim.Shim.peak_rss_kb()
         let summary = "$line rss=${rss_kb + pool_rss_kb}KiB"
@@ -91,7 +166,7 @@ fn monitor_run(args: Vec<str>, state: std.sync.Mutex<btest.progress.State>, done
         std.sys.Fs.write_atomic(path, std.bytes.of_str(std.json.encode(h)).view_of()) catch { std.sys.IoError { .. } => continue }
         wrote = true
     }
-    if run_remaining() == 0 { 124 } else { refusal }
+    if refusal == 0 && run_remaining() == 0 { 124 } else { refusal }
 }
 
 fn wait_for_load(args: Vec<str>) needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Clock } {

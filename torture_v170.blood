@@ -1,5 +1,48 @@
 namespace btest.torture
 
+// #1 ignores TERM, #34 starts a subprocess, and #32 reads to EOF. Hold
+// the pipe open after 150 MiB so the reader retains the allocation. The
+// producer and its parent share neither the runner's nor the zygote's group.
+const HOLD_CHILD: str = r#"
+trap '' TERM
+echo "$PPID $$" > worker.pids
+if [ -p payload ]; then
+    exec 3>payload
+    dd if=/dev/zero bs=1048576 count=150 >&3 2>/dev/null
+fi
+exec /bin/sleep 20
+"#
+
+fn tree46(base: T45, name: str, option: str, value: str, expected: u8) -> Result<(), str>
+    needs { btest.shim.Shim, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let c = t45_case(base, name)?
+    let body = DESCENDANT_BODY.replace("/bin/sleep", "/bin/sh").replace("'20'", "'hold.sh'")
+    if value == "60" {
+        let fifo = std.sys.Process.run_status(std.sys.argv_command(["mkfifo", "${c.repo}/payload"]))?
+        if fifo.status != (std.sys.Exit.Code { code: 0 }) { return .Err("cannot create RSS fixture pipe") }
+        body = body.replace("time.sleep(20)", data_assertion("payload").replace("@repo", "."))
+    }
+    t45_write(c, [("tests/test_tree.py", "${IGNORE_TERM_CASE.trim_end()}\n$body\n"), ("hold.sh", HOLD_CHILD.clone())])?
+    let reason = if expected == 124 { "total run timeout" } else { "worker pool RSS" }
+    let result = t45(c, s45(["run", "test_tree", "--engine", "embed", "--no-cache", "--no-vexec", option.clone(), value.clone()], expected, [reason]))?
+    let raw: Option<str> = try std.sys.Fs.read_text("${c.repo}/worker.pids")
+    let ids = (raw ?? "").trim().split(" ")
+    if ids.len() != 2 { return .Err("$name: worker and grandchild did not start: ${raw ?? ""}") }
+    for id in ids {
+        let parsed: Option<i32> = try std.num.parse_i32(id)
+        let pid = parsed ?? 0
+        if pid <= 1 { return .Err("$name: invalid fixture PID") }
+        // Give init time to reap an already dead orphan.
+        for _ in 0u64..20 {
+            if btest.shim.Shim.proc_kill(pid, 0) != 0 { break }
+            t45_pause()?
+        }
+        if btest.shim.Shim.proc_kill(pid, 0) == 0 { return .Err("$name: PID $pid survived $option $value") }
+    }
+    if result is .Err(m) { return .Err(m) }
+    .Ok(())
+}
+
 // Reuse #45's source fixtures verbatim. Only Blood orchestrates the probes.
 fn live46(c: T45) -> Result<(), str> needs { btest.shim.Shim, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let flag = "${c.root}/started"
@@ -57,6 +100,9 @@ fn run_torture_46(exe: str) -> Result<str, str> needs { std.tasks.Tasks, btest.s
         s45(["run", "--against-file", "$root/base.json", "--json"], 1, ["new_failures", "test_red"]),
         s45(["status", "--json"], 0, [r#""running":false"#]),
     ])? is .Err(m) { return .Err(m) }
+    if tree46(base, "fork-rss", "--max-pool-rss-mb", "60", 3)? is .Err(m) { return .Err(m) }
+    if tree46(base, "fork-timeout", "--timeout", "1500ms", 124)? is .Err(m) { return .Err(m) }
+    if tree46(base, "fork-budget", "--max-pool-rss-mb", "1", 3)? is .Err(m) { return .Err(m) }
     if live46(c)? is .Err(m) { return .Err(m) }
     .Ok("JUnit diagnostics, scoped selection, budgets, comparison, recursion and live deadline verified")
 }
