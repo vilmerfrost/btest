@@ -2588,6 +2588,12 @@ BTEST_EXPORT int32_t btest_fd_ftruncate(int32_t fd, int64_t length) {
     return (ftruncate(fd, (off_t)length) == 0) ? 0 : errno;
 }
 
+BTEST_EXPORT int32_t btest_fd_fchmod(int32_t fd, uint32_t mode) {
+    int rc;
+    do { rc = fchmod(fd, (mode_t)mode); } while (rc != 0 && errno == EINTR);
+    return rc == 0 ? 0 : errno;
+}
+
 BTEST_EXPORT int32_t btest_fd_pipe(int32_t *out_rfd, int32_t *out_wfd) {
     int fds[2];
     if (pipe(fds) != 0) return errno;

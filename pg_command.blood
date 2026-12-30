@@ -1,0 +1,172 @@
+namespace btest
+
+// `btest pg compare`: arguments, the built-in SQL and the report. The comparison is in `pg_compare.blood`.
+
+/// SQL that both sides must answer the same way. It runs when no file is given.
+const PG_CORPUS: [(str, str); 6] = [
+    ("types", """
+CREATE TABLE t (id int PRIMARY KEY, name text NOT NULL, big bigint, ok boolean, score double precision, doc jsonb, tag varchar(10));
+INSERT INTO t VALUES (1, 'a', 5000000000, true, 1.5, '{"k": 1}', 'x'), (2, 'b', NULL, false, 0.1, NULL, 'y');
+SELECT id, name, big, ok, score, doc, tag FROM t ORDER BY id;
+SELECT count(*) FROM t WHERE ok;
+SELECT 1 AS one, 'x'::text AS word, NULL::int AS nothing;
+SELECT big AS b, t.id AS i, ok AS o, tag AS g FROM t WHERE id = 2;
+UPDATE t SET score = score + 1 WHERE id = 2 RETURNING id, score;
+DELETE FROM t WHERE id = 99;
+SELECT name FROM t WHERE id IN (1, 2);
+"""),
+    ("errors", """
+CREATE TABLE parent (id int PRIMARY KEY);
+CREATE TABLE child (id int PRIMARY KEY, parent_id int NOT NULL REFERENCES parent(id), n int CHECK (n > 0), u text UNIQUE);
+INSERT INTO parent VALUES (1);
+INSERT INTO child VALUES (1, 1, 5, 'a');
+INSERT INTO child VALUES (1, 1, 5, 'b');
+INSERT INTO child VALUES (2, 1, 5, 'a');
+INSERT INTO child VALUES (2, NULL, 5, 'b');
+INSERT INTO child VALUES (2, 1, 0, 'b');
+INSERT INTO child VALUES (2, 7, 1, 'b');
+SELECT * FROM missing;
+SELECT nope FROM parent;
+DELETE FROM parent WHERE id = 1;
+SELECT id FROM child ORDER BY id;
+"""),
+    ("transactions", """
+CREATE TABLE t (id int PRIMARY KEY);
+BEGIN;
+INSERT INTO t VALUES (1);
+SAVEPOINT s;
+INSERT INTO t VALUES (1);
+SELECT count(*) FROM t;
+ROLLBACK TO SAVEPOINT s;
+INSERT INTO t VALUES (2);
+COMMIT;
+BEGIN;
+DELETE FROM t;
+ROLLBACK;
+SELECT id FROM t ORDER BY id;
+"""),
+    ("roles", """
+CREATE ROLE btest_cmp_reader;
+CREATE TABLE notes (id int PRIMARY KEY, body text);
+INSERT INTO notes VALUES (1, 'x');
+SET ROLE btest_cmp_reader;
+SELECT * FROM notes;
+RESET ROLE;
+GRANT SELECT ON notes TO btest_cmp_reader;
+SET ROLE btest_cmp_reader;
+SELECT current_user, current_schema();
+SELECT id, body FROM notes;
+INSERT INTO notes VALUES (2, 'y');
+RESET ROLE;
+"""),
+    ("row security", """
+CREATE ROLE btest_cmp_tenant;
+CREATE TABLE docs (id int PRIMARY KEY, tenant text NOT NULL);
+INSERT INTO docs VALUES (1, 'a'), (2, 'b'), (3, 'a');
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY mine ON docs USING (tenant = current_setting('app.tenant', true));
+GRANT SELECT, INSERT ON docs TO btest_cmp_tenant;
+SELECT set_config('app.tenant', 'a', false);
+SET ROLE btest_cmp_tenant;
+SELECT id FROM docs ORDER BY id;
+INSERT INTO docs VALUES (4, 'b');
+INSERT INTO docs VALUES (5, 'a');
+RESET ROLE;
+SELECT count(*) FROM docs;
+"""),
+    ("pgvector ranking", """
+CREATE EXTENSION vector;
+CREATE TABLE items (id int PRIMARY KEY, embedding vector(3));
+INSERT INTO items VALUES (1, '[1,0,0]'), (2, '[0,1,0]'), (3, '[0.9,0.1,0]'), (4, '[-1,0,0]');
+SELECT id, embedding <-> '[1,0,0]' AS distance FROM items ORDER BY embedding <-> '[1,0,0]', id;
+SELECT id, embedding <=> '[1,1,0]' AS distance FROM items ORDER BY embedding <=> '[1,1,0]', id LIMIT 2;
+SELECT id, embedding <#> '[1,2,3]' AS score FROM items ORDER BY embedding <#> '[1,2,3]', id;
+SELECT id, embedding FROM items ORDER BY id;
+INSERT INTO items VALUES (5, '[1,2]');
+"""),
+]
+
+/// The arguments that are no flags, after `pg compare`.
+fn pg_paths(args: Vec<str>) -> Vec<str> {
+    let takes = Set.new<str>()
+    for line in flag_table("pg").lines() {
+        let (names, value, _) = parse_flag_line(line)
+        if !value.is_empty() { for n in names { let _ = takes.insert(n.clone()) } }
+    }
+    let out: Vec<str> = []
+    let i: u64 = 2
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if !a.starts_with("-") { out.push(a) } else if takes.contains(a) { i += 1 }
+    }
+    out
+}
+
+fn collect_sql(path: str, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    if btest.discover.path_kind(path) != .Dir { out.push(path.clone()); return }
+    if depth > 16 { return }
+    let names: Vec<str> = []
+    for e in (std.sys.Fs.list(path) catch { std.sys.IoError { .. } => return }) { if !e.name.starts_with(".") { names.push(e.name.clone()) } }
+    names.sort()
+    for n in names {
+        let p = std.path.join(path, n)
+        if n.ends_with(".sql") || btest.discover.path_kind(p) == .Dir { collect_sql(p, depth + 1, mut out) }
+    }
+}
+
+fn compare_text(r: btest.pg.CompareReport) -> str {
+    let out = "btest pg compare (simulator, ${r.server}): ${r.compared} of ${r.statements} statements in ${r.files} files agree\n"
+    for d in r.divergences {
+        out.push("DIVERGES ${d.file}:${d.line} ${d.kind}\n  ${btest.agent_output.clip_middle(d.statement.replace("\n", " "), 300, "")}\n  real: ${d.real}\n  sim:  ${d.simulator}\n")
+    }
+    for n in r.not_compared { out.push("NOT COMPARED ${n.file}:${n.line} ${n.statements} statements from here on: ${n.reason}\n") }
+    for d in r.divergences {
+        if !d.repro.is_empty() { out.push("\n--- shrunk repro ---\n${d.repro}--- end ---\n") }
+    }
+    out
+}
+
+/// Exit 0: no difference, 1: a difference, 2: no verdict, 5: nothing was compared.
+fn cmd_pg(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    if args.len() < 2 || args[1] != "compare" {
+        std.sys.Stdio.eprintln("btest pg: the first argument must be `compare`: btest pg compare [FILE.sql|DIR...]")
+        return 2
+    }
+    let mode = find_flag(args, "--postgres") ?? ""
+    let dsn = match resolve_pg_dsn_args(args, false) {
+        .Ok(d) => d,
+        .Err(why) => { std.sys.Stdio.eprintln("btest pg compare: $why"); return 2 }
+    }
+    let files: Vec<btest.pg.SqlFile> = []
+    let paths: Vec<str> = []
+    for p in pg_paths(args) { collect_sql(p, 0, mut paths) }
+    for p in paths {
+        let text = std.sys.Fs.read_text(p) catch { _e => { std.sys.Stdio.eprintln("btest pg compare: cannot read $p"); return 2 } }
+        files.push(btest.pg.SqlFile { name: p.clone(), text })
+    }
+    if pg_paths(args).is_empty() { for (name, text) in PG_CORPUS { files.push(btest.pg.SqlFile { name: "built-in $name", text: text.clone() }) } }
+    if files.is_empty() { std.sys.Stdio.eprintln("btest pg compare: no .sql files there"); return 5 }
+    let tmp = std.r#test.TempDir.with_prefix("btest-pg-cmp-") catch { _e => { std.sys.Stdio.eprintln("btest pg compare: no temporary directory"); return 2 } }
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let result: Result<btest.pg.CompareReport, str> = if !dsn.is_empty() {
+        btest.pg.compare_files(btest.pg.Target { dsn, shared: true }, files, tmp.path())
+    } else {
+        match btest.pg_server.start(if mode.is_empty() { "auto" } else { mode }, cache_dir_of(args)) {
+            .Err(why) => .Err(why),
+            .Ok(server) => {
+                defer btest.pg_server.PgServer.stop(move server)
+                btest.pg.compare_files(btest.pg.Target { dsn: server.dsn.clone(), shared: false }, files, tmp.path())
+            }
+        }
+    }
+    let report = match result {
+        .Ok(r) => r,
+        .Err(why) => { std.sys.Stdio.eprintln("btest pg compare: $why"); return 2 }
+    }
+    if find_flag(args, "--repro") is .Some(path) && !report.divergences.is_empty() {
+        std.sys.write_text(path, report.divergences[0].repro) catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("btest pg compare: cannot write $path"); return 2 } }
+    }
+    std.sys.Stdio.write_out(if has_flag(args, "--json") { "${std.json.encode(report)}\n" } else { compare_text(report) })?
+    if !report.divergences.is_empty() { 1 } else if report.compared == 0 { 5 } else { 0 }
+}

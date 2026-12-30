@@ -1,0 +1,526 @@
+namespace btest.pg
+
+// `btest pg compare`: the same SQL on the loopback simulator and on a real PostgreSQL. A difference means
+// that a test can be green on the simulator and red in production, or the other way round.
+
+/// One statement of a file, as written there.
+struct SqlStmt { text: str, line: u64 }
+
+/// Splits at each `;` outside of quotes, comments and dollar strings.
+fn split_sql(sql: str) -> Vec<SqlStmt> {
+    let out: Vec<SqlStmt> = []
+    let n = sql.len()
+    let i: u64 = 0
+    let line: u64 = 1
+    // Where the statement starts: at its first byte that is neither space nor comment.
+    let start: Option<u64> = .None
+    let start_line: u64 = 1
+    while i <= n {
+        let c = if i < n { sql.byte(i) } else { ';' }
+        let end = i + 1
+        if c == ';' {
+            if start is .Some(s) { out.push(SqlStmt { text: sql[s..i].trim().clone(), line: start_line }) }
+            start = .None
+        } else if c == '-' && i + 1 < n && sql.byte(i + 1) == '-' {
+            end = sim_find(sql, i, "\n") ?? n
+        } else if c == '/' && i + 1 < n && sql.byte(i + 1) == '*' {
+            // PostgreSQL nests these.
+            let depth: u64 = 1
+            end = i + 2
+            while end < n && depth > 0 {
+                if sql[end..n].starts_with("*/") { depth -= 1; end += 2 }
+                else if sql[end..n].starts_with("/*") { depth += 1; end += 2 }
+                else { end += 1 }
+            }
+        } else if c != ' ' && c != '\n' && c != '\t' && c != '\r' {
+            if start.is_none() { start = .Some(i); start_line = line }
+            let word_before = i > 0 && sim_word_byte(sql.byte(i - 1))
+            if c == '\'' {
+                let esc = i > 0 && (sql.byte(i - 1) == 'E' || sql.byte(i - 1) == 'e') && !(i > 1 && sim_word_byte(sql.byte(i - 2)))
+                end = sim_quoted_end(sql, i, '\'', esc) ?? n
+            } else if c == '"' {
+                end = sim_quoted_end(sql, i, '"', false) ?? n
+            } else if c == '$' && !word_before && i + 1 < n && !(sql.byte(i + 1) >= '0' && sql.byte(i + 1) <= '9') {
+                if sim_find(sql, i + 1, "$") is .Some(close) {
+                    let tag = sql[i..(close + 1)].clone()
+                    end = if sim_find(sql, close + 1, tag) is .Some(e) { e + tag.len() } else { n }
+                }
+            }
+        }
+        while i < end { if i < n && sql.byte(i) == '\n' { line += 1 }; i += 1 }
+    }
+    out
+}
+
+/// What one server answered.
+struct Step {
+    cols: Vec<PgColumn>
+    rows: Vec<Vec<PgVal>>
+    tag: str
+    /// "" when the statement worked.
+    code: str
+    message: str
+    tx: u8
+}
+
+pub struct Target {
+    pub dsn: str
+    /// Other people use this server: it may hold roles and settings that a fixture must not change.
+    pub shared: bool
+}
+
+const VOLATILE: str = " now current_timestamp localtimestamp current_time localtime current_date clock_timestamp statement_timestamp transaction_timestamp random gen_random_uuid uuid_generate_v4 uuidv7 pg_backend_pid txid_current pg_current_xact_id "
+
+fn words(sql: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if sim_lex(sql) is .Ok(toks) { for t in toks { if t.kind == SqlKind.Word { out.push(t.val.clone()) } } }
+    out
+}
+
+fn is_volatile(sql: str) -> bool {
+    for w in words(sql) { if VOLATILE.contains(" $w ") { return true } }
+    false
+}
+
+/// A statement that no plain query message can carry.
+fn not_a_query(sql: str) -> Option<str> {
+    if sql.starts_with("\\") { return .Some("psql command") }
+    let w = words(sql)
+    if !w.is_empty() && w[0] == "copy" { return .Some("COPY") }
+    .None
+}
+
+/// Statements that reach beyond the temporary database of the comparison.
+fn cluster_statement(sql: str, own_roles: Vec<str>) -> Option<str> {
+    let w = words(sql)
+    let first = if w.is_empty() { "" } else { w[0].clone() }
+    let second = if w.len() < 2 { "" } else { w[1].clone() }
+    let roles = second == "role" || second == "user" || second == "group"
+    if (first == "alter" || first == "drop") && roles {
+        // `ALTER ROLE own ...` is fine: the comparison made that role and drops it again.
+        for r in own_roles { if sql.lower().contains(r) { return .None } }
+        return .Some("$first $second")
+    }
+    if (first == "create" || first == "alter" || first == "drop") && (second == "database" || second == "tablespace" || second == "system" || second == "subscription") { return .Some("$first $second") }
+    if first == "load" || first == "checkpoint" { return .Some(first) }
+    for one in ["pg_terminate_backend", "pg_cancel_backend", "pg_reload_conf", "pg_rotate_logfile", "pg_read_file", "pg_write_file", "lo_export", "dblink"] {
+        if w.contains(one) { return .Some(one.clone()) }
+    }
+    if first == "do" || w.contains("function") || w.contains("procedure") {
+        // Dynamic SQL in a body can do all of the above.
+        let body = sql.lower()
+        for one in [" role ", " user ", " database ", "alter system", "execute"] { if body.contains(one) { return .Some("a code block with '${one.trim()}'") } }
+    }
+    .None
+}
+
+fn created_roles(stmts: Vec<SqlStmt>) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in stmts {
+        let .Ok(t) = sim_lex(s.text) else { continue }
+        if t.len() > 2 && sim_is(t, 0, "create") && sim_is_any(t, 1, ["role", "user", "group"]) && !out.contains(t[2].val) { out.push(t[2].val.clone()) }
+    }
+    out
+}
+
+fn step_of(answer: Result<PgQueryResult, PgError>, tx: u8) -> Step {
+    match answer {
+        .Ok(r) => Step { cols: r.columns.clone(), rows: r.rows.clone(), tag: r.command_tag.clone(), code: "", message: "", tx },
+        .Err(e) => Step { cols: [], rows: [], tag: "", code: e.sqlstate.clone(), message: e.message.clone(), tx },
+    }
+}
+
+/// Runs the statements on one connection. Stops when the connection is gone.
+fn run_steps(dsn: PgDsn, prepare: Vec<str>, stmts: Vec<SqlStmt>) -> Result<Vec<Step>, str> needs { btest.shim.Shim, std.sys.Net } {
+    match PgConn.connect(dsn, true) {
+        .Err(e) => .Err("${e.sqlstate} ${e.message}"),
+        .Ok(conn) => {
+            defer PgConn.close(move conn)
+            for sql in prepare { if conn.simple_query(sql) is .Err(e) { return .Err("$sql: ${e.sqlstate} ${e.message}") } }
+            let out: Vec<Step> = []
+            for s in stmts {
+                let answer = conn.simple_query(s.text)
+                out.push(step_of(answer, conn.tx_status))
+                if conn.closed { break }
+            }
+            .Ok(out)
+        }
+    }
+}
+
+struct Lab {
+    dsn: PgDsn
+    shared: bool
+    /// Holds the files of the simulator.
+    dir: str
+    runs: u64
+}
+
+fn Lab.simulate(mut lab: Lab, stmts: Vec<SqlStmt>) -> Result<Vec<Step>, str> needs { btest.shim.Shim, std.sys.Fs, std.sys.Net, std.tasks.Tasks } {
+    lab.runs += 1
+    let data = "${lab.dir}/sim${lab.runs}"
+    if (try std.sys.Fs.make_dir_all(data)) is .Err(_) { return .Err("cannot write to ${lab.dir}") }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) catch { std.sys.IoError { .. } => return .Err("cannot listen on localhost") }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener) catch { std.sys.IoError { .. } => return .Err("cannot listen on localhost") }
+    // The same user and database names, so that `current_user` and `current_database()` agree.
+    let cfg = LoopbackPgConfig { user: lab.dsn.user.clone(), password: "btest", data_dir: data.clone(), max_connections: 1 }
+    let dsn = PgDsn { host: "127.0.0.1", port, user: lab.dsn.user.clone(), password: "btest", database: "btest_cmp", unix_socket: "" }
+    let out: Result<Vec<Step>, str> = .Err("not run")
+    scope {
+        let server = fork { serve_loopback_pg(listener, cfg) }
+        out = run_steps(dsn, [], stmts)
+        std.tasks.Task.join_ok(move server)
+    }
+    let _removed: Result<(), std.sys.IoError> = try std.sys.Fs.remove_tree(data)
+    if out is .Err(e) { return .Err("simulator: $e") }
+    out
+}
+
+fn Lab.admin(lab: Lab, sqls: Vec<str>) -> Result<(), str> needs { btest.shim.Shim, std.sys.Net } {
+    btest.pg_server.run_admin(lab.dsn, sqls)
+}
+
+/// A new database for each run. Roles belong to the whole server, so they go as well.
+fn Lab.real(mut lab: Lab, stmts: Vec<SqlStmt>, roles: Vec<str>) -> Result<Vec<Step>, str> needs { btest.shim.Shim, std.sys.Net } {
+    lab.runs += 1
+    // The name is the same on both sides. A private server has no other user of it.
+    let name = if lab.shared { "btest_cmp_${btest.shim.Shim.proc_getpid()}_${lab.runs}" } else { "btest_cmp" }
+    lab.admin(["CREATE DATABASE \"$name\" TEMPLATE template0"])?
+    let out = run_steps(dsn_with_database(lab.dsn, name), ["SET TIME ZONE 'UTC'", "SET client_min_messages = error", "SET statement_timeout = '30s'"], stmts)
+    let clean: Vec<str> = ["DROP DATABASE IF EXISTS \"$name\" WITH (FORCE)"]
+    for r in roles { clean.push("DROP ROLE IF EXISTS ${sim_ident(r)}") }
+    lab.admin(clean)?
+    if out is .Err(e) { return .Err("real server: $e") }
+    out
+}
+
+fn close_to(a: f64, b: f64) -> bool {
+    if a == b || (a != a && b != b) { return true }
+    let gap = std.f64.abs(a - b)
+    gap <= 0.000001 * std.num.max(std.f64.abs(a), std.f64.abs(b))
+}
+
+/// Typed equality. `loose`: the file fills columns with times or random IDs.
+fn same_val(a: PgVal, b: PgVal, loose: bool) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Bool(x), .Bool(y)) => x == y,
+        (.Int(x), .Int(y)) => x == y,
+        (.Float(x), .Float(y)) => close_to(x, y),
+        (.Numeric(x), .Numeric(y)) => x == y,
+        (.Text(x), .Text(y)) => x == y,
+        (.JsonText(x), .JsonText(y)) => {
+            // Python sees the value and not its spaces.
+            let p: Option<std.json.Value> = try std.json.decode<std.json.Value>(x)
+            let q: Option<std.json.Value> = try std.json.decode<std.json.Value>(y)
+            x == y || p is .Some(v) && q is .Some(w) && std.json.encode(v) == std.json.encode(w)
+        }
+        (.Bytea(x), .Bytea(y)) => x == y,
+        (.Uuid(x), .Uuid(y)) => loose || x == y,
+        (.Date(x), .Date(y)) => loose || x == y,
+        (.Timestamp(x), .Timestamp(y)) => loose || x == y,
+        (.Array(x), .Array(y)) => x.len() == y.len() && (for i in 0u64..x.len() { if !same_val(x[i], y[i], loose) { break false } } else { true }),
+        _ => false,
+    }
+}
+
+fn same_row(a: Vec<PgVal>, b: Vec<PgVal>, loose: bool) -> bool {
+    a.len() == b.len() && (for i in 0u64..a.len() { if !same_val(a[i], b[i], loose) { break false } } else { true })
+}
+
+/// The first real row that the simulator lacks, or the first one that it has too much.
+fn unmatched_row(sim: Vec<Vec<PgVal>>, real: Vec<Vec<PgVal>>, loose: bool) -> (Option<u64>, Option<u64>) {
+    let used = Vec.filled<bool>(sim.len(), false)
+    let missing: Option<u64> = .None
+    // Rows that agree in place cost nothing. Only the others are searched.
+    for i in 0u64..std.num.min(sim.len(), real.len()) { if same_row(sim[i], real[i], loose) { used[i] = true } }
+    let first = used.clone()
+    for i in 0u64..real.len() {
+        if i < first.len() && first[i] { continue }
+        let hit = for k in 0u64..sim.len() { if !used[k] && same_row(sim[k], real[i], loose) { used[k] = true; break true } } else { false }
+        if !hit && missing.is_none() { missing = .Some(i) }
+    }
+    let extra = for k in 0u64..used.len() { if !used[k] { break Option<u64>.Some(k) } } else { Option<u64>.None }
+    (missing, extra)
+}
+
+fn show_val(v: PgVal) -> str {
+    match v {
+        .Null => "NULL", .Bool(b) => if b { "true" } else { "false" }, .Int(n) => "$n", .Float(f) => "$f",
+        .Numeric(s) => s.clone(), .Text(s) => sim_quote(s), .JsonText(s) => s.clone(), .Bytea(b) => "\\x${std.enc.hex_str(b.view_of())}",
+        .Uuid(s) => s.clone(), .Date(s) => s.clone(), .Timestamp(s) => s.clone(),
+        .Array(xs) => { let out: Vec<str> = []; for x in xs { out.push(show_val(x)) }; "[${std.text.join(out, ", ")}]" }
+    }
+}
+
+fn show_row(r: Vec<PgVal>) -> str {
+    let out: Vec<str> = []
+    for v in r { out.push(show_val(v)) }
+    btest.agent_output.clip_middle("(${std.text.join(out, ", ")})", 300, "")
+}
+
+@derive(Eq)
+struct Diff { kind: str, real: str, sim: str }
+
+fn show_code(s: Step) -> str { if s.code.is_empty() { "no error (${s.tag})" } else { "${s.code} ${s.message}" } }
+
+/// `ORDER BY` of the outermost query.
+fn order_by(toks: Vec<SqlTok>) -> Option<(u64, u64)> {
+    let depth: u64 = 0
+    let at: Option<u64> = .None
+    for i in 0u64..toks.len() {
+        if sim_is_op(toks, i, "(") { depth += 1 }
+        if sim_is_op(toks, i, ")") && depth > 0 { depth -= 1 }
+        if depth > 0 { continue }
+        if sim_is(toks, i, "order") && sim_is(toks, i + 1, "by") { at = .Some(i + 2); continue }
+        if at is .Some(a) && sim_is_any(toks, i, ["limit", "offset", "fetch", "for"]) { return .Some((a, i)) }
+    }
+    if at is .Some(a) { .Some((a, toks.len())) } else { .None }
+}
+
+fn show_tx(b: u8) -> str { if b == 'T' { "in a transaction" } else if b == 'E' { "in a failed transaction" } else { "no transaction" } }
+
+fn heads(s: Step, types: bool) -> str {
+    let out: Vec<str> = []
+    // An extension type has a different OID in each database.
+    for c in s.cols { out.push(if types { "${c.name} ${if c.oid >= 16384 { 25 } else { c.oid }}" } else { c.name.clone() }) }
+    std.text.join(out, ", ")
+}
+
+fn first_diff(stmt: str, sim: Step, real: Step, loose: bool) -> Option<Diff> {
+    if sim.code != real.code { return .Some(Diff { kind: "sqlstate", real: show_code(real), sim: show_code(sim) }) }
+    if sim.tx != real.tx { return .Some(Diff { kind: "transaction state", real: show_tx(real.tx), sim: show_tx(sim.tx) }) }
+    if !real.code.is_empty() { return .None }
+    for types in [false, true] {
+        let a = heads(real, types)
+        let b = heads(sim, types)
+        if a != b { return .Some(Diff { kind: if types { "column types (name and type OID)" } else { "column names" }, real: a, sim: b }) }
+    }
+    if sim.rows.len() != real.rows.len() { return .Some(Diff { kind: "row count", real: "${real.rows.len()} rows", sim: "${sim.rows.len()} rows" }) }
+    if is_volatile(stmt) { return .None }
+    let (missing, extra) = unmatched_row(sim.rows, real.rows, loose)
+    if missing.is_some() || extra.is_some() {
+        let got = if extra is .Some(k) { show_row(sim.rows[k]) } else { "no such row" }
+        return .Some(Diff { kind: "row values", real: show_row(real.rows[missing ?? 0]), sim: got })
+    }
+    if sim_lex(stmt) is .Ok(toks) && order_by(toks).is_some() {
+        for i in 0u64..real.rows.len() {
+            if !same_row(sim.rows[i], real.rows[i], loose) {
+                return .Some(Diff { kind: "row order", real: "row ${i + 1} is ${show_row(real.rows[i])}", sim: "row ${i + 1} is ${show_row(sim.rows[i])}" })
+            }
+        }
+    }
+    if sim.tag != real.tag { return .Some(Diff { kind: "command tag", real: real.tag.clone(), sim: sim.tag.clone() }) }
+    .None
+}
+
+/// Rows that tie on ORDER BY come in any order. The real server ranks them; within a rank the order is free.
+fn Lab.only_ties(mut lab: Lab, stmts: Vec<SqlStmt>, roles: Vec<str>, sim: Step, loose: bool) -> Result<bool, str> needs { btest.shim.Shim, std.sys.Net } {
+    let last = stmts[stmts.len() - 1].text
+    let .Ok(toks) = sim_lex(last) else { return .Ok(false) }
+    let .Some((a, b)) = order_by(toks) else { return .Ok(false) }
+    if !sim_is(toks, 0, "select") { return .Ok(false) }
+    let ranked = stmts.clone()
+    ranked[ranked.len() - 1].text = "SELECT dense_rank() OVER (ORDER BY ${sim_render(sim_slice(toks, a, b))}) AS btest_rank, ${sim_render(sim_slice(toks, 1, toks.len()))}"
+    let steps = lab.real(ranked, roles)?
+    if steps.len() != stmts.len() { return .Ok(false) }
+    let real = steps[steps.len() - 1].rows.clone()
+    if !steps[steps.len() - 1].code.is_empty() || real.len() != sim.rows.len() { return .Ok(false) }
+    let i: u64 = 0
+    while i < real.len() {
+        let end = i + 1
+        while end < real.len() && same_val(real[end][0], real[i][0], false) { end += 1 }
+        let group: Vec<Vec<PgVal>> = []
+        for r in real[i..end] { group.push(r[1..r.len()].to_vec()) }
+        if unmatched_row(sim.rows[i..end].to_vec(), group, loose).0.is_some() { return .Ok(false) }
+        i = end
+    }
+    .Ok(true)
+}
+
+struct FileResult {
+    compared: u64
+    /// Why the rest of the file was not compared.
+    stopped: str
+    at: u64
+    diff: Option<Diff>
+}
+
+/// Compares up to the first difference, or up to a statement that one side cannot run.
+fn Lab.compare(mut lab: Lab, stmts: Vec<SqlStmt>) -> Result<FileResult, str> needs { btest.shim.Shim, std.sys.Fs, std.sys.Net, std.tasks.Tasks } {
+    let out = FileResult { compared: 0, stopped: "", at: 0, diff: .None }
+    let usable = stmts.clone()
+    for i in 0u64..stmts.len() {
+        if not_a_query(stmts[i].text) is .Some(why) { usable = stmts[0..i].to_vec(); out.stopped = why; out.at = i; break }
+    }
+    if usable.is_empty() { return .Ok(out) }
+    let roles = created_roles(usable)
+    let sim = lab.simulate(usable)?
+    for i in 0u64..sim.len() {
+        if sim[i].code == "0A000" && sim[i].message.starts_with("btest loopback Postgres") {
+            out.stopped = sim[i].message[24..sim[i].message.len()].trim().clone()
+            out.at = i
+            usable = usable[0..i].to_vec()
+            break
+        }
+    }
+    if usable.is_empty() { return .Ok(out) }
+    let real = lab.real(usable, roles)?
+    let loose = false
+    for i in 0u64..usable.len() {
+        if i >= sim.len() || i >= real.len() { return .Err("a server closed the connection at line ${usable[i].line}") }
+        if real[i].message.starts_with("extension \"") && real[i].message.contains("is not available") {
+            out.stopped = "the real server has no ${real[i].message}"
+            out.at = i
+            return .Ok(out)
+        }
+        loose = loose || is_volatile(usable[i].text)
+        if first_diff(usable[i].text, sim[i], real[i], loose) is .Some(d) {
+            if d.kind != "row order" || !lab.only_ties(usable[0..(i + 1)].to_vec(), roles, sim[i], loose)? {
+                out.diff = .Some(d)
+                out.at = i
+                out.stopped = ""
+                return .Ok(out)
+            }
+        }
+        out.compared += 1
+    }
+    .Ok(out)
+}
+
+/// Whether the last statement still differs in the same way, and nothing before it does.
+fn Lab.still(mut lab: Lab, stmts: Vec<SqlStmt>, kind: str) -> Result<bool, str> needs { btest.shim.Shim, std.sys.Fs, std.sys.Net, std.tasks.Tasks } {
+    let r = lab.compare(stmts)?
+    .Ok(r.at + 1 == stmts.len() && r.diff is .Some(d) && d.kind == kind)
+}
+
+const SHRINK_LIMIT: u64 = 400
+
+/// Drops statements, then rows of `INSERT ... VALUES`, while the difference stays.
+fn Lab.shrink(mut lab: Lab, stmts: Vec<SqlStmt>, kind: str) -> Result<Vec<SqlStmt>, str> needs { btest.shim.Shim, std.sys.Fs, std.sys.Net, std.tasks.Tasks } {
+    let best = stmts.clone()
+    let limit = lab.runs + SHRINK_LIMIT
+    let size = std.num.max(best.len() / 2, 1)
+    loop {
+        let smaller = false
+        let i: u64 = 0
+        while i + 1 < best.len() && lab.runs < limit {
+            let end = std.num.min(i + size, best.len() - 1)
+            let tried = best[0..i].to_vec()
+            for s in best[end..best.len()] { tried.push(s.clone()) }
+            if lab.still(tried, kind)? { best = tried; smaller = true } else { i = end }
+        }
+        if size == 1 && !smaller { break }
+        if lab.runs >= limit { break }
+        size = std.num.max(size / 2, 1)
+    }
+    for i in 0u64..best.len() {
+        let k: u64 = 0
+        while lab.runs < limit {
+            let .Some(less) = without_row(best[i].text, k) else { break }
+            let tried = best.clone()
+            tried[i].text = less
+            if lab.still(tried, kind)? { best = tried } else { k += 1 }
+        }
+    }
+    .Ok(best)
+}
+
+/// `INSERT ... VALUES (1), (2)` without its row `k`. Nothing when there is no such row or no other one.
+fn without_row(sql: str, k: u64) -> Option<str> {
+    let .Ok(t) = sim_lex(sql) else { return .None }
+    if !sim_is(t, 0, "insert") { return .None }
+    let .Some(v) = sim_depth0(t, ["values"]) else { return .None }
+    let rows: Vec<(u64, u64)> = []
+    let i = v + 1
+    while sim_is_op(t, i, "(") {
+        let e = sim_close(t, i)
+        rows.push((i, e + 1))
+        i = e + 1
+        if !sim_is_op(t, i, ",") { break }
+        i += 1
+    }
+    if rows.len() < 2 || k >= rows.len() { return .None }
+    let (a, b) = if k + 1 < rows.len() { (rows[k].0, rows[k + 1].0) } else { (rows[k - 1].1, rows[k].1) }
+    .Some(sim_render(sim_replace(t, a, b, [])).trim().clone())
+}
+
+@derive(std.Json)
+pub struct Divergence {
+    pub file: str
+    pub line: u64
+    pub statement: str
+    pub kind: str
+    pub real: str
+    pub simulator: str
+    /// A complete SQL file. Only the first divergence of a run gets one.
+    pub repro: str
+}
+
+@derive(std.Json)
+pub struct NotCompared { pub file: str, pub line: u64, pub statements: u64, pub reason: str }
+
+@derive(std.Json)
+pub struct CompareReport {
+    pub server: str
+    pub files: u64
+    pub statements: u64
+    pub compared: u64
+    pub divergences: Vec<Divergence>
+    pub not_compared: Vec<NotCompared>
+}
+
+fn comment_of(text: str) -> str { text.replace("\n", "\n--       ") }
+
+fn repro_text(stmts: Vec<SqlStmt>, file: str, d: Diff, server: str) -> str {
+    let out = "-- btest pg compare: the simulator and PostgreSQL disagree on the ${d.kind} of the last statement.\n"
+    out.push("-- From $file, line ${stmts[stmts.len() - 1].line}. Run: btest pg compare THIS_FILE --postgres auto\n")
+    out.push("-- real: ${comment_of(d.real)}\n--       ($server)\n-- sim:  ${comment_of(d.sim)}\n\n")
+    for s in stmts { out.push("${s.text};\n") }
+    out
+}
+
+pub struct SqlFile { pub name: str, pub text: str }
+
+pub fn compare_files(target: Target, files: Vec<SqlFile>, dir: str) -> Result<CompareReport, str>
+    needs { btest.shim.Shim, std.sys.Fs, std.sys.Net, std.tasks.Tasks } {
+    let dsn = parse_pg_dsn(target.dsn)?
+    let lab = Lab { dsn, shared: target.shared, dir: dir.clone(), runs: 0 }
+    let version = run_steps(lab.dsn, [], [SqlStmt { text: "SHOW server_version", line: 1 }])?
+    if version[0].rows.is_empty() { return .Err("the real server gave no version") }
+    let server = if version[0].rows[0][0] is .Text(v) { "PostgreSQL $v" } else { "PostgreSQL" }
+    let out = CompareReport { server, files: files.len(), statements: 0, compared: 0, divergences: [], not_compared: [] }
+    for f in files {
+        let stmts = split_sql(f.text)
+        out.statements += stmts.len()
+        if stmts.is_empty() { continue }
+        let roles = created_roles(stmts)
+        if target.shared {
+            for s in stmts {
+                if cluster_statement(s.text, roles) is .Some(what) { return .Err("${f.name}:${s.line}: $what reaches beyond the test database, so it does not run on --pg-dsn. Use --postgres auto") }
+            }
+            for r in roles {
+                let there = run_steps(lab.dsn, [], [SqlStmt { text: "SELECT 1 FROM pg_roles WHERE rolname = ${sim_quote(r)}", line: 1 }])?
+                if !there[0].rows.is_empty() { return .Err("${f.name}: the role $r is already on the server, and the comparison would drop it. Use --postgres auto") }
+            }
+        }
+        let r = match lab.compare(stmts) { .Ok(r) => r, .Err(why) => return .Err("${f.name}: $why") }
+        out.compared += r.compared
+        if !r.stopped.is_empty() { out.not_compared.push(NotCompared { file: f.name.clone(), line: stmts[r.at].line, statements: stmts.len() - r.at, reason: r.stopped.clone() }) }
+        let .Some(d) = r.diff else { continue }
+        let upto = stmts[0..(r.at + 1)].to_vec()
+        let repro = ""
+        if out.divergences.is_empty() {
+            let small = lab.shrink(upto, d.kind)?
+            // The shrunk file has its own rows.
+            let again = lab.compare(small)?
+            repro = repro_text(small, f.name, again.diff ?? d, out.server)
+        }
+        out.divergences.push(Divergence {
+            file: f.name.clone(), line: stmts[r.at].line, statement: stmts[r.at].text.clone(), kind: d.kind.clone(),
+            real: d.real.clone(), simulator: d.sim.clone(), repro,
+        })
+    }
+    .Ok(out)
+}

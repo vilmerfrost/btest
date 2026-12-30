@@ -1,9 +1,16 @@
 # btest Status
 
-- **Version:** `1.5.8`
-- **Toolchain:** Blood `0.0.26` + `bsqlite 0.1.0` + `regex 0.1.0` + `watch 0.1.0` + `btelemetry 0.1.0`
+- **Version:** `1.6.0`
+- **Toolchain:** Blood `0.0.28` + `bsqlite 0.1.0` + `regex 0.1.0` + `watch 0.1.0` + `btelemetry 0.2.0`
 - **Checks & lint:** `blood check` passed, `blood lint` reported zero findings and `blood build --release` succeeded on macOS arm64 and Linux x86_64.
-- **Unit tests:** `119/119` passed on both hosts, including the `bpython` tests.
+- **Unit tests:** `136/136` passed on both hosts, including the `bpython` tests.
+- **v1.6.0** moves to Blood `0.0.28` and adds failure selection, order bisection, change explanations, disposable PostgreSQL servers, a simulator comparison and Linux runs on Boat:
+  - **Failures and order (`last_failed.blood`, `cache_failed.blood`, `bisect.blood`):** `--lf`, `--ff` and `--bisect-order`. A suite of 131 tests needs 12 warm runs to name the polluter (`0.09 s` for `run`, `0.69 s` for `pytest` on Linux). A green run of a repository without recorded failures does not open SQLite, which saves about 4 MB of peak memory.
+  - **Changes (`affected.blood`):** `btest affected --explain` names the import path, the fixture or the data file behind each selected test.
+  - **PostgreSQL (`pg_server.blood`, `pg_compare.blood`, `pg_command.blood`):** `--postgres auto|local|docker`, `--pg-env` and `btest pg compare`. A local server is ready in about `0.45 s` cold and `0.1 s` to `0.2 s` with a template. The built-in SQL agrees with PostgreSQL 16 in 68 of 68 statements. The comparison found that the simulator did not enforce foreign keys, so a violation could pass there. It does now, and aliased columns have the right types.
+  - **Boat (`boat.blood`):** `--boat` runs one sandbox per shard and deletes them all, also after SIGKILL. Exit `3` means no verdict. Live runs from macOS showed a sporadic `404` for a new sandbox; only such a refused command is sent again.
+  - **VM and interface:** native `os.fchmod` in `bpy` with a CPython parity test, `--python` before the command, `elapsed=` and `engine=` in `--compact`, and linear instead of quadratic reads from `bpython` workers.
+  - Torture #45 covers all of this. Both hosts passed `45/45` torture checks and caught `50/50` mutations; `bsynth scan` found 0 hazards. Linux used `blood-linux-028-services` with PostgreSQL 16 and with `bpython` built in the sandbox.
 - **v1.5.8** adds C3 method resolution, abstract method checks, ties-to-even rounding, grouped numeric formatting and fallback for missing standard library features. `run` confirms red VM results in `auto` and schedules independent modules across workers. Source imports avoid unnecessary directory scans.
   - The cache tracks fixture imports, plugin sources, chained attribute use, additional runtime files and pytest database settings. Cache rows and packs preserve skip counts. Both runners skip cache lookups and pass writes with `--no-cache`.
   - Torture #44 covers recursive discovery, VM parity, stale passes, grouped skips, compact JSON and node ID hints.

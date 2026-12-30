@@ -1,0 +1,573 @@
+namespace btest
+
+// `--bisect-order`: which earlier test makes a later one fail. Each probe starts from the same clean, warm
+// interpreter: CPython through `os.fork()`, or a new Blood VM when pytest is not installed.
+
+fn bisect_driver_source() -> str {
+    let out = btest.vexec.loader_source()
+    out.push(r##"
+import json, os, select, signal, sys, tempfile
+
+CFG = json.loads(sys.stdin.readline())
+REPO, FILES = CFG["repo"], CFG["files"]
+os.chdir(REPO)
+_EXIT, _MAIN = os._exit, os.getpid()
+
+
+def _key(test):
+    return type(test).__qualname__ + "." + test._testMethodName
+
+
+def _flat(suite):
+    for item in suite:
+        if isinstance(item, unittest.TestCase):
+            yield item
+        elif item is not None:
+            yield from _flat(item)
+
+
+class _Result(unittest.TestResult):
+    def __init__(self, name, tests, emit):
+        super().__init__()
+        self.name, self.tests, self.emit, self.state, self.done = name, tests, emit, None, []
+
+    def startTest(self, test):
+        super().startTest(test)
+        self.state = ["pass", ""]
+        self.emit("s", self.name + "::" + _key(test))
+
+    def stopTest(self, test):
+        super().stopTest(test)
+        self.done.append(test)
+        self.emit("e", self.name + "::" + _key(test), *self.state)
+
+    def _set(self, test, status, detail):
+        if isinstance(test, unittest.TestCase):
+            self.state = [status, detail]
+            return
+        # A class or module fixture: `setUpClass (pkg.mod.Class)`.
+        what, _, owner = test.id().partition(" (")
+        hit = [t for t in self.tests if "Module" in what or unittest.util.strclass(type(t)) == owner[:-1]]
+        hit = [t for t in self.done if t in hit][-1:] if what.startswith("tearDown") else [t for t in hit if t not in self.done]
+        for t in hit:
+            self.done.append(t)
+            self.emit("e", self.name + "::" + _key(t), status, what + ": " + detail)
+
+    def addError(self, test, err):
+        self._set(test, "error", self._exc_info_to_string(err, test))
+
+    def addFailure(self, test, err):
+        self._set(test, "fail", self._exc_info_to_string(err, test))
+
+    def addSubTest(self, test, subtest, err):
+        if err is not None:
+            self._set(test, "fail", self._exc_info_to_string(err, test))
+
+    def addSkip(self, test, reason):
+        self._set(test, "skip", str(reason))
+
+    def addUnexpectedSuccess(self, test):
+        self._set(test, "fail", "unexpected success")
+
+
+def run_unittest(ids, emit):
+    groups = [(name, None) for name in FILES] if ids is None else []
+    for one in ids or []:
+        name, _, test = one.partition("::")
+        if not groups or groups[-1][0] != name:
+            groups.append((name, []))
+        if test:
+            groups[-1][1].append(test)
+    for name, want in groups:
+        try:
+            tests = list(_flat(_load_suite(name)))
+            for t in tests:
+                if type(t).__name__ == "_FailedTest":
+                    raise t._exception
+        except unittest.SkipTest:
+            continue
+        except BaseException as exc:
+            emit("e", name + "::", "error", type(exc).__name__ + ": " + str(exc))
+            continue
+        if want is not None:
+            tests = [t for t in tests if _key(t) in want]
+        if not want and ids is not None:
+            emit("e", name + "::", "pass", "")
+        unittest.TestSuite(tests).run(_Result(name, tests, emit))
+
+
+def run_pytest(ids, emit):
+    import pytest
+    want = None if ids is None else {one: at for at, one in enumerate(ids)}
+    rank, broken, state = {}, {}, {}
+
+    class Recorder:
+        def pytest_collectreport(self, report):
+            path = report.nodeid.split("::")[0]
+            if path.endswith(".py"):
+                rank.setdefault(path, len(rank))
+                if report.failed:
+                    broken.setdefault(path, str(report.longrepr))
+
+        @pytest.hookimpl(trylast=True)
+        def pytest_collection_modifyitems(self, items):
+            if want is not None:
+                items[:] = sorted((i for i in items if i.nodeid in want), key=lambda i: want[i.nodeid])
+
+        def pytest_collection_finish(self, session):
+            order = [i.nodeid for i in session.items]
+            for path in broken:
+                at = [n for n, one in enumerate(order) if rank.get(one.split("::")[0], -1) > rank[path]]
+                order.insert(at[0] if at else len(order), path + "::")
+            emit("o", order)
+            for path, why in broken.items():
+                emit("e", path + "::", "error", why)
+
+        def pytest_runtest_logstart(self, nodeid, location):
+            state[nodeid] = ["pass", ""]
+            emit("s", nodeid)
+
+        def pytest_runtest_logreport(self, report):
+            if report.failed:
+                state[report.nodeid] = ["fail" if report.when == "call" else "error", str(report.longrepr)]
+            elif report.skipped and state[report.nodeid][0] == "pass":
+                state[report.nodeid] = ["skip", ""]
+
+        def pytest_runtest_logfinish(self, nodeid, location):
+            emit("e", nodeid, *state[nodeid])
+
+    files = FILES if ids is None else list(dict.fromkeys(one.split("::")[0] for one in ids))
+    code = pytest.main(CFG["args"] + files, plugins=[Recorder()])
+    if int(code) not in (0, 1, 2, 5):
+        emit("x", "pytest ended with exit code %d" % int(code))
+    for one in ids or []:
+        if one.endswith("::") and one[:-2] not in broken:
+            emit("e", one, "pass", "")
+
+
+def _child(ids, log):
+    null = os.open(os.devnull, os.O_RDWR)
+    for fd in (0, 1, 2):
+        os.dup2(null, fd)
+    os.setpgid(0, 0)
+
+    def emit(*event):
+        if os.getpid() == me:
+            os.write(log, (json.dumps(event) + "\n").encode())
+    me = os.getpid()
+    try:
+        (run_pytest if CFG["mode"] == "pytest" else run_unittest)(ids, emit)
+        emit("d")
+    except BaseException as exc:
+        emit("x", type(exc).__name__ + ": " + str(exc))
+
+
+def _probe(ids):
+    with tempfile.TemporaryFile() as log:
+        pid = os.fork()
+        if pid == 0:
+            try:
+                _child(ids, log.fileno())
+            finally:
+                _EXIT(0)
+        try:
+            pause = 0.0002
+            while os.waitpid(pid, os.WNOHANG)[0] == 0:
+                # btest sends nothing while it waits: a readable stdin is its end.
+                if select.select([0], [], [], pause)[0]:
+                    raise SystemExit(1)
+                pause = min(pause * 2, 0.005)
+        finally:
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        log.seek(0)
+        events = [json.loads(line) for line in log.read().decode().splitlines()]
+    order, ends, running, error, done = None, {}, "", "", False
+    for event in events:
+        kind = event[0]
+        if kind == "o":
+            order = event[1]
+        elif kind == "s":
+            running = event[1]
+        elif kind == "e":
+            running = ""
+            if ends.get(event[1], ("pass",))[0] in ("pass", "skip"):
+                ends[event[1]] = (event[2], event[3])
+        elif kind == "x":
+            error = event[1]
+        elif kind == "d":
+            done = True
+    if running:
+        ends[running] = ("error", "the process ended during this test")
+    elif not done and not error:
+        error = "the test process ended between two tests"
+    known = [one for one in order or ends if one in ends]
+    return {"tests": [[one, *ends[one]] for one in known], "error": error}
+
+
+if CFG["mode"] == "pytest":
+    import pytest
+else:
+    sys.path[:] = [d for d in (REPO, os.path.join(REPO, "tests")) if os.path.isdir(d)] + [p for p in sys.path if p]
+print("ready", flush=True)
+while True:
+    line = sys.stdin.readline()
+    if not line:
+        break
+    print(json.dumps(_probe(json.loads(line)["ids"])), flush=True)
+"##)
+    out
+}
+
+@derive(std.Json)
+struct BisectConfig {
+    mode: str
+    repo: str
+    /// Module names for unittest, paths or node IDs for pytest.
+    files: Vec<str>
+    args: Vec<str>
+}
+
+@derive(std.Json)
+struct BisectReply { tests: Vec<Vec<str>>, error: str }
+
+/// One test of a probe. `id` is `FILE::Class.test` for unittest and a node ID for pytest.
+@derive(Eq)
+struct Seen { id: str, bad: bool, detail: str }
+
+linear struct Prober {
+    // No child: the Blood VM runs the probes.
+    children: std.Vec<std.sys.IoChild>
+    buf: std.bytes.Bytes
+    config: BisectConfig
+    setup: ProberSetup
+    runs: u64
+}
+
+struct ProberSetup {
+    pg_url: str
+    /// The database of `--postgres`. Every probe gets a new one.
+    disposable: str
+    no_conftest: bool
+    /// The Blood VM, and no CPython.
+    native: bool
+}
+
+fn start_prober(base: BisectConfig, setup: ProberSetup) -> Result<Prober, str> needs { std.sys.Env, std.sys.Process } {
+    let config = base.clone()
+    let children = Vec.new_linear<std.sys.IoChild>()
+    let buf = std.bytes.Bytes.new()
+    if setup.native {
+        return .Ok(Prober { children: move children, buf, config, setup: setup.clone(), runs: 0 })
+    }
+    let python = std.sys.Env.var("BTEST_PYTHON") ?? "python3"
+    let imports: Option<str> = if config.mode == "pytest" {
+        for a in ["-q", "-p", "no:cacheprovider", "--continue-on-collection-errors", "--rootdir", base.repo.clone()] { config.args.push(a.clone()) }
+        if setup.no_conftest { config.args.push("--noconftest") }
+        let probe = config.files.clone()
+        let before = probe.len()
+        let path = btest.stock_pytest.file_imports(base.repo, mut probe)
+        for i in before..probe.len() { config.args.push(probe[i].clone()) }
+        path
+    } else { .None }
+    let cmd = std.sys.argv_command([python.clone(), "-c", bisect_driver_source()])
+    let env: Vec<str> = ["PYTHONDONTWRITEBYTECODE=1", "OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES"]
+    for (k, v) in std.sys.Env.vars() {
+        if k != "PYTHONDONTWRITEBYTECODE" && k != "OBJC_DISABLE_INITIALIZE_FORK_SAFETY" && !(k == "PYTHONPATH" && imports.is_some()) { env.push("$k=$v") }
+    }
+    if imports is .Some(path) { env.push("PYTHONPATH=$path") }
+    if !setup.pg_url.is_empty() {
+        for (k, v) in btest.pg.pg_env_pairs(setup.pg_url) { env.push("$k=$v") }
+    }
+    cmd.env = .Some(env)
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Inherit
+    let child = std.sys.spawn_io(cmd, options) catch {
+        e => { std.Vec.drain_with(move children) { move c => c.abort() }; return .Err("cannot start $python: ${e.kind.message()}") }
+    }
+    children.push_linear(move child)
+    let p = Prober { children: move children, buf, config, setup: setup.clone(), runs: 0 }
+    let hello = p.ask(std.json.encode(p.config))
+    if hello is .Ok(word) && word == "ready" { return .Ok(move p) }
+    Prober.close(move p)
+    .Err("$python did not start the test driver")
+}
+
+fn Prober.close(move p: Prober) needs { std.sys.Process } {
+    let Prober { children, .. } = move p
+    std.Vec.drain_with(move children) { move c => c.abort() }
+}
+
+fn Prober.ask(mut p: Prober, line: str) -> Result<str, str> {
+    let sent: Result<(), std.sys.IoError> = try p.children[0].write_all(std.bytes.of_str("$line\n").view_of())
+    if sent is .Err(e) { return .Err("the test driver ended: ${e.kind.message()}") }
+    let got: Result<Option<str>, std.sys.IoError> = try btest.bpython_worker.read_worker_line(mut p.children[0], mut p.buf)
+    match got {
+        .Ok(.Some(answer)) => .Ok(answer),
+        .Ok(.None) => .Err("the test driver ended early"),
+        .Err(e) => .Err("the test driver ended: ${e.kind.message()}"),
+    }
+}
+
+/// Runs the named tests in this order in a clean interpreter. `.None` runs everything.
+fn Prober.probe(mut p: Prober, ids: Option<Vec<str>>) -> Result<Vec<Seen>, str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    if !p.setup.disposable.is_empty() && p.runs > 0 { btest.pg_server.reset_database(p.setup.disposable)? }
+    p.runs += 1
+    if p.children.is_empty() { return p.probe_vm(ids) }
+    let raw = p.ask("{\"ids\":${std.json.encode(ids)}}")?
+    let reply = std.json.decode<BisectReply>(raw) catch { std.json.Bad { .. } => return .Err("the test driver sent no result") }
+    if !reply.error.is_empty() { return .Err(reply.error) }
+    let out: Vec<Seen> = []
+    for t in reply.tests {
+        if t.len() == 3 { out.push(Seen { id: t[0].clone(), bad: t[1] == "fail" || t[1] == "error", detail: t[2].clone() }) }
+    }
+    .Ok(out)
+}
+
+/// The same with the Blood VM. Its unit is the test function, not one row of its parameters.
+fn Prober.probe_vm(mut p: Prober, ids: Option<Vec<str>>) -> Result<Vec<Seen>, str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let groups: Vec<(str, Vec<str>)> = []
+    if ids is .Some(list) {
+        for id in list {
+            let (path, name) = split_test_id(id)
+            if groups.is_empty() || groups[groups.len() - 1].0 != path { groups.push((path, [])) }
+            groups[groups.len() - 1].1.push(name.replace("::", "."))
+        }
+    } else {
+        for f in p.config.files { groups.push((f.clone(), [])) }
+    }
+    let requests: Vec<btest.bpy.PytestFileRequest> = []
+    for (path, tests) in groups {
+        requests.push(btest.bpy.PytestFileRequest {
+            selection: only_tests(TestSelection {}, tests), repo: p.config.repo.clone(), module_name: path.clone(), rel_path: path.clone(),
+            cache_key: "", invalidated_by: [], pg_url: p.setup.pg_url.clone(), no_conftest: p.setup.no_conftest,
+        })
+    }
+    let out: Vec<Seen> = []
+    for r in btest.bpy.run_ordered_pytest(requests, false)? {
+        for t in r.tests {
+            let key = failed_test_key(t.id)
+            if key.is_empty() { return .Err("the Blood VM cannot name the test '${t.id}'") }
+            let id = "${r.module}::${key.replace(".", "::")}"
+            let bad = t.status == "fail" || t.status == "error"
+            let last = out.len()
+            if last > 0 && out[last - 1].id == id {
+                if bad && !out[last - 1].bad { out[last - 1] = Seen { id, bad, detail: t.detail.clone() } }
+            } else { out.push(Seen { id, bad, detail: t.detail.clone() }) }
+        }
+    }
+    .Ok(out)
+}
+
+/// `a/test_x.py::T::test_y` -> (`a/test_x.py`, `T::test_y`).
+fn split_test_id(id: str) -> (str, str) {
+    let at = id.find("::") catch { std.NotFound { .. } => return (id.clone(), "") }
+    (id[0..at].clone(), id[(at + 2)..id.len()].clone())
+}
+
+/// Whether `victim` fails after `before`. A victim that never got its turn is not a failure of its own.
+fn Prober.fails_after(mut p: Prober, before: Vec<str>, victim: str) -> Result<bool, str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let ids = before.clone()
+    ids.push(victim.clone())
+    for t in p.probe(.Some(ids))? { if t.id == victim { return .Ok(t.bad) } }
+    .Err("$victim did not run after ${before.len()} other tests")
+}
+
+fn cut_out(tests: Vec<str>, start: u64, end: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0u64..tests.len() { if i < start || i >= end { out.push(tests[i].clone()) } }
+    out
+}
+
+/// The smallest set of earlier tests that still breaks `victim`. Empty: no set does so again.
+fn Prober.find_polluters(mut p: Prober, before: Vec<str>, victim: str) -> Result<Vec<str>, str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    // One polluter: halve the list. A half that does not break the victim proves nothing about two that
+    // work together, so the last one is checked and a full reduction follows when it is innocent.
+    let left = before.clone()
+    while left.len() > 1 {
+        let mid = left.len() / 2
+        let late = left[mid..left.len()].to_vec()
+        left = if p.fails_after(late, victim)? { late } else { left[0..mid].to_vec() }
+    }
+    if p.fails_after(left, victim)? { return .Ok(left) }
+    left = before.clone()
+    if !p.fails_after(left, victim)? { return .Ok([]) }
+    let parts: u64 = 2
+    while left.len() >= 2 {
+        let size = (left.len() + parts - 1) / parts
+        let smaller = false
+        let start: u64 = 0
+        while start < left.len() {
+            let rest = cut_out(left, start, std.num.min(start + size, left.len()))
+            if !rest.is_empty() && p.fails_after(rest, victim)? { left = rest; smaller = true } else { start += size }
+        }
+        if size == 1 && !smaller { break }
+        parts = if smaller { 2 } else { std.num.min(parts * 2, left.len()) }
+    }
+    .Ok(left)
+}
+
+@derive(std.Json)
+struct OrderFinding {
+    victim: str
+    reason: str
+    /// Empty with `alone`: the test needs no other test to fail.
+    polluters: Vec<str>
+    alone: bool
+    /// Loading the file of the polluter is enough. Its tests need not run.
+    import_only: bool
+}
+
+@derive(std.Json)
+struct OrderReport {
+    status: str
+    tests: u64
+    failed: u64
+    runs: u64
+    elapsed_us: u64
+    findings: Vec<OrderFinding>
+    /// Failed tests that were not examined.
+    not_examined: u64
+}
+
+const BISECT_LIMIT: u64 = 25
+
+fn Prober.examine(mut p: Prober) -> Result<OrderReport, str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let t0 = btest.shim.Shim.now_ns()
+    let all = p.probe(.None)?
+    let ids: Vec<str> = []
+    for t in all { ids.push(t.id.clone()) }
+    let out = OrderReport { status: "green", tests: all.len(), failed: 0, runs: 0, elapsed_us: 0, findings: [], not_examined: 0 }
+    for i in 0u64..all.len() {
+        if !all[i].bad { continue }
+        out.failed += 1
+        if out.findings.len() == BISECT_LIMIT { out.not_examined += 1; continue }
+        let v = all[i].id.clone()
+        let f = OrderFinding { victim: v.clone(), reason: btest.agent_output.one_line_reason(all[i].detail), polluters: [], alone: false, import_only: false }
+        if p.fails_after([], v)? {
+            f.alone = true
+        } else {
+            // One polluter often breaks many tests.
+            for old in out.findings {
+                if !old.polluters.is_empty() && p.fails_after(old.polluters, v)? { f.polluters = old.polluters.clone(); break }
+            }
+            if f.polluters.is_empty() { f.polluters = p.find_polluters(ids[0..i].to_vec(), v)? }
+            if f.polluters.len() == 1 && !p.children.is_empty() {
+                let (path, name) = split_test_id(f.polluters[0])
+                f.import_only = path != split_test_id(v).0 && (name.is_empty() || p.fails_after(["$path::"], v)?)
+            }
+        }
+        out.findings.push(f)
+    }
+    for f in out.findings {
+        let s = if !f.polluters.is_empty() { "polluter_found" } else if f.alone { "order_independent" } else { "unstable" }
+        if out.status != "polluter_found" { out.status = s }
+    }
+    out.runs = p.runs
+    out.elapsed_us = ((btest.shim.Shim.now_ns() - t0) / 1000).to_u64()
+    .Ok(out)
+}
+
+/// `test_a::T.test_x` of `btest run` as a node ID. `paths` maps module names to files.
+fn order_node_id(id: str, paths: Map<str, str>) -> str {
+    let (file, name) = split_test_id(id)
+    let path = paths.lookup(file) ?? file
+    if name.is_empty() { path } else if paths.contains(file) { "$path::${name.replace(".", "::")}" } else { "$path::$name" }
+}
+
+fn order_text(r: OrderReport, sub: str, repo_flag: str) -> str {
+    let out = "btest $sub --bisect-order: ${r.tests} tests, ${r.failed} failed (${r.runs} warm runs, ${two_decimals(r.elapsed_us)}s)\n"
+    for f in r.findings {
+        if f.alone {
+            out.push("NOT ORDER-DEPENDENT ${f.victim}\n  it also fails alone: ${f.reason}\n")
+            continue
+        }
+        if f.polluters.is_empty() {
+            out.push("UNSTABLE ${f.victim}\n  it failed once and passed in the same order afterwards: look for time, randomness or state outside the process\n")
+            continue
+        }
+        out.push("VICTIM   ${f.victim}\n  ${f.reason}\n")
+        for p in f.polluters { out.push("POLLUTER $p${if f.import_only { " (loading its file is enough)" } else { "" }}\n") }
+        if f.polluters.len() > 1 { out.push("  all ${f.polluters.len()} are needed together\n") }
+        out.push("  the victim passes alone and fails after ${if f.polluters.len() == 1 { "the polluter" } else { "the polluters" }}\n")
+        out.push("  rerun: btest pytest$repo_flag")
+        for p in f.polluters { out.push(" ${shell_word(p)}") }
+        out.push(" ${shell_word(f.victim)} --in-order\n")
+    }
+    if r.not_examined > 0 { out.push("${r.not_examined} more failed tests were not examined\n") }
+    if r.status == "green" { out.push("every test passes in this order\n") }
+    out
+}
+
+struct BisectJob {
+    args: Vec<str>
+    repo: str
+    /// Module name (or node ID) and path.
+    files: Vec<(str, str)>
+    pg_url: str
+    no_conftest: bool
+}
+
+/// Exit 0: green, 1: a failed test, whatever its cause, 2: no verdict, 5: no tests.
+fn bisect_order(job: BisectJob) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let sub = job.args[0].clone()
+    let paths = Map.new<str, str>()
+    let names: Vec<str> = []
+    let nodes = false
+    for (name, path) in job.files {
+        if sub == "run" { paths.insert(name.clone(), path.clone()); names.push(name.clone()) }
+        else { names.push(if name.contains("::") { "$path::${split_test_id(name).1}" } else { path.clone() }) }
+        if name.contains("::") { nodes = true }
+    }
+    let native = (find_flag(job.args, "--engine") ?? "auto") == "bpy" || !has_cpython() || (sub == "pytest" && !driver_has_pytest())
+    if native && nodes { std.sys.Stdio.eprintln("btest $sub: --bisect-order takes node IDs only with an installed pytest: give files or directories"); return 2 }
+    if native && sub == "run" {
+        // The VM names tests by file.
+        names = []
+        for (_, path) in job.files { names.push(path.clone()) }
+    }
+    let config = BisectConfig { mode: if sub == "run" { "unittest" } else { "pytest" }, repo: btest.shim.get_realpath(job.repo), files: names, args: [] }
+    let disposable = if !has_flag(job.args, "--postgres") { "" } else {
+        std.sys.Env.var(find_flag(job.args, "--pg-env") ?? "TEST_POSTGRES_DSN") ?? ""
+    }
+    let p = match start_prober(config, ProberSetup { pg_url: job.pg_url.clone(), disposable, no_conftest: job.no_conftest, native }) {
+        .Ok(p) => move p,
+        .Err(why) => { std.sys.Stdio.eprintln("btest $sub: --bisect-order: $why"); return 2 }
+    }
+    let examined = p.examine()
+    Prober.close(move p)
+    let report = match examined {
+        .Ok(r) => r,
+        .Err(why) => { std.sys.Stdio.eprintln("btest $sub: --bisect-order: no verdict: $why"); return 2 }
+    }
+    for i in 0u64..report.findings.len() {
+        let f = report.findings[i].clone()
+        f.victim = order_node_id(f.victim, paths)
+        for k in 0u64..f.polluters.len() { f.polluters[k] = order_node_id(f.polluters[k], paths) }
+        if f.import_only { f.polluters[0] = split_test_id(f.polluters[0]).0 }
+        report.findings[i] = f
+    }
+    if has_flag(job.args, "--json") { std.sys.Stdio.write_out("${std.json.encode(report)}\n")? }
+    else { std.sys.Stdio.write_out(order_text(report, sub, if job.repo == "." { "" } else { " --repo ${shell_word(job.repo)}" }))? }
+    if report.tests == 0 { 5 } else if report.failed > 0 { 1 } else { 0 }
+}
+
+fn driver_has_pytest() -> bool needs { std.sys.Env, std.sys.Process } {
+    let probe = std.sys.argv_command([std.sys.Env.var("BTEST_PYTHON") ?? "python3", "-c", "import pytest"])
+    probe.env = .Some(child_vars())
+    probe.stdout = .Null
+    probe.stderr = .Null
+    let st = std.sys.Process.run_status(probe) catch { std.sys.IoError { .. } => return false }
+    exit_status_u8(st.status) == 0
+}
+
+test "node IDs of a bisected order" {
+    let paths = Map.new<str, str>()
+    paths.insert("test_a", "tests/test_a.py")
+    assert order_node_id("test_a::T.test_x", paths) == "tests/test_a.py::T::test_x"
+    assert order_node_id("test_a::", paths) == "tests/test_a.py"
+    assert order_node_id("tests/b.py::test_x[1.5]", paths) == "tests/b.py::test_x[1.5]"
+    assert cut_out(["a", "b", "c", "d"], 1, 3) == ["a", "d"]
+}

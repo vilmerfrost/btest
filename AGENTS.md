@@ -10,9 +10,9 @@ Before writing or editing Blood code, run:
 Never guess Rust, Zig, or Go syntax.
 
 ## Engineering Skill
-Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs.org/docs/](https://bloodtools.bloodpkgs.org/docs/)) for the full Blood `0.0.26` engineering laws and shipping gate.
+Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs.org/docs/](https://bloodtools.bloodpkgs.org/docs/)) for the full Blood `0.0.28` engineering laws and shipping gate.
 
-## Blood `0.0.26` Hard Laws
+## Blood `0.0.28` Hard Laws
 - Keep new or edited functions `<= 450` lines with minimal `needs` (convention; only `btest`'s torture suite checks it mechanically, at `<= 500` lines for `fn`/`pub fn` in its own top-level files; prevents cold `--release` OOM).
 - Keep `provide { std.sys.Host }` strictly in `main.blood` and `test` blocks — never inside exported library functions.
 - Run `blood check && blood lint && blood test` (`0` lint findings) after edits (both auto-sync disk).
@@ -26,11 +26,15 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 - `bloodtools doctor` to verify toolchain and installed suite health
 
 ## Repo-Specific Notes (`btest`)
-- **Version:** `btest 1.5.8`. Keep `BTEST_VERSION` in `cli.blood` equal to `package.blood`. It is part of the cache key, so raise it when an engine can judge a test differently.
+- **Version:** `btest 1.6.0`. Keep `BTEST_VERSION` in `cli.blood` equal to `package.blood`. It is part of the cache key, so raise it when an engine can judge a test differently.
 - **Key commands:**
   - `btest test_a test_b --jobs auto --compact` (send all modules in one call, never loop per module)
   - `btest run --changed-from main --jobs auto --compact`
   - `btest pytest tests/ -k "login and not slow" -x`
+  - `btest run --lf --compact` after a red run, `btest run --bisect-order` when a test is red only in the suite
+  - `btest affected --changed-from main --explain` (which tests a change needs, and why)
+  - `btest pytest tests/ --postgres auto` (disposable PostgreSQL), `btest pg compare` (simulator against the real server)
+  - `btest run --boat --compact` (Linux; one sandbox per shard)
   - `btest run --repo .`
   - `btest run --blood-pkg .`
   - `btest pytest tests/ --pg-pool --jobs 8 --compact`
@@ -39,13 +43,16 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 - **Interpreter:** `--python` > `BTEST_PYTHON` > repo `.venv` > cwd `.venv` > `$VIRTUAL_ENV` > `python3`, resolved once in `python_env.blood` and handed on as `BTEST_PYTHON`. Never resolve the symlink of a venv's `python`: that leaves the venv.
 - **Red results in `auto`:** `run` confirms red VM modules in `embed` and replays the full sequence in ordered mode. With pytest in the venv, `stock_pytest.blood` repeats the entire ordered sequence or just the red files in an isolated run and its result counts. `--engine bpy|bpython` and `--strict-blood` stay pure.
 - **Unsupported pytest or psycopg features:** return `VmErr.Unsupported` with a reason. Do not ignore a hook, option or argument that can change a result.
-- **Postgres files:** `bpy_pg.blood` (wire client, pool, loopback server), `bpy_psycopg.blood` (the `psycopg` API), `pg_errors.blood` (SQLSTATE names), `pg_sim*.blood` (the loopback server's SQL, roles, pgvector and row security). Compare simulator changes with a real PostgreSQL before you trust them.
+- **Postgres files:** `bpy_pg.blood` (wire client, pool, loopback server), `bpy_psycopg.blood` (the `psycopg` API), `pg_errors.blood` (SQLSTATE names), `pg_sim*.blood` (the loopback server's SQL, roles, pgvector and row security). After a simulator change run `btest pg compare`, which must report no difference, and add the case to `PG_CORPUS` in `pg_command.blood`.
 - **Flag hygiene:** Unknown, repeated or incomplete flags, invalid `--repo` and `--blood-pkg` targets and missing modules exit `2` and are named. Keep exit `4` for missing pytest paths. Explicit modules disable automatic Blood package selection and conflict with `--blood-pkg`. The flag tables in `cli.blood` drive both `--help` and the check: add a new flag there first, or it is refused.
-- **Output contract:** `ran X of Y requested modules` and `tests: pass=N  fail=N  error=N  skip=N` stay as they are; other tools parse them. Failure text goes to stderr.
+- **Output contract:** `ran X of Y requested modules` and `tests: pass=N  fail=N  error=N  skip=N` stay as they are; other tools parse them. `--compact` adds `  elapsed=S.SSs  engine=NAME` as a line of its own, after them. Failure text goes to stderr.
 - **File writes in `bpy`:** use `py_write_file` (`bpy_stdlib_io.blood`), not `std.sys.Fs.write`. The latter replaces the file, sets mode `0600` and flushes the disk; CPython does none of these.
+- **Disposable servers (`pg_server.blood`, `boat.blood`):** a supervisor shell in its own session owns the server or the sandboxes and cleans up when its stdin ends. That also covers SIGKILL. Never move the cleanup into `btest` itself. Every process that `btest` starts gets `child_vars()`, because the DSN is in the scoped environment and not in the one of the OS.
+- **`--boat` never guesses:** exit `0` needs a report of every shard, equal plans and matching totals. Anything else is exit `3`. `is_private_file` decides by name which files stay on this computer: extend it, never shorten it. No local variable goes to the sandbox.
+- **Conflicts of flags:** `flag_conflict` in `cli.blood` holds them all. A new flag that changes order or selection belongs in `BISECT_EXCLUDES`, one that needs a local file or secret in `BOAT_EXCLUDES`.
 - **Kill switch (`BTEST_OFF=1`):** Falls back to stock runners (`run` -> `python3`, `pytest` -> stock `pytest`, `selftests` -> stock `bash`) with inherited output and the real exit status. Missing runners, `shard` and `canary` exit `78`. It is read before any engine check. A flag that the stock runner lacks is dropped through the flag tables, never passed on.
 - **Strict Blood & flake radar:** Use `--strict-blood` / `--no-fallback` to forbid engine fallback and `--flake-check` / `--flake-strict` / `--flake-only` for parallel-flake detection.
-- **Mechanical size & torture gates:** Keep top-level `fn`/`pub fn` `<= 450` lines (torture check `#27` mechanically enforces `<= 500` lines for top-level `fn`/`pub fn`). Run `./btest torture-check --all` (`44/44`, from a binary named `btest`) and `./btest mutate-check` (`50/50`) after behavioral changes.
+- **Mechanical size & torture gates:** Keep top-level `fn`/`pub fn` `<= 450` lines (torture check `#27` mechanically enforces `<= 500` lines for top-level `fn`/`pub fn`). Run `./btest torture-check --all` (`45/45`, from a binary named `btest`) and `./btest mutate-check` (`50/50`) after behavioral changes.
 - Never touch `logo/` or `LICENSE`. Stay 100% public-repo safe: zero personal local paths, private IPs, private client/repo names, or secrets.
 
 Torture #32 covers four-way cold starts and upgrades, concurrent shared WAL writes, fixture and dynamic import invalidation, cold `--changed-from` selection, progress events and cache pack pruning. Preserve normal exits 4 and 5. Only an explicit comparison with no affected candidates may return 0 for an empty selection.
@@ -75,3 +82,5 @@ Torture #42 (`torture_v156.blood`) checks literal dotted and hyphenated Python p
 Torture #43 (`torture_v157.blood`) checks `--in-order` and multiple explicit targets with `--jobs 1` or `-j 1`. Keep CLI order and one interpreter across modules or node IDs. Bypass the pass cache, disable splitting, and rerun the full sequence on fallback or failure. A load-based choice of one worker keeps normal isolation.
 
 Torture #44 (`torture_v158.blood`) checks VM results, standard library fallback, parallel module execution, nested discovery, dependency edits, cache separation, skip counts and CLI output. Keep `run` and `pytest` totals intact with `--json --compact`. Only failing modules belong in the stdout results array. Keep `--ledger` complete.
+
+Torture #45 (`torture_v160.blood`) covers the v1.6.0 features. `--lf` runs exactly the recorded tests, and `--ff` only changes the order. `--bisect-order` names one culprit, two that only fail together, an import and a database row. `affected` agrees with `--changed-from`. A disposable PostgreSQL is gone after SIGKILL. `pg compare` finds a planted difference and shrinks it. A stand-in for the `boat` CLI plants eight faults (no machine, closed port, lost connection before and after the start, missing end, crash, other plan, false totals): each must exit `3` and leave no sandbox. Without a PostgreSQL installation the server part reports itself as skipped.

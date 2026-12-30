@@ -1,0 +1,59 @@
+namespace btest.graph
+
+// The tests that failed last time, for `--lf` and `--ff`. They live next to the pass cache in the same
+// SQLite file, one row per test file. The repository path is part of the key: worktrees that share a cache
+// must not run each other's failures.
+
+const FAILED_TABLE: str = "CREATE TABLE IF NOT EXISTS btest_last_failed_v1 (repo TEXT NOT NULL, path TEXT NOT NULL, tests_json TEXT NOT NULL, failed_at_ns INTEGER NOT NULL, PRIMARY KEY(repo, path))"
+
+/// Failed tests per test file (`Class.method` or `function`). An empty name means the whole file.
+pub fn CacheDb.last_failed(mut c: CacheDb, repo: str) -> Map<str, Vec<str>> needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let out = Map.new<str, Vec<str>>()
+    if c.disabled { return out }
+    let known = cache_read(mut c, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'btest_last_failed_v1'", [])?
+    if known.is_empty() { return out }
+    let rows = cache_read(mut c, "SELECT path, tests_json FROM btest_last_failed_v1 WHERE repo = ? ORDER BY path", [bsqlite.OwnedVal.text(repo)])?
+    for i in 0u64..rows.len() {
+        let path = if rows.cell(i, 0) is .Some(v) { v.as_str() ?? "" } else { "" }
+        let raw = if rows.cell(i, 1) is .Some(v) { v.as_str() ?? "" } else { "" }
+        if path.is_empty() { continue }
+        // An unreadable row still says that the file failed.
+        let whole: Vec<str> = [""]
+        let tests = std.json.decode<Vec<str>>(raw) catch { std.json.Bad { .. } => whole }
+        out.insert(path, tests)
+    }
+    out
+}
+
+/// Replaces the failed tests of one file. An empty list removes the row.
+pub fn CacheDb.set_last_failed(mut c: CacheDb, repo: str, path: str, tests: Vec<str>, now_ns: i64) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    if c.disabled { return () }
+    if tests.is_empty() {
+        let _ = cache_write(mut c, "DELETE FROM btest_last_failed_v1 WHERE repo = ? AND path = ?", [bsqlite.OwnedVal.text(repo), bsqlite.OwnedVal.text(path)])?
+        return ()
+    }
+    let _ = cache_write(mut c, FAILED_TABLE, [])?
+    let _ = cache_write(mut c,
+        "INSERT OR REPLACE INTO btest_last_failed_v1 (repo, path, tests_json, failed_at_ns) VALUES (?, ?, ?, ?)",
+        [bsqlite.OwnedVal.text(repo), bsqlite.OwnedVal.text(path), bsqlite.OwnedVal.text(std.json.encode(tests)), bsqlite.OwnedVal.Int(now_ns)]
+    )?
+}
+
+test "last failed tests are kept per repository and file" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("btest-lastfailed-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = CacheDb.open(std.path.join(tmp.path(), "c.sqlite"))?
+        defer CacheDb.close(move db)
+        assert db.last_failed("/a")?.is_empty()
+        db.set_last_failed("/a", "tests/test_x.py", ["T.test_1", "test_2"], 1)?
+        db.set_last_failed("/a", "tests/test_y.py", [""], 2)?
+        db.set_last_failed("/b", "tests/test_x.py", ["T.test_9"], 3)?
+        let got = db.last_failed("/a")?
+        assert got.len() == 2
+        assert (got.lookup("tests/test_x.py") ?? []) == ["T.test_1", "test_2"]
+        db.set_last_failed("/a", "tests/test_x.py", [], 4)?
+        assert db.last_failed("/a")?.keys_view().to_vec() == ["tests/test_y.py"]
+        assert db.last_failed("/b")?.len() == 1
+    }
+}

@@ -223,62 +223,41 @@ fn compute_sb_fingerprint(repo: str) -> str needs { std.sys.Fs } {
     btest.graph.hex_u64(btest.discover.fnv1a_bytes(combined.view_of()))
 }
 
-fn find_newline(buf: std.bytes.Bytes) -> Option<u64> {
-    let i: u64 = 0
-    let n = buf.len()
-    while i < n {
-        if buf.byte(i) == '\n' {
-            return .Some(i)
-        }
-        i += 1
-    }
-    .None
+/// Takes the first line off `buf`. Without one, `scan_pos` moves to the end, so no byte is scanned twice.
+fn take_line_from_buf(mut buf: std.bytes.Bytes, mut scan_pos: u64) -> Option<str> {
+    let end = buf.len()
+    let pos = std.bytes.find_byte(buf.view_of(), scan_pos, end, 10u8)
+    if pos == end { scan_pos = end; return .None }
+    let line = btest.discover.decode_utf8_ascii_fallback(buf.view_of()[0..pos])
+    buf.consume(pos + 1)
+    scan_pos = 0
+    .Some(line)
 }
 
-fn take_line_from_buf(mut buf: std.bytes.Bytes) -> Option<str> {
-    let .Some(pos) = find_newline(buf) else {
-        return .None
-    }
-    let slice = buf.view_of()[0..pos]
-    let line = btest.discover.decode_utf8_ascii_fallback(slice)
-    buf.consume(pos + 1)
-    .Some(line)
+/// What is left in `buf` at the end of the stream.
+fn take_rest(mut buf: std.bytes.Bytes) -> Option<str> {
+    if buf.is_empty() { return .None }
+    let txt = btest.discover.decode_utf8_ascii_fallback(buf.view_of())
+    buf.clear()
+    .Some(txt)
 }
 
 fn read_child_line(
     mut child: std.sys.IoChild,
     mut buf: std.bytes.Bytes
 ) -> Option<str> fails { std.sys.IoError } {
+    let scan_pos: u64 = 0
     loop {
-        if take_line_from_buf(mut buf) is .Some(line) {
-            return .Some(line)
-        }
-        let n = child.read_stdout_some(mut buf)?
-        if n == 0 {
-            if buf.is_empty() {
-                return .None
-            }
-            let txt = btest.discover.decode_utf8_ascii_fallback(buf.view_of())
-            buf.clear()
-            return .Some(txt)
-        }
+        if take_line_from_buf(mut buf, mut scan_pos) is .Some(line) { return .Some(line) }
+        if child.read_stdout_some(mut buf)? == 0 { return take_rest(mut buf) }
     }
 }
 
 fn read_stdin_line(mut buf: std.bytes.Bytes) -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let scan_pos: u64 = 0
     loop {
-        if take_line_from_buf(mut buf) is .Some(line) {
-            return .Some(line)
-        }
-        let n = std.sys.Stdio.read_in(mut buf)?
-        if n == 0 {
-            if buf.is_empty() {
-                return .None
-            }
-            let txt = btest.discover.decode_utf8_ascii_fallback(buf.view_of())
-            buf.clear()
-            return .Some(txt)
-        }
+        if take_line_from_buf(mut buf, mut scan_pos) is .Some(line) { return .Some(line) }
+        if std.sys.Stdio.read_in(mut buf)? == 0 { return take_rest(mut buf) }
     }
 }
 
@@ -683,6 +662,7 @@ with open(out_path, "w", encoding="utf-8") as fh:
 "#)
     let items_json = std.json.encode(items)
     let cmd = std.sys.argv_command([py_exe.clone(), "-c", stock_code, repo.clone(), items_json, out_file.clone()])
+    cmd.env = .Some(child_vars())
     cmd.stdout = .Null
     cmd.stderr = .Capture
     let _ = std.sys.Process.run(cmd) catch {
@@ -818,6 +798,14 @@ priv fn run_single_isolated_fallback(
     }
 }
 
+/// The variables of this run for a child process. A child gets the ones of the operating system by default,
+/// without those that `--postgres`, `--pg-env` and `--time-scale` add.
+fn child_vars() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for (k, v) in std.sys.Env.vars() { out.push("$k=$v") }
+    out
+}
+
 priv fn spawn_worker_child(
     self_exe: str,
     host: btest.py_embed.PythonHostInfo,
@@ -834,6 +822,7 @@ priv fn spawn_worker_child(
     if opts.no_network { w_args.push("--no-network") }
     if opts.isolate_home { w_args.push("--isolate-home") }
     let cmd = std.sys.argv_command(w_args)
+    cmd.env = .Some(child_vars())
     std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
 }
 
@@ -1299,7 +1288,7 @@ priv fn resolve_stock_pytest_prefix(repo: str, explicit_python: bool) -> Option<
     .None
 }
 
-const STOCK_PYTEST_FLAGS: str = "-k -x --exitfirst --noconftest --no-conftest --verbose -v --quiet -q"
+const STOCK_PYTEST_FLAGS: str = "--lf --last-failed --ff --failed-first -k -x --exitfirst --noconftest --no-conftest --verbose -v --quiet -q"
 
 priv fn run_btest_off_pytest(
     repo: str,
@@ -1338,7 +1327,7 @@ priv fn run_btest_off_pytest(
         let env: Vec<str> = ["PYTHONPATH=$pp"]
         for (k, v) in std.sys.Env.vars() { if k != "PYTHONPATH" { env.push("$k=$v") } }
         cmd.env = .Some(env)
-    }
+    } else { cmd.env = .Some(child_vars()) }
     if (try { std.sys.Fs.stat(repo)? }) is .Ok(st) {
         if st.kind == .Dir {
             cmd.cwd = repo.clone()
@@ -1842,7 +1831,8 @@ fn embed_batch(
     }
     py_ver = engine_versions(py_ver, host.version, bpy_executed)
 
-    if embed_jobs <= 1 && !worker_opts.ordered {
+    // Python inside this process reads the variables of the operating system, without the ones of `--postgres`.
+    if embed_jobs <= 1 && !worker_opts.ordered && std.sys.Env.var(SERVER_LABEL).is_none() {
         let booted = btest.py_embed.boot_embedded_python(btest.py_embed.EmbedConfig {
             host: btest.py_embed.PythonHostInfo {
                 lib_path: host.lib_path.clone(),
@@ -2040,6 +2030,18 @@ fn tests_line(ledger: RunLedger) -> str {
     "  tests: pass=${ledger.tests_passed}  fail=${ledger.tests_failed}  error=${ledger.tests_errors}  skip=${ledger.tests_skipped}$from_cache"
 }
 
+/// The third line of `--compact`: wall time and the engine that gave the verdict.
+fn elapsed_line(total_us: u64, engine: str) -> str {
+    "  elapsed=${two_decimals(total_us)}s  engine=$engine\n"
+}
+
+/// Microseconds as seconds: 1234567 -> `1.23`.
+fn two_decimals(us: u64) -> str {
+    let cs = us / 10000
+    let rest = cs % 100
+    "${cs / 100}.${if rest < 10 { "0" } else { "" }}$rest"
+}
+
 fn counts_text(ledger: RunLedger) -> str {
     "pass=${ledger.tests_passed} fail=${ledger.tests_failed} error=${ledger.tests_errors} skip=${ledger.tests_skipped}"
 }
@@ -2099,6 +2101,7 @@ priv fn cmd_run_emit_report_and_parity(
             "btest run ($mode_lbl, engine=${ledger.engine}, py=${ledger.python_version}, jobs=${ledger.jobs}) — ran ${ledger.results.len()} of $requested requested modules (executed=${ledger.modules_executed}, cached=${ledger.modules_cached})\n"
         )?
         std.sys.Stdio.write_out("${tests_line(ledger)}\n${skip_summary(ledger.results)}")?
+        if out.compact { std.sys.Stdio.write_out(elapsed_line(ledger.total_us, ledger.engine))? }
         if out.compact || out.summary_only { return parity_failed }
         std.sys.Stdio.write_out(
             "  bpy:   executed=${ledger.bpy_executed}  bpython=${ledger.bpython_executed}  fallback_to_embed=${ledger.bpy_fallback_to_embed}  libpython_loaded=${ledger.libpython_loaded}\n"
@@ -2496,6 +2499,42 @@ priv fn cmd_run_emit_protocol_summary(
     std.sys.Stdio.write_out("${btest.shard_proto.format_run_summary(found, ran, stopped)}\n")?
 }
 
+/// Why the chosen engine cannot run what was asked for, or nothing.
+priv fn run_engine_refusal(args: Vec<str>, engine: btest.engine.EngineKind, strict: bool, ordered: bool, chaos: bool, select: TestSelection, has_bpython: bool) -> Option<str> {
+    if strict && engine == .Embed { return .Some("btest run: --engine embed is CPython, so it cannot run with --strict-blood or --no-fallback") }
+    if engine == .Bpython && !has_bpython {
+        return .Some("btest --engine bpython: bpython binary not found (set --bpython-bin, BTEST_BPYTHON_BIN, or install ~/.local/bin/bpython)")
+    }
+    let selftests = has_flag(args, "--include-selftests")
+    if ordered && (chaos || selftests || engine == .Aot || engine == .Bpython) {
+        return .Some("btest run: ordered modules need auto, bpy or embed without chaos or selftests")
+    }
+    if select.active() && (chaos || has_flag(args, "--verify-parity") || has_flag(args, "--blood-pkg") || selftests || engine == .Bpython || engine == .Aot) {
+        return .Some("btest run: -k and -x require ordinary test modules with auto, embed or bpy (--lf too)")
+    }
+    .None
+}
+
+/// The part of the cache key that the command line and the environment decide.
+priv fn run_env_contract(args: Vec<str>, repo: str, engine: btest.engine.EngineKind, platform: str, time_scale: u64, strict: bool, split: bool) -> str needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+    let out = btest.live_watch.build_env_contract(btest.live_watch.EnvContractOpts {
+        repo: repo.clone(),
+        engine,
+        platform: platform.clone(),
+        darwin_only: has_flag(args, "--darwin-only"),
+        no_vexec: has_flag(args, "--no-vexec"),
+        no_network: has_flag(args, "--no-network"),
+        py_tag: if engine == .Embed { "embed-0.1.0" } else { "bpy-0.1.0" },
+    })
+    if time_scale > 1 { out.push("|ts=$time_scale") }
+    if strict { out.push("|strict") }
+    // A split run cannot see that one test breaks the next. Its pass is no pass of a normal run.
+    if split { out.push("|split") }
+    if (std.sys.Env.var("BTEST_NO_CHILD_ZYGOTE") ?? "") == "1" { out.push("|cz=0") }
+    out.push(server_contract(args))
+    out
+}
+
 fn cmd_run(args: Vec<str>) -> u8 needs { std.sys.Clock, btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let .Some(repo) = checked_repo(find_flag(args, "--repo") ?? ".") else { return 4 }
     for arg in args {
@@ -2568,22 +2607,9 @@ fn cmd_run(args: Vec<str>) -> u8 needs { std.sys.Clock, btest.shim.Shim, std.sys
         }
     }
     let bpython_bin_opt = btest.engine.discover_bpython_bin(bpython_bin_flag)
-    if strict_blood && requested_engine == btest.engine.EngineKind.Embed {
-        std.sys.Stdio.eprintln("btest run: --engine embed is CPython, so it cannot run with --strict-blood or --no-fallback")
-        return 2
-    }
-    if requested_engine == btest.engine.EngineKind.Bpython && bpython_bin_opt.is_none() {
-        std.sys.Stdio.eprintln("btest --engine bpython: bpython binary not found (set --bpython-bin, BTEST_BPYTHON_BIN, or install ~/.local/bin/bpython)")
-        return 2
-    }
-    if ordered && (chaos_mode || include_selftests || requested_engine == .Aot || requested_engine == .Bpython) {
-        std.sys.Stdio.eprintln("btest run: ordered modules need auto, bpy or embed without chaos or selftests")
-        return 2
-    }
     let select = test_selection(args)
-    if select.active() && (chaos_mode || verify_parity || !blood_pkg_flag.is_empty() || include_selftests ||
-        requested_engine == btest.engine.EngineKind.Bpython || requested_engine == btest.engine.EngineKind.Aot) {
-        std.sys.Stdio.eprintln("btest run: -k and -x require ordinary test modules with auto, embed or bpy")
+    if run_engine_refusal(args, requested_engine, strict_blood, ordered, chaos_mode, select, bpython_bin_opt.is_some()) is .Some(why) {
+        std.sys.Stdio.eprintln(why)
         return 2
     }
     let active_engine = if select.active() && requested_engine == btest.engine.EngineKind.Auto {
@@ -2618,23 +2644,6 @@ fn cmd_run(args: Vec<str>) -> u8 needs { std.sys.Clock, btest.shim.Shim, std.sys
         if select.active() { std.sys.Stdio.eprintln("btest run: -k and -x need Python modules"); return 2 }
         if time_scale > 1 { std.sys.Stdio.eprintln("btest run: --time-scale has no effect on Blood tests; they run in real time") }
         return cmd_run_blood_passthrough(blood_target, platform, filter, no_cache, verbose, as_json, ledger_path)?
-    }
-
-    // Stage 2 (`bpy`) engine dispatch hook
-    if active_engine == btest.engine.EngineKind.Bpy {
-        let probe = btest.engine.bpy_try_run_module(
-            if requested.is_empty() { "<suite>" } else { requested[0].clone() },
-            repo
-        )
-        if probe.outcome == btest.engine.BpyDispatchOutcome.Unavailable {
-            if as_json {
-                let err_json = "{\"engine\":\"bpy\",\"available\":false,\"reason\":${std.json.encode(probe.reason)}}"
-                std.sys.Stdio.write_out("$err_json\n")?
-            } else {
-                std.sys.Stdio.eprintln("btest --engine bpy: ${probe.reason}")
-            }
-            return 2
-        }
     }
 
     let shard_opt: Option<(u64, u64)> = if shard_raw.is_empty() {
@@ -2679,21 +2688,7 @@ fn cmd_run(args: Vec<str>) -> u8 needs { std.sys.Clock, btest.shim.Shim, std.sys
     // `build_env_contract` already fingerprints the resolved interpreter/venv without spawning python3.
     let host_opt: Option<btest.py_embed.PythonHostInfo> = .None
     let os_fp = btest.shim.get_os_fingerprint()
-    let py_tag = if requested_engine == btest.engine.EngineKind.Embed { "embed-0.1.0" } else { "bpy-0.1.0" }
-    let env_contract_base = btest.live_watch.build_env_contract(btest.live_watch.EnvContractOpts {
-        repo: repo.clone(),
-        engine: requested_engine,
-        platform: platform.clone(),
-        darwin_only,
-        no_vexec,
-        no_network,
-        py_tag,
-    })
-    let env_contract = if time_scale > 1 { "$env_contract_base|ts=$time_scale" } else { env_contract_base }
-    if strict_blood { env_contract.push("|strict") }
-    // A split run cannot see that one test breaks the next. Its pass is no pass of a normal run.
-    if split_tests { env_contract = "$env_contract|split" }
-    if (std.sys.Env.var("BTEST_NO_CHILD_ZYGOTE") ?? "") == "1" { env_contract = "$env_contract|cz=0" }
+    let env_contract = run_env_contract(args, repo, requested_engine, platform, time_scale, strict_blood, split_tests)
 
     let t_graph0 = btest.shim.Shim.now_ns()
     let roots: Vec<str> = []
@@ -2763,6 +2758,13 @@ fn cmd_run(args: Vec<str>) -> u8 needs { std.sys.Clock, btest.shim.Shim, std.sys
             return 2
         }
     }
+    let known_red = if select.last_failed || failed_first_wanted(args) { load_last_failed(mut cache_db, cache_file, repo) } else { Map.new<str, Vec<str>>() }
+    apply_last_failed(args, known_red, mut units)
+    if has_flag(args, "--bisect-order") {
+        let files: Vec<(str, str)> = []
+        for u in units { files.push((u.name.clone(), u.rel_path.clone())) }
+        return bisect_order(BisectJob { args: args.clone(), repo: repo.clone(), files, pg_url: "", no_conftest: false })?
+    }
     let requested_count = units.len()
     let flake_rels: Vec<str> = []
     for u in units { flake_rels.push(u.rel_path.clone()) }
@@ -2784,7 +2786,7 @@ fn cmd_run(args: Vec<str>) -> u8 needs { std.sys.Clock, btest.shim.Shim, std.sys
     }
 
     for idx in uncached_indices {
-        units[idx].filter = btest.py_embed.SuiteFilter { selection: select.clone(), scope: select.scope(units[idx].rel_path) }
+        units[idx].filter = btest.py_embed.SuiteFilter { selection: file_selection(select, known_red, repo, units[idx].rel_path), scope: select.scope(units[idx].rel_path) }
     }
     let extra_jobs = if !ordered && !strict_blood && !chaos_mode && (requested_engine == btest.engine.EngineKind.Auto || requested_engine == btest.engine.EngineKind.Embed) {
         if split_tests {
@@ -2862,6 +2864,7 @@ fn cmd_run(args: Vec<str>) -> u8 needs { std.sys.Clock, btest.shim.Shim, std.sys
     // Merge results in deterministic unit order and update cache
     let merged = cmd_run_merge_results(units, mut acc.executed_map, mut cache_db, cache_file, use_cache)
     let results = merged.results
+    if !chaos_mode { record_last_failed(mut cache_db, cache_file, !no_cache, repo, run_verdicts(units, results)) }
     let parity_items = merged.parity_items
     let any_fail = merged.any_fail
 
@@ -4293,7 +4296,7 @@ priv fn execute_pytest_units(
     let select = test_selection(extra.args)
     select.dirs = extra.dirs.clone()
     if select.active() && (requested_engine == btest.engine.EngineKind.Bpython || requested_engine == btest.engine.EngineKind.Aot) {
-        std.sys.Stdio.eprintln("btest pytest: -k and -x require auto, bpy or embed")
+        std.sys.Stdio.eprintln("btest pytest: -k and -x require auto, bpy or embed (--lf too)")
         return 2
     }
     let ordered = ordered_targets(extra.args)
@@ -4315,6 +4318,9 @@ priv fn execute_pytest_units(
         }
     }
     if units.is_empty() { return empty_impact(change, ledger_path, as_json, extra.progress)? }
+    if has_flag(extra.args, "--bisect-order") {
+        return bisect_order(BisectJob { args: extra.args.clone(), repo: repo.clone(), files: units, pg_url: pg.dsn.clone(), no_conftest })?
+    }
     let graph_us: u64 = ((btest.shim.Shim.now_ns() - t_graph0) / 1000).to_u64()
     let flake_rels: Vec<str> = []
     for (_, rp) in units { flake_rels.push(rp.clone()) }
@@ -4336,7 +4342,9 @@ priv fn execute_pytest_units(
     })
     let time_scale = if ordered { 1u64 } else { parse_time_scale(extra.args) }
     let env_contract = if time_scale > 1 { "$base_env|mig=$mig_hash|pgimg=${pg.image_digest}|ts=$time_scale" } else { "$base_env|mig=$mig_hash|pgimg=${pg.image_digest}" }
-    let dsn_hash = btest.graph.sha256_hex_str(pg.dsn)
+    // A disposable server has another address in every run. Its version is in `server_contract`.
+    let dsn_hash = if has_flag(extra.args, "--postgres") { "disposable" } else { btest.graph.sha256_hex_str(pg.dsn) }
+    env_contract.push(server_contract(extra.args))
     env_contract.push("|noconf=$no_conftest|pg=$dsn_hash|pool=${pg.pool_flag}|tx=${pg.tx_rollback}|strict=${extra.strict_blood}")
 
     let use_cache = !ordered && !select.active() && !no_cache && !verify_parity && !change.fallback_full && time_scale <= 1
@@ -4355,6 +4363,8 @@ priv fn execute_pytest_units(
         cache.push_linear(move db)
     }
 
+    let known_red = if select.last_failed || failed_first_wanted(extra.args) { load_last_failed(mut cache, cache_file, repo) } else { Map.new<str, Vec<str>>() }
+    order_pytest_files(extra.args, known_red, mut units)
     let cached_map = Map.new<u64, btest.py_embed.ModuleRunResult>()
     let uncached_items: Vec<btest.stock_pytest.Item> = []
     let uidx: u64 = 0
@@ -4379,7 +4389,7 @@ priv fn execute_pytest_units(
             })
         } else {
             uncached_items.push(btest.stock_pytest.Item {
-                selection: select.clone(), orig_idx: uidx, label: label.clone(), rel_path: rel_path.clone(),
+                selection: if label.contains("::") { select.clone() } else { file_selection(select, known_red, repo, rel_path) }, orig_idx: uidx, label: label.clone(), rel_path: rel_path.clone(),
                 cache_key: proof.cache_key, invalidated_by: proof.invalidated_by, deps: proof.deps,
             })
         }
@@ -4496,7 +4506,7 @@ priv fn execute_pytest_units(
             tests_failed += res.failed
             tests_errors += res.errors
             tests_skipped += res.skipped
-            if res.ok && res.passed + res.skipped == 0 && select.expr.is_empty() && !btest.bpy.node_selector(res.module).is_empty() {
+            if res.ok && res.passed + res.skipped == 0 && !select.filters() && !btest.bpy.node_selector(res.module).is_empty() {
                 let missing = res.module.clone()
                 std.sys.Stdio.eprintln("btest pytest: node not found: $missing")
                 unmatched_node = true
@@ -4519,6 +4529,7 @@ priv fn execute_pytest_units(
         }
     }
 
+    record_last_failed(mut cache, cache_file, !no_cache, repo, pytest_verdicts(units, uncached_items, results))
     let exec_us: u64 = if modules_executed == 0 { 0u64 } else { ((btest.shim.Shim.now_ns() - t_exec0) / 1000).to_u64() }
     let total_us: u64 = ((btest.shim.Shim.now_ns() - t_total0) / 1000).to_u64()
     let peak_rss = btest.shim.Shim.peak_rss_kb()
@@ -4613,6 +4624,7 @@ priv fn execute_pytest_units(
             "btest pytest (${ledger.engine}, jobs=${ledger.jobs}$pg_note, libpython_loaded=${ledger.libpython_loaded}) — ran ${ledger.results.len()} of ${ledger.modules_total} requested files (executed=${ledger.modules_executed}, cached=${ledger.modules_cached})\n"
         )?
         std.sys.Stdio.write_out("${tests_line(ledger)}\n${skip_summary(ledger.results)}")?
+        if extra.out.compact { std.sys.Stdio.write_out(elapsed_line(total_us, ledger.engine))? }
         if !extra.out.compact && !extra.out.summary_only { std.sys.Stdio.write_out(
             "  time:  graph=${graph_us / 1000}ms  exec=${exec_us / 1000}.${(exec_us % 1000) / 10}ms  total=${total_us / 1000}.${(total_us % 1000) / 10}ms  rss=${peak_rss / 1024}MB\n"
         )? }
@@ -5232,7 +5244,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
         let args = std.os.args()
         // Resolve shorthand modules to a fixed command without logging their names.
         let topic = help_request(args)
-        if topic.is_none() { args = expand_short_form(args) }
+        if topic.is_none() { args = expand_short_form(args); topic = help_request(args) }
         let span = btelemetry.begin("btest", telemetry_command(args))
         let out = std.sync.Atomic.new(0u64)
         // Unhandled I/O failures still reach Blood's usual diagnostic and exit 1.
@@ -5288,8 +5300,7 @@ fn measured_cli(move args: Vec<str>, help: Option<str>, out: std.sync.Atomic<u64
         if sub == "run" || sub == "pytest" || sub == "shard" || sub == "watch" {
             let .Some(env) = python_env_map(args, python_repo(args)) else { return 2 }
             provide { std.sys.Env.Fixed(move env) } {
-                if sub == "run" { return cmd_run(args)? }
-                if sub == "pytest" { return cmd_pytest(args)? }
+                if sub == "run" || sub == "pytest" { return cmd_python(args)? }
                 if sub == "shard" { return cmd_shard(args)? }
                 return cmd_watch(args)?
             }
@@ -5309,6 +5320,8 @@ fn measured_cli(move args: Vec<str>, help: Option<str>, out: std.sync.Atomic<u64
         if sub == "discover" {
             return cmd_discover(args)?
         }
+        if sub == "affected" { return cmd_affected(args)? }
+        if sub == "pg" { return cmd_pg(args)? }
         if sub == "graph" {
             return cmd_graph(args)?
         }

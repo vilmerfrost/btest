@@ -17,18 +17,6 @@ pub enum EngineKind {
     Aot,
 }
 
-@derive(Copy, Eq)
-pub enum BpyDispatchOutcome {
-    Executed,
-    FallbackToEmbed,
-    Unavailable,
-}
-
-pub struct BpyProbeResult {
-    pub outcome: BpyDispatchOutcome
-    pub reason: str
-}
-
 pub fn parse_engine(raw: str) -> Result<EngineKind, str> {
     if raw == "auto" {
         return .Ok(EngineKind.Auto)
@@ -134,58 +122,85 @@ pub fn discover_bpython_bin(flag_path: str) -> Option<str> needs { btest.shim.Sh
 // Imports that `--engine auto` gives to the warm CPython zygote: processes, kernel APIs and C engines run
 // 5-11x faster there, and threads, event loops and signals need real concurrency, which `bpy` only imitates.
 // `ctypes` is not here: `bpy` runs `except ctypes.ArgumentError` and names the exact call that needs CPython.
-const EMBED_IMPORTS: str = "subprocess multiprocessing pty threading _thread asyncio concurrent signal select selectors sched tarfile zipfile xml ssl numpy pandas scipy lxml yaml sqlalchemy grpc regex"
+const EMBED_IMPORTS: [str; 23] = [
+    "subprocess", "multiprocessing", "pty", "threading", "_thread", "asyncio", "concurrent", "signal", "select",
+    "selectors", "sched", "tarfile", "zipfile", "xml", "ssl", "numpy", "pandas", "scipy", "lxml", "yaml",
+    "sqlalchemy", "grpc", "regex",
+]
 
-const EMBED_CALLS: str = "os.system( os.popen( os.fork( os.exec os.spawn os.posix_spawn os.kill( os.killpg( os._exit( subprocess. __import__ importlib import_module .now( .today( .utcnow("
+const EMBED_CALLS: [str; 16] = [
+    "os.system(", "os.popen(", "os.fork(", "os.exec", "os.spawn", "os.posix_spawn", "os.kill(", "os.killpg(",
+    "os._exit(", "subprocess.", "__import__", "importlib", "import_module", ".now(", ".today(", ".utcnow(",
+]
 
 /// `src` with comments and the text of plain strings blanked. f-strings stay: they run code.
+/// Everything between two blanks is copied as one span.
 fn blank_text(src: str) -> str {
-    let out = ""
-    let n = src.len()
+    let bytes = std.bytes.of_str(src)
+    let view = bytes.view_of()
+    let n = view.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let from: u64 = 0
     let i: u64 = 0
     while i < n {
-        let b = src.byte(i)
+        let b = view[i]
         if b == '#' {
-            while i < n && src.byte(i) != '\n' { i += 1 }
+            out.push_bytes(view[from..i])
+            i = std.bytes.find_byte(view, i, n, 10u8)
+            from = i
             continue
         }
-        if b != '"' && b != '\'' { out.push(src[i..i + utf8_width(b)]); i += utf8_width(b); continue }
-        let raw = i > 0 && (src.byte(i - 1) == 'f' || src.byte(i - 1) == 'F'
-            || (i > 1 && (src.byte(i - 2) == 'f' || src.byte(i - 2) == 'F') && (src.byte(i - 1) == 'r' || src.byte(i - 1) == 'R')))
-        let triple = i + 2 < n && src.byte(i + 1) == b && src.byte(i + 2) == b
+        if b != '"' && b != '\'' { i += 1; continue }
+        let raw = i > 0 && (view[i - 1] == 'f' || view[i - 1] == 'F'
+            || (i > 1 && (view[i - 2] == 'f' || view[i - 2] == 'F') && (view[i - 1] == 'r' || view[i - 1] == 'R')))
+        let triple = i + 2 < n && view[i + 1] == b && view[i + 2] == b
         let end = i + (if triple { 3 } else { 1 })
         while end < n {
-            let c = src.byte(end)
+            let c = view[end]
             if c == '\\' { end += 2; continue }
             if c == '\n' && !triple { break }
-            if c == b && (!triple || (end + 2 < n && src.byte(end + 1) == b && src.byte(end + 2) == b)) { break }
+            if c == b && (!triple || (end + 2 < n && view[end + 1] == b && view[end + 2] == b)) { break }
             end += 1
         }
         end = std.num.min(n, end + (if triple { 3 } else { 1 }))
-        if raw { out.push(src[i..end]) } else { out.push(" ") }
+        // The text of an f-string stays in the open span.
+        if !raw {
+            out.push_bytes(view[from..i])
+            out.push_byte(' ')
+            from = end
+        }
         i = end
     }
-    out
+    out.push_bytes(view[from..n])
+    btest.discover.decode_utf8_ascii_fallback(out.view_of())
 }
 
-fn utf8_width(b: u8) -> u64 { if b < 192u8 { 1 } else if b < 224u8 { 2 } else if b < 240u8 { 3 } else { 4 } }
+/// Whether `needle` occurs at least `want` times in `src`. Stops at the last one it needs.
+fn occurs(src: str, needle: str, want: u64) -> bool {
+    let at: u64 = 0
+    for _ in 0u64..want {
+        let hit = src.find_from(needle, at) catch { std.NotFound { .. } => return false }
+        at = hit + needle.len()
+    }
+    true
+}
 
 /// Whether `--engine auto` (without `--strict-blood`) gives a module to the warm zygote and not to `bpy`.
 /// Both give the same verdict; a wrong guess costs only time. Text in comments and strings does not count.
 pub fn auto_prefers_embed(src: str, dep_uses_subprocess: bool) -> bool {
     if dep_uses_subprocess { return true }
-    let heavy = EMBED_IMPORTS.split(" ")
-    let calls = EMBED_CALLS.split(" ")
-    let hit = for w in heavy { if src.contains(w) { break true } } else {
-        for w in calls { if src.contains(w) { break true } } else { false }
-    }
     // Many compiled patterns in a large module run faster in the C engine of CPython.
-    let patterns = if src.len() >= 4096 { src.split("re.compile(").len() - 1 } else { 0 }
-    if patterns >= 4 { return true }
+    if src.len() >= 4096 && occurs(src, "re.compile(", 4) { return true }
+    let hit = for w in EMBED_IMPORTS { if src.contains(w) { break true } } else {
+        for w in EMBED_CALLS { if src.contains(w) { break true } } else { false }
+    }
     if !hit { return false }
     let code = blank_text(src)
-    for w in calls { if code.contains(w) { return true } }
-    for m in btest.discover.extract_python_imports(code) { if heavy.contains(m.split(".")[0]) { return true } }
+    for w in EMBED_CALLS { if code.contains(w) { return true } }
+    for m in btest.discover.extract_python_imports(code) {
+        let end = m.find(".") catch { std.NotFound { .. } => m.len() }
+        for w in EMBED_IMPORTS { if m[0..end] == w { return true } }
+    }
     false
 }
 
@@ -196,22 +211,6 @@ pub fn resolve_engine_with_bpython(requested: EngineKind, bpython_bin: Option<st
         EngineKind.Bpy => EngineKind.Bpy,
         EngineKind.Bpython => EngineKind.Bpython,
         EngineKind.Aot => if aot_available() { EngineKind.Aot } else if bpython_bin.is_some() { EngineKind.Bpython } else { EngineKind.Bpy },
-    }
-}
-
-// Stage 2 dispatch hook: executes pure-Python modules natively in Blood
-// (`btest.bpy`), returning `BpyModuleOutcome.Fallback(reason)` for C-extension
-// or unsupported modules so `--engine auto` hands off cleanly to Stage 1.
-pub fn bpy_try_run_module(module_name: str, rel_path: str) -> BpyProbeResult {
-    if !bpy_available() {
-        return BpyProbeResult {
-            outcome: BpyDispatchOutcome.Unavailable,
-            reason: "Stage 2 pure-Blood Python VM (bpy) is not yet installed (module=$module_name, path=$rel_path)",
-        }
-    }
-    BpyProbeResult {
-        outcome: BpyDispatchOutcome.Executed,
-        reason: "bpy pure-Blood Python VM ready (module=$module_name, path=$rel_path)",
     }
 }
 
@@ -273,9 +272,6 @@ test "engine CLI parsing and Stage 7B 5-tier ladder resolution" {
     assert resolve_engine_with_bpython(EngineKind.Bpy, .None) == EngineKind.Bpy
     assert resolve_engine_with_bpython(EngineKind.Aot, .None) == EngineKind.Aot
 
-    let probe = bpy_try_run_module("test_demo", "tests/test_demo.py")
-    assert probe.outcome == BpyDispatchOutcome.Executed
-
     // Smart auto pre-classifier: subprocess/process/heavy-stdlib -> embed; pure Python & ctypes -> bpy
     assert auto_prefers_embed("import subprocess\nsubprocess.run(['git', '--version'])\n", false)
     assert auto_prefers_embed("import unittest\nclass T(unittest.TestCase): pass\n", true)
@@ -295,4 +291,17 @@ test "engine CLI parsing and Stage 7B 5-tier ladder resolution" {
         "empty.append(1); self.assert_empty.x", "import xmlish, selection, signals", "threading_note = 1", "S = r'\\'; T = 'import signal'",
     ] { assert !auto_prefers_embed(src, false) }
     assert !auto_prefers_embed("import re, unittest\nPAT = re.compile(r'foo')\n", false)
+}
+
+test "blanked source keeps code, f-strings and other alphabets byte for byte" {
+    for (src, want) in [
+        ("", ""), ("x = 1", "x = 1"), ("# only", ""), ("a # b\nc", "a \nc"), ("a = 'b' + \"c\"\n", "a =   +  \n"),
+        ("f'{x}' 'y'", "f'{x}'  "), ("rf\"{x}\"", "rf\"{x}\""), ("'''a\n#b'''; d", " ; d"),
+        ("\u{e5} = '\u{e4}' # \u{f6}\n\u{1f600}", "\u{e5} =   \n\u{1f600}"), ("'open", " "), ("'''open\n", " "), ("'a\\", " "),
+    ] { assert blank_text(src) == want }
+    let pad = "# ${std.text.join(Vec.filled<str>(1100, "pad"), " ")}\n"
+    let three = "${pad}a = re.compile('1'); b = re.compile('2'); c = re.compile('3')\n"
+    assert !auto_prefers_embed(three, false)
+    assert auto_prefers_embed("${three}d = re.compile('4')\n", false)
+    assert occurs("aaaa", "aa", 2) && !occurs("aaaa", "aa", 3)
 }

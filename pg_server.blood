@@ -1,0 +1,328 @@
+namespace btest.pg_server
+
+// `--postgres auto`: one disposable PostgreSQL server for one btest run.
+//
+// A supervisor shell owns the server from the first byte to the last. It runs in its own session, ignores
+// SIGINT, SIGTERM and SIGHUP, and waits for the end of its stdin. That end comes when btest closes the pipe
+// and also when btest dies for any reason, SIGKILL and a crash included. The supervisor does every step in
+// order, so a signal during `initdb` cannot leave a half-started server behind.
+
+pub linear struct PgServer {
+    child: std.sys.IoChild
+    /// The disposable database.
+    pub dsn: str
+    /// For people: `local PostgreSQL 16.4` or `Docker pgvector/pgvector:pg16`.
+    pub label: str
+    pub ready_ms: u64
+}
+
+const DEFAULT_IMAGE: str = "pgvector/pgvector:pg16"
+const DATABASE: str = "btest"
+
+// Arguments: program directory, server directory, template ("" for none).
+const LOCAL_SUPERVISOR: str = r#"
+trap '' INT TERM HUP PIPE
+umask 077
+bin=$1; dir=$2; tpl=$3
+finish() {
+    if [ -f "$dir/data/postmaster.pid" ]; then
+        "$bin/pg_ctl" -D "$dir/data" -m fast -w -t 15 stop || "$bin/pg_ctl" -D "$dir/data" -m immediate -w -t 5 stop
+    fi >/dev/null 2>&1 </dev/null
+    rm -rf -- "$dir"
+}
+die() { printf 'error %s\n' "$(printf %s "$1" | tr '\n' ' ')"; finish; exit 1; }
+copy() {
+    case $(uname) in
+        Darwin) cp -Rc "$1" "$2" ;;
+        *) cp -R --reflink=auto "$1" "$2" ;;
+    esac 2>/dev/null || { rm -rf -- "$2"; cp -R "$1" "$2"; } 2>/dev/null
+}
+mkdir -- "$dir" 2>/dev/null || { echo "error cannot create $dir"; exit 1; }
+if ! { [ -n "$tpl" ] && [ -O "$tpl" ] && [ -f "$tpl/PG_VERSION" ] && copy "$tpl" "$dir/data"; }; then
+    rm -rf -- "$dir/data"
+    "$bin/initdb" -D "$dir/data" -N -A trust -U postgres -E UTF8 --no-locale </dev/null >"$dir/log" 2>&1 || die "initdb: $(tail -n 3 "$dir/log")"
+    cat >>"$dir/data/postgresql.conf" <<'CONF'
+listen_addresses = ''
+fsync = off
+synchronous_commit = off
+full_page_writes = off
+wal_level = minimal
+max_wal_senders = 0
+shared_buffers = 32MB
+max_connections = 200
+autovacuum = off
+timezone = 'UTC'
+CONF
+    if [ -n "$tpl" ] && [ ! -e "$tpl" ]; then
+        if copy "$dir/data" "$tpl.$$" && [ ! -e "$tpl" ]; then mv "$tpl.$$" "$tpl"; else rm -rf -- "$tpl.$$"; fi
+    fi
+fi
+"$bin/pg_ctl" -D "$dir/data" -s -W -l "$dir/log" -o "-k $dir -p 5432" start </dev/null >/dev/null 2>&1 || die "pg_ctl start: $(tail -n 3 "$dir/log")"
+# `pg_ctl -w` looks only every 100 ms. Line 8 of the PID file is the state of the server.
+tries=0
+until [ -f "$dir/data/postmaster.pid" ] && case "$(sed -n 8p "$dir/data/postmaster.pid")" in ready*) ;; *) false ;; esac; do
+    tries=$((tries + 1))
+    [ $tries -lt 3000 ] || die "the server did not become ready: $(tail -n 3 "$dir/log")"
+    # After half a second without a PID file the server has given up.
+    [ $tries -lt 50 ] || [ -f "$dir/data/postmaster.pid" ] || die "the server did not start: $(tail -n 3 "$dir/log")"
+    sleep 0.01
+done
+echo ready
+while IFS= read -r _; do :; done
+finish
+"#
+
+// Arguments: container name, image.
+const DOCKER_SUPERVISOR: str = r#"
+trap '' INT TERM HUP PIPE
+name=$1; image=$2
+finish() { docker rm -f -v "$name" >/dev/null 2>&1 </dev/null; }
+die() { printf 'error %s\n' "$(printf %s "$1" | tr '\n' ' ')"; finish; exit 1; }
+POSTGRES_PASSWORD=$(od -An -N18 -tx1 /dev/urandom | tr -d ' \n')
+export POSTGRES_PASSWORD
+out=$(docker run -d --rm --name "$name" -e POSTGRES_PASSWORD -p 127.0.0.1::5432 "$image" -c fsync=off -c synchronous_commit=off -c full_page_writes=off 2>&1 </dev/null) \
+    || die "docker run: $(printf %s "$out" | tail -n 2)"
+port=$(docker port "$name" 5432/tcp | sed -n 's/^127\.0\.0\.1://p' | head -n 1)
+[ -n "$port" ] || die "docker gave no port"
+# The image first runs a private server on its socket only. TCP answers when the real one is up.
+tries=0
+until docker exec "$name" pg_isready -q -h 127.0.0.1 -U postgres >/dev/null 2>&1 </dev/null; do
+    tries=$((tries + 1))
+    [ $tries -lt 300 ] || die "the container did not become ready"
+    sleep 0.2
+done
+echo "ready $port $POSTGRES_PASSWORD"
+while IFS= read -r _; do :; done
+finish
+"#
+
+fn version_of(dir: str) -> u64 {
+    // `postgresql@16`, `/usr/lib/postgresql/16/bin`, `pgsql-16`. 0 when the path has no number.
+    let best: u64 = 0
+    for part in dir.split("/") {
+        let digits = ""
+        for i in 0u64..part.len() {
+            let b = part.byte(i)
+            if b >= '0' && b <= '9' { digits.push(part[i..i + 1]) } else { digits = "" }
+        }
+        let n: Option<u64> = try std.num.parse_u64(digits)
+        if n is .Some(v) && v < 100 && v > best { best = v }
+    }
+    best
+}
+
+fn has_programs(dir: str) -> bool needs { btest.shim.Shim, std.sys.Fs } {
+    for name in ["initdb", "pg_ctl", "postgres"] {
+        if !btest.engine.is_executable_file(std.path.join(dir, name)) { return false }
+    }
+    true
+}
+
+fn has_vector(dir: str) -> bool needs { std.sys.Fs } {
+    let v = version_of(dir)
+    for share in [
+        "$dir/../share/postgresql/extension", "$dir/../share/extension", "$dir/../../../share/postgresql@$v/extension",
+        "/usr/share/postgresql/$v/extension", "/usr/pgsql-$v/share/extension",
+    ] {
+        if btest.discover.path_kind("$share/vector.control") == .File { return true }
+    }
+    false
+}
+
+/// The directory with `initdb`, `pg_ctl` and `postgres`: `BTEST_PG_BIN`, then PATH, then the newest known
+/// installation, first one that has pgvector.
+pub fn find_programs() -> Option<str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("BTEST_PG_BIN") is .Some(dir) {
+        // An empty value turns the local server off.
+        return if !dir.is_empty() && has_programs(dir) { .Some(dir) } else { .None }
+    }
+    if std.sys.which("initdb", .AllowScripts) is .Some(found) {
+        for exe in [found.clone(), btest.shim.get_realpath(found)] {
+            let dir = std.path.parent(exe) ?? ""
+            if has_programs(dir) { return .Some(dir) }
+        }
+    }
+    let best: Option<(u64, str)> = .None
+    for (root, prefix) in [("/opt/homebrew/opt", "postgresql"), ("/usr/local/opt", "postgresql"), ("/usr/lib/postgresql", ""), ("/usr", "pgsql-")] {
+        for e in std.sys.Fs.list(root) catch { std.sys.IoError { .. } => [] } {
+            if !e.name.starts_with(prefix) { continue }
+            let dir = "$root/${e.name}/bin"
+            if !has_programs(dir) { continue }
+            let score = version_of(dir) + (if has_vector(dir) { 1000 } else { 0 })
+            if best is .Some((top, _)) && top >= score { continue }
+            best = .Some((score, dir))
+        }
+    }
+    if best is .Some((_, dir)) { .Some(dir) } else { .None }
+}
+
+fn program_version(dir: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.argv_command([std.path.join(dir, "postgres"), "--version"])
+    cmd.stdout = .Capture
+    cmd.stderr = .Null
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return "" }
+    // `postgres (PostgreSQL) 16.4 (Homebrew)`
+    let words = out.stdout.trim().split(" ")
+    if words.len() > 2 { words[2].clone() } else { "" }
+}
+
+/// Starts a supervisor and waits for its first line. `ready ...` keeps it, everything else ends it.
+fn supervise(argv: Vec<str>, wait_s: u64) -> Result<(std.sys.IoChild, Vec<str>), str> needs { std.sys.Process } {
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Null
+    options.detached = true
+    let child = std.sys.spawn_io(std.sys.argv_command(argv), options) catch {
+        e => return .Err("cannot start sh: ${e.kind.message()}")
+    }
+    let buf = std.bytes.Bytes.new()
+    let why = ""
+    loop {
+        let end = std.bytes.find_byte(buf.view_of(), 0, buf.len(), 10u8)
+        if end < buf.len() {
+            let words = btest.discover.decode_utf8_ascii_fallback(buf.view_of()[0..end]).split(" ")
+            if words[0] == "ready" { return .Ok((move child, words)) }
+            words[0] = ""
+            why = std.text.join(words, " ").trim()
+            break
+        }
+        let n = child.read_stdout_within(mut buf, wait_s * 1000000000) catch {
+            std.sys.IoError { .. } => { why = "no answer after $wait_s s"; break }
+        }
+        if n == 0 { why = "the supervisor ended early"; break }
+    }
+    finish(move child)
+    .Err(why)
+}
+
+/// Ends the stdin of a supervisor and waits until its server and files are gone.
+fn finish(move child: std.sys.IoChild) needs { std.sys.Process } {
+    child.close_stdin()
+    // It answers no signal. After the wait it goes on alone, in its own session.
+    let done = child.wait_within(40000000000) catch { std.sys.IoError { .. } => .None }
+    if done.is_some() {
+        // Reaps it. Its exit code says nothing about the tests.
+        let _exit = std.sys.IoChild.wait(move child) catch { std.sys.IoError { .. } => return }
+    } else {
+        match std.sys.IoChild.detach(move child) {
+            .Ok(_) => (),
+            .Err(e) => { let std.sys.IoDetachError { child: c, .. } = move e; std.sys.IoChild.abort(move c) }
+        }
+    }
+}
+
+fn start_local(cache_dir: str) -> Result<PgServer, str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let .Some(bin) = find_programs() else { return .Err("no initdb and pg_ctl in PATH or in a known directory") }
+    let t0 = btest.shim.Shim.now_ns()
+    let version = program_version(bin)
+    // `/tmp` keeps the socket path under the limit of about 100 bytes.
+    let dir = "/tmp/btest-pg-${btest.shim.Shim.proc_getpid()}-${t0 % 1000000000000}"
+    // A new cluster costs about a second, a copy of one about a tenth.
+    let id = btest.graph.sha256_hex_str("v1\0${btest.shim.get_realpath(bin)}\0$version\0${btest.shim.Shim.proc_getuid()}")[0..12].clone()
+    let made: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(cache_dir)
+    let template = if made.is_ok() { std.path.join(btest.shim.get_realpath(cache_dir), "pg-template-$id") } else { "" }
+    let (child, _) = supervise(["sh", "-c", LOCAL_SUPERVISOR.clone(), "btest-postgres", bin, dir.clone(), template], 90)?
+    let dsn = btest.pg.PgDsn { host: "127.0.0.1", port: 5432, user: "postgres", password: "", database: "postgres", unix_socket: dir }
+    finish_start(move child, dsn, "local PostgreSQL $version", t0)
+}
+
+fn start_docker() -> Result<PgServer, str> needs { btest.shim.Shim, std.sys.Env, std.sys.Net, std.sys.Process } {
+    let t0 = btest.shim.Shim.now_ns()
+    let image = std.sys.Env.var("BTEST_PG_IMAGE") ?? DEFAULT_IMAGE.clone()
+    let name = "btest-pg-${btest.shim.Shim.proc_getpid()}-${t0 % 1000000000000}"
+    // The first use of an image downloads it.
+    let (child, words) = supervise(["sh", "-c", DOCKER_SUPERVISOR.clone(), "btest-postgres", name, image.clone()], 600)?
+    let port: Option<u64> = if words.len() == 3 { try std.num.parse_u64(words[1]) } else { .None }
+    let .Some(p) = port else { finish(move child); return .Err("unexpected answer from the Docker supervisor") }
+    let dsn = btest.pg.PgDsn { host: "127.0.0.1", port: p.to_u16(), user: "postgres", password: words[2].clone(), database: "postgres", unix_socket: "" }
+    finish_start(move child, dsn, "Docker $image", t0)
+}
+
+fn finish_start(move child: std.sys.IoChild, admin: btest.pg.PgDsn, label: str, t0: i64) -> Result<PgServer, str> needs { btest.shim.Shim, std.sys.Net, std.sys.Process } {
+    let made = run_admin(admin, ["CREATE DATABASE $DATABASE"])
+    if made is .Err(why) {
+        finish(move child)
+        return .Err(why)
+    }
+    .Ok(PgServer {
+        child: move child, dsn: btest.pg.format_pg_dsn(btest.pg.dsn_with_database(admin, DATABASE)), label: label.clone(),
+        ready_ms: ((btest.shim.Shim.now_ns() - t0) / 1000000).to_u64(),
+    })
+}
+
+/// Runs statements on one autocommit connection.
+pub fn run_admin(dsn: btest.pg.PgDsn, statements: Vec<str>) -> Result<(), str> needs { btest.shim.Shim, std.sys.Net } {
+    match btest.pg.PgConn.connect(dsn, true) {
+        .Err(e) => .Err(e.message),
+        .Ok(conn) => {
+            defer btest.pg.PgConn.close(move conn)
+            for sql in statements {
+                if conn.simple_query(sql) is .Err(e) { return .Err("${e.sqlstate} ${e.message}") }
+            }
+            .Ok(())
+        }
+    }
+}
+
+/// Gives the disposable server an empty database again. Roles stay: they belong to the whole server.
+pub fn reset_database(dsn: str) -> Result<(), str> needs { btest.shim.Shim, std.sys.Net } {
+    let .Ok(d) = btest.pg.parse_pg_dsn(dsn) else { return .Err("invalid DSN") }
+    let name = d.database.clone()
+    d.database = "postgres"
+    run_admin(d, ["DROP DATABASE IF EXISTS \"$name\" WITH (FORCE)", "CREATE DATABASE \"$name\""])
+}
+
+/// `mode` is `auto`, `local` or `docker`. The error says what to install.
+pub fn start(mode: str, cache_dir: str) -> Result<PgServer, str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    let local = ""
+    if mode != "docker" {
+        match start_local(cache_dir) {
+            .Ok(s) => return .Ok(move s),
+            .Err(why) => local = why,
+        }
+        if mode == "local" { return .Err("--postgres local: $local") }
+    }
+    if std.sys.which("docker", .AllowScripts).is_none() {
+        let first = if local.is_empty() { "" } else { "$local; and " }
+        return .Err("--postgres $mode: ${first}no docker in PATH. Install PostgreSQL (`brew install postgresql@17`, `apt-get install postgresql`), set BTEST_PG_BIN, or start Docker")
+    }
+    if mode == "auto" { std.sys.Stdio.eprintln("btest: no local PostgreSQL ($local): using Docker") }
+    match start_docker() {
+        .Ok(s) => .Ok(move s),
+        .Err(why) => .Err("--postgres $mode: $why"),
+    }
+}
+
+/// Stops the server and removes its files. Returns when both are done.
+pub fn PgServer.stop(move s: PgServer) needs { std.sys.Process } {
+    let PgServer { child, dsn: _, label: _, ready_ms: _ } = move s
+    finish(move child)
+}
+
+test "PostgreSQL installation paths give their major version" {
+    assert version_of("/opt/homebrew/opt/postgresql@16/bin") == 16
+    assert version_of("/usr/lib/postgresql/17/bin") == 17
+    assert version_of("/usr/pgsql-15/bin") == 15
+    assert version_of("/opt/homebrew/opt/postgresql/bin") == 0
+}
+
+test "a disposable server starts, answers and leaves nothing behind" {
+    provide { std.sys.Host, btest.shim.Shim } {
+        if find_programs().is_none() { return }
+        let tmp = std.r#test.TempDir.with_prefix("btest-pgsrv-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        for _ in 0u64..2 {
+            match start("local", tmp.path()) {
+                .Err(why) => { std.sys.Stdio.eprintln(why); assert false }
+                .Ok(server) => {
+                    let parsed = btest.pg.parse_pg_dsn(server.dsn)
+                    std.sys.Stdio.eprintln("${server.label} ${server.ready_ms} ms")
+                    PgServer.stop(move server)
+                    if parsed is .Ok(d) {
+                        assert d.database == DATABASE && d.unix_socket.starts_with("/tmp/btest-pg-")
+                        assert !std.sys.Fs.exists(d.unix_socket)?
+                    } else { assert false }
+                }
+            }
+        }
+    }
+}

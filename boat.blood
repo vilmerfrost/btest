@@ -1,0 +1,576 @@
+namespace btest
+
+// `--boat`: the tests on Linux, one Boat sandbox per shard.
+//
+// Two rules decide the design. A sandbox never outlives the run: a supervisor shell in its own session creates
+// them and deletes them when its stdin ends, which also happens when btest dies. And a transport error never
+// counts as a pass: only a complete, consistent answer of every shard gives exit 0.
+
+const BOAT_SNAPSHOT: str = "blood-linux-028"
+const BOAT_NO_VERDICT: u8 = 3
+
+// Arguments: boat, run ID, then those of `boat new`.
+const BOAT_SUPERVISOR: str = r#"
+trap '' INT TERM HUP PIPE
+boat=$1; run=$2; shift 2
+"$boat" --no-update new "$@" --label "btest-run=$run" --json </dev/null 2>&1
+echo "created $?"
+while IFS= read -r _; do :; done
+tries=0
+while [ $tries -lt 6 ]; do
+    "$boat" --no-update delete --label "btest-run=$run" --yes --json </dev/null >/dev/null 2>&1
+    left=$("$boat" --no-update list --all --label "btest-run=$run" --json </dev/null 2>/dev/null | tr -d ' \n')
+    case $left in *'"sandboxes":[]'*) echo gone; exit 0 ;; esac
+    tries=$((tries + 1))
+    sleep $tries
+done
+echo left
+exit 1
+"#
+
+// Arguments: marker, version, try, then those of btest. The marker is random, so no test can print a result line.
+const BOAT_GUEST: str = r#"
+mark=$1; want=$2; work=btest-boat-$3; shift 3
+say() { printf '\n%s %s\n' "$mark" "$1"; }
+cd "$HOME" && rm -rf "$work" && mkdir -p "$work/repo" && cd "$work" || { say "broken no work directory"; exit 0; }
+tar xzf ../btest-src.tgz || { say "broken the source archive did not unpack"; exit 0; }
+tool=$(command -v btest)
+if [ -f ../btest-bin ]; then mkdir -p tool && cp ../btest-bin tool/btest && chmod 755 tool/btest && tool=$PWD/tool/btest; fi
+have=$("${tool:-false}" --version 2>/dev/null </dev/null)
+case " $have " in *" $want "*) ;; *) say "version ${have:-none}"; exit 0 ;; esac
+cd repo || exit 0
+{ git init -q . && git add -A && git -c user.name=btest -c user.email=btest@localhost commit -qm source; } >/dev/null 2>&1 </dev/null
+"$tool" "$@" --ledger ../ledger.json --cache-dir ../cache </dev/null >../out 2>../err
+rc=$?
+cat ../err >&2
+cat ../out
+[ -f ../ledger.json ] && say "ledger $(base64 <../ledger.json | tr -d '\n')"
+say "rc $rc"
+"#
+
+/// Files that must not leave this computer. The name decides; nothing is read.
+fn is_private_file(path: str) -> bool {
+    let name = (std.path.file_name(path) ?? path.clone()).lower()
+    for end in [".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx"] { if name.ends_with(end) { return true } }
+    for start in [".env", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "service-account", "service_account"] { if name.starts_with(start) { return true } }
+    for one in [".netrc", ".npmrc", ".pypirc", ".pgpass", "credentials", "credentials.json", "secrets.json", "secrets.yaml", "secrets.yml", "secrets.toml", ".git-credentials"] { if name == one { return true } }
+    false
+}
+
+/// The arguments for btest in the sandbox: no local paths, no output choices, no `--boat`.
+fn boat_guest_args(args: Vec<str>, targets: Vec<str>) -> Vec<str> {
+    let sub = args[0].clone()
+    let drop: Vec<str> = [
+        "--boat", "--boat-shards", "--boat-snapshot", "--from", "--boat-btest", "--repo", "--ledger", "--cache-dir", "--cache-shared", "--timings",
+        "--changed-from", "--json", "--compact", "--summary-only", "--verbose", "-v",
+    ]
+    let out: Vec<str> = [sub.clone()]
+    let specs: Vec<(Vec<str>, str, bool)> = []
+    for line in flag_table(sub).lines() { specs.push(parse_flag_line(line)) }
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        let name = a.split("=")[0].clone()
+        let value = a.starts_with("-") && !a.contains("=") && (for s in specs { if s.0.contains(a) && !s.1.is_empty() { break true } } else { false })
+        let keep = !(a.starts_with("-") && drop.contains(name))
+        if keep { out.push(a) }
+        if value && i < args.len() {
+            if keep { out.push(args[i].clone()) }
+            i += 1
+        }
+    }
+    for t in targets {
+        if sub == "run" { out.push("--module") }
+        out.push(t.clone())
+    }
+    out
+}
+
+fn find_boat() -> Option<str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("BTEST_BOAT_BIN") is .Some(p) && !p.is_empty() { return if btest.engine.is_executable_file(p) { .Some(p) } else { .None } }
+    if std.sys.which("boat", .AllowScripts) is .Some(p) { return .Some(p) }
+    let home = std.path.join(std.sys.Env.var("HOME") ?? "/", ".ascii/bin/boat")
+    if btest.engine.is_executable_file(home) { .Some(home) } else { .None }
+}
+
+/// Packs the files that Git knows or would add, and the `--timings` files.
+fn boat_pack(repo: str, dir: str, timings: Vec<str>) -> Result<(u64, u64), str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let Option.Some(raw) = btest.graph.git_text(repo, ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "."]) else {
+        return .Err("the repository must be a Git checkout: Git decides which files go to the sandbox")
+    }
+    let list = ""
+    let sent: u64 = 0
+    let kept: u64 = 0
+    let seen = Set.new<str>()
+    for path in raw.split("\0") {
+        if path.is_empty() || !seen.insert(path.clone()) { continue }
+        if is_private_file(path) { kept += 1; continue }
+        let st: Option<std.sys.Stat> = try std.sys.Fs.lstat(std.path.join(repo, path))
+        // A deleted file, or a submodule.
+        if !(st is .Some(s) && s.kind != .Dir) { continue }
+        list.push("./$path\0")
+        sent += 1
+    }
+    let stage = "$dir/stage"
+    let packed: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.make_dir_all("$stage/timings")?
+        std.sys.write_text("$dir/list", list)?
+        for i in 0u64..timings.len() { let _bytes = std.sys.Fs.copy_file(timings[i], "$stage/timings/$i.json")? }
+        // The archive holds `repo/...`: the first `tar` writes there, the second packs it all.
+        std.sys.Fs.make_dir_all("$stage/repo")?
+    }
+    if packed.is_err() { return .Err("cannot write to $dir, or cannot read a --timings file") }
+    let script = "cd \"$$1\" && COPYFILE_DISABLE=1 tar --null -T \"$$2/list\" -cf - | (cd \"$$2/stage/repo\" && tar xf -) && cd \"$$2/stage\" && COPYFILE_DISABLE=1 tar czf ../src.tgz repo timings"
+    let cmd = std.sys.argv_command(["/bin/sh", "-c", script, "sh", btest.shim.get_realpath(repo), dir.clone()])
+    cmd.env = .Some(child_vars())
+    cmd.stdout = .Null
+    cmd.stderr = .Capture
+    let done = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return .Err("cannot start tar") }
+    if exit_status_u8(done.status) != 0 || !done.stderr.is_empty() && !is_file("$dir/src.tgz") { return .Err("tar failed: ${done.stderr.trim()}") }
+    .Ok((sent, kept))
+}
+
+struct BoatPlan {
+    boat: str
+    dir: str
+    mark: str
+    /// Local path of the btest binary to upload, or "".
+    tool: str
+    guest_args: Vec<str>
+    shards: u64
+}
+
+/// The answer of one shard. `why` is not empty when there is no verdict.
+struct ShardAnswer {
+    k: u64
+    why: str
+    rc: u8
+    stdout: str
+    stderr: str
+    ledger: Option<RunLedger>
+}
+
+/// One JSON line of `boat exec`.
+fn frame_field(line: str, name: str) -> Option<std.json.Value> {
+    let v: Option<std.json.Value> = try std.json.decode<std.json.Value>(line)
+    let .Some(std.json.Value.Object { keys, values }) = v else { return .None }
+    for i in 0u64..std.num.min(keys.len(), values.len()) { if keys[i] == name { return .Some(values[i].clone()) } }
+    .None
+}
+
+fn frame_text(line: str, name: str) -> str { if frame_field(line, name) is .Some(std.json.Value.Str { value }) { value } else { "" } }
+
+/// The streams of `boat exec --json`, or why it has no complete answer.
+fn read_frames(raw: str) -> Result<(str, str), str> {
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let ended = false
+    for line in raw.lines() {
+        if line.trim().is_empty() { continue }
+        let kind = frame_text(line, "type")
+        if kind == "stdout" { out.push_str(frame_text(line, "data")) }
+        else if kind == "stderr" { err.push_str(frame_text(line, "data")) }
+        else if kind == "exit" { ended = frame_field(line, "exitCode") is .Some(std.json.Value.Number { value }) && value.text == "0" }
+        else if frame_text(line, "event") == "error" { return .Err("boat exec: ${frame_text(line, "error")}") }
+    }
+    if !ended { return .Err("boat exec ended without the exit of the command") }
+    .Ok((btest.discover.decode_utf8_ascii_fallback(out.view_of()), btest.discover.decode_utf8_ascii_fallback(err.view_of())))
+}
+
+/// Boat did not find the command, and never said that it started. It answers so now and then on a new sandbox.
+fn exec_refused(raw: str) -> bool {
+    let missing = false
+    for line in raw.lines() {
+        if !frame_text(line, "type").is_empty() { return false }
+        if frame_text(line, "event") == "error" { missing = frame_text(line, "error").ends_with("status: 404") || frame_field(line, "status") is .Some(std.json.Value.Number { value }) && value.text == "404" }
+    }
+    missing
+}
+
+fn read_answer(k: u64, mark: str, raw: str) -> ShardAnswer {
+    let a = ShardAnswer { k, why: "", rc: 0, stdout: "", stderr: "", ledger: .None }
+    let (out, err) = match read_frames(raw) {
+        .Ok(pair) => pair,
+        .Err(why) => { a.why = why; return a }
+    }
+    a.stderr = err
+    let rc: Option<str> = .None
+    for line in out.lines() {
+        if !line.starts_with("$mark ") { a.stdout.push("$line\n"); continue }
+        let rest = line[(mark.len() + 1)..line.len()].clone()
+        if rest.starts_with("rc ") { rc = .Some(rest[3..rest.len()].trim().clone()) }
+        else if rest.starts_with("broken ") { a.why = rest[7..rest.len()].clone(); return a }
+        else if rest.starts_with("version ") {
+            a.why = "the sandbox has btest '${rest[8..rest.len()]}' and not $BTEST_VERSION: give a Linux x86-64 binary with --boat-btest PATH"
+            return a
+        } else if rest.starts_with("ledger ") {
+            let bytes: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(rest[7..rest.len()].trim()).view_of(), std.enc.Base64.Standard)
+            if bytes is .Some(b) { a.ledger = try std.json.decode<RunLedger>(btest.discover.decode_utf8_ascii_fallback(b.view_of())) }
+        }
+    }
+    let code: Option<u64> = if rc is .Some(t) { try std.num.parse_u64(t) } else { Option<u64>.None }
+    match code {
+        .None => a.why = "btest in the sandbox gave no exit code",
+        .Some(n) => if n == 0 || n == 1 || n == 2 || n == 4 || n == 5 { a.rc = n.to_u8() } else { a.why = "btest in the sandbox ended with exit code $n" },
+    }
+    a
+}
+
+struct CliAnswer { ok: bool, stdout: str, stderr: str }
+
+fn boat_cli(boat: str, args: Vec<str>) -> CliAnswer needs { std.sys.Env, std.sys.Process } {
+    let argv: Vec<str> = [boat.clone(), "--no-update"]
+    for a in args { argv.push(a.clone()) }
+    let cmd = std.sys.argv_command(argv)
+    cmd.env = .Some(child_vars())
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let r = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return CliAnswer { ok: false, stdout: "", stderr: "cannot start $boat" } }
+    CliAnswer { ok: exit_status_u8(r.status) == 0, stdout: r.stdout, stderr: r.stderr }
+}
+
+fn boat_error(a: CliAnswer) -> str {
+    for line in "${a.stdout}\n${a.stderr}".lines() { if !frame_text(line, "error").is_empty() { return frame_text(line, "error") } }
+    btest.agent_output.clip_middle("${a.stderr} ${a.stdout}".trim(), 300, "")
+}
+
+fn boat_shard(plan: BoatPlan, k: u64, box: str) -> ShardAnswer needs { std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let none = ShardAnswer { k, why: "", rc: 0, stdout: "", stderr: "", ledger: .None }
+    let files: Vec<(str, str)> = [("${plan.dir}/src.tgz", "btest-src.tgz")]
+    if !plan.tool.is_empty() { files.push((plan.tool.clone(), "btest-bin")) }
+    for (from, to) in files {
+        // An upload can be repeated without harm.
+        let up = boat_cli(plan.boat, ["files", "put", box.clone(), from.clone(), to.clone(), "--json"])
+        if !up.ok { up = boat_cli(plan.boat, ["files", "put", box.clone(), from.clone(), to.clone(), "--json"]) }
+        if !up.ok { none.why = "upload of $to: ${boat_error(up)}"; return none }
+    }
+    // The upload needs an open port, the tests do not.
+    let shut = boat_cli(plan.boat, ["network", "set", box.clone(), "--inbound", "boat-only", "--json"])
+    if !shut.ok { none.why = "cannot close the sandbox to the internet: ${boat_error(shut)}"; return none }
+    // Only a refused command runs again, in a directory of its own. A failure after its start is no verdict:
+    // a second try could hide a test that kills the sandbox.
+    let ran = CliAnswer { ok: false, stdout: "", stderr: "" }
+    for n in 1u64..4 {
+        let argv: Vec<str> = ["exec", "--timeout", "3600", "--json", box.clone(), "--", "bash", "-lc", BOAT_GUEST, "btest-boat", plan.mark.clone(), BTEST_VERSION, "$n"]
+        for a in plan.guest_args { argv.push(a.clone()) }
+        for a in ["--shard", "$k/${plan.shards}", "--shard-protocol", "linux"] { argv.push(a.clone()) }
+        ran = boat_cli(plan.boat, argv)
+        if ran.ok || !exec_refused(ran.stdout) { break }
+        std.sys.Clock.sleep(std.time.seconds(1))
+    }
+    let a = read_answer(k, plan.mark, ran.stdout)
+    if !a.why.is_empty() && !ran.stderr.trim().is_empty() { a.why.push(" (${btest.agent_output.clip_middle(ran.stderr.trim(), 200, "")})") }
+    a
+}
+
+/// `gate-shard: linux 1/2 plan=SHA total=8 items=a:2,b:2` -> (SHA, 8, [a, b]). An empty shard has no plan.
+fn plan_line(stdout: str) -> Option<(str, u64, Vec<(str, u64)>)> {
+    for line in stdout.lines() {
+        if !line.starts_with("gate-shard: linux ") { continue }
+        if line.ends_with(" empty") { return .Some(("", 0, [])) }
+        let sha = ""
+        let total: Option<u64> = .None
+        let items: Vec<(str, u64)> = []
+        for word in line.split(" ") {
+            if word.starts_with("plan=") { sha = word[5..word.len()].clone() }
+            if word.starts_with("total=") { total = try std.num.parse_u64(word[6..word.len()]) }
+            if !word.starts_with("items=") { continue }
+            let list = word[6..word.len()].clone()
+            for pair in list.split(",") {
+                let parts = pair.split(":")
+                let n: Option<u64> = try std.num.parse_u64(parts[parts.len() - 1])
+                items.push((pair[0..(pair.len() - parts[parts.len() - 1].len() - 1)].clone(), n ?? 0))
+            }
+        }
+        if total is .Some(t) && sha.len() == 64 && !items.is_empty() { return .Some((sha, t, items)) }
+    }
+    .None
+}
+
+/// Why these answers prove nothing, or "" when together they cover the whole plan. Fills `requested`.
+fn check_answers(mut answers: Vec<ShardAnswer>, mut requested: u64) -> str {
+    let sha = ""
+    let total: u64 = 0
+    let sum: u64 = 0
+    let seen = Set.new<str>()
+    for i in 0u64..answers.len() {
+        let a = answers[i]
+        if !a.why.is_empty() || a.rc == 2 || a.rc == 4 { continue }
+        let why = ""
+        // Without tests btest writes no plan.
+        let plan = if a.rc == 5 && plan_line(a.stdout).is_none() { Option.Some(("", 0u64, Vec.new<(str, u64)>())) } else { plan_line(a.stdout) }
+        if plan is .Some((s, t, items)) {
+            if !s.is_empty() && sha.is_empty() { sha = s.clone(); total = t }
+            if !s.is_empty() && s != sha { why = "its test plan differs from that of another shard" }
+            for (name, n) in items {
+                sum += n
+                if !seen.insert(name.clone()) { why = "$name ran in two shards" }
+            }
+            requested += items.len()
+            if items.is_empty() {
+                if a.rc == 1 { why = "it failed without a plan" }
+            } else if a.ledger is .Some(l) {
+                let red = l.tests_failed + l.tests_errors
+                if a.rc == 0 && (red > 0 || l.results.len() != items.len()) { why = "exit 0 does not fit its report: ${l.results.len()} of ${items.len()} files, $red red tests" }
+                if a.rc == 1 && red == 0 && (for r in l.results { if !r.ok { break false } } else { true }) { why = "exit 1 without a failed test" }
+            } else { why = "its report is missing" }
+        } else { why = "its test plan is missing" }
+        answers[i].why = why
+    }
+    for a in answers { if !a.why.is_empty() || a.rc == 2 || a.rc == 4 { return "" } }
+    if sum != total { "the shards ran $sum of $total planned tests" } else { "" }
+}
+
+/// The targets that `--changed-from` selects. Git history stays here, so it is resolved here.
+fn boat_targets(args: Vec<str>, repo: str) -> Result<Option<Vec<str>>, str> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let reference = find_flag(args, "--changed-from") ?? ""
+    if reference.is_empty() { return .Ok(.None) }
+    let explicit = if args[0] == "run" { find_flags_raw(args, "--module") } else { collect_pytest_paths_from_args(args) }
+    if !explicit.is_empty() { return .Err("--boat takes --changed-from or explicit targets, not both") }
+    let graph = btest.graph.build_dep_graph(repo) catch { std.sys.IoError { .. } => return .Err("cannot read $repo") }
+    let .Some(change) = btest.graph.changes(graph, reference) else { return .Err("cannot determine changes from '$reference'") }
+    if change.fallback_full { return .Ok(.None) }
+    let tests: Vec<str> = []
+    collect_py_files_in_dir(repo, "", 0, mut tests)
+    tests.sort()
+    let out: Vec<str> = []
+    for t in tests { if btest.graph.impacted(change, graph, t, false) { out.push(t.clone()) } }
+    .Ok(.Some(out))
+}
+
+fn merge_ledgers(answers: Vec<ShardAnswer>, repo: str, total_us: u64) -> Option<RunLedger> {
+    let out: Option<RunLedger> = .None
+    for a in answers {
+        let .Some(l) = a.ledger else { continue }
+        let .Some(m) = out else { out = .Some(l.clone()); continue }
+        for r in l.results { m.results.push(r.clone()) }
+        if m.engine != l.engine { m.engine = "mixed" }
+        m.jobs += l.jobs
+        m.impacted_count += l.impacted_count
+        m.exec_us = std.num.max(m.exec_us, l.exec_us)
+        m.peak_rss_kb = std.num.max(m.peak_rss_kb, l.peak_rss_kb)
+        m.modules_total += l.modules_total
+        m.modules_cached += l.modules_cached
+        m.modules_executed += l.modules_executed
+        m.bpy_executed += l.bpy_executed
+        m.bpy_fallback_to_embed += l.bpy_fallback_to_embed
+        m.bpython_executed += l.bpython_executed
+        m.bpython_fallback += l.bpython_fallback
+        m.aot_executed += l.aot_executed
+        m.aot_fallback += l.aot_fallback
+        m.chaos_runs += l.chaos_runs
+        m.chaos_violations += l.chaos_violations
+        m.libpython_loaded = m.libpython_loaded || l.libpython_loaded
+        m.tests_passed += l.tests_passed
+        m.tests_failed += l.tests_failed
+        m.tests_errors += l.tests_errors
+        m.tests_skipped += l.tests_skipped
+        m.vexec_inproc += l.vexec_inproc
+        m.vexec_real += l.vexec_real
+        m.vexec_python_real += l.vexec_python_real
+        m.vexec_sandbox_pool_hits += l.vexec_sandbox_pool_hits
+        out = .Some(m)
+    }
+    let .Some(whole) = out else { return .None }
+    let m = whole.clone()
+    m.repo = repo.clone()
+    m.total_us = total_us
+    m.platform = "linux/boat"
+    .Some(m)
+}
+
+linear struct BoatFleet { child: std.sys.IoChild, buf: std.bytes.Bytes, boxes: Vec<str>, error: str }
+
+fn start_fleet(boat: str, run: str, snapshot: str, shards: u64) -> Result<BoatFleet, str> needs { std.sys.Env, std.sys.Process } {
+    let cmd = std.sys.argv_command([
+        "/bin/sh", "-c", BOAT_SUPERVISOR, "btest-boat", boat.clone(), run.clone(), "--from", snapshot.clone(), "--count", "$shards", "--type", "large",
+        // The last net when this computer dies: the sandbox ends by itself.
+        "--ttl", "5400", "--no-env", "--no-snapshots", "--network", "deny", "--inbound", "open",
+    ])
+    cmd.env = .Some(child_vars())
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Null
+    options.detached = true
+    let child = std.sys.spawn_io(cmd, options) catch { e => return .Err("cannot start /bin/sh: ${e.kind.message()}") }
+    let fleet = BoatFleet { child: move child, buf: std.bytes.Bytes.new(), boxes: [], error: "" }
+    loop {
+        let got: Result<Option<str>, std.sys.IoError> = try btest.bpython_worker.read_worker_line(mut fleet.child, mut fleet.buf)
+        let .Ok(.Some(line)) = got else { fleet.error = "the supervisor ended early"; break }
+        if line.starts_with("created ") {
+            if line != "created 0" && fleet.error.is_empty() { fleet.error = "boat new failed" }
+            break
+        }
+        let id = frame_text(line, "id")
+        if !id.is_empty() && !fleet.boxes.contains(id) { fleet.boxes.push(id) }
+        if frame_text(line, "event") == "error" || (!line.trim().is_empty() && !line.starts_with("{")) {
+            fleet.error = "boat new: ${if frame_text(line, "error").is_empty() { line.clone() } else { frame_text(line, "error") }}"
+        }
+    }
+    if fleet.error.is_empty() && fleet.boxes.len() != shards { fleet.error = "boat new gave ${fleet.boxes.len()} of $shards sandboxes" }
+    .Ok(move fleet)
+}
+
+/// Deletes every sandbox of the run. False when Boat still lists one.
+fn BoatFleet.stop(move f: BoatFleet) -> bool needs { std.sys.Process } {
+    let BoatFleet { child, buf, .. } = move f
+    child.close_stdin()
+    let gone = false
+    loop {
+        let got: Result<Option<str>, std.sys.IoError> = try btest.bpython_worker.read_worker_line(mut child, mut buf)
+        let .Ok(.Some(line)) = got else { break }
+        if line == "gone" { gone = true }
+    }
+    btest.pg_server.finish(move child)
+    gone
+}
+
+fn run_shards(plan: BoatPlan, boxes: Vec<str>) -> Vec<ShardAnswer> needs { std.sys.Clock, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
+    let out: Vec<ShardAnswer> = []
+    let env = std.sys.Env.snapshot()
+    provide { std.sys.Env.Fixed(move env) } {
+        scope {
+            let handles: Vec<std.tasks.Task<ShardAnswer, std.tasks.NoError>> = []
+            for i in 0u64..boxes.len() {
+                let h = fork { boat_shard(plan, i + 1, boxes[i]) }
+                handles.push(move h)
+            }
+            std.Vec.drain_with(move handles) { move h => out.push(std.tasks.Task.join_ok(move h)) }
+        }
+    }
+    out
+}
+
+fn cmd_boat(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let sub = args[0].clone()
+    let as_json = has_flag(args, "--json")
+    let t0 = btest.shim.Shim.now_ns()
+    let repo = find_flag(args, "--repo") ?? "."
+    let shards = parse_u64_default(find_flag(args, "--boat-shards") ?? "2", 2)
+    let snapshot = find_flag(args, "--boat-snapshot") ?? (find_flag(args, "--from") ?? BOAT_SNAPSHOT)
+    let targets: Vec<str> = []
+    match boat_targets(args, repo) {
+        .Err(why) => { std.sys.Stdio.eprintln("btest $sub: $why"); return 2 }
+        .Ok(.None) => (),
+        .Ok(.Some(list)) => {
+            if list.is_empty() { return empty_impact(btest.graph.Changes { reference: find_flag(args, "--changed-from") ?? "" }, find_flag(args, "--ledger") ?? "", as_json, "")? }
+            targets = list
+        }
+    }
+    let .Some(boat) = find_boat() else { return no_verdict(sub, "the boat CLI is not installed (PATH, ~/.ascii/bin/boat or BTEST_BOAT_BIN)") }
+    let tool = find_flag(args, "--boat-btest") ?? ""
+    if !tool.is_empty() && !is_file(tool) { std.sys.Stdio.eprintln("btest $sub: --boat-btest: no file $tool"); return 2 }
+    // On Linux x86-64 this binary fits the sandbox.
+    if tool.is_empty() && btest.e2b.normalize_os_arch(btest.shim.get_os_fingerprint()) == "Linux-x86_64" { tool = btest.shim.get_self_exe() }
+    let tmp = std.r#test.TempDir.with_prefix("btest-boat-") catch { e => return no_verdict(sub, "no temporary directory: ${e.kind.message()}") }
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let dir = btest.shim.get_realpath(tmp.path())
+    let timings = find_flags(args, "--timings")
+    let kept: u64 = 0
+    match boat_pack(repo, dir, timings) {
+        .Err(why) => return no_verdict(sub, why),
+        .Ok((sent, private)) => {
+            kept = private
+            if sent == 0 { return no_verdict(sub, "Git lists no files in $repo") }
+        }
+    }
+    if kept > 0 && !as_json { std.sys.Stdio.eprintln("btest $sub: --boat: ${btest.agent_output.plural(kept, "file", "files")} with the name of a secret stay here") }
+    let run = btest.graph.sha256_hex_str("${btest.shim.Shim.now_ns()}:${btest.shim.Shim.proc_getpid()}:$dir")
+    let guest_args = boat_guest_args(args, targets)
+    for i in 0u64..timings.len() { guest_args.push("--timings"); guest_args.push("../timings/$i.json") }
+    let plan = BoatPlan { boat: boat.clone(), dir, mark: "btest-${run[16..48]}", tool, guest_args, shards }
+    let id = run[0..12].clone()
+    if !as_json { std.sys.Stdio.eprintln("btest $sub: --boat: $shards sandboxes from $snapshot (label btest-run=$id)") }
+    let fleet = match start_fleet(boat, id, snapshot, shards) { .Ok(f) => move f, .Err(why) => return no_verdict(sub, why) }
+    let broken = fleet.error.clone()
+    let answers = if broken.is_empty() { run_shards(plan, fleet.boxes) } else { [] }
+    let boxes = std.text.join(fleet.boxes, " ")
+    if !BoatFleet.stop(move fleet) {
+        std.sys.Stdio.eprintln("btest $sub: --boat: WARNING: Boat still lists a sandbox of this run. Delete it: boat delete --label btest-run=$id --yes")
+    } else if !as_json && !boxes.is_empty() { std.sys.Stdio.eprintln("btest $sub: --boat: deleted $boxes") }
+    if !broken.is_empty() { return no_verdict(sub, broken) }
+    boat_report(args, repo, answers, ((btest.shim.Shim.now_ns() - t0) / 1000).to_u64())?
+}
+
+fn no_verdict(sub: str, why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("btest $sub: --boat: no verdict: $why")
+    BOAT_NO_VERDICT
+}
+
+/// Exit 1 when a test is red, 3 when a shard gave no usable answer, else what a local run gives.
+fn boat_report(args: Vec<str>, repo: str, given: Vec<ShardAnswer>, total_us: u64) -> u8 needs { btest.shim.Shim, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let sub = args[0].clone()
+    let answers = given.clone()
+    let requested: u64 = 0
+    let gap = check_answers(mut answers, mut requested)
+    let usable: Vec<ShardAnswer> = []
+    let lost: u64 = 0
+    for a in answers {
+        if a.why.is_empty() { usable.push(a.clone()); continue }
+        lost += 1
+        let _ = no_verdict(sub, "shard ${a.k}/${answers.len()}: ${a.why}")
+        if !a.stderr.trim().is_empty() { std.sys.Stdio.eprintln(btest.agent_output.clip_middle(a.stderr.trim(), 2000, "")) }
+    }
+    for a in usable {
+        if a.rc != 2 && a.rc != 4 { continue }
+        std.sys.Stdio.eprintln("btest $sub: --boat: shard ${a.k}/${answers.len()}:\n${a.stderr.trim()}")
+        return a.rc
+    }
+    if !gap.is_empty() { return no_verdict(sub, gap) }
+    let red = for a in usable { if a.rc == 1 { break true } } else { false }
+    let .Some(ledger) = merge_ledgers(usable, repo, total_us) else { return if lost > 0 { BOAT_NO_VERDICT } else { no_tests() } }
+    if lost > 0 { ledger.platform = "linux/boat, INCOMPLETE: $lost of ${answers.len()} shards gave no verdict" }
+    let out = out_mode(args)
+    if red {
+        let failed: Vec<str> = []
+        for m in btest.agent_output.failed_modules(ledger.results) { failed.push(if sub == "run" || m.ends_with(".py") { m.clone() } else { "$m.py" }) }
+        emit_failure_report(out, ledger.results, counts_text(ledger), rerun_command(args, repo, failed))
+    }
+    let ledger_path = find_flag(args, "--ledger") ?? ""
+    if !ledger_path.is_empty() { std.sys.write_text(ledger_path, std.json.encode(ledger))? }
+    if out.as_json {
+        write_json_report(mut ledger, out.compact)?
+    } else {
+        let kind = if sub == "run" { "modules" } else { "files" }
+        std.sys.Stdio.write_out("btest $sub (${ledger.platform}, engine=${ledger.engine}, shards=${answers.len()}, jobs=${ledger.jobs}) — ran ${ledger.results.len()} of $requested requested $kind (executed=${ledger.modules_executed}, cached=${ledger.modules_cached})\n${tests_line(ledger)}\n${skip_summary(ledger.results)}")?
+        if out.compact { std.sys.Stdio.write_out(elapsed_line(total_us, ledger.engine))? }
+        else if !out.summary_only { std.sys.Stdio.write_out("  time:  exec=${ledger.exec_us / 1000}ms  total=${total_us / 1000}ms\n")? }
+    }
+    if red { 1 } else if lost > 0 { BOAT_NO_VERDICT } else if ledger.tests_passed + ledger.tests_skipped == 0 { no_tests() } else { 0 }
+}
+
+test "answers of Boat shards prove a pass only when they are complete" {
+    let body = "{\"type\":\"attached\"}\n{\"data\":\"hi\\n\\nM rc 0\\n\",\"type\":\"stdout\"}\n"
+    let whole = read_answer(1, "M", "${body}{\"exitCode\":0,\"type\":\"exit\"}\n")
+    assert whole.why.is_empty() && whole.rc == 0 && whole.stdout.starts_with("hi\n")
+    // No exit frame, a transport error, another marker, a signal: never a pass.
+    assert !read_answer(1, "M", body).why.is_empty()
+    assert !read_answer(1, "M", "${body}{\"event\":\"error\",\"error\":\"gone\"}\n").why.is_empty()
+    assert !read_answer(1, "N", "${body}{\"exitCode\":0,\"type\":\"exit\"}\n").why.is_empty()
+    assert !read_answer(1, "M", "${body.replace("rc 0", "rc 139")}{\"exitCode\":0,\"type\":\"exit\"}\n").why.is_empty()
+    assert !read_answer(1, "M", "").why.is_empty()
+    // A shard without a report or a plan proves nothing.
+    let answers: Vec<ShardAnswer> = [whole]
+    let requested: u64 = 0
+    assert check_answers(mut answers, mut requested).is_empty() && answers[0].why == "its test plan is missing"
+    let sha = "a".repeat(64)
+    assert plan_line("gate-shard: linux 1/2 plan=$sha total=4 items=a:1,b/c.py:3\n") == .Some((sha, 4, [("a", 1), ("b/c.py", 3)]))
+    assert plan_line("gate-shard: linux 2/2 empty\n") == .Some(("", 0, []))
+    assert plan_line("gate-shard: linux 1/2 plan=short total=4 items=a:1\n").is_none()
+}
+
+test "only a command that Boat refused runs again" {
+    let gone = "{\"error\":\"HTTP error! status: 404\",\"event\":\"error\"}"
+    let started = "{\"processId\":1,\"type\":\"attached\"}"
+    assert exec_refused(gone) && exec_refused("{\"error\":\"not found\",\"event\":\"error\",\"status\":404}")
+    assert !exec_refused("$started\n$gone") && !exec_refused(started) && !exec_refused("")
+    assert !exec_refused("{\"error\":\"connection reset\",\"event\":\"error\",\"status\":502}")
+}
+
+test "a sandbox gets no secrets and no local flags" {
+    for p in [".env", "a/.env.local", "x/id_ed25519", "cert.PEM", "credentials.json", ".npmrc"] { assert is_private_file(p) }
+    for p in ["environment.py", "tests/test_key.py", "keys.md", "data.json"] { assert !is_private_file(p) }
+    let args: Vec<str> = ["pytest", "tests", "--boat", "--from", "snap", "--repo", "/home/me/x", "--json", "--jobs", "3", "--ledger=/home/me/l.json", "-k", "a or b"]
+    assert boat_guest_args(args, []) == ["pytest", "tests", "--jobs", "3", "-k", "a or b"]
+    assert boat_guest_args(["run", "--boat", "--changed-from", "main"], ["tests/test_a.py"]) == ["run", "--module", "tests/test_a.py"]
+}

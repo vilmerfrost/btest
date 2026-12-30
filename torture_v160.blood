@@ -1,0 +1,409 @@
+namespace btest.torture
+
+// Torture #45: the v1.6.0 commands. Each check has a planted defect or a planted fault that must stay visible.
+
+struct T45 { exe: str, root: str, repo: str, cache: str }
+
+/// One call of btest: variables, arguments, exit code, and texts for stdout or stderr. `!text` must be absent.
+struct Step45 { env: Vec<str>, args: Vec<str>, code: u8, wants: Vec<str> }
+
+fn s45(args: Vec<str>, code: u8, wants: Vec<str>) -> Step45 { Step45 { env: [], args: args.clone(), code, wants: wants.clone() } }
+
+fn e45(env: Vec<str>, args: Vec<str>, code: u8, wants: Vec<str>) -> Step45 {
+    Step45 { env: env.clone(), args: args.clone(), code, wants: wants.clone() }
+}
+
+fn t45(c: T45, s: Step45) -> Result<str, str> needs { std.sys.Process } fails { std.sys.IoError } {
+    let argv: Vec<str> = ["env", "-u", "TEST_POSTGRES_DSN", "-u", "BTEST_PG_SERVER", "BTEST_OFF=0", "TMPDIR=${c.root}"]
+    for e in s.env { argv.push(e.clone()) }
+    argv.push(c.exe.clone())
+    for a in s.args { argv.push(a.clone()) }
+    if s.args[0] == "run" || s.args[0] == "pytest" { argv.push("--cache-dir"); argv.push(c.cache.clone()) }
+    let cmd = std.sys.argv_command(argv)
+    cmd.cwd = c.repo.clone()
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd.timeout_ns = 120000000000
+    let out = std.sys.Process.run_status(cmd)?
+    let all = "${out.stdout}\n${out.stderr}"
+    let why = ""
+    if out.status != (std.sys.Exit.Code { code: s.code }) { why = "expected exit ${s.code}" } else {
+        for w in s.wants {
+            let absent = w.starts_with("!")
+            let text = if absent { w[1..w.len()].clone() } else { w.clone() }
+            if all.contains(text) == absent { why = if absent { "unwanted '$text'" } else { "no '$text'" }; break }
+        }
+    }
+    if why.is_empty() { return .Ok(out.stdout) }
+    .Err("$why from ${std.text.join(s.env, " ")} btest ${std.text.join(s.args, " ")}\n$all")
+}
+
+fn t45_all(c: T45, steps: Vec<Step45>) -> Result<(), str> needs { std.sys.Process } fails { std.sys.IoError } {
+    for s in steps { if t45(c, s)? is .Err(m) { return .Err(m) } }
+    .Ok(())
+}
+
+fn t45_write(c: T45, files: Vec<(str, str)>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for (name, text) in files {
+        let path = "${c.repo}/$name"
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+        std.sys.write_text(path, text)?
+    }
+}
+
+fn t45_case(base: T45, name: str) -> T45 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let c = T45 { exe: base.exe.clone(), root: base.root.clone(), repo: "${base.root}/$name", cache: "${base.root}/$name-cache" }
+    std.sys.Fs.make_dir_all("${c.repo}/tests")?
+    c
+}
+
+fn t45_git(c: T45, add: Vec<str>) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let stage: Vec<str> = ["add"]
+    for a in add { stage.push(a.clone()) }
+    fixture_git(c.repo, ["init", "-q", "-b", "main"])? && fixture_git(c.repo, stage)? && fixture_git(c.repo, ["commit", "-q", "-m", "base"])?
+}
+
+/// Last failures: the exact tests, shared by both runners. A fixed test leaves the list and a renamed one selects its file.
+fn t45_last_failed(base: T45) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let c = t45_case(base, "lf")?
+    let head = "import unittest\nclass "
+    t45_write(c, [
+        ("tests/test_a.py", "${head}A(unittest.TestCase):\n    def test_ok(self): pass\n    def test_bad(self): self.assertEqual(1, 2)\nclass Other(unittest.TestCase):\n    def test_bad(self): pass\n"),
+        ("tests/test_b.py", "${head}B(unittest.TestCase):\n    def test_ok(self): pass\n"),
+        ("tests/test_z.py", "${head}Z(unittest.TestCase):\n    def test_ok(self): pass\n    def test_z(self): self.fail('z')\n"),
+    ])?
+    let run: Vec<str> = ["run", "--lf", "--compact"]
+    if t45_all(c, [
+        s45(run, 1, ["no failed tests are recorded", "ran 3 of 3 requested modules", "tests: pass=4  fail=2  error=0  skip=0", "\n  elapsed=", "s  engine="]),
+        // `Other.test_bad` has the same method name and is green: only the failed test runs.
+        s45(run, 1, ["ran 2 of 2 requested modules", "tests: pass=0  fail=2  error=0  skip=0", "last failures of 2 files"]),
+        s45(["pytest", "tests", "--last-failed", "--compact"], 1, ["ran 2 of 2 requested files", "tests: pass=0  fail=2  error=0  skip=0"]),
+        s45(["pytest", "tests", "--failed-first", "--in-order"], 2, ["--ff conflicts with --in-order"]),
+        s45(["run", "--lf", "--shard", "1/2"], 2, ["--lf conflicts with --shard"]),
+        s45(["run", "--ff", "--jobs", "1", "--no-cache"], 1, ["ran 3 of 3 requested modules", "tests: pass=4  fail=2"]),
+    ])? is .Err(m) { return .Err(m) }
+    t45_write(c, [("tests/test_a.py", "${head}A(unittest.TestCase):\n    def test_ok(self): pass\n    def test_bad(self): self.assertEqual(1, 1 + 0)\n")])?
+    if t45_all(c, [
+        s45(run, 1, ["ran 2 of 2 requested modules", "tests: pass=1  fail=1"]),
+        s45(run, 1, ["ran 1 of 1 requested modules", "tests: pass=0  fail=1"]),
+    ])? is .Err(m) { return .Err(m) }
+    t45_write(c, [("tests/test_z.py", "${head}Z(unittest.TestCase):\n    def test_ok(self): pass\n    def test_renamed(self): self.fail('still red')\n")])?
+    t45_all(c, [s45(run, 1, ["ran 1 of 1 requested modules", "tests: pass=1  fail=1", "still red"])])?
+}
+
+@derive(std.Json)
+struct T45Order { status: str, tests: u64, runs: u64 }
+
+/// 96 tests with one polluter and a test that is red on its own.
+fn t45_bisect(base: T45) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let c = t45_case(base, "bisect")?
+    let files: Vec<(str, str)> = [("shared.py", "X = []\n")]
+    for m in 0u64..6 {
+        let text = "import unittest, shared\nclass T(unittest.TestCase):\n"
+        for t in 10u64..26 { text.push("    def test_$t(self): ${if m == 2 && t == 17 { "shared.X.append(1)" } else { "pass" }}\n") }
+        files.push(("tests/test_m$m.py", text))
+    }
+    files.push(("tests/test_victim.py", "import unittest, shared\nclass V(unittest.TestCase):\n    def test_clean(self): self.assertEqual(shared.X, [])\n    def test_own(self): self.fail('always')\n"))
+    t45_write(c, files)?
+    let found: Vec<str> = [
+        "98 tests, 2 failed", "VICTIM   tests/test_victim.py::V::test_clean", "POLLUTER tests/test_m2.py::T::test_17\n",
+        "NOT ORDER-DEPENDENT tests/test_victim.py::V::test_own", "!UNSTABLE",
+    ]
+    if t45_all(c, [
+        s45(["run", "--bisect-order"], 1, found),
+        s45(["pytest", "tests", "--bisect-order", "--engine", "bpy"], 1, found),
+        // The printed command shows the failure again.
+        s45(["pytest", "tests/test_m2.py::T::test_17", "tests/test_victim.py::V::test_clean", "--in-order", "--engine", "bpy"], 1, ["pass=1  fail=1"]),
+        s45(["run", "--module", "test_m0", "--module", "test_m1", "--bisect-order"], 0, ["32 tests, 0 failed", "every test passes"]),
+        s45(["run", "--bisect-order", "--jobs", "4"], 2, ["--bisect-order needs --jobs 1"]),
+    ])? is .Err(m) { return .Err(m) }
+    match t45(c, s45(["run", "--bisect-order", "--json"], 1, ["\"status\":\"polluter_found\""]))? {
+        .Err(m) => return .Err(m),
+        .Ok(s) => {
+            // log2(96) is 6.6: one full run, two single ones, seven halves, the proof and the import check.
+            let r = std.json.decode<T45Order>(s.trim()) catch { std.json.Bad { .. } => return .Err("bisect JSON: $s") }
+            if r.runs > 14 { return .Err("${r.runs} runs for ${r.tests} tests is not O(log N)") }
+        }
+    }
+    t45_bisect_groups(base)?
+}
+
+/// Two polluters that need each other, and an import that pollutes.
+fn t45_bisect_groups(base: T45) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let c = t45_case(base, "bisect-groups")?
+    t45_write(c, [
+        ("shared.py", "X = []\n"),
+        ("tests/test_a.py", "import shared, unittest\nclass A(unittest.TestCase):\n    def test_1(self): shared.X.append(1)\n    def test_2(self): pass\n    def test_3(self): shared.Y = 1\n"),
+        ("tests/test_b.py", "import shared, unittest\nshared.Z = 1\nclass B(unittest.TestCase):\n    def test_1(self): pass\n"),
+        ("tests/test_c.py", "import shared, unittest\nclass C(unittest.TestCase):\n    def test_both(self): self.assertFalse(shared.X and hasattr(shared, 'Y'))\n    def test_import(self): self.assertFalse(hasattr(shared, 'Z'))\n"),
+    ])?
+    t45_all(c, [s45(["run", "--bisect-order"], 1, [
+        "POLLUTER tests/test_a.py::A::test_1\nPOLLUTER tests/test_a.py::A::test_3\n  all 2 are needed together",
+        "POLLUTER tests/test_b.py (loading its file is enough)", "!test_a.py::A::test_2",
+    ])])?
+}
+
+fn t45_affected(base: T45) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let c = t45_case(base, "affected")?
+    t45_write(c, [
+        ("src/db.py", "def connect(): return 1\ndef other(): return 1\n"),
+        ("src/helper.py", "from src.db import connect\ndef go(): return connect()\n"),
+        ("tests/fix/conftest.py", "import pytest\nfrom src.db import connect\n@pytest.fixture\ndef conn(): return connect()\n"),
+        ("tests/fix/test_fixture.py", "def test_x(conn): assert conn\n"),
+        ("tests/test_far.py", "from src.helper import go\ndef test_x(): assert go()\n"),
+        ("tests/test_free.py", "from src.db import other\ndef test_x(): assert other()\n"),
+        ("tests/test_sql.py", "def test_x(): assert open('schema.sql')\n"),
+        ("schema.sql", "create table t();\n"),
+    ])?
+    if !t45_git(c, ["."])? { return .Err("git fixture") }
+    t45_write(c, [("src/db.py", "def connect(): return 2\ndef other(): return 1\n")])?
+    if t45_all(c, [
+        s45(["affected", "--explain"], 0, [
+            "2 of 4 test files", "indirect  src/db.py (connect): tests/test_far.py -> src/helper.py -> src/db.py",
+            "fixture   src/db.py (connect): tests/fix/test_fixture.py -> tests/fix/conftest.py -> src/db.py; the test uses conn", "!test_free.py",
+        ]),
+        s45(["affected", "--json", "--explain"], 0, ["\"kind\":\"conftest\"", "\"fixtures\":[\"conn\"]", "\"full_run\":false"]),
+        s45(["affected", "--changed-from", "missing-ref"], 2, ["cannot determine changes"]),
+    ])? is .Err(m) { return .Err(m) }
+    t45_write(c, [("schema.sql", "create table u();\n")])?
+    t45_all(c, [s45(["affected", "--explain"], 0, ["all 4 test files", "input     schema.sql: tests/test_sql.py -> schema.sql"])])?
+}
+
+/// `--python` in front of the command, the exact compact lines, and the kill switch without the new flags.
+fn t45_cli(base: T45) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let c = t45_case(base, "cli")?
+    t45_write(c, [
+        ("tests/test_v.py", "import unittest\nclass V(unittest.TestCase):\n    def test_v(self): pass\n"),
+        ("tests/test_env.py", "import os, unittest\nclass E(unittest.TestCase):\n    def test_none(self): self.assertNotIn('TEST_POSTGRES_DSN', os.environ)\n"),
+    ])?
+    let python = std.sys.which("python3", .AllowScripts) ?? "python3"
+    let off: Vec<str> = ["BTEST_BOAT_BIN=/nonexistent", "BTEST_OFF=1"]
+    if t45_all(c, [
+        s45(["--python", python.clone(), "run", "--compact"], 0, ["ran 2 of 2 requested modules (executed=2, cached=0)\n  tests: pass=2  fail=0  error=0  skip=0\n  elapsed=", "engine="]),
+        s45(["--python", python.clone(), "pytest", "tests", "--compact"], 0, ["ran 2 of 2 requested files", "tests: pass=2  fail=0  error=0  skip=0\n  elapsed="]),
+        s45(["--python", "${c.root}/none", "pytest", "tests"], 2, ["none"]),
+        s45(["pytest", "--python", "${c.root}/none", "tests"], 2, ["none"]),
+        s45(["run", "--boat", "--pg-env", "X"], 2, ["--pg-env needs --postgres"]),
+        e45(off, ["run", "--lf", "--postgres", "auto", "--compact"], 0, ["OK", "!PostgreSQL"]),
+        e45(off, ["run", "--boat", "--boat-shards", "2"], 0, ["OK", "!no verdict"]),
+    ])? is .Err(m) { return .Err(m) }
+    match t45(c, s45(["run", "--compact", "--no-cache"], 0, []))? {
+        .Err(m) => .Err(m),
+        .Ok(s) => if s.lines().len() == 3 { .Ok(()) } else { .Err("--compact must print three lines:\n$s") },
+    }
+}
+
+fn t45_pause() needs { std.sys.Process } fails { std.sys.IoError } {
+    let _st = std.sys.Process.run_status(std.sys.argv_command(["sleep", "0.1"]))?
+}
+
+/// Whether `path` goes away within ten seconds.
+fn t45_goes_away(path: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    for _ in 0u64..100 {
+        if !(std.sys.Fs.exists(path)?) { return true }
+        t45_pause()?
+    }
+    false
+}
+
+const T45_KILL: str = r#"
+flag=$1; shift
+"$@" >/dev/null 2>&1 </dev/null &
+pid=$!
+i=0
+while [ ! -f "$flag" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i + 1)); done
+kill -9 $pid
+"#
+
+/// Starts btest, waits for the file `flag`, ends that btest with SIGKILL, and returns the text of the file.
+fn t45_kill(c: T45, s: Step45, flag: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    // `exec` keeps the process ID: the signal must reach btest itself.
+    let argv: Vec<str> = ["/bin/sh", "-c", T45_KILL, "sh", flag.clone(), "env", "BTEST_OFF=0", "TMPDIR=${c.root}"]
+    for e in s.env { argv.push(e.clone()) }
+    argv.push(c.exe.clone())
+    for a in s.args { argv.push(a.clone()) }
+    argv.push("--cache-dir")
+    argv.push(c.cache.clone())
+    let cmd = std.sys.argv_command(argv)
+    cmd.cwd = c.repo.clone()
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    cmd.timeout_ns = 60000000000
+    let _st = std.sys.Process.run_status(cmd)?
+    let text: Option<str> = try std.sys.Fs.read_text(flag)
+    match text {
+        .Some(t) => .Ok(t),
+        .None => .Err("btest ${std.text.join(s.args, " ")} never came to $flag"),
+    }
+}
+
+/// A server without leftovers, and the simulator against the real one. Returns what ran.
+fn t45_postgres(base: T45) -> Result<str, str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let c = t45_case(base, "pg")?
+    if t45_all(c, [
+        e45(["BTEST_PG_BIN="], ["run", "--postgres", "local"], 2, ["no initdb and pg_ctl"]),
+        s45(["pg"], 2, ["must be `compare`"]),
+        s45(["pg", "compare", "--pg-dsn", "postgresql://u@127.0.0.1:1/x"], 2, ["Connection refused"]),
+    ])? is .Err(m) { return .Err(m) }
+    let .Some(bin) = btest.pg_server.find_programs() else { return .Ok("no local PostgreSQL here, so only the refusals ran") }
+    t45_write(c, [
+        ("tests/test_dsn.py", "import os, unittest\nclass D(unittest.TestCase):\n    def test_dsn(self): self.assertTrue(os.environ['MY_DSN'].startswith('postgresql://'))\n    def test_socket(self): self.assertTrue(os.path.exists(os.path.join(os.environ['PGHOST'], '.s.PGSQL.5432')))\n"),
+        ("tests/test_real.py", "import subprocess\ndef test_real(pg_url):\n    out = subprocess.run(['$bin/postgres', '--version'], capture_output=True, text=True)\n    assert out.returncode == 0 and 'simulator' not in out.stdout\n    assert 'host=/tmp/btest-pg-' in pg_url\n"),
+        ("sql/ok.sql", "CREATE TABLE t (id int PRIMARY KEY, x text);\nINSERT INTO t VALUES (1,'a;b'),(2,'c');\nSELECT * FROM t ORDER BY id;\n"),
+        ("bad.sql", "CREATE TABLE noise (id int);\nINSERT INTO noise VALUES (1), (2), (3);\nCREATE TABLE more (id int);\nSELECT id FROM noise ORDER BY id;\nSELECT version();\nSELECT 1;\n"),
+    ])?
+    let dsn: Vec<str> = ["run", "--module", "test_dsn", "--pg-env", "MY_DSN", "--no-cache", "--postgres", "local"]
+    let embed = dsn.clone()
+    embed.push("--engine")
+    embed.push("embed")
+    if t45_all(c, [
+        s45(dsn, 0, ["pass=2", "local PostgreSQL", "DSN in MY_DSN"]),
+        s45(embed, 0, ["pass=2"]),
+        s45(["pytest", "tests/test_real.py", "--postgres", "local"], 0, ["pass=1"]),
+        s45(["pg", "compare", "--postgres", "local"], 0, ["statements in 6 files agree", "!DIVERGES"]),
+        s45(["pg", "compare", "sql", "--postgres", "local"], 0, ["3 of 3 statements in 1 files agree"]),
+        s45(["pg", "compare", "bad.sql", "--postgres", "local", "--repro", "small.sql"], 1, ["DIVERGES bad.sql:5 row values", "4 of 6 statements"]),
+        s45(["pg", "compare", "small.sql", "--postgres", "local"], 1, ["0 of 1 statements", "DIVERGES small.sql"]),
+    ])? is .Err(m) { return .Err(m) }
+    // The shrunk file keeps the one statement that matters.
+    let repro: Option<str> = try std.sys.Fs.read_text("${c.repo}/small.sql")
+    let small = repro ?? ""
+    if small.contains("noise") || !small.ends_with("SELECT version();\n") { return .Err("the repro is not minimal:\n$small") }
+    // The test tells where its server is, and btest then dies without a chance to clean up.
+    let flag = "${c.root}/server-dir"
+    t45_write(c, [("tests/test_wait.py", "import os, time, unittest\nclass W(unittest.TestCase):\n    def test_wait(self):\n        with open('$flag.tmp', 'w') as f: f.write(os.environ['PGHOST'])\n        os.rename('$flag.tmp', '$flag')\n        time.sleep(30)\n")])?
+    match t45_kill(c, s45(["run", "--module", "test_wait", "--engine", "embed", "--no-cache", "--postgres", "local"], 0, []), flag)? {
+        .Err(m) => .Err(m),
+        .Ok(dir) => if t45_goes_away(dir)? { .Ok("PostgreSQL started, compared, shrunk and gone after SIGKILL") } else { .Err("$dir is still there after SIGKILL") },
+    }
+}
+
+/// A stand-in for the `boat` CLI: each sandbox is a directory. FAKE_MODE plans one fault, in the second one.
+const T45_BOAT: str = r##"#!/bin/sh
+root=$FAKE_BOAT_DIR
+[ "$1" = --no-update ] && shift
+case $1 in
+new)
+    [ "$FAKE_MODE" = newfail ] && { echo '{"event":"error","error":"no machine","status":503}'; exit 1; }
+    count=1
+    while [ $# -gt 0 ]; do [ "$1" = --count ] && count=$2; shift; done
+    n=1
+    while [ $n -le "$count" ]; do
+        mkdir -p "$root/box/bx_$n"
+        printf '{"event":"created","id":"bx_%s","state":"starting"}\n' $n
+        n=$((n + 1))
+    done ;;
+files)
+    [ "$FAKE_MODE" = putfail ] && [ "$3" = bx_2 ] && { echo '{"event":"error","error":"inbound_closed","status":409}'; exit 1; }
+    cp "$4" "$root/box/$3/$5" ;;
+network) echo '{}' ;;
+delete) rm -rf "$root/box"; echo '{"failures":[],"operations":[]}' ;;
+list)
+    if [ -d "$root/box" ]; then echo '{"sandboxes":[{"id":"bx_1"}]}'; else echo '{"pageInfo":{},"sandboxes":[]}'; fi ;;
+exec)
+    while [ "$1" != -- ]; do box=$1; shift; done
+    shift
+    [ "$FAKE_MODE" = execerr ] && [ "$box" = bx_2 ] && { echo '{"code":"gone","error":"connection reset","event":"error","status":502}'; exit 1; }
+    [ "$FAKE_MODE" = late ] && [ ! -e "$root/box/$box/asked" ] && { : >"$root/box/$box/asked"; echo '{"error":"HTTP error! status: 404","event":"error"}'; exit 1; }
+    [ "$FAKE_MODE" = lost ] && [ "$box" = bx_2 ] && { echo '{"processId":1,"type":"attached"}'; echo '{"error":"HTTP error! status: 404","event":"error"}'; exit 1; }
+    [ "$FAKE_MODE" = hang ] && { touch "$root/hanging"; sleep 30; }
+    HOME=$root/box/$box FAKE_BOX=$box python3 - "$@" <<'PY'
+import base64, json, os, subprocess, sys
+argv = sys.argv[1:]
+mode = os.environ.get("FAKE_MODE", "") if os.environ["FAKE_BOX"] == "bx_2" else ""
+if mode == "skew":
+    more = "printf 'import unittest\\nclass S(unittest.TestCase):\\n    def test_s(self): pass\\n' >tests/test_skew.py"
+    argv[2] = argv[2].replace("cd repo || exit 0", "cd repo || exit 0; " + more)
+if mode == "crash":
+    argv[2] = argv[2].replace("rc=$?", "rc=139")
+run = subprocess.run(argv, capture_output=True, text=True)
+lines = run.stdout.split("\n")
+for i, line in enumerate(lines):
+    if mode == "liar" and " ledger " in line:
+        mark, word, data = line.split(" ")
+        report = json.loads(base64.b64decode(data))
+        report["results"] = report["results"][1:]
+        lines[i] = " ".join((mark, word, base64.b64encode(json.dumps(report).encode()).decode()))
+out = "\n".join(lines)
+print(json.dumps({"processId": 1, "type": "attached"}))
+for at in range(0, len(out), 1000):
+    print(json.dumps({"data": out[at:at + 1000], "type": "stdout"}))
+print(json.dumps({"data": run.stderr, "type": "stderr"}))
+if mode != "cut":
+    print(json.dumps({"exitCode": run.returncode, "status": "exited", "type": "exit"}))
+PY
+    ;;
+esac
+"##
+
+/// The fan-out with every exit code, eight transport faults, a refused command that runs again, no secrets in the upload, and no sandbox left after SIGKILL.
+fn t45_boat(base: T45) -> Result<(), str> needs { btest.shim.Shim, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let c = t45_case(base, "boat")?
+    let files: Vec<(str, str)> = [("data.txt", "x"), (".env", "DUMMY=1\n"), (".gitignore", "junk\n"), ("junk", "x")]
+    for i in 0u64..5 {
+        files.push(("tests/test_$i.py", "import os, unittest\nclass T(unittest.TestCase):\n    def test_files(self): self.assertEqual([os.path.exists(p) for p in ('data.txt', '.env', 'junk')], [True, False, False])\n    def test_b(self): pass\n"))
+    }
+    t45_write(c, files)?
+    // All of it is committed: an untracked file that a test can read makes `--changed-from` select everything.
+    if !t45_git(c, ["tests", "data.txt", ".env", ".gitignore"])? { return .Err("git fixture") }
+    let boat = "${c.root}/fake-boat"
+    let state = "${c.root}/fake-state"
+    std.sys.write_text(boat, T45_BOAT)?
+    if btest.shim.Shim.fs_chmod(std.bytes.of_str(boat).view_of(), 0o755u32) != 0 { return .Err("cannot make $boat executable") }
+    std.sys.Fs.make_dir_all(state)?
+    let env: Vec<str> = ["BTEST_BOAT_BIN=$boat", "FAKE_BOAT_DIR=$state"]
+    let run: Vec<str> = ["run", "--boat", "--boat-btest", c.exe.clone(), "--compact"]
+    if t45_all(c, [
+        e45(env, run, 0, [
+            "shards=2", "ran 5 of 5 requested modules", "tests: pass=10  fail=0  error=0  skip=0", "\n  elapsed=", "1 file with the name of a secret", "deleted bx_1 bx_2",
+        ]),
+        e45(env, ["pytest", "tests", "--boat", "--boat-btest", c.exe.clone(), "--boat-shards", "3", "--compact"], 0, [
+            "shards=3", "ran 5 of 5 requested files", "tests: pass=10  fail=0  error=0  skip=0",
+        ]),
+        e45(["BTEST_BOAT_BIN=/nonexistent"], run, 3, ["no verdict"]),
+    ])? is .Err(m) { return .Err(m) }
+    // All tests of the first shard pass, and the run is still no pass.
+    for (mode, why) in [
+        ("newfail", "no machine"), ("putfail", "inbound_closed"), ("execerr", "connection reset"), ("cut", "without the exit"),
+        ("lost", "status: 404"), ("crash", "exit code 139"), ("skew", "test plan differs"), ("liar", "does not fit its report"),
+    ] {
+        let more = env.clone()
+        more.push("FAKE_MODE=$mode")
+        if t45(c, e45(more, run, 3, ["no verdict", why.clone()]))? is .Err(m) { return .Err("$mode: $m") }
+        if std.sys.Fs.exists("$state/box")? { return .Err("$mode left a sandbox") }
+    }
+    // Boat refuses the first command of each sandbox: the second try is a complete run.
+    let late = env.clone()
+    late.push("FAKE_MODE=late")
+    if t45(c, e45(late, run, 0, ["ran 5 of 5 requested modules", "tests: pass=10  fail=0"]))? is .Err(m) { return .Err("late: $m") }
+    t45_write(c, [("tests/test_red.py", "import unittest\nclass T(unittest.TestCase):\n    def test_red(self): self.assertEqual(1, 2)\n")])?
+    let diff = run.clone()
+    diff.push("--changed-from")
+    diff.push("HEAD")
+    if t45_all(c, [
+        e45(env, run, 1, ["ran 6 of 6 requested modules", "tests: pass=10  fail=1", "--module test_red"]),
+        e45(env, diff, 1, ["ran 1 of 1 requested modules", "tests: pass=0  fail=1"]),
+        e45(env, ["pytest", "tests/missing.py", "--boat", "--boat-btest", c.exe.clone()], 4, ["file or directory not found"]),
+        e45(env, ["run", "--boat", "--boat-btest", c.exe.clone(), "-k", "nothing_has_this_name"], 5, ["no tests collected"]),
+    ])? is .Err(m) { return .Err(m) }
+    let hang = env.clone()
+    hang.push("FAKE_MODE=hang")
+    if t45_kill(c, e45(hang, ["run", "--boat", "--boat-btest", c.exe.clone()], 0, []), "$state/hanging")? is .Err(m) { return .Err(m) }
+    if t45_goes_away("$state/box")? { .Ok(()) } else { .Err("sandboxes are still there after SIGKILL") }
+}
+
+fn run_torture_45(exe: str) -> Result<str, str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("btest-t45-")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let root = std.path.resolve(tmp.path())?
+    let base = T45 { exe: exe.clone(), root: root.clone(), repo: root.clone(), cache: "$root/cache" }
+    if t45_last_failed(base)? is .Err(m) { return .Err("last failures: $m") }
+    if t45_bisect(base)? is .Err(m) { return .Err("--bisect-order: $m") }
+    if t45_affected(base)? is .Err(m) { return .Err("affected: $m") }
+    if t45_cli(base)? is .Err(m) { return .Err("command line: $m") }
+    if t45_boat(base)? is .Err(m) { return .Err("--boat: $m") }
+    match t45_postgres(base)? {
+        .Err(m) => .Err("postgres: $m"),
+        .Ok(pg) => .Ok("last failures exact, polluters named in O(log N) runs, changes explained, 8/8 Boat faults without a false pass; $pg"),
+    }
+}

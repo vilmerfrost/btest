@@ -1,0 +1,306 @@
+namespace btest
+
+// `--lf` and `--ff`: which tests failed last time, taken from every `run` and `pytest`.
+
+/// `pkg/test_a::T::test_x[1]`, `pkg.test_a.T.test_x (i=1)` -> `T.test_x`. "" when the ID names no single
+/// test, as for a fixture or an import error: then the whole file counts.
+fn failed_test_key(id: str) -> str {
+    let end = id.len()
+    for i in 0u64..id.len() {
+        if id.byte(i) == ' ' || id.byte(i) == '[' { end = i; break }
+    }
+    let head = id[0..end].clone()
+    let parts: Vec<str> = []
+    if head.contains("::") {
+        let words = head.split("::")
+        for i in 1u64..words.len() { parts.push(words[i].clone()) }
+    } else {
+        let words = head.split(".")
+        if words.len() >= 2 { parts = [words[words.len() - 2].clone(), words[words.len() - 1].clone()] }
+    }
+    if parts.is_empty() || !parts[parts.len() - 1].starts_with("test") { return "" }
+    for p in parts { if !is_env_name(p) { return "" } }
+    std.text.join(parts, ".")
+}
+
+/// Keeps the names that the source still defines. One name that it lacks (renamed, inherited from another
+/// file, made at run time) selects the whole file, so no failure is dropped.
+fn still_defined(src: str, tests: Vec<str>) -> Vec<str> {
+    for t in tests {
+        let parts = t.split(".")
+        for i in 0u64..parts.len() {
+            let want = if i + 1 == parts.len() { "def ${parts[i]}(" } else { "class ${parts[i]}" }
+            if t.is_empty() || !src.contains(want) { return [] }
+        }
+    }
+    tests.clone()
+}
+
+/// `T.test_x` exactly, and not every name that contains it.
+fn only_tests(base: TestSelection, tests: Vec<str>) -> TestSelection {
+    let out = base.clone()
+    out.only = tests.clone()
+    for i in 0u64..tests.len() {
+        out.program.push("@${tests[i]}")
+        if i > 0 { out.program.push("or") }
+    }
+    if !base.program.is_empty() && !tests.is_empty() { out.program.push("and") }
+    out
+}
+
+fn last_failed_wanted(args: Vec<str>) -> bool { has_flag(args, "--lf") || has_flag(args, "--last-failed") }
+fn failed_first_wanted(args: Vec<str>) -> bool { has_flag(args, "--ff") || has_flag(args, "--failed-first") }
+
+/// The recorded failures of a repository. A missing cache has none.
+fn load_last_failed(mut cache: Vec<btest.graph.CacheDb>, file: str, repo: str) -> Map<str, Vec<str>> needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let none = Map.new<str, Vec<str>>()
+    if !open_existing(mut cache, file) { return none }
+    cache[0].last_failed(repo) catch {
+        e => { std.sys.Stdio.eprintln("btest: cannot read the last failures from $file: ${bsqlite.error_text(e)}"); none }
+    }
+}
+
+fn open_existing(mut cache: Vec<btest.graph.CacheDb>, file: str) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if !cache.is_empty() { return true }
+    if btest.discover.path_kind(file) != .File { return false }
+    let db = btest.graph.CacheDb.open_for_run(file) catch {
+        e => { std.sys.Stdio.eprintln("btest: cache open warning at $file: ${bsqlite.error_text(e)}"); return false }
+    }
+    cache.push_linear(move db)
+    true
+}
+
+/// One test file of a finished run.
+struct FileVerdict {
+    path: str
+    result: btest.py_embed.ModuleRunResult
+    /// Only a part of the file ran: `-k`, a node ID or `--lf`. Other failures of the file stay recorded.
+    partial: bool
+}
+
+/// The failures of a file after `v`, given the ones from before.
+fn next_failures(before: Vec<str>, v: FileVerdict) -> Vec<str> {
+    let out: Vec<str> = []
+    let passed = Set.new<str>()
+    for t in v.result.tests {
+        let key = failed_test_key(t.id)
+        if t.status == "fail" || t.status == "error" {
+            if !out.contains(key) { out.push(key) }
+        } else { let _ = passed.insert(key) }
+    }
+    if !v.result.ok && out.is_empty() { out.push("") }
+    if v.partial {
+        // One red row of a parametrized test outweighs its green rows.
+        for t in before { if !passed.contains(t) && !out.contains(t) { out.push(t.clone()) } }
+    }
+    out
+}
+
+/// An empty file next to the cache: this repository has recorded failures. Without it a green run leaves SQLite
+/// closed, which keeps 4 MB out of its peak memory. `--lf` never asks it. A lost marker costs one test too many.
+fn failed_marker(file: str, repo: str) -> str { "$file.failed-${btest.graph.sha256_hex_str(repo)[0..16]}" }
+
+/// Records the verdicts. `may_create` allows a new cache file; a test result never depends on it.
+fn record_last_failed(mut cache: Vec<btest.graph.CacheDb>, file: str, may_create: bool, repo: str, files: Vec<FileVerdict>)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let red = for v in files { if !v.result.ok { break true } } else { false }
+    let marker = failed_marker(file, repo)
+    if !red && cache.is_empty() && btest.discover.path_kind(marker) != .File { return }
+    if !open_existing(mut cache, file) {
+        if !red || !may_create { return }
+        let made: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(std.path.parent(file) ?? ".")
+        if made.is_err() { return }
+        let db = btest.graph.CacheDb.open_for_run(file) catch {
+            e => { std.sys.Stdio.eprintln("btest: cannot open $file: ${bsqlite.error_text(e)}"); return }
+        }
+        cache.push_linear(move db)
+    }
+    let known = load_last_failed(mut cache, file, repo)
+    if !red && known.is_empty() {
+        let _gone: Result<(), std.sys.IoError> = try std.sys.Fs.remove(marker)
+        return
+    }
+    if red {
+        let marked: Result<(), std.sys.IoError> = try std.sys.write_text(marker, "")
+        if marked is .Err(e) { std.sys.Stdio.eprintln("btest: cannot record the last failures in $marker: ${e.kind.message()}"); return }
+    }
+    // Several node IDs of one file come as several verdicts.
+    for v in files {
+        let before = known.lookup(v.path) ?? []
+        let after = next_failures(before, v)
+        if after == before { continue }
+        known.insert(v.path.clone(), after.clone())
+        cache[0].set_last_failed(repo, v.path, after, std.sys.Clock.wall().ns) catch {
+            e => { std.sys.Stdio.eprintln("btest: cannot record the last failures in $file: ${bsqlite.error_text(e)}"); return }
+        }
+    }
+    let left = for path in known.keys_view() { if !(known.lookup(path) ?? []).is_empty() { break true } } else { false }
+    if !left { let _gone: Result<(), std.sys.IoError> = try std.sys.Fs.remove(marker) }
+}
+
+/// What `--lf` does with this run, in one line on stderr.
+fn last_failed_note(sub: str, known: u64, matched: u64) -> str {
+    if known == 0 { return "btest $sub: --lf: no failed tests are recorded for this repository, so all selected tests run" }
+    if matched == 0 { return "btest $sub: --lf: ${plural_files(known)} with recorded failures, none of them selected here, so all selected tests run" }
+    "btest $sub: --lf: running the last failures of ${plural_files(matched)}"
+}
+
+fn plural_files(n: u64) -> str { if n == 1 { "1 file" } else { "$n files" } }
+
+priv fn verdict(path: str, ok: bool, partial: bool, tests: Vec<(str, str)>) -> FileVerdict {
+    let r = btest.py_embed.ModuleRunResult {
+        module: path.clone(), ok, passed: 0, failed: 0, errors: 0, skipped: 0, duration_us: 0,
+        path_mutated: false, sigaction_leaked: false, vexec_inproc: 0, vexec_real: 0, vexec_python_real: 0,
+        vexec_sandbox_pool_hits: 0, cached_pass: false, cache_key: "", invalidated_by: [], tests: [],
+    }
+    for (id, status) in tests { r.tests.push(btest.py_embed.TestCaseOutcome { id: id.clone(), status: status.clone(), duration_us: 0, detail: "" }) }
+    FileVerdict { path: path.clone(), result: r, partial }
+}
+
+test "test IDs of every engine give one key and vague IDs give the whole file" {
+    for (id, want) in [
+        ("tests/test_a::TestK::test_m", "TestK.test_m"), ("tests/test_a::test_p[1-x y]", "test_p"), ("test_a.T.test_b", "T.test_b"),
+        ("unit.test_a.T.test_b (i=1)", "T.test_b"), ("./my-tool.test.py.T.test_x", "T.test_x"), ("a::Outer::Inner::test_z", "Outer.Inner.test_z"),
+        ("test_a.S.setUpClass", ""), ("setUpClass (test_a.S)", ""), ("unittest.loader._FailedTest.test_ids", "_FailedTest.test_ids"),
+        ("test_a::stock_pytest", ""), ("test_a", ""),
+    ] { assert failed_test_key(id) == want }
+    let src = "class T(X):\n    def test_b(self): pass\ndef test_p(): pass\n"
+    assert still_defined(src, ["T.test_b", "test_p"]).len() == 2
+    // `_FailedTest` is no class of the file, and a renamed test is gone: both run the whole file.
+    for gone in ["_FailedTest.test_p", "T.test_old", "", "U.test_b"] { assert still_defined(src, ["test_p", gone.clone()]).is_empty() }
+}
+
+test "a partial run keeps the failures that it did not run" {
+    let part = verdict("t.py", false, true, [("t::test_a", "pass"), ("t::test_c[1]", "fail"), ("t::test_c[2]", "pass")])
+    assert next_failures(["test_a", "test_b"], part) == ["test_c", "test_b"]
+    assert next_failures(["test_a", "test_b"], verdict("t.py", true, false, [])).is_empty()
+    assert next_failures([], verdict("t.py", false, false, [])) == [""]
+    let s = only_tests(test_selection(["run", "-k", "login"]), ["T.test_a", "test_b"])
+    assert s.active() && s.matches(["login.py", "test_b", "\0test_b"]) && !s.matches(["login.py", "test_bb", "\0test_bb"])
+    assert !s.matches(["cart.py", "test_b", "\0test_b"]) && s.matches(["login.py", "T", "test_a", "\0T.test_a"])
+}
+
+/// The selection of one file. `--lf` narrows it to the recorded tests that the file still defines.
+fn file_selection(select: TestSelection, known: Map<str, Vec<str>>, repo: str, path: str) -> TestSelection needs { std.sys.Fs } {
+    if !select.last_failed { return select.clone() }
+    let tests = known.lookup(path) ?? []
+    let full = if path.starts_with("/") { path.clone() } else { std.path.join(repo, path) }
+    let src: Option<str> = try std.sys.Fs.read_text(full)
+    only_tests(select, still_defined(src ?? "", tests))
+}
+
+/// `--lf` keeps the files with recorded failures. When none of them is selected, all files stay.
+fn keep_last_failed(sub: str, known: Map<str, Vec<str>>, paths: Vec<str>) -> Vec<bool> needs { std.sys.Stdio } {
+    let keep: Vec<bool> = []
+    let files = Set.new<str>()
+    for p in paths {
+        let hit = known.contains(p)
+        if hit { let _ = files.insert(p.clone()) }
+        keep.push(hit)
+    }
+    std.sys.Stdio.eprintln(last_failed_note(sub, known.len(), files.len()))
+    if files.is_empty() { Vec.filled<bool>(paths.len(), true) } else { keep }
+}
+
+/// `--ff`: the positions with the failed files first, each group in its old order.
+fn failed_first_order(known: Map<str, Vec<str>>, paths: Vec<str>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for want in [true, false] {
+        for i in 0u64..paths.len() { if known.contains(paths[i]) == want { out.push(i) } }
+    }
+    out
+}
+
+/// Applies `--lf` or `--ff` to the units of `btest run`.
+fn apply_last_failed(args: Vec<str>, known: Map<str, Vec<str>>, mut units: Vec<WorkUnit>) needs { std.sys.Stdio } {
+    let paths: Vec<str> = []
+    for u in units { paths.push(u.rel_path.clone()) }
+    let picked: Vec<u64> = []
+    if last_failed_wanted(args) {
+        let keep = keep_last_failed("run", known, paths)
+        for i in 0u64..keep.len() { if keep[i] { picked.push(i) } }
+    } else if failed_first_wanted(args) {
+        picked = failed_first_order(known, paths)
+    } else { return }
+    let out: Vec<WorkUnit> = []
+    for i in picked {
+        let u = units[i].clone()
+        // The zygote starts the highest priority first.
+        if known.contains(u.rel_path) { u.priority += 1000000 }
+        out.push(u)
+    }
+    units = out
+}
+
+/// The verdicts of `btest run`, for `record_last_failed`.
+fn run_verdicts(units: Vec<WorkUnit>, results: Vec<btest.py_embed.ModuleRunResult>) -> Vec<FileVerdict> {
+    let at = Map.new<str, u64>()
+    for i in 0u64..units.len() { at.insert(units[i].name.clone(), i) }
+    let out: Vec<FileVerdict> = []
+    for r in results {
+        let .Some(i) = at.lookup(r.module) else { continue }
+        let u = units[i]
+        if u.kind != "module" { continue }
+        let s = u.filter.selection
+        out.push(FileVerdict { path: u.rel_path.clone(), result: r.clone(), partial: s.filters() || s.exitfirst })
+    }
+    out
+}
+
+/// Applies `--lf` or `--ff` to the (label, path) pairs of `btest pytest`.
+fn order_pytest_files(args: Vec<str>, known: Map<str, Vec<str>>, mut files: Vec<(str, str)>) needs { std.sys.Stdio } {
+    let paths: Vec<str> = []
+    for (_, p) in files { paths.push(p.clone()) }
+    let out: Vec<(str, str)> = []
+    if last_failed_wanted(args) {
+        let keep = keep_last_failed("pytest", known, paths)
+        for i in 0u64..keep.len() { if keep[i] { out.push(files[i].clone()) } }
+    } else if failed_first_wanted(args) {
+        for i in failed_first_order(known, paths) { out.push(files[i].clone()) }
+    } else { return }
+    files = out
+}
+
+/// The verdicts of `btest pytest`. A file from the cache is green as a whole.
+fn pytest_verdicts(files: Vec<(str, str)>, items: Vec<btest.stock_pytest.Item>, results: Vec<btest.py_embed.ModuleRunResult>) -> Vec<FileVerdict> {
+    let path_of = Map.new<str, str>()
+    for (label, path) in files { path_of.insert(label.clone(), path.clone()) }
+    let part = Set.new<str>()
+    for it in items { if it.selection.filters() || it.selection.exitfirst { let _ = part.insert(it.label.clone()) } }
+    let out: Vec<FileVerdict> = []
+    for r in results {
+        let .Some(path) = path_of.lookup(r.module) else { continue }
+        out.push(FileVerdict { path, result: r.clone(), partial: part.contains(r.module) || r.module.contains("::") })
+    }
+    out
+}
+
+test "failed files come first and keep their order" {
+    let known = Map.new<str, Vec<str>>()
+    known.insert("c", ["x"])
+    known.insert("a", ["x"])
+    assert failed_first_order(known, ["b", "c", "d", "a"]) == [1, 3, 0, 2]
+    assert failed_first_order(Map.new<str, Vec<str>>(), ["b", "c"]) == [0, 1]
+}
+
+/// One run of `t.py` that opens the cache only in the bookkeeping, as with `--no-cache`. True when it did.
+priv fn record_one(file: str, repo: str, ok: bool) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let cache = Vec.new_linear<btest.graph.CacheDb>()
+    record_last_failed(mut cache, file, true, repo, [verdict("t.py", ok, false, [("t::test_a", if ok { "pass" } else { "fail" })])])
+    let opened = !cache.is_empty()
+    std.Vec.drain_with(move cache) { move db => btest.graph.CacheDb.close(move db) }
+    opened
+}
+
+test "a green run opens the cache only for a repository with recorded failures" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("btest-lfmark-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let file = std.path.join(tmp.path(), "c.sqlite")
+        assert !record_one(file, "/a", true) && !std.sys.Fs.exists(file)?
+        assert record_one(file, "/a", false) && std.sys.Fs.exists(failed_marker(file, "/a"))?
+        assert !record_one(file, "/b", true) && !std.sys.Fs.exists(failed_marker(file, "/b"))?
+        assert record_one(file, "/a", true) && !std.sys.Fs.exists(failed_marker(file, "/a"))?
+        assert !record_one(file, "/a", true)
+    }
+}

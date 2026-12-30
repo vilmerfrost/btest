@@ -1,0 +1,66 @@
+namespace btest
+
+// The steps around `btest run` and `btest pytest`: a disposable PostgreSQL, order bisection and Boat.
+
+/// The variables that carry the DSN of `--postgres` or `--pg-dsn` to the tests.
+fn server_env(dsn: str, extra_var: str) -> Option<std.sys.EnvMap> needs { std.sys.Env } {
+    let env = std.sys.Env.snapshot()
+    let pairs = btest.pg.pg_env_pairs(dsn)
+    pairs.push((extra_var.clone(), dsn.clone()))
+    try {
+        for (k, v) in pairs { env = std.sys.EnvMap.set(move env, k, v)? }
+        .Some(move env)
+    } catch { std.Malformed { .. } => .None }
+}
+
+/// The cache key part of a disposable server: its version, not its address.
+fn server_contract(args: Vec<str>) -> str needs { std.sys.Env } {
+    let var = find_flag(args, "--pg-env") ?? ""
+    let name = if var.is_empty() { "" } else { "|pgenv=$var" }
+    if has_flag(args, "--postgres") { "|pgs=${std.sys.Env.var(SERVER_LABEL) ?? ""}$name" } else { name }
+}
+
+const SERVER_LABEL: str = "BTEST_PG_SERVER"
+
+fn cache_dir_of(args: Vec<str>) -> str needs { std.sys.Env } {
+    find_flag(args, "--cache-dir") ?? std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "btest-cache")
+}
+
+/// `run` and `pytest` with every flag that works around the runner itself.
+fn cmd_python(args: Vec<str>) -> u8 needs { std.sys.Clock, btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    // The kill switch drops them all.
+    if (std.sys.Env.var("BTEST_OFF") ?? "") == "1" { return cmd_python_direct(args)? }
+    if has_flag(args, "--boat") { return cmd_boat(args)? }
+    let sub = args[0].clone()
+    let mode = find_flag(args, "--postgres") ?? ""
+    let var = find_flag(args, "--pg-env") ?? "TEST_POSTGRES_DSN"
+    if mode.is_empty() {
+        if !has_flag(args, "--pg-env") { return cmd_python_direct(args)? }
+        let dsn = match resolve_pg_dsn_args(args, false) {
+            .Ok(d) => d,
+            .Err(why) => { std.sys.Stdio.eprintln("btest $sub: $why"); return 2 }
+        }
+        let .Some(env) = server_env(dsn, var) else { std.sys.Stdio.eprintln("btest $sub: invalid DSN"); return 2 }
+        provide { std.sys.Env.Fixed(move env) } { return cmd_python_direct(args)? }
+    }
+    let server = match btest.pg_server.start(mode, cache_dir_of(args)) {
+        .Ok(s) => move s,
+        // Not a test result: no test ran.
+        .Err(why) => { std.sys.Stdio.eprintln("btest $sub: $why"); return 2 }
+    }
+    defer btest.pg_server.PgServer.stop(move server)
+    if !has_flag(args, "--json") { std.sys.Stdio.eprintln("btest $sub: ${server.label} ready in ${server.ready_ms} ms (DSN in $var)") }
+    let inner = args.clone()
+    if sub == "pytest" {
+        inner.push("--pg-dsn")
+        inner.push(server.dsn.clone())
+    }
+    let .Some(plain) = server_env(server.dsn, var) else { std.sys.Stdio.eprintln("btest $sub: invalid DSN"); return 2 }
+    let spare = plain.clone()
+    let env = try { std.sys.EnvMap.set(move plain, SERVER_LABEL, server.label)? } catch { std.Malformed { .. } => spare }
+    provide { std.sys.Env.Fixed(move env) } { cmd_python_direct(inner)? }
+}
+
+fn cmd_python_direct(args: Vec<str>) -> u8 needs { std.sys.Clock, btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    if args[0] == "run" { cmd_run(args)? } else { cmd_pytest(args)? }
+}

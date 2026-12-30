@@ -2,7 +2,7 @@
 
 ## Core Thesis
 
-Replace multi-process Python test orchestration with **one native Blood `0.0.26+` binary** that runs existing Python test suites, native Blood test suites, and real OS kernel-boundary probes (macOS Seatbelt, Linux namespaces/`bwrap`, `SIGTERM`/`SIGHUP`) with **zero `python3` subprocess spawns**, **100.00% result parity**, and an instant `BTEST_OFF=1` kill switch.
+Replace multi-process Python test orchestration with **one native Blood `0.0.28+` binary** that runs existing Python test suites, native Blood test suites, and real OS kernel-boundary probes (macOS Seatbelt, Linux namespaces/`bwrap`, `SIGTERM`/`SIGHUP`) with **zero `python3` subprocess spawns**, **100.00% result parity**, and an instant `BTEST_OFF=1` kill switch.
 
 ---
 
@@ -63,6 +63,8 @@ Replace multi-process Python test orchestration with **one native Blood `0.0.26+
 2. **Real OS kernel enforcement:** Seatbelt, Linux namespaces/`bwrap`, signals, and filesystem flags are always probed via real kernel syscalls from native Blood micro-children — never mocked.
 3. **Hermetic in-process isolation:** Every `VExec` call runs with isolated `argv`, `env`, `cwd`, `stdin`/`stdout`/`stderr`, `PATH`-mutation detection, network-disable enforcement, and `sigaction` leak detection.
 4. **Clean fallback:** `BTEST_OFF=1` preserves stock output and exit status for `run`, `pytest` and `selftests`. Missing runners, `shard` and `canary` exit `78`.
+5. **No verdict is no pass:** `--boat` exits `0` only with a complete, consistent report of every shard, else `3`. `--bisect-order` and `--postgres` exit `2` when they cannot give an answer.
+6. **Nothing outlives a run:** a detached supervisor shell owns each disposable PostgreSQL server and each set of sandboxes. It cleans up when its stdin ends, so SIGKILL of `btest` is covered too.
 
 ---
 

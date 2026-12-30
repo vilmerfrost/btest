@@ -17,6 +17,7 @@ btest pytest sub/tool.test.py -x
 btest run --changed-from main --jobs auto --compact
 btest pytest tests/ -k 'login and (valid or expired)' -x
 btest pytest tests/test_login.py::test_ok
+btest pytest tests/ --lf                            # only the tests that failed last time
 btest run --help                                    # each command has its own help page
 ```
 
@@ -34,6 +35,53 @@ btest run test_z_first test_a_second --jobs 1
 `--in-order` runs the targets from left to right in one interpreter. It implies one worker. Repeating it or combining it with `--jobs 4`, any other count above one, or `--shard` exits `2`. `--in-order` disables `--split-tests`. Multiple explicit targets with `--jobs 1` or `-j 1` get the same behavior unless you request sharding or splitting. Automatic worker selection keeps its usual isolation even when only one CPU is free.
 
 Ordered runs bypass the per-file pass cache and keep the full sequence in `rerun:`. Use `auto`, `bpy` or `embed`. A fallback or stock confirmation repeats the sequence in one interpreter. `BTEST_OFF=1` drops the btest flags and forwards the targets in order. Ordered runs use real time so a retry cannot replay only part of the sequence. Some stock pytest versions combine identical node IDs. If a repeat has no separate result, btest reports the missing execution as an error.
+
+### Repeat failures and find order bugs
+
+```sh
+btest run --lf --compact                       # only the tests that failed last time
+btest pytest tests --ff                        # everything, files that failed last time first
+btest --python .venv/bin/python pytest tests --bisect-order
+```
+
+`run` and `pytest` record the failed tests of each file next to the pass cache, one set per repository path. `--lf` (`--last-failed`) runs those tests only. If nothing is recorded, or none of the recorded files is selected, all selected tests run and a notice says so. If a recorded name is gone from the source, the whole file runs. `--ff` (`--failed-first`) runs everything and starts with the files that failed.
+
+`--bisect-order` runs the suite in order in one process. When a test is red there but green alone, it searches for the earlier tests that make it fail and prints the shortest sequence with a rerun command. Each probe forks from the same clean, warm interpreter, so 128 tests need about a dozen short runs. It finds one culprit or a set that only fails together, also when an import is the cause. With `--postgres`, each probe starts with an empty database. The exit code is `1` when a test is red. The report says if it also fails alone, or if it is `UNSTABLE`: red once and green in the same order afterwards. Exit code `2` means that there is no verdict.
+
+### Which tests does a change need?
+
+```sh
+btest affected --changed-from main --explain
+btest affected --json
+```
+
+`btest affected` lists the test files that `--changed-from` would run, and runs nothing. `--explain` adds the reason for each: the changed function, the import path to it, the fixture in `conftest.py`, or the data file that the test names. If a change forces the full selection, it names the file that did.
+
+### Disposable PostgreSQL
+
+```sh
+btest pytest tests --postgres auto
+btest run --postgres docker --pg-env MY_DSN
+btest pg compare                               # built-in SQL
+btest pg compare tests/sql --postgres auto --repro diff.sql
+```
+
+`--postgres auto` starts an empty PostgreSQL server for one run. It uses a local `initdb` (`BTEST_PG_BIN`, `PATH`, then known directories) or else Docker (`BTEST_PG_IMAGE`). `local` and `docker` force one of them. A local server listens only on a Unix socket in a private directory. The first start creates a template in the cache directory; later starts take about 0.1 s. The DSN reaches the tests in `TEST_POSTGRES_DSN`, or in the variable that `--pg-env` names, and in the same variables as `--pg-dsn`. `--pg-env` also works with `--pg-dsn`. The server and its files go away at the end of the run, also after Ctrl-C or SIGKILL. If no server can start, no test runs and the exit code is `2`.
+
+`btest pg compare` runs each `.sql` file on the loopback simulator and on a real server, statement by statement. It compares column names and types, typed values, row order, command tags, SQLSTATE and the transaction state. For the first difference of a file it drops statements and rows until the shortest repro is left; `--repro PATH` saves it. The exit code is `0` when all agree, `1` for a difference and `5` when there is no SQL file. With `--pg-dsn` it creates a database `btest_cmp_*` on that server and drops it again. It refuses statements that reach beyond that database, such as `ALTER SYSTEM`, and roles that exist already. A statement that one side cannot run is reported as not compared.
+
+### Linux runs from any computer
+
+```sh
+btest run --boat --compact
+btest pytest tests --boat --boat-shards 4 --boat-btest ./btest-linux
+```
+
+`--boat` runs the tests on Linux x86-64, one Boat sandbox per shard (`--boat-shards`, default 2), and merges the reports. It needs the `boat` CLI (`PATH`, `~/.ascii/bin/boat` or `BTEST_BOAT_BIN`). `--from NAME` selects the snapshot. The snapshot needs the same `btest` version, or pass a Linux binary with `--boat-btest`.
+
+- **What leaves your computer:** the files that Git lists, untracked ones included. Ignored files stay, and so do files with the name of a secret (`.env*`, `*.pem`, `*.key`, SSH keys, `credentials.json` and the like), even if Git tracks them. Contents are not checked. No local variable is forwarded.
+- **The sandboxes always go away,** also after Ctrl-C or SIGKILL. btest deletes them by the label of the run and checks that none is left.
+- **No false pass.** Exit code `0` needs a complete report of every shard, the same test plan everywhere and matching totals. A lost connection, a missing report or a crash gives exit code `3`: no verdict. Only a command that Boat refuses before it starts is sent again.
 
 ### Worker count and discovery
 
@@ -92,7 +140,7 @@ btest run (...) — ran 2 of 2 requested modules (executed=2, cached=0)
   tests: pass=3  fail=0  error=0  skip=0
 ```
 
-The second line ends with `(from cache)` when nothing had to run, and with `(1 of 2 from cache)` when a part came from the cache. Results of another `btest` version are never reused.
+The second line ends with `(from cache)` when nothing had to run, and with `(1 of 2 from cache)` when a part came from the cache. Results of another `btest` version are never reused. `--compact` adds a third line with the wall time and the engine: `  elapsed=0.42s  engine=embed`.
 
 Failures go to stderr. Tests with the same root cause share one block with a count, runner frames are hidden, huge tracebacks and failure details are bounded cleanly while keeping top frames and trailing exceptions, and a list of all failed tests comes last. `--compact` prints one line per cause (file, line, exception, test names) and a `rerun:` command that keeps your other flags. `--summary-only` prints the result lines and the failed test names. `--verbose` adds full untouched tracebacks and full JSON details.
 
@@ -103,11 +151,12 @@ Failures go to stderr. Tests with the same root cause share one block with a cou
 | `0` | all tests passed |
 | `1` | a test failed |
 | `2` | invalid flag or value, including a missing `--repo` or `--blood-pkg` directory, or unknown module |
+| `3` | `--boat`: no verdict, because a shard did not answer completely |
 | `4` | missing pytest test path or invalid collection target |
 | `5` | no tests collected |
 | `78` | no stock runner for `BTEST_OFF=1` |
 
-`BTEST_BPY_MAX_STEPS` sets the step limit of the `bpy` engine per file or per shared ordered VM (`0`: no limit). Tests in `bpy` write files as CPython does: in place, through symlinks, with the normal file mode and the same error classes.
+`BTEST_BPY_MAX_STEPS` sets the step limit of the `bpy` engine per file or per shared ordered VM (`0`: no limit). Tests in `bpy` write files as CPython does: in place, through symlinks, with the normal file mode and the same error classes. `os.chmod` and `os.fchmod` change the real mode there and need no fallback to `embed`.
 
 ### Virtual time dilation (`--time-scale`)
 
@@ -154,7 +203,7 @@ Use `--progress-jsonl FILE` for one event per completed module or selftest. Each
 
 ### Virtual environments
 
-`run`, `pytest`, `shard` and `watch` pick the interpreter in this order: `--python PATH`, `BTEST_PYTHON`, `<repo>/.venv/bin/python`, `<cwd>/.venv/bin/python`, `$VIRTUAL_ENV/bin/python`, then `python3` from `PATH`. A path that is not executable exits `2`.
+`run`, `pytest`, `shard` and `watch` pick the interpreter in this order: `--python PATH`, `BTEST_PYTHON`, `<repo>/.venv/bin/python`, `<cwd>/.venv/bin/python`, `$VIRTUAL_ENV/bin/python`, then `python3` from `PATH`. A path that is not executable exits `2`. `--python` also works before the command: `btest --python PATH pytest tests`.
 
 ```sh
 btest pytest --cache-shared --changed-from main --compact   # finds .venv by itself
@@ -173,9 +222,9 @@ Imports come from the selected environment. The cache key holds its Python versi
 
 In `--engine bpy`, `import psycopg` is a Postgres Wire v3 client in Blood. It covers `connect`, cursors, transactions, `psycopg.sql`, `Json`/`Jsonb`, typed `%s` binding, multiple result sets and the `psycopg.errors` classes, with SCRAM-SHA-256, MD5 or trust login over TCP or a Unix socket. TLS (`sslmode=require` and stricter), `COPY`, server-side cursors and `class_row` are not supported and stop the file with a reason.
 
-The loopback Postgres server in `btest`'s own tests also knows `CREATE EXTENSION vector`, `vector(N)` columns, `<->`, `<=>`, `<#>` and `<+>`, roles, `GRANT`/`REVOKE`, `SET LOCAL ROLE`, `set_config`/`current_setting`, and row security with permissive and restrictive policies. It stores rows in `bsqlite` and is a test server, not PostgreSQL: roles belong to one database, and policies with subqueries, column privileges, arrays and functions return SQLSTATE `0A000`.
+The loopback Postgres server in `btest`'s own tests also knows `CREATE EXTENSION vector`, `vector(N)` columns, `<->`, `<=>`, `<#>` and `<+>`, roles, `GRANT`/`REVOKE`, `SET LOCAL ROLE`, `set_config`/`current_setting`, and row security with permissive and restrictive policies. It enforces foreign keys. It stores rows in `bsqlite` and is a test server, not PostgreSQL; `btest pg compare` shows where the two differ. Known differences: `DROP TABLE` of a referenced table works (PostgreSQL: `2BP01`), `avg` and `sum` do not return `numeric`, `numeric(p,s)` columns do not pad the scale, and `version()` differs. Other limits: roles belong to one database, and policies with subqueries, column privileges, arrays and functions return SQLSTATE `0A000`.
 
-All execution stages (Stages 1–3 + Stage 4A/4B/4C + Stage 5 + Stage 6 + Stage 7B) are live in `btest` `1.5.3` on Blood `0.0.26` (`0` lint findings, `109/109` Blood tests, `50/50` mutation detection, `37/37` adversarial torture checks):
+All execution stages (Stages 1–3 + Stage 4A/4B/4C + Stage 5 + Stage 6 + Stage 7B) are live in `btest` `1.6.0` on Blood `0.0.28` (`0` lint findings, `136/136` Blood tests, `50/50` mutation detection, `45/45` adversarial torture checks):
 
 - **Stage 1 (`--engine embed`):** Single embedded `libpython` with `VExec` in-process subprocess virtualization, persistent macOS Seatbelt micro-child pool (`~17–75 µs/probe`), APFS `clonefile` / Linux reflink CoW fixtures, parallel AST discovery, transitive `bsqlite` skip cache, and native `--blood-pkg` passthrough. Verified at **100% parity across 1,271 real modules (`22,494` test/subtest outcomes)** with **0 false greens, 0 false reds** and **3.8x** aggregate cold speedup (**141.6x** warm).
 - **Stage 2 (`--engine bpy`, default via `--engine auto`):** Pure-Blood Python `.py` compiler, CPython `.pyc` `marshal` v4 decoder, zero-GC bytecode VM, and Blood-native stdlib (`unittest`/`mock`, `json`, `re`->`regex`, `sqlite3`->`bsqlite`, `os`/`pathlib`/`tempfile`/`io`, `hashlib`/`base64`/`collections`/`itertools`/`functools`/`dataclasses`/`datetime`). Runs pure-Python suites with **`libpython_loaded=false`**, `0` `python3` spawns, and **`9–10 MB` RSS** (`3.1x` batch / up to `8.1x` per-module speedup), falling back transparently to Stage 1 only on C extensions.
@@ -224,7 +273,7 @@ Measured on Apple Silicon macOS (Blood `0.0.23`–`0.0.25` release builds) again
 - **E2B-native runner, pure-Blood `pytest` & Postgres Wire v3:** `btest doctor --e2b` runs in **11.5 ms** at **2.7 MB** RSS (`libpython_loaded=false`); portable SHA-256 shard packs (`2,958 B`, 0 host paths) wake fresh ephemeral VMs at **0.00 ms exec**; pure-Blood `btest pytest` + `bpy_pg` (`SCRAM-SHA-256`, Extended Query, `--pg-pool`) runs at **7–8 MB** RSS with **0** `python3` spawns and **10.9x** single-module / **27.0x** warm speedup on real `pytest` modules.
 - **Pure-Blood `selftests`, Linux `bwrap_pool` & `canary`:** Read-only `132`-unit `selftests --units` discovery finishes in **7.46 ms** at **4.05 MB** RSS (**315.4x** faster than Bash); warm `bsqlite` hits execute in **0.00 ms** for both `selftests` (**21.8x**) and 8-part `canary` (**11.3x**) with `libpython_loaded=false` and `BTEST_OFF=1` stock output and exit status for `pytest` and `selftests`, with exit `78` for `shard` and `canary`.
 - **Turbo cold Docker Postgres (`--pg-tx-rollback` + `--jobs N`):** Transparent `BEGIN`/`SAVEPOINT`/`ROLLBACK` isolation + migration-hashed persistent warm templates + pre-authenticated TCP workers run a 160-test real unmodified `pgvector/pgvector:pg17` SQL suite **`10.0x–12.4x`** faster cold on disk PG17 (`0.671 s` vs `8.332 s` stock `pytest -n 0`) and **`13.4x–18.5x`** faster cold on stock `tmpfs` PG17 (`0.263 s` vs `4.857 s` `-n 0` / `10.4x` vs `-n 8`, `8.2 MB` footprint, `libpython_loaded=false`).
-- **Zero false greens:** `1,271/1,271` monorepo modules (`22,494` outcomes), **`238/270` (`88.1%`)** real Docker `pgvector:pg17` full-`conftest.py` pure-Blood `bpython` + `bpy_pg` green modules (`636/636` 1:1 stock `pytest` parity on 40-module real DB+unit+crypto+pydantic slice, `libpython_loaded=false`, `0` `python3` spawns, `1,069x` warm speedup), `50/50` `mutate-check`, and `37/37` `torture-check --all`. [All measurements](BENCHMARKS.md)
+- **Zero false greens:** `1,271/1,271` monorepo modules (`22,494` outcomes), **`238/270` (`88.1%`)** real Docker `pgvector:pg17` full-`conftest.py` pure-Blood `bpython` + `bpy_pg` green modules (`636/636` 1:1 stock `pytest` parity on 40-module real DB+unit+crypto+pydantic slice, `libpython_loaded=false`, `0` `python3` spawns, `1,069x` warm speedup), `50/50` `mutate-check`, and `45/45` `torture-check --all`. [All measurements](BENCHMARKS.md)
 
 ## Build & Verify
 
@@ -236,14 +285,14 @@ The full torture suite also needs `pytest` on PATH and `bpython` on PATH
 or in `BTEST_BPYTHON_BIN`, with its `stdlib` directory beside the binary.
 
 ```sh
-blood check && blood lint && blood test   # needs Blood 0.0.26 and a C compiler for shim.c
+blood check && blood lint && blood test   # needs Blood 0.0.28 and a C compiler for shim.c
 blood build --release -o btest            # builds the native release binary (22.5 s cold, 2.59 GiB peak footprint)
 ./btest doctor --e2b                      # <10 ms E2B / container cgroup & pure-Blood readiness check
 ./btest mutate-check                      # 50/50 mutation gauntlet (0 false greens)
-./btest torture-check --all               # 44/44 adversarial torture suite
+./btest torture-check --all               # 45/45 adversarial torture suite
 ```
 
-Run `btest --help` for engines, exit codes and environment variables, and `btest COMMAND --help` for the flags of one command (`run`, `pytest`, `shard`, `selftests`, `canary`, `cache`, `doctor`, `watch`, `discover`, `graph`, `verify-parity`, `mutate-check`, `torture-check`, `probe-darwin`, `sandbox-pool-bench`, `clone-bench`, `sig-check`).
+Run `btest --help` for engines, exit codes and environment variables, and `btest COMMAND --help` for the flags of one command (`run`, `pytest`, `shard`, `selftests`, `canary`, `cache`, `doctor`, `watch`, `discover`, `graph`, `affected`, `pg`, `verify-parity`, `mutate-check`, `torture-check`, `probe-darwin`, `sandbox-pool-bench`, `clone-bench`, `sig-check`).
 
 `--platform` defaults to `linux` on Linux and `darwin` on macOS. An explicit value selects the platform rules and appears in the run ledger. In `bpy`, `sys.platform`, `platform.system()` and `platform.machine()` always describe the host running the tests.
 
@@ -251,7 +300,7 @@ Run `btest --help` for engines, exit codes and environment variables, and `btest
 
 ## Local telemetry
 
-`btelemetry` 0.1.0 appends a local JSON line with the tool, a known command
+`btelemetry` 0.2.0 appends a local JSON line with the tool, a known command
 name, project directory name, elapsed time, peak RSS, stdout bytes written
 by the CLI, estimated tokens and exit status. It records no arguments or
 output content and sends nothing over the network.

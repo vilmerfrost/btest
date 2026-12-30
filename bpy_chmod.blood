@@ -1,0 +1,169 @@
+namespace btest.bpy
+
+// `os.chmod` and `os.fchmod` for the Blood VM.
+
+/// Binds positional and keyword arguments to `names`, with the messages of CPython.
+fn bind_two(mut vm: Vm, func: str, names: (str, str), pos: Vec<PyVal>, kw: Vec<(str, PyVal)>) -> Result<(PyVal, PyVal), VmErr> {
+    let found: Vec<Option<PyVal>> = [.None, .None]
+    let wanted: Vec<str> = [names.0.clone(), names.1.clone()]
+    if pos.len() > 2 { return .Err(vm_exc_err(mut vm, "TypeError", "$func() takes at most 2 positional arguments (${pos.len()} given)")) }
+    for i in 0u64..pos.len() { found[i] = .Some(pos[i].clone()) }
+    for (k, v) in kw {
+        for i in 0u64..2 {
+            if wanted[i] != k { continue }
+            if found[i].is_some() { return .Err(vm_exc_err(mut vm, "TypeError", "argument for $func() given by name ('$k') and position (${i + 1})")) }
+            found[i] = .Some(v.clone())
+        }
+    }
+    for i in 0u64..2 {
+        if found[i].is_none() { return .Err(vm_exc_err(mut vm, "TypeError", "$func() missing required argument '${wanted[i]}' (pos ${i + 1})")) }
+    }
+    let first = found[0].clone() ?? PyVal.NoneVal
+    let second = found[1].clone() ?? PyVal.NoneVal
+    .Ok((first, second))
+}
+
+fn need_int(mut vm: Vm, v: PyVal) -> Result<i64, VmErr> {
+    if py_as_i64(v) is .Some(n) { return .Ok(n) }
+    let kind = py_type_name(vm, v)
+    .Err(vm_exc_err(mut vm, "TypeError", "'$kind' object cannot be interpreted as an integer"))
+}
+
+fn chmod_fd(mut vm: Vm, fd: PyVal, mode: i64, func: str) -> Result<PyVal, VmErr> needs { btest.shim.Shim } {
+    // A chaos file lives in memory and has no mode.
+    if vm.chaos.enabled { return .Err(vm_unsupported(mut vm, "$func on a file descriptor requires --engine embed with --chaos")) }
+    let real = extract_real_os_fd(mut vm, fd)?
+    let rc = btest.shim.Shim.fd_fchmod(real, (mode & 0xffff).to_u32())
+    if rc != 0 { return .Err(errno_to_py_exc(mut vm, rc, "$func($real)")) }
+    .Ok(PyVal.NoneVal)
+}
+
+/// `os.fchmod(fd, mode)`. The descriptor may be a file that the VM opened itself.
+fn os_fchmod(mut vm: Vm, pos: Vec<PyVal>, kw: Vec<(str, PyVal)>) -> Result<PyVal, VmErr> needs { btest.shim.Shim } {
+    for (k, _) in kw {
+        if k != "fd" && k != "mode" { return .Err(vm_exc_err(mut vm, "TypeError", "fchmod() got an unexpected keyword argument '$k'")) }
+    }
+    let (fd, raw) = bind_two(mut vm, "fchmod", ("fd", "mode"), pos, kw)?
+    let n = need_int(mut vm, fd)?
+    let mode = need_int(mut vm, raw)?
+    chmod_fd(mut vm, PyVal.Int(n), mode, "os.fchmod")
+}
+
+/// `os.chmod(path, mode)`. A descriptor as `path` goes to `fchmod`, as in CPython.
+fn os_chmod(mut vm: Vm, pos: Vec<PyVal>, kw: Vec<(str, PyVal)>) -> Result<PyVal, VmErr> needs { btest.shim.Shim, std.sys.Env } {
+    for (k, v) in kw {
+        if k == "path" || k == "mode" { continue }
+        if k != "dir_fd" && k != "follow_symlinks" { return .Err(vm_exc_err(mut vm, "TypeError", "chmod() got an unexpected keyword argument '$k'")) }
+        let default = if k == "dir_fd" { v is PyVal.NoneVal } else { v is PyVal.Bool(b) && b }
+        if !default { return .Err(vm_unsupported(mut vm, "os.chmod($k=...) requires --engine embed")) }
+    }
+    let (path, raw) = bind_two(mut vm, "chmod", ("path", "mode"), pos, kw)?
+    let mode = need_int(mut vm, raw)?
+    if py_as_i64(path).is_some() { return chmod_fd(mut vm, path, mode, "os.chmod") }
+    let p = resolve_path_abs(vm, py_str(vm, path))
+    let rc = btest.shim.Shim.fs_chmod(std.bytes.of_str(p).view_of(), (mode & 0xffff).to_u32())
+    if rc != 0 { return .Err(errno_to_py_exc(mut vm, rc, "os.chmod('$p')")) }
+    .Ok(PyVal.NoneVal)
+}
+
+// The same file must give the same verdict in the VM and in CPython, on macOS and on Linux.
+test "os.fchmod and os.chmod match CPython" {
+    provide { std.sys.Host, btest.shim.Shim } {
+        let td = std.r#test.TempDir.with_prefix("btest-bpy-chmod-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let good = r##"import os, stat, tempfile, unittest
+
+
+def bits(path):
+    return stat.S_IMODE(os.stat(path).st_mode)
+
+
+class Chmod(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.path = os.path.join(self.dir, "f")
+        with open(self.path, "w") as f:
+            f.write("x")
+
+    def test_fchmod_descriptor(self):
+        fd = os.open(self.path, os.O_RDWR)
+        for mode in (0o600, 0o640, 0o755, 0o400, 0o600):
+            self.assertIsNone(os.fchmod(fd, mode))
+            self.assertEqual(bits(self.path), mode)
+            self.assertEqual(stat.S_IMODE(os.fstat(fd).st_mode), mode)
+        os.close(fd)
+
+    def test_fchmod_keywords_and_mkstemp(self):
+        fd, path = tempfile.mkstemp(dir=self.dir)
+        os.fchmod(fd=fd, mode=0o644)
+        self.assertEqual(bits(path), 0o644)
+        os.fchmod(fd, mode=stat.S_IRUSR | stat.S_IWUSR)
+        self.assertEqual(bits(path), 0o600)
+        os.close(fd)
+
+    def test_fchmod_open_file(self):
+        path = os.path.join(self.dir, "g")
+        with open(path, "w") as f:
+            os.fchmod(f.fileno(), 0o400)
+            f.write("late")
+        self.assertEqual(bits(path), 0o400)
+        with open(path) as f:
+            self.assertEqual(f.read(), "late")
+
+    def test_fchmod_follows_the_open_file(self):
+        fd = os.open(self.path, os.O_RDONLY)
+        moved = self.path + ".moved"
+        os.rename(self.path, moved)
+        with open(self.path, "w") as f:
+            f.write("new")
+        os.chmod(self.path, 0o644)
+        os.fchmod(fd, 0o600)
+        self.assertEqual((bits(moved), bits(self.path)), (0o600, 0o644))
+        os.close(fd)
+
+    def test_chmod_takes_a_descriptor(self):
+        fd = os.open(self.path, os.O_RDONLY)
+        os.chmod(fd, 0o640)
+        self.assertEqual(bits(self.path), 0o640)
+        os.chmod(self.path, 0o600, follow_symlinks=True)
+        os.chmod(path=self.path, mode=0o604)
+        self.assertEqual(bits(self.path), 0o604)
+        os.close(fd)
+
+    def test_errors(self):
+        fd = os.open(self.path, os.O_RDONLY)
+        os.close(fd)
+        with self.assertRaises(OSError):
+            os.fchmod(fd, 0o600)
+        with self.assertRaises(OSError):
+            os.fchmod(-1, 0o600)
+        with self.assertRaises(FileNotFoundError):
+            os.chmod(self.path + ".none", 0o600)
+        for args in ((self.path, 0o600), (0,), (), (0, "600"), (0, 0o600, 1), (None, 0o600)):
+            with self.assertRaises(TypeError):
+                os.fchmod(*args)
+        with self.assertRaises(TypeError):
+            os.fchmod(0, 0o600, follow_symlinks=True)
+"##
+        // A wrong expectation must be red in both.
+        let bad = good.replace("(0o600, 0o644))", "(0o644, 0o644))")
+        assert bad != good
+        for (name, src, passed) in [("test_chmod_ok", good, 6u64), ("test_chmod_bad", bad, 5u64)] {
+            std.sys.write_text("${td.path()}/$name.py", src)?
+            match run_python_module_bpy(BpyRunRequest { repo: td.path(), module_name: name.clone(), rel_path: "$name.py", cache_key: "c", invalidated_by: [] }) {
+                .Executed(r) => {
+                    for t in r.tests { if t.status != "pass" && name == "test_chmod_ok" { std.sys.Stdio.eprintln("${t.id}: ${t.detail}") } }
+                    assert r.passed == passed && r.failed == 6 - passed && r.errors == 0
+                }
+                .Fallback(why) => { std.sys.Stdio.eprintln(why); assert(false) }
+            }
+            if !btest.has_cpython() { continue }
+            let cmd = std.sys.argv_command(["python3", "-m", "unittest", name.clone()])
+            cmd.cwd = td.path()
+            cmd.stdout = .Null
+            cmd.stderr = .Null
+            let green = std.sys.Process.run_status(cmd)?.status == (std.sys.Exit.Code { code: 0 })
+            assert green == (passed == 6)
+        }
+    }
+}
