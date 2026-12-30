@@ -84,7 +84,12 @@ btest/
                          # The CLI enables supervise in WatchOpts and SelftestOpts.
                          # Library callers keep local execution (no worker protocol).
     watchdog.blood       # Nesting guard and worker reply deadlines
-    heartbeat.blood      # Compact stderr progress
+    heartbeat.blood      # Active and completed module counts
+    supervision.blood    # Heartbeats, status, run deadline and aggregate RSS
+    preflight.blood      # Selection limits, cost estimates and worker budget
+    comparison.blood     # Case outcomes and shard ledgers
+    baseline.blood       # Temporary checkout for a reference run
+    validated_cache.blood # Fixture capability hints and pass publication
     darwin_shim.c        # Minimal C shim for libpython + sandbox_init + sigaction
     kernel_probe.blood   # Layer 3: 0.4 ms native Blood Seatbelt/bwrap/signal probes
     parity.blood         # Differential shadow verifier (0 false greens)

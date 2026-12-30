@@ -1,6 +1,7 @@
 # btest Status
 
-- **Version:** `1.6.1`
+- **Version:** `1.7.0`
+- **1.7.0** adds preflight, live status, case comparison, scoped impact ranking, stricter cache and worker validation, and torture #46.
 - **1.6.1** adds a same-repo and depth guard, a 120-second default module watchdog and compact stderr heartbeats every 15 seconds. The earlier dual-platform results below describe 1.6.0.
 - **Toolchain:** Blood `0.0.28` + `bsqlite 0.1.0` + `regex 0.1.0` + `watch 0.1.0` + `btelemetry 0.2.0`
 - **Checks & lint:** `blood check` passed, `blood lint` reported zero findings and `blood build --release` succeeded on macOS arm64 and Linux x86_64.

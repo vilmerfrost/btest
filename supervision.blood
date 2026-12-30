@@ -1,0 +1,107 @@
+namespace btest
+
+@derive(std.Json)
+struct Heartbeat {
+    running: bool = false
+    pid: i32 = 0
+    elapsed_ms: u64 = 0
+    completed: u64 = 0
+    total: u64 = 0
+    active: Vec<str> = []
+    rss_kb: u64 = 0
+    pool_rss_kb: u64 = 0
+    slowest: str = ""
+    summary: str = "idle"
+}
+
+fn status_path(args: Vec<str>) -> str needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+    let id = btest.graph.sha256_hex_str(active_repo(args))
+    std.path.join(cache_dir_of(args), "live-$id.json")
+}
+
+fn status_command(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let raw: Option<str> = try std.sys.Fs.read_text(status_path(args))
+    let parsed: Option<Heartbeat> = try std.json.decode<Heartbeat>(raw ?? "")
+    let sample = parsed ?? Heartbeat {}
+    if sample.pid <= 1 || btest.shim.Shim.proc_kill(sample.pid, 0) != 0 { sample = Heartbeat {} }
+    std.sys.Stdio.write_out(if has_flag(args, "--json") { "${std.json.encode(sample)}\n" } else { "${sample.summary}\n" })?
+    0
+}
+
+// Read process metadata only, never arguments or the environment. The caller
+// owns the worker groups. Test processes below a zygote are short lived.
+fn pool_sample() -> (u64, Vec<i32>) needs { btest.shim.Shim, std.sys.Process } {
+    let me = btest.shim.Shim.proc_getpid()
+    let cmd = std.sys.argv_command(["/bin/ps", "-axo", "pid=,ppid=,rss=,comm="])
+    cmd.stdout = .Capture
+    cmd.stderr = .Null
+    cmd.timeout_ns = 200000000
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return (0, []) }
+    let kb: u64 = 0
+    let ids: Vec<i32> = []
+    for line in out.stdout.lines() {
+        let cols = line.trim().split(" ")
+        cols.retain(|v| !v.is_empty())
+        if cols.len() < 4 || cols[1] != "$me" { continue }
+        let name = std.path.file_name(cols[3]) ?? ""
+        if name != "btest" && !name.starts_with("python") && !name.starts_with("Python") && name != "bpython" { continue }
+        let pid = parse_u64_default(cols[0], 0)
+        if pid < 2 || pid > 2147483647 { continue }
+        kb += parse_u64_default(cols[2], 0)
+        ids.push(pid.to_i32())
+    }
+    (kb, ids)
+}
+
+fn monitor_run(args: Vec<str>, state: std.sync.Mutex<btest.progress.State>, done: std.sync.WaitFlag)
+    -> u8 needs { std.sys.Env, std.sys.Clock, btest.shim.Shim, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    let start = std.sys.Clock.now()
+    let path = status_path(args)
+    let pid = btest.shim.Shim.proc_getpid()
+    let limit = pool_mb(args) * 1024
+    let report = has_flag(args, "--compact") || has_flag(args, "--summary-only")
+    let next = 15000u64
+    let refusal = 0u8
+    let wrote = false
+    defer {
+        if wrote {
+            let raw: Option<str> = try std.sys.Fs.read_text(path)
+            let current: Option<Heartbeat> = try std.json.decode<Heartbeat>(raw ?? "")
+            if current is .Some(h) && h.pid == pid { let _removed: Option<()> = try std.sys.Fs.remove(path) }
+        }
+    }
+    while !done.wait_timeout(std.num.min(250000000u64, std.num.max(10000000u64, run_remaining()))) {
+        let elapsed_ms = (std.sys.Clock.now() - start) / 1000000
+        let (pool_rss_kb, ids) = pool_sample()
+        if refusal == 0 && pool_rss_kb > limit {
+            refusal = 3
+            std.sys.Stdio.eprintln("btest: worker pool RSS $pool_rss_kb KiB exceeds --max-pool-rss-mb ${pool_mb(args)}")
+        }
+        if run_remaining() == 0 { refusal = 124 }
+        if refusal != 0 {
+            for id in ids { let _ = btest.shim.Shim.proc_kill(-id, 9) }
+        }
+        let (line, active, completed, total) = btest.progress.sample(state, elapsed_ms / 100)
+        let rss_kb = btest.shim.Shim.peak_rss_kb()
+        let summary = "$line rss=${rss_kb + pool_rss_kb}KiB"
+        if report && elapsed_ms >= next { std.sys.Stdio.eprintln(summary); next += 15000 }
+        if !wrote { std.sys.Fs.make_dir_all(cache_dir_of(args)) catch { std.sys.IoError { .. } => continue } }
+        let slowest = if active.is_empty() { "" } else { active[0].clone() }
+        let h = Heartbeat { running: true, pid, elapsed_ms, completed, total, active, rss_kb, pool_rss_kb, slowest, summary }
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(std.json.encode(h)).view_of()) catch { std.sys.IoError { .. } => continue }
+        wrote = true
+    }
+    if run_remaining() == 0 { 124 } else { refusal }
+}
+
+fn wait_for_load(args: Vec<str>) needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let .Some(raw) = find_flag(args, "--wait-for-load") else { return }
+    if explicit_jobs(args) > 0 || has_flag(args, "--plan") { return }
+    let end = std.sys.Clock.now() + std.num.min(duration_ns(raw), run_remaining())
+    let cpus = btest.e2b.detect_e2b_resources().effective_cpus
+    while btest.shim.Shim.load_one() >= cpus.to_f64() {
+        let now = std.sys.Clock.now()
+        if now >= end { break }
+        std.sys.Clock.sleep(std.time.millis(std.num.min(100u64, (end - now) / 1000000 + 1).to_i64()))
+    }
+}

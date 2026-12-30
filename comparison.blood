@@ -1,0 +1,149 @@
+namespace btest
+
+@derive(std.Json)
+struct Delta {
+    new_failures: Vec<str> = []
+    pre_existing_failures: Vec<str> = []
+    fixed: Vec<str> = []
+    added: Vec<str> = []
+    missing: Vec<str> = []
+    skipped: Vec<str> = []
+    drifted: Vec<str> = []
+}
+
+fn red(status: str) -> bool { status == "fail" || status == "error" || status == "xpass" }
+
+fn case_map(results: Vec<btest.py_embed.ModuleRunResult>) -> Map<str, str> {
+    let ids = Map.new<str, str>()
+    for r in results {
+        for tc in r.tests {
+            if !red(ids.lookup(tc.id) ?? "") { ids.insert(tc.id.clone(), tc.status.clone()) }
+        }
+        if !r.ok && r.tests.is_empty() { ids.insert(r.module.clone(), "error") }
+    }
+    ids
+}
+
+fn differences(before: Map<str, str>, after: Map<str, str>) -> Delta {
+    let d = Delta {}
+    for id in after.keys_view() {
+        let old = before.lookup(id) ?? ""
+        let now = after.lookup(id) ?? ""
+        if old.is_empty() { d.added.push(id.clone()) } else if old != now { d.drifted.push(id.clone()) }
+        if now == "skip" || now == "xfail" { d.skipped.push(id.clone()) }
+        if red(now) {
+            if red(old) { d.pre_existing_failures.push(id.clone()) } else { d.new_failures.push(id.clone()) }
+        } else if red(old) && now == "pass" { d.fixed.push(id.clone()) }
+    }
+    for id in before.keys_view() { if !after.contains(id) { d.missing.push(id.clone()) } }
+    d.added.sort()
+    d.drifted.sort()
+    d.new_failures.sort()
+    d.pre_existing_failures.sort()
+    d.missing.sort()
+    d.skipped.sort()
+    d.fixed.sort()
+    d
+}
+
+fn read_ledger(path: str) -> Option<RunLedger> needs { std.sys.Fs } {
+    let input: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(raw) = input else { return .None }
+    let .Ok(l) = try std.json.decode<RunLedger>(raw) else { return .None }
+    if l.schema != "btest.dod_ledger_detail.v1" || l.results.len() != l.modules_total { return .None }
+    .Some(l)
+}
+
+fn classify(tc: btest.py_embed.TestCaseOutcome) -> str {
+    let s = tc.detail
+    if s.contains("timeout after") { return "timeout" }
+    if s.contains("ImportError") || s.contains("ModuleNotFoundError") { return "dependency" }
+    if s.contains("collection") || tc.id.contains("_FailedTest") { return "collection" }
+    if s.contains("flaky") || s.contains("intermittent") { return "flake" }
+    if tc.status == "skip" && (s.contains("platform") || s.contains("darwin") || s.contains("linux")) { return "platform_skip" }
+    if tc.id.ends_with("::stock_pytest") || s.contains("worker stopped") { return "tool_exit" }
+    tc.status.clone()
+}
+
+fn annotate(mut ledger: RunLedger) {
+    for r in ledger.results {
+        if r.duration_us > ledger.slowest_us { ledger.slowest = r.module.clone(); ledger.slowest_us = r.duration_us }
+        for tc in r.tests {
+            if red(tc.status) || tc.status == "skip" { ledger.classifications.insert(tc.id.clone(), classify(tc)) }
+        }
+    }
+}
+
+fn compare_cases(args: Vec<str>, mut ledger: RunLedger) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    annotate(mut ledger)
+    let .Some(path) = find_flag(args, "--against-file") else { return true }
+    let .Some(old) = read_ledger(path) else { std.sys.Stdio.eprintln("btest: expected a complete --ledger file at $path"); return false }
+    if old.modules_cached > 0 { std.sys.Stdio.eprintln("btest: baseline lacks cached case IDs. Save with --no-cache --ledger."); return false }
+    let d = differences(case_map(old.results), case_map(ledger.results))
+    let changed = Set.new<str>()
+    for id in d.new_failures { let _ = changed.insert(id.clone()) }
+    for i in 0u64..ledger.results.len() {
+        ledger.results[i].tests.sort_by(|a, b| {
+            let x = changed.contains(a.id)
+            let y = changed.contains(b.id)
+            if x == y { std.Ordering.Equal } else if x { std.Ordering.Less } else { std.Ordering.Greater }
+        })
+    }
+    if !has_flag(args, "--json") { std.sys.Stdio.eprintln("btest comparison: ${std.json.encode(d)}") }
+    ledger.comparison = .Some(d)
+    true
+}
+
+fn cmd_merge_ledgers(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let paths = find_flags_raw(args, "--ledger")
+    if paths.len() < 2 { std.sys.Stdio.eprintln("btest merge-ledgers: repeat --ledger PATH for each shard"); return 2 }
+    let .Some(all) = read_ledger(paths[0]) else { std.sys.Stdio.eprintln("invalid first shard ledger"); return 2 }
+    let seen = Set.new<str>()
+    for r in all.results { if !seen.insert(r.module.clone()) { return 2 } }
+    for i in 1u64..paths.len() {
+        let .Some(l) = read_ledger(paths[i]) else { std.sys.Stdio.eprintln("invalid shard ledger: ${paths[i]}"); return 2 }
+        if l.repo != all.repo || l.platform != all.platform || l.changed_from != all.changed_from { std.sys.Stdio.eprintln("incompatible shard ledgers"); return 2 }
+        for r in l.results {
+            if !seen.insert(r.module.clone()) { std.sys.Stdio.eprintln("duplicate module ${r.module}"); return 2 }
+            all.results.push(r.clone())
+        }
+        all.modules_total += l.modules_total
+        all.impacted_count += l.impacted_count
+        all.modules_executed += l.modules_executed
+        all.modules_cached += l.modules_cached
+        all.tests_passed += l.tests_passed
+        all.tests_failed += l.tests_failed
+        all.tests_errors += l.tests_errors
+        all.tests_skipped += l.tests_skipped
+        all.discover_us += l.discover_us
+        all.graph_us += l.graph_us
+        all.exec_us += l.exec_us
+        all.total_us = std.num.max(all.total_us, l.total_us)
+        all.peak_rss_kb += l.peak_rss_kb
+        all.bpy_executed += l.bpy_executed
+        all.bpy_fallback_to_embed += l.bpy_fallback_to_embed
+        all.bpython_executed += l.bpython_executed
+        all.bpython_fallback += l.bpython_fallback
+        all.aot_executed += l.aot_executed
+        all.aot_compiled += l.aot_compiled
+        all.aot_fallback += l.aot_fallback
+        all.aot_cache_hits += l.aot_cache_hits
+        all.vexec_real += l.vexec_real
+        all.vexec_inproc += l.vexec_inproc
+        all.vexec_python_real += l.vexec_python_real
+        all.vexec_sandbox_pool_hits += l.vexec_sandbox_pool_hits
+    }
+    all.comparison = .None
+    annotate(mut all)
+    write_json_report(mut all, false)?
+    if all.tests_failed + all.tests_errors > 0 { 1 } else { 0 }
+}
+
+test "case comparisons count a new failure separately from an old error" {
+    let before = Map.new<str, str>()
+    before.insert("old", "error")
+    let after = before.clone()
+    after.insert("new", "fail")
+    let d = differences(before, after)
+    assert d.new_failures == ["new"] && d.pre_existing_failures == ["old"]
+}

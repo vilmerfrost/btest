@@ -17,7 +17,7 @@ struct Reason {
 }
 
 @derive(std.Json)
-struct AffectedTest { path: str, reasons: Vec<Reason> }
+struct AffectedTest { path: str, tier: str, rank: u64, reasons: Vec<Reason> }
 
 @derive(std.Json)
 struct AffectedReport {
@@ -27,6 +27,7 @@ struct AffectedReport {
     /// `--changed-from` runs every test, because of `full_run_because`.
     full_run: bool
     full_run_because: str
+    closure: Vec<str> = []
     affected: Vec<AffectedTest>
 }
 
@@ -198,7 +199,7 @@ fn reason_line(r: Reason) -> str {
     }
 }
 
-fn cmd_affected(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+fn cmd_affected(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Net, btest.shim.Shim, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let repo = find_flag(args, "--repo") ?? "."
     if btest.discover.path_kind(repo) != .Dir { std.sys.Stdio.eprintln("btest affected: no directory $repo"); return 2 }
     let reference = find_flag(args, "--changed-from") ?? "HEAD"
@@ -210,7 +211,7 @@ fn cmd_affected(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Fs, std.s
     let tests: Vec<str> = []
     collect_py_files_in_dir(repo, "", 0, mut tests)
     tests.sort()
-    let explain = has_flag(args, "--explain")
+    let explain = has_flag(args, "--explain") && !has_flag(args, "--files-only")
     let texts = Map.new<str, str>()
     let changed: Vec<str> = []
     for p in change.paths.items_view() { changed.push(p.clone()) }
@@ -221,19 +222,36 @@ fn cmd_affected(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Fs, std.s
     }
     for t in tests {
         if !btest.graph.impacted(change, graph, t, false) { continue }
-        let reasons: Vec<Reason> = []
-        if explain {
-            reasons = reasons_for(change, graph, t)
-            if change.fallback_full { for r in input_reasons(change, graph, t, mut texts) { reasons.push(r.clone()) } }
+        out.closure.push(t.clone())
+        let reasons = reasons_for(change, graph, t)
+        if change.fallback_full || !change.scoped.is_empty() { for r in input_reasons(change, graph, t, mut texts) { reasons.push(r.clone()) } }
+        let rank: u64 = 4
+        for reason in reasons {
+            let tier = if reason.kind == "direct" { 0u64 } else if reason.kind == "conftest" { 1u64 }
+                else if reason.kind == "dynamic" { 4u64 } else if reason.via.len() <= 2 { 2u64 } else { 3u64 }
+            rank = std.num.min(rank, tier)
         }
-        out.affected.push(AffectedTest { path: t.clone(), reasons })
+        let tiers: Vec<str> = ["changed", "fixture", "direct", "indirect", "conservative"]
+        out.affected.push(AffectedTest { path: t.clone(), rank, tier: tiers[rank].clone(), reasons })
+    }
+    out.affected.sort_by(|a, b| if a.rank == b.rank { std.Ord.cmp(a.path, b.path) } else { std.Ord.cmp(a.rank, b.rank) })
+    if has_flag(args, "--run") {
+        if out.affected.is_empty() { std.sys.Stdio.eprintln("btest affected: no tests selected"); return 0 }
+        let run: Vec<str> = ["pytest", "--repo", repo.clone(), "--max-modules", find_flag(args, "--max-modules") ?? "50"]
+        if cap_error(run, out.affected.len()) { return 2 }
+        if has_flag(args, "--json") { run.push("--json") }
+        for a in out.affected { run.push(a.path.clone()) }
+        if recursive_run(run) { std.sys.Stdio.eprintln("btest affected: recursive test run refused"); return 76 }
+        let .Some(selected) = python_env_map(run, repo) else { return 2 }
+        let .Some(env) = test_env(move selected, run) else { return 2 }
+        provide { std.sys.Env.Fixed(move env) } { return supervised_run(run)? }
     }
     if has_flag(args, "--json") { std.sys.Stdio.write_out("${std.json.encode(out)}\n")?; return 0 }
     let since = "changes since $reference (${out.changed_files.len()} changed ${if out.changed_files.len() == 1 { "file" } else { "files" }})"
     let head = if out.full_run {
         "btest affected: all ${tests.len()} test files, $since: ${out.full_run_because} can reach any test, so --changed-from does not narrow the run"
     } else { "btest affected: ${out.affected.len()} of ${tests.len()} test files, $since" }
-    std.sys.Stdio.eprintln(head)
+    if !has_flag(args, "--files-only") { std.sys.Stdio.eprintln(head) }
     let text = ""
     for a in out.affected {
         text.push("${a.path}\n")

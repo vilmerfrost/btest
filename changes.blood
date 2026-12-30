@@ -5,6 +5,7 @@ pub struct Changes {
     pub fallback_full: bool = false
     /// The changed file that makes `fallback_full` necessary.
     pub fallback_path: str = ""
+    pub scoped: Vec<str> = []
     pub paths: Set<str> = Set.new<str>()
     pub prior: Option<DepGraph> = .None
 }
@@ -77,13 +78,22 @@ pub fn change_set(graph: DepGraph, reference: str, complete: bool) -> Option<Cha
             if path.ends_with(".pyc") && path.contains("__pycache__/") { continue }
             if path.is_empty() || !result.paths.insert(path.clone()) { continue }
             let name = std.path.file_name(path) ?? path.clone()
-            // Only Python sources can be proven unrelated by the graph.
+            // Front-end files and documentation count only for Python tests
+            // that name them. A package config applies below that package.
+            if path.ends_with(".md") || path.ends_with(".ts") || path.ends_with(".tsx") || path.ends_with(".vue") {
+                result.scoped.push(path.clone())
+                continue
+            }
+            if path.contains("/") && (name == "pyproject.toml" || name == "pytest.ini" || name == "uv.lock" || name == "requirements.txt") {
+                result.scoped.push(path.clone())
+                continue
+            }
             // Unknown inputs (including secret paths) require no content read.
-            if !path.ends_with(".py") || is_env_file(name) || is_runtime_input_file(path, name) {
+            if path == "conftest.py" || path == "tests/conftest.py" || (name != "conftest.py" && (!path.ends_with(".py") || is_env_file(name) || is_runtime_input_file(path, name))) {
                 if !result.fallback_full { result.fallback_path = path.clone() }
                 result.fallback_full = true
                 if !complete { return .Some(result) }
-                if name != "conftest.py" { continue }
+                continue
             }
             let _ = py.insert(path.clone())
         }
@@ -110,14 +120,44 @@ pub fn change_set(graph: DepGraph, reference: str, complete: bool) -> Option<Cha
     .Some(result)
 }
 
+fn app_root(path: str) -> str {
+    let parts = path.split("/")
+    if parts.len() > 2 && (parts[0] == "apps" || parts[0] == "packages" || parts[0] == "services") { return "${parts[0]}/${parts[1]}" }
+    ""
+}
+
 pub fn impacted(change: Changes, graph: DepGraph, path: str, selftest: bool) -> bool {
     if change.reference.is_empty() || change.fallback_full || change.paths.contains(path) { return true }
     if !selftest && !graph.files.contains(path) { return true }
+    if !change.scoped.is_empty() {
+        let (_, deps) = compute_module_deps(graph, path, "", "")
+        for input in change.scoped {
+            let name = std.path.file_name(input) ?? input.clone()
+            if (name == "pyproject.toml" || name == "pytest.ini" || name == "uv.lock" || name == "requirements.txt") && path.starts_with("${std.path.parent(input) ?? ""}/") { return true }
+            for d in deps {
+                if graph.files.get_view(d.path) is .Some(f) && f.symbols.all_idents.contains(name.split(".")[0]) { return true }
+            }
+        }
+    }
     if change.prior is .Some(old) {
         if selftest { return true }
         let (before, _) = compute_module_deps(old, path, "", "")
         let (after, _) = compute_module_deps(graph, path, "", "")
-        return before != after
+        if before == after { return false }
+        // A subprocess edge is conservative inside one app. An actual import
+        // across apps still wins, even if it disappeared from the new graph.
+        let scope = app_root(path)
+        if scope.is_empty() { return true }
+        for changed in change.paths.items_view() {
+            if !changed.ends_with(".py") { continue }
+            let other = app_root(changed)
+            if other.is_empty() || other == scope { return true }
+        }
+        let (_, old_deps) = compute_module_deps(old, path, "", "")
+        let (_, new_deps) = compute_module_deps(graph, path, "", "")
+        for d in old_deps { if change.paths.contains(d.path) { return true } }
+        for d in new_deps { if change.paths.contains(d.path) { return true } }
+        return false
     }
     false
 }

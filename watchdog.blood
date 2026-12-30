@@ -20,7 +20,7 @@ fn tracked_run(args: Vec<str>, state: std.sync.Mutex<btest.progress.State>) -> u
 fn supervised_run(args: Vec<str>) -> u8
     needs { std.sys.Clock, btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError } {
-    if !has_flag(args, "--compact") || (std.sys.Env.var("BTEST_OFF") ?? "") == "1" {
+    if has_flag(args, "--plan") || (std.sys.Env.var("BTEST_OFF") ?? "") == "1" {
         provide { btest.progress.Quiet } { return run_entry(args)? }
     }
     let state = std.sync.Mutex.new(btest.progress.State {})
@@ -30,11 +30,13 @@ fn supervised_run(args: Vec<str>) -> u8
     scope {
         let task = fork {
             defer done.notify_all()
+            wait_for_load(args)
             tracked_run(args, state)?
         }
-        btest.progress.monitor(state, done)
+        let stop = monitor_run(args, state, done)
+        if stop == 124 { std.sys.Stdio.eprintln("btest: total run timeout") }
         match std.tasks.Task.join(move task) {
-            .Ok(status) => status,
+            .Ok(status) => if stop != 0 { stop } else { status },
             .Err(e) => fail e,
         }
     }
@@ -69,7 +71,10 @@ fn recursive_run(args: Vec<str>) -> bool needs { btest.shim.Shim, std.sys.Env, s
     if args.is_empty() || !test_command(args[0]) || has_flag(args, "--allow-nested-self") { return false }
     if nesting_depth() >= 3 { return true }
     let parent = std.sys.Env.var("BTEST_ACTIVE_REPO") ?? ""
-    !parent.is_empty() && active_repo(args) == btest.shim.get_realpath(parent)
+    let chain = std.sys.Env.var("BTEST_ANCESTORS") ?? ""
+    if parent.is_empty() && chain.is_empty() { return false }
+    let repo = active_repo(args)
+    (!parent.is_empty() && repo == btest.shim.get_realpath(parent)) || (!chain.is_empty() && chain.split(":").contains(btest.graph.sha256_hex_str(repo)))
 }
 
 test "the recursion check works without discovery or Python" {
@@ -88,11 +93,31 @@ test "the recursion check works without discovery or Python" {
     }
 }
 
+fn writable_temp() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let dir = std.r#test.TempDir.with_prefix("btest-probe-") catch { std.sys.IoError { .. } => return false }
+    std.r#test.TempDir.close_quiet(move dir)
+    true
+}
+
 fn test_env(move env: std.sys.EnvMap, args: Vec<str>) -> Option<std.sys.EnvMap>
     needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
     let depth = std.num.min(nesting_depth(), std.u64.MAX - 1) + 1
     try {
-        env = std.sys.EnvMap.set(move env, "BTEST_ACTIVE_REPO", active_repo(args))?
+        let repo = active_repo(args)
+        let parent = std.sys.Env.var("BTEST_ACTIVE_REPO") ?? ""
+        if !parent.is_empty() {
+            let chain = std.sys.Env.var("BTEST_ANCESTORS") ?? ""
+            let id = btest.graph.sha256_hex_str(btest.shim.get_realpath(parent))
+            env = std.sys.EnvMap.set(move env, "BTEST_ANCESTORS", "$chain:$id")?
+        }
+        env = std.sys.EnvMap.set(move env, "BTEST_ACTIVE_REPO", repo)?
+        let duration = duration_ns(find_flag(args, "--timeout") ?? "")
+        let until = if duration == 0 { 0u64 } else { btest.shim.Shim.now_ns().to_u64() + duration }
+        env = std.sys.EnvMap.set(move env, "BTEST_RUN_UNTIL", "$until")?
+        env = std.sys.EnvMap.set(move env, "BTEST_POOL_MB", "${pool_mb(args)}")?
+        if std.sys.Env.var("TMPDIR") is .Some(tmp) && (tmp.is_empty() || (tmp != "/tmp" && !writable_temp())) {
+            env = std.sys.EnvMap.set(move env, "TMPDIR", "/tmp")?
+        }
         env = std.sys.EnvMap.set(move env, "BTEST_DEPTH", "$depth")?
         let seconds = find_flag(args, "--module-timeout") ?? "120"
         .Some(std.sys.EnvMap.set(move env, "BTEST_MODULE_TIMEOUT", seconds)?)
@@ -104,12 +129,22 @@ pub fn module_seconds() -> u64 needs { std.sys.Env } {
     if n > 0 && n <= 86400 { n } else { 120 }
 }
 
-pub fn module_budget() -> u64 needs { std.sys.Env } { module_seconds() * 1000000000 }
+fn run_remaining() -> u64 needs { std.sys.Env, btest.shim.Shim } {
+    let end = parse_u64_default(std.sys.Env.var("BTEST_RUN_UNTIL") ?? "", 0)
+    if end == 0 { return std.u64.MAX }
+    let now = btest.shim.Shim.now_ns().to_u64()
+    if now >= end { 0 } else { end - now }
+}
+
+pub fn module_budget() -> u64 needs { std.sys.Env, btest.shim.Shim } {
+    // A zero timeout means unbounded for Process.run_status.
+    std.num.max(1u64, std.num.min(run_remaining(), module_seconds() * 1000000000))
+}
 
 pub fn timeout_detail() -> str needs { std.sys.Env } { "btest: module timeout after ${module_seconds()}s" }
 
 pub fn timeout_result(name: str, key: str, invalidated: Vec<str>) -> btest.py_embed.ModuleRunResult needs { std.sys.Env } {
-    let elapsed = module_budget() / 1000
+    let elapsed = module_seconds() * 1000000
     btest.py_embed.ModuleRunResult {
         module: name.clone(), ok: false, passed: 0, failed: 0, errors: 1, skipped: 0, duration_us: elapsed,
         path_mutated: false, sigaction_leaked: false, vexec_inproc: 0, vexec_real: 0, vexec_python_real: 0,
@@ -119,7 +154,7 @@ pub fn timeout_result(name: str, key: str, invalidated: Vec<str>) -> btest.py_em
 }
 
 pub fn timed_out(r: btest.py_embed.ModuleRunResult) -> bool {
-    !r.ok && r.tests.len() == 1 && r.tests[0].detail.starts_with("btest: module timeout after ")
+    !r.ok && r.tests.len() == 1 && (r.tests[0].detail.starts_with("btest: module timeout after ") || r.tests[0].detail.starts_with("btest: worker protocol error:"))
 }
 
 // One absolute deadline for the entire reply. Stray stdout and partial frames cannot buy more time.
@@ -129,8 +164,9 @@ pub fn worker_line(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes, deadlin
     loop {
         let left = deadline - btest.shim.Shim.now_ns()
         if left <= 0 { fail std.sys.io(.TimedOut, "module") }
+        if buf.len() > FRAME_LIMIT { fail std.sys.io(.Invalid, "oversized worker frame") }
         if take_line_from_buf(mut buf, mut scan) is .Some(line) { return .Some(line) }
-        if child.read_stdout_within(mut buf, left.to_u64())? == 0 { return take_rest(mut buf) }
+        if child.read_stdout_within(mut buf, left.to_u64())? == 0 { return .None }
     }
 }
 

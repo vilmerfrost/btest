@@ -33,6 +33,8 @@ struct StockWorkItem {
 
 @derive(std.Json)
 struct WorkerTaskReq {
+    version: u64
+    sequence: u64
     filter: btest.py_embed.SuiteFilter
     kind: str
     module: str
@@ -43,6 +45,8 @@ struct WorkerTaskReq {
 
 @derive(std.Json)
 struct WorkerTaskResp {
+    version: u64 = 0
+    sequence: u64 = 0
     result: btest.py_embed.ModuleRunResult
     peak_rss_kb: u64
 }
@@ -75,6 +79,11 @@ struct WorkerCollected {
 
 @derive(std.Json)
 struct RunLedger {
+    comparison: Option<Delta> = .None
+    classifications: Map<str, str> = Map.new<str, str>()
+    budget: Budget = Budget {}
+    slowest: str = ""
+    slowest_us: u64 = 0
     changed_from: str = ""
     impacted_count: u64 = 0
     fallback_full: bool = false
@@ -252,11 +261,14 @@ fn read_child_line(
     }
 }
 
+pub const FRAME_LIMIT: u64 = 8388608
+
 fn read_stdin_line(mut buf: std.bytes.Bytes) -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
     let scan_pos: u64 = 0
     loop {
         if take_line_from_buf(mut buf, mut scan_pos) is .Some(line) { return .Some(line) }
-        if std.sys.Stdio.read_in(mut buf)? == 0 { return take_rest(mut buf) }
+        if std.sys.Stdio.read_in(mut buf)? == 0 { return .None }
+        if buf.len() > FRAME_LIMIT { fail std.sys.io(.Invalid, "oversized worker request") }
     }
 }
 
@@ -368,6 +380,7 @@ fn cmd_worker(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sy
                 continue
             }
         }
+        if req.version != 1 { return 2 }
         let cow_dir = pool.lease_home(req.module)?
         let home_dir = if isolate_home { cow_dir.clone() } else { "" }
         let target = btest.py_embed.RunTarget {
@@ -386,6 +399,7 @@ fn cmd_worker(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sy
             btest.py_embed.run_module_inproc(target)
         }
         let resp = WorkerTaskResp {
+            version: 1, sequence: req.sequence,
             result: res,
             peak_rss_kb: btest.shim.Shim.peak_rss_kb(),
         }
@@ -529,7 +543,7 @@ fn run_stock_python_batch(
     py_exe: str,
     repo: str,
     items: Vec<StockWorkItem>
-) -> Result<StockBatchResult, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+) -> Result<StockBatchResult, str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let tmp = std.r#test.TempDir.with_prefix("btest-parity-")?
     defer std.r#test.TempDir.close_quiet(move tmp)
     let out_file = std.path.join(tmp.path(), "stock.json")
@@ -664,7 +678,7 @@ with open(out_path, "w", encoding="utf-8") as fh:
     cmd.env = .Some(child_vars())
     cmd.stdout = .Null
     cmd.stderr = .Capture
-    cmd.timeout_ns = module_budget() * ((items.len() + 3) / 4)
+    cmd.timeout_ns = std.num.max(1u64, std.num.min(run_remaining(), module_budget() * ((items.len() + 3) / 4)))
     let _ = std.sys.Process.run(cmd) catch {
         std.sys.IoError { kind: .TimedOut, .. } => return .Err(timeout_detail())
         std.sys.Nonzero { output, .. } if output.timed_out => return .Err(timeout_detail())
@@ -731,7 +745,7 @@ priv fn run_single_isolated_fallback(
     py_exe: str,
     repo: str,
     u: WorkUnit,
-) -> btest.py_embed.ModuleRunResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+) -> btest.py_embed.ModuleRunResult needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let item = StockWorkItem {
         kind: u.kind.clone(),
         name: u.name.clone(),
@@ -848,6 +862,7 @@ priv fn run_parallel_worker_task(
         let out_buf = std.bytes.Bytes.new()
         let crashed_slot: Option<u64> = .None
         let expired = false
+        let invalid = false
 
         loop {
             let slot = next_slot.fetch_add(1, .AcqRel)
@@ -861,6 +876,7 @@ priv fn run_parallel_worker_task(
             let filter = u.filter.clone()
             filter.part = order[slot].part
             let req = WorkerTaskReq {
+                version: 1, sequence: slot,
                 filter,
                 kind: u.kind.clone(),
                 module: u.name.clone(),
@@ -924,6 +940,12 @@ priv fn run_parallel_worker_task(
                             peak_rss_kb: 0,
                         }
                     }
+                    if dec.version != 1 || dec.sequence != slot || dec.result.module != u.name || dec.result.cache_key != u.cache_key || (dec.result.ok && (dec.result.errors > 0 || dec.result.failed > 0)) {
+                        dec.result = protocol_error(u.name, u.cache_key, "stale or invalid worker response")
+                    }
+                    if dec.peak_rss_kb > parse_u64_default(std.sys.Env.var("BTEST_POOL_MB") ?? "", 500) * 1024 {
+                        dec.result = protocol_error(u.name, u.cache_key, "exceeded --max-pool-rss-mb")
+                    }
                     if dec.peak_rss_kb > max_rss {
                         max_rss = dec.peak_rss_kb
                     }
@@ -945,13 +967,14 @@ priv fn run_parallel_worker_task(
                     collected.push((uidx, res))
                 }
                 .None => {
+                    invalid = true
                     crashed_slot = .Some(slot)
                     break
                 }
             }
         }
 
-        if expired { child.abort() } else {
+        if expired || invalid { child.abort() } else {
             child.close_stdin()
             let _ = child.wait_within(1000000000) catch { std.sys.IoError { .. } => .None }
             child.abort()
@@ -959,9 +982,10 @@ priv fn run_parallel_worker_task(
 
         if crashed_slot is .Some(slot) {
             let idx = order[slot].index
-            if expired {
+            if expired || invalid {
                 let u = units[idx]
-                let res = timeout_result(u.name, u.cache_key, u.invalidated_by)
+                let res = if expired { timeout_result(u.name, u.cache_key, u.invalidated_by) }
+                    else { protocol_error(u.name, u.cache_key, "missing or oversized worker frame") }
                 if u.filter.parts == 1 {
                     emit_live_failure(res, opts.out)
                     emit_unit_done(res, opts.out)
@@ -1967,7 +1991,15 @@ fn skip_summary(results: Vec<btest.py_embed.ModuleRunResult>) -> str {
 
 // The ledger file always has the complete set of results.
 fn write_json_report(mut ledger: RunLedger, compact: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    if compact { ledger.results.retain(|r| !r.ok) }
+    if compact {
+        ledger.results.retain(|r| !r.ok)
+        // The complete ledger was already written. Do not leak green module
+        // names through derived fields when stdout requests failures only.
+        ledger.slowest = ""
+        ledger.slowest_us = 0
+        ledger.classifications = Map.new<str, str>()
+        annotate(mut ledger)
+    }
     std.sys.Stdio.write_out("${std.json.encode(ledger)}\n")?
 }
 
@@ -2251,7 +2283,7 @@ priv fn cmd_run_merge_results(
             if !res.ok {
                 out.any_fail = true
                 invalidate_result(mut cache_db, cache_file, res.module)
-            } else if use_cache && !u.external && res.passed + res.skipped > 0 {
+            } else if use_cache && !u.external && !u.cache_key.is_empty() && res.passed + res.skipped > 0 {
                 cache_db[0].record_counts_for_run(res.module, u.cache_key, u.deps, res.passed + res.skipped, res.skipped, res.duration_us, std.sys.Clock.wall().ns) catch {
                     e => std.sys.Stdio.eprintln("btest: cache record warning (${res.module}): ${bsqlite.error_text(e)}")
                 }
@@ -2600,8 +2632,10 @@ fn cmd_run(args: Vec<str>) -> u8 needs { btest.progress.Live, std.sys.Clock, bte
         ""
     }
     if !blood_target.is_empty() {
+        if has_flag(args, "--lf-only") { return no_tests() }
         if select.active() { std.sys.Stdio.eprintln("btest run: -k and -x need Python modules"); return 2 }
         if time_scale > 1 { std.sys.Stdio.eprintln("btest run: --time-scale has no effect on Blood tests; they run in real time") }
+        if preflight(args, repo, [(blood_target.clone(), "package.blood")], "blood", Map.new<str, f64>(), Set.new<str>())? is .Some(code) { return code }
         return cmd_run_blood_passthrough(blood_target, platform, filter, no_cache, verbose, as_json, ledger_path)?
     }
 
@@ -2659,7 +2693,7 @@ fn cmd_run(args: Vec<str>) -> u8 needs { btest.progress.Live, std.sys.Clock, bte
 
     // Open bsqlite cache unless --no-cache, --verify-parity, --chaos, or --time-scale > 1 (keep 1x cache pure)
     let .Some(change) = selection(graph, find_flag(args, "--changed-from") ?? "") else { return 2 }
-    let use_cache = !ordered && !select.active() && !no_cache && !verify_parity && !chaos_mode && !change.fallback_full && time_scale <= 1
+    let use_cache = !has_flag(args, "--plan") && !ordered && !select.active() && !no_cache && !verify_parity && !chaos_mode && !change.fallback_full && time_scale <= 1
     let cache_dir = find_flag(args, "--cache-dir") ?? std.path.join(
         std.sys.Env.var("TMPDIR") ?? "/tmp",
         "btest-cache"
@@ -2719,6 +2753,7 @@ fn cmd_run(args: Vec<str>) -> u8 needs { btest.progress.Live, std.sys.Clock, bte
     }
     let known_red = if select.last_failed || failed_first_wanted(args) { load_last_failed(mut cache_db, cache_file, repo) } else { Map.new<str, Vec<str>>() }
     apply_last_failed(args, known_red, mut units)
+    if plan_run(args, repo, mut units, active_engine_name, timings)? is .Some(code) { return code }
     if has_flag(args, "--bisect-order") {
         let files: Vec<(str, str)> = []
         for u in units { files.push((u.name.clone(), u.rel_path.clone())) }
@@ -2823,7 +2858,8 @@ fn cmd_run(args: Vec<str>) -> u8 needs { btest.progress.Live, std.sys.Clock, bte
     }
 
     // Merge results in deterministic unit order and update cache
-    let merged = cmd_run_merge_results(units, mut acc.executed_map, mut cache_db, cache_file, use_cache)
+    let publish = use_cache && !uncached_indices.is_empty() && can_publish(graph, roots, args)
+    let merged = cmd_run_merge_results(units, mut acc.executed_map, mut cache_db, cache_file, publish)
     let results = merged.results
     if !chaos_mode { record_last_failed(mut cache_db, cache_file, !no_cache, repo, run_verdicts(units, results)) }
     let parity_items = merged.parity_items
@@ -2840,7 +2876,7 @@ fn cmd_run(args: Vec<str>) -> u8 needs { btest.progress.Live, std.sys.Clock, bte
         changed_from: change.reference.clone(), impacted_count: units.len(), fallback_full: change.fallback_full,
         repo: repo.clone(),
         platform: platform.clone(),
-        engine: reported_engine,
+        engine: reported_engine, budget: budget(args),
         darwin_only,
         jobs: effective_jobs,
         python: std.sys.Env.var("BTEST_PYTHON") ?? "",
@@ -2880,6 +2916,7 @@ fn cmd_run(args: Vec<str>) -> u8 needs { btest.progress.Live, std.sys.Clock, bte
         results,
     }
 
+    if !compare_cases(args, mut ledger) { return 2 }
     if any_fail {
         let targets = if ordered {
             let names: Vec<str> = []
@@ -2888,7 +2925,7 @@ fn cmd_run(args: Vec<str>) -> u8 needs { btest.progress.Live, std.sys.Clock, bte
         } else { btest.agent_output.failed_modules(ledger.results) }
         emit_failure_report(out, ledger.results, counts_text(ledger), rerun_command(args, repo, targets))
     }
-    if !verbose { btest.agent_output.cap_result_details(mut ledger.results) }
+    if !verbose && ledger_path.is_empty() { btest.agent_output.cap_result_details(mut ledger.results) }
 
     let parity_failed = cmd_run_emit_report_and_parity(
         progress_arg(args) == "-",
@@ -3824,7 +3861,7 @@ priv fn pytest_run_unit_isolated(
             }
         }
     }
-    let out_res: (btest.py_embed.ModuleRunResult, bool, bool, str) = if cfg.requested_engine == btest.engine.EngineKind.Embed {
+    let out_res: (btest.py_embed.ModuleRunResult, bool, bool, str) = if cfg.requested_engine == btest.engine.EngineKind.Embed || item.stock_only || stock_hint(item.capability) {
         let r = run_stock_pytest_one(cfg.repo, item, active_pg_url)?
         (r, false, true, "")
     } else {
@@ -3846,6 +3883,7 @@ priv fn pytest_run_unit_isolated(
                     (pytest_strict_fallback_err(item, why), false, false, "")
                 } else {
                     let r = run_stock_pytest_one(cfg.repo, item, active_pg_url)?
+                    if !timed_out(r) && r.passed + r.failed + r.skipped > 0 { learn_stock(item.capability, why) }
                     (r, false, true, why.clone())
                 }
             }
@@ -3989,6 +4027,7 @@ priv fn confirm_red_files(
 }
 
 struct PytestExtraOpts {
+    timings: Map<str, f64> = Map.new<str, f64>()
     dirs: Vec<str> = []
     /// Run a red file again with the venv's own pytest before it is reported.
     confirm_red: bool = false
@@ -4239,7 +4278,7 @@ priv fn execute_pytest_units(
     }
     let use_bpython = (requested_engine == btest.engine.EngineKind.Bpython)
         || (!ordered && !select.active() && requested_engine == btest.engine.EngineKind.Auto && bpython_bin_opt.is_some()
-            && (extra.strict_blood || !stock_pytest_works()))
+            && !has_flag(extra.args, "--plan") && (extra.strict_blood || !stock_pytest_works()))
 
     let t_graph0 = btest.shim.Shim.now_ns()
     let graph = btest.graph.build_dep_graph(repo)?
@@ -4252,6 +4291,7 @@ priv fn execute_pytest_units(
     }
     if units.is_empty() { return empty_impact(change, ledger_path, as_json, extra.progress)? }
     if has_flag(extra.args, "--bisect-order") {
+        if cap_error(extra.args, units.len()) { return 2 }
         return bisect_order(BisectJob { args: extra.args.clone(), repo: repo.clone(), files: units, pg_url: pg.dsn.clone(), no_conftest })?
     }
     let graph_us: u64 = ((btest.shim.Shim.now_ns() - t_graph0) / 1000).to_u64()
@@ -4280,7 +4320,7 @@ priv fn execute_pytest_units(
     env_contract.push(server_contract(extra.args))
     env_contract.push("|noconf=$no_conftest|pg=$dsn_hash|pool=${pg.pool_flag}|tx=${pg.tx_rollback}|strict=${extra.strict_blood}")
 
-    let use_cache = !ordered && !select.active() && !no_cache && !verify_parity && !change.fallback_full && time_scale <= 1
+    let use_cache = !has_flag(extra.args, "--plan") && !ordered && !select.active() && !no_cache && !verify_parity && !change.fallback_full && time_scale <= 1
     if (use_cache || use_bpython) && !prepare_cache_dir(cache_dir) { return 1 }
     let cache_file = std.path.join(cache_dir, "btest-cache.sqlite")
     // A zero-or-one linear slot permits mutable access to the open handle.
@@ -4298,6 +4338,16 @@ priv fn execute_pytest_units(
 
     let known_red = if select.last_failed || failed_first_wanted(extra.args) { load_last_failed(mut cache, cache_file, repo) } else { Map.new<str, Vec<str>>() }
     order_pytest_files(extra.args, known_red, mut units)
+    if units.is_empty() { return no_tests() }
+    let hints = Map.new<str, str>()
+    let stock = Set.new<str>()
+    let can_learn = requested_engine == .Auto && !extra.strict_blood && !no_conftest && !ordered && !pg.pool_flag && !no_cache
+    if has_flag(extra.args, "--plan") && can_learn {
+        for (label, path) in units {
+            if label.contains("[") || stock_hint(capability_path(graph, path, env_contract, cache_dir, mut hints)) { let _ = stock.insert(label.clone()) }
+        }
+    }
+    if preflight(extra.args, repo, units, btest.engine.engine_name(requested_engine), extra.timings, stock)? is .Some(code) { return code }
     let cached_map = Map.new<u64, btest.py_embed.ModuleRunResult>()
     btest.progress.Live.plan(units.len())
     let uncached_items: Vec<btest.stock_pytest.Item> = []
@@ -4314,6 +4364,7 @@ priv fn execute_pytest_units(
         } else {
             btest.graph.CacheProof { module: label.clone(), cache_key: key.clone(), hit: false, test_count: 0, invalidated_by: ["cache_disabled"], dep_count: deps.len(), deps }
         }
+        if has_flag(extra.args, "--explain-cache") { explain_cache(label, proof.hit, proof.invalidated_by) }
         if proof.hit {
             btest.progress.Live.finish(label, true)
             btest.progress.cached_module(extra.progress, label, proof.skip_count == proof.test_count)
@@ -4323,7 +4374,12 @@ priv fn execute_pytest_units(
                 vexec_sandbox_pool_hits: 0, cached_pass: true, cache_key: proof.cache_key, invalidated_by: [], tests: [],
             })
         } else {
+            let capability = if can_learn {
+                capability_path(graph, rel_path, env_contract, cache_dir, mut hints)
+            } else { "" }
+            if has_flag(extra.args, "--explain-cache") && stock_hint(capability) { std.sys.Stdio.eprintln("btest capability: $label -> stock pytest (fixture cache)") }
             uncached_items.push(btest.stock_pytest.Item {
+                capability, stock_only: label.contains("::") && label.contains("[") && !extra.strict_blood && requested_engine == .Auto,
                 selection: if label.contains("::") { select.clone() } else { file_selection(select, known_red, repo, rel_path) }, orig_idx: uidx, label: label.clone(), rel_path: rel_path.clone(),
                 cache_key: proof.cache_key, invalidated_by: proof.invalidated_by, deps: proof.deps,
             })
@@ -4419,6 +4475,7 @@ priv fn execute_pytest_units(
     let fallbacks: Vec<(str, str)> = []
 
     // Index deps by orig_idx for cache recording
+    let publish = use_cache && !uncached_items.is_empty() && can_publish(graph, [], extra.args)
     let deps_map = Map.new<u64, Vec<btest.graph.DepEntry>>()
     if use_cache {
         for it in uncached_items { deps_map.insert(it.orig_idx, it.deps.clone()) }
@@ -4450,7 +4507,7 @@ priv fn execute_pytest_units(
                 any_fail = true
                 emit_live_failure(res, extra.out)
                 invalidate_result(mut cache, cache_file, res.module)
-            } else if use_cache && graph.files.contains(units[i].1) && res.passed + res.skipped > 0 {
+            } else if publish && !res.cache_key.is_empty() && graph.files.contains(units[i].1) && res.passed + res.skipped > 0 {
                 let d_list = deps_map.lookup(i) ?? []
                 cache[0].record_counts_for_run(res.module, res.cache_key, d_list, res.passed + res.skipped, res.skipped, res.duration_us, std.sys.Clock.wall().ns) catch {
                     e => std.sys.Stdio.eprintln("btest pytest: cache record warning (${res.module}): ${bsqlite.error_text(e)}")
@@ -4483,7 +4540,7 @@ priv fn execute_pytest_units(
         changed_from: change.reference.clone(), impacted_count: units.len(), fallback_full: change.fallback_full,
         repo: repo.clone(),
         platform: platform.clone(),
-        engine: eng_label,
+        engine: eng_label, budget: budget(extra.args),
         darwin_only: false,
         jobs: if n_workers > 0 { n_workers } else { jobs },
         python: std.sys.Env.var("BTEST_PYTHON") ?? "",
@@ -4523,6 +4580,7 @@ priv fn execute_pytest_units(
         results,
     }
 
+    if !compare_cases(extra.args, mut ledger) { return 2 }
     emit_fallback_notice("btest pytest", "stock pytest", fallbacks, extra.out)
     if any_fail {
         let targets: Vec<str> = []
@@ -4539,7 +4597,7 @@ priv fn execute_pytest_units(
         }
         emit_failure_report(extra.out, ledger.results, counts_text(ledger), rerun_command(extra.args, repo, targets))
     }
-    if !verbose { btest.agent_output.cap_result_details(mut ledger.results) }
+    if !verbose && ledger_path.is_empty() { btest.agent_output.cap_result_details(mut ledger.results) }
     if !ledger_path.is_empty() {
         std.sys.write_text(ledger_path, std.json.encode(ledger))?
     }
@@ -4814,7 +4872,7 @@ fn cmd_pytest(args: Vec<str>) -> u8 needs { btest.progress.Live, std.sys.Clock, 
         let parts = arg.split("::")
         let path = if parts[0].starts_with("/") { parts[0].clone() } else { std.path.join(base, parts[0]) }
         if parts.len() > 1 {
-            if !path.ends_with(".py") || arg.contains("[") || parts.contains("") {
+            if !path.ends_with(".py") || (arg.contains("[") && (!arg.ends_with("]") || strict_blood || (engine_raw != "auto" && engine_raw != "embed"))) || parts.contains("") {
                 std.sys.Stdio.eprintln("btest pytest: unsupported node ID: $arg")
                 return 2
             }
@@ -4939,6 +4997,15 @@ fn cmd_pytest(args: Vec<str>) -> u8 needs { btest.progress.Live, std.sys.Clock, 
     }
 
     let jobs = job_count(args)
+    if !ordered_targets(args) && !failed_first_wanted(args) && explicit_jobs(args) != 1 {
+        let weights = Map.new<str, f64>()
+        for (lbl, rp) in pairs { weights.insert(lbl.clone(), estimate(repo, lbl, rp, pt_timings)) }
+        pairs.sort_by(|a, b| {
+            let wa = weights.lookup(a.0) ?? 0.0
+            let wb = weights.lookup(b.0) ?? 0.0
+            if wa > wb { std.Ordering.Less } else if wa < wb { std.Ordering.Greater } else { std.Ordering.Equal }
+        })
+    }
 
     execute_pytest_units(
         repo,
@@ -4965,6 +5032,7 @@ fn cmd_pytest(args: Vec<str>) -> u8 needs { btest.progress.Live, std.sys.Clock, 
         PytestExtraOpts {
             shard_protocol,
             reference: find_flag(args, "--changed-from") ?? "",
+            timings: pt_timings,
             dirs: if repo.starts_with("$base/") { repo[(base.len() + 1)..repo.len()].clone().split("/") } else { [] },
             progress: progress_arg(args),
             confirm_red: has_venv_pytest && requested_engine == btest.engine.EngineKind.Auto && !strict_blood,
@@ -5184,8 +5252,10 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
         if topic.is_none() { args = expand_short_form(args); topic = help_request(args) }
         if topic.is_none() && recursive_run(args) {
             std.sys.Stdio.eprintln("btest: recursive test run refused (same active repo or BTEST_DEPTH >= 3). Use --allow-nested-self for an intentional nested run.")
-            return 2
+            btelemetry.finish_with_outcome(btelemetry.begin("btest", telemetry_command(args)), 76, .Refused)
+            return 76
         }
+        let testing = !args.is_empty() && test_command(args[0])
         let span = btelemetry.begin("btest", telemetry_command(args))
         let out = std.sync.Atomic.new(0u64)
         // Unhandled I/O failures still reach Blood's usual diagnostic and exit 1.
@@ -5196,7 +5266,10 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
         } else {
             provide { std.tasks.PoolTasks } { measured_cli(move args, topic, out)? }
         }
-        btelemetry.finish_with_bytes(span, out.load(.Relaxed), code)
+        if code == 124 { btelemetry.finish_with_bytes_and_outcome(span, out.load(.Relaxed), code, .Timeout) }
+        else if code == 2 || code == 78 { btelemetry.finish_with_bytes_and_outcome(span, out.load(.Relaxed), code, .Refused) }
+        else if testing && code == 1 { btelemetry.finish_with_bytes_and_outcome(span, out.load(.Relaxed), code, .ExpectedRed) }
+        else { btelemetry.finish_with_bytes(span, out.load(.Relaxed), code) }
         code
     }
 }
@@ -5262,6 +5335,8 @@ fn measured_cli(move args: Vec<str>, help: Option<str>, out: std.sync.Atomic<u64
         if sub == "discover" {
             return cmd_discover(args)?
         }
+        if sub == "status" { return status_command(args)? }
+        if sub == "merge-ledgers" { return cmd_merge_ledgers(args)? }
         if sub == "affected" { return cmd_affected(args)? }
         if sub == "pg" { return cmd_pg(args)? }
         if sub == "graph" {

@@ -55,7 +55,7 @@ btest affected --changed-from main --explain
 btest affected --json
 ```
 
-`btest affected` lists the test files that `--changed-from` would run, and runs nothing. `--explain` adds the reason for each: the changed function, the import path to it, the fixture in `conftest.py`, or the data file that the test names. If a change forces the full selection, it names the file that did.
+`btest affected` lists the test files that `--changed-from` would run. Use `--files-only` for paths or `--run` for pytest with a default cap of 50 files. Override it with `--max-modules N`. JSON includes the conservative `closure` and a list ranked by test edits, fixtures, direct imports, indirect imports and conservative matches. Markdown, TypeScript and Vue changes no longer force a full Python run. `--explain` adds the reason for each: the changed function, the import path to it, the fixture in `conftest.py`, or the data file that the test names. If a change forces the full selection, it names the file that did.
 
 ### Disposable PostgreSQL
 
@@ -84,9 +84,30 @@ btest pytest tests --boat --boat-shards 4 --boat-btest ./btest-linux
 - **The sandboxes always go away,** also after Ctrl-C or SIGKILL. btest deletes them by the label of the run and checks that none is left.
 - **No false pass.** Exit code `0` needs a complete report of every shard, the same test plan everywhere and matching totals. A lost connection, a missing report or a crash gives exit code `3`: no verdict. Only a command that Boat refuses before it starts is sent again.
 
+### Plan and compare runs
+
+```sh
+btest run --plan --json --jobs auto
+btest pytest tests --max-modules 100 --timeout 5m --wait-for-load 10s
+btest run --no-cache --ledger before.json
+btest run --against-file before.json --json
+btest pytest tests --baseline main
+btest merge-ledgers --ledger shard1.json --ledger shard2.json
+btest --lf-only
+btest status --repo . --json
+```
+
+Use `run` for unittest modules or a Blood package and `pytest` for pytest paths and quoted node IDs. Use the project's Vitest command for JavaScript and Vue. `--plan` previews selected modules, interpreter, initial engine, fixtures, estimates and job limits. It does not execute tests. `--max-modules` returns 2 above the cap. Jobs start longest first using timings or a file size estimate. Explicit serial and ordered runs keep their order. The default pool budget is 500 MiB. `--max-pool-rss-mb` also limits admission to one worker per 32 MiB with a minimum of one. The supervisor samples direct worker RSS every 250 ms. A detected aggregate overrun stops the run with exit 3. VM replies also carry peak RSS. An individual worker over budget produces an error. Sampling can miss a short spike between checks.
+
+`btest --lf` means `btest run --lf`. Use `--lf-only` for exit 5 when no recorded files match. A unittest subtest reruns its enclosing method. Quote node IDs with spaces or brackets. `-k` still applies.
+
+Use a full uncached ledger for comparisons. Compact JSON omits passing modules. `--baseline REF` runs the old code in a temporary local clone. Only use trusted commits. `--against-file` reads an existing ledger. Both compare case IDs, preserve the current verdict and list new and pre-existing failures, fixes, additions, omissions, skips and status changes. `merge-ledgers` requires disjoint files from the same repo, platform and change reference. It rejects duplicate modules. Stock pytest uses JUnit XML internally. A failure or error takes precedence over properties and skips. The JSON ledger keeps each diagnostic and phase, module and slowest timings.
+
+Use `--explain-cache` to see reuse decisions on stderr. A directory compatibility hint can send a pytest file directly to stock pytest in auto mode. The hint includes interpreter and fixture dependency identities and cannot prove a pass. A second graph scan checks for edits before pass cache writes. The local PostgreSQL fixture exports libpq socket settings and a DSN in `TEST_POSTGRES_DSN`. Set `--pg-env NAME` for another local consumer such as bcloud. Keep the value out of logs.
+
 ### Nested runs, timeouts and progress
 
-Child tests inherit `BTEST_ACTIVE_REPO` (canonical path) and incremented `BTEST_DEPTH`. Test commands refuse the same repo or inherited depth 3 or higher with exit 2 before setup. `--allow-nested-self` permits one invocation. Keep internal workers at the same depth. `--module-timeout SECS` defaults to 120 and accepts whole seconds from 1 through 86400. Keep timeouts red and kill the process group. `--compact` reports live progress every 15 seconds on stderr only. `BTEST_OFF=1` keeps the recursion check and drops the runner flags.
+Child tests inherit `BTEST_ACTIVE_REPO` (canonical path) and incremented `BTEST_DEPTH`. Test commands refuse a return to any canonical ancestor (including A → B → A) or inherited depth 3 or higher with exit 76 before setup. `BTEST_ANCESTORS` holds hashes of earlier roots. `--allow-nested-self` permits one invocation. Keep internal workers at the same depth. `--module-timeout SECS` defaults to 120 and accepts whole seconds from 1 through 86400. Keep timeouts red and kill the process group. `--compact` and `--summary-only` report live progress and RSS every 15 seconds on stderr. `status --json` reads the latest sample. `--timeout 2m` bounds the run and exits 124. `BTEST_OFF=1` keeps the recursion check and drops the runner flags.
 
 ```sh
 btest run --module-timeout 30 --compact test_login test_cart
@@ -95,11 +116,11 @@ btest pytest tests/ --module-timeout 300
 
 The watchdog uses real elapsed time even with `--time-scale`. A timeout is a module error and exits 1. An isolated worker can be replaced so other tests continue. An ordered session cannot resume after its interpreter dies. Ordered stock pytest writes JUnit results at session end, so an interrupted session reports the timed-out file and marks the other results unconfirmed. A split module has one budget per running part. A Blood package and a bisection probe each run as one unit. Stock runners under `BTEST_OFF=1` own their time limits and output.
 
-A compact heartbeat looks like `[1/2] pass=1 fail=0 active=1 elapsed=15.0s slowest=test_cart`. Counts refer to completed modules, including cached results. The oldest active worker supplies the name, capped at 96 printable bytes. Stdout, ledgers and `--progress-jsonl` keep their existing formats.
+A compact heartbeat looks like `[1/2] pass=1 fail=0 active=1 elapsed=15.0s slowest=test_cart rss=32768KiB`. Counts refer to completed modules, including cached results. The oldest active worker supplies the name, capped at 96 printable bytes. Stdout, ledgers and `--progress-jsonl` keep their existing formats.
 
 ### Worker count and discovery
 
-The default `--jobs auto` subtracts the one-minute load average from the online CPU count and rounds down. It keeps at least one worker and respects container and memory limits. Ten CPUs at load 1.5 leave eight workers. At load 8 they leave two. Use `--jobs N` for a fixed positive limit.
+The default `--jobs auto` subtracts the one-minute load average from the online CPU count and rounds down. It keeps at least one worker and respects container and memory limits. Ten CPUs at load 1.5 leave eight workers. At load 8 they leave two. Use `--jobs N` for a positive upper bound. The pool memory budget still applies. The automatic database pool limit is eight. `--wait-for-load 5s` bounds the wait for a free CPU.
 
 Explicit module names go directly to their files. Missing names trigger a directory lookup for suggestions. `run`, `discover` and `graph` find `test_*.py` and `*_test.py` recursively under `tests/`. Without that directory they search nested `**/tests` directories (skipping `.git`, `node_modules`, `.venv`, `target`, `dist`, `build`, `__pycache__`, and dot-directories) through depth 16. Discovery warns on stderr when it skips a deeper directory. Empty `discover` and `graph` exit `0`. Empty `run` exits `5`. `btest graph --json` bounds per-module dependency lists by default (`deps_truncated: true` when trimmed, keeping exact `dep_count` and `cache_key`); pass `--verbose`/`-v` for full edges or `--module NAME` to inspect specific modules. The dependency graph indexes filenames and reads reachable Python sources and runtime inputs. Dynamic imports and subprocesses still require the full source digest. Full runs and `--changed-from` retain complete discovery.
 
@@ -238,7 +259,7 @@ In `--engine bpy`, `import psycopg` is a Postgres Wire v3 client in Blood. It co
 
 The loopback Postgres server in `btest`'s own tests also knows `CREATE EXTENSION vector`, `vector(N)` columns, `<->`, `<=>`, `<#>` and `<+>`, roles, `GRANT`/`REVOKE`, `SET LOCAL ROLE`, `set_config`/`current_setting`, and row security with permissive and restrictive policies. It enforces foreign keys. It stores rows in `bsqlite` and is a test server, not PostgreSQL; `btest pg compare` shows where the two differ. Known differences: `DROP TABLE` of a referenced table works (PostgreSQL: `2BP01`), `avg` and `sum` do not return `numeric`, `numeric(p,s)` columns do not pad the scale, and `version()` differs. Other limits: roles belong to one database, and policies with subqueries, column privileges, arrays and functions return SQLSTATE `0A000`.
 
-`btest` `1.6.1` uses Blood `0.0.28`. The following stage measurements come from earlier releases.
+`btest` `1.7.0` uses Blood `0.0.28`. The following stage measurements come from earlier releases.
 
 - **Stage 1 (`--engine embed`):** Supervised CPython with `VExec` in-process subprocess virtualization, persistent macOS Seatbelt micro-child pool (`~17–75 µs/probe`), APFS `clonefile` / Linux reflink CoW fixtures, parallel AST discovery, transitive `bsqlite` skip cache, and native `--blood-pkg` passthrough. Verified at **100% parity across 1,271 real modules (`22,494` test/subtest outcomes)** with **0 false greens, 0 false reds** and **3.8x** aggregate cold speedup (**141.6x** warm).
 - **Stage 2 (`--engine bpy`, default via `--engine auto`):** Pure-Blood Python `.py` compiler, CPython `.pyc` `marshal` v4 decoder, zero-GC bytecode VM, and Blood-native stdlib (`unittest`/`mock`, `json`, `re`->`regex`, `sqlite3`->`bsqlite`, `os`/`pathlib`/`tempfile`/`io`, `hashlib`/`base64`/`collections`/`itertools`/`functools`/`dataclasses`/`datetime`). Runs pure-Python suites with **`libpython_loaded=false`**, `0` `python3` spawns, and **`9–10 MB` RSS** (`3.1x` batch / up to `8.1x` per-module speedup), falling back transparently to Stage 1 only on C extensions.
@@ -287,7 +308,7 @@ Measured on Apple Silicon macOS (Blood `0.0.23`–`0.0.25` release builds) again
 - **E2B-native runner, pure-Blood `pytest` & Postgres Wire v3:** `btest doctor --e2b` runs in **11.5 ms** at **2.7 MB** RSS (`libpython_loaded=false`); portable SHA-256 shard packs (`2,958 B`, 0 host paths) wake fresh ephemeral VMs at **0.00 ms exec**; pure-Blood `btest pytest` + `bpy_pg` (`SCRAM-SHA-256`, Extended Query, `--pg-pool`) runs at **7–8 MB** RSS with **0** `python3` spawns and **10.9x** single-module / **27.0x** warm speedup on real `pytest` modules.
 - **Pure-Blood `selftests`, Linux `bwrap_pool` & `canary`:** Read-only `132`-unit `selftests --units` discovery finishes in **7.46 ms** at **4.05 MB** RSS (**315.4x** faster than Bash); warm `bsqlite` hits execute in **0.00 ms** for both `selftests` (**21.8x**) and 8-part `canary` (**11.3x**) with `libpython_loaded=false` and `BTEST_OFF=1` stock output and exit status for `pytest` and `selftests`, with exit `78` for `shard` and `canary`.
 - **Turbo cold Docker Postgres (`--pg-tx-rollback` + `--jobs N`):** Transparent `BEGIN`/`SAVEPOINT`/`ROLLBACK` isolation + migration-hashed persistent warm templates + pre-authenticated TCP workers run a 160-test real unmodified `pgvector/pgvector:pg17` SQL suite **`10.0x–12.4x`** faster cold on disk PG17 (`0.671 s` vs `8.332 s` stock `pytest -n 0`) and **`13.4x–18.5x`** faster cold on stock `tmpfs` PG17 (`0.263 s` vs `4.857 s` `-n 0` / `10.4x` vs `-n 8`, `8.2 MB` footprint, `libpython_loaded=false`).
-- **Zero false greens:** `1,271/1,271` monorepo modules (`22,494` outcomes), **`238/270` (`88.1%`)** real Docker `pgvector:pg17` full-`conftest.py` pure-Blood `bpython` + `bpy_pg` green modules (`636/636` 1:1 stock `pytest` parity on 40-module real DB+unit+crypto+pydantic slice, `libpython_loaded=false`, `0` `python3` spawns, `1,069x` warm speedup), `50/50` `mutate-check`, and `45/45` `torture-check --all`. [All measurements](BENCHMARKS.md)
+- **Zero false greens:** `1,271/1,271` monorepo modules (`22,494` outcomes), **`238/270` (`88.1%`)** real Docker `pgvector:pg17` full-`conftest.py` pure-Blood `bpython` + `bpy_pg` green modules (`636/636` 1:1 stock `pytest` parity on 40-module real DB+unit+crypto+pydantic slice, `libpython_loaded=false`, `0` `python3` spawns, `1,069x` warm speedup), `50/50` `mutate-check`, and `45/45` `torture-check --all` in the earlier release. The current gate has 46 checks. [All measurements](BENCHMARKS.md)
 
 ## Build & Verify
 
@@ -303,7 +324,7 @@ blood check && blood lint && blood test   # needs Blood 0.0.28 and a C compiler 
 blood build --release -o btest            # builds the native release binary (22.5 s cold, 2.59 GiB peak footprint)
 ./btest doctor --e2b                      # <10 ms E2B / container cgroup & pure-Blood readiness check
 ./btest mutate-check                      # 50/50 mutation gauntlet (0 false greens)
-./btest torture-check --all               # 45/45 adversarial torture suite
+./btest torture-check --all               # 46/46 adversarial torture suite
 ```
 
 Run `btest --help` for engines, exit codes and environment variables, and `btest COMMAND --help` for the flags of one command (`run`, `pytest`, `shard`, `selftests`, `canary`, `cache`, `doctor`, `watch`, `discover`, `graph`, `affected`, `pg`, `verify-parity`, `mutate-check`, `torture-check`, `probe-darwin`, `sandbox-pool-bench`, `clone-bench`, `sig-check`).

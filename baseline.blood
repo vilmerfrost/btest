@@ -1,0 +1,68 @@
+namespace btest
+
+// Local immutable comparison. Resolve the revision first and pass the resulting
+// object ID as data. Never switch branches or change the user's working tree.
+fn baseline_exec(argv: Vec<str>, cwd: str) -> Option<str> needs { std.sys.Process, std.sys.Env, btest.shim.Shim } {
+    let cmd = std.sys.argv_command(argv)
+    cmd.cwd = cwd.clone()
+    cmd.env = .Some(child_vars())
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd.timeout_ns = std.num.min(run_remaining(), 30000000000u64)
+    if cmd.timeout_ns == 0 { return .None }
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return .None }
+    if out.timed_out || out.status != (std.sys.Exit.Code { code: 0 }) { return .None }
+    .Some(out.stdout.trim())
+}
+
+fn checkout_baseline(repo: str, reference: str, target: str) -> bool needs { std.sys.Env, std.sys.Process, btest.shim.Shim } {
+    let .Some(id) = baseline_exec(["git", "rev-parse", "--verify", "--end-of-options", "${reference}^{commit}"], repo) else { return false }
+    if baseline_exec(["git", "clone", "--local", "--no-checkout", "--quiet", "--", repo.clone(), target.clone()], repo).is_none() { return false }
+    baseline_exec(["git", "checkout", "--quiet", "--detach", id], target).is_some()
+}
+
+fn run_baseline(args: Vec<str>, reference: str) -> u8
+    needs { btest.progress.Live, std.sys.Clock, btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("btest-base-")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let target = std.path.join(tmp.path(), "tree")
+    let report = std.path.join(tmp.path(), "base.json")
+    let repo = active_repo(args)
+    if !checkout_baseline(repo, reference, target) {
+        std.sys.Stdio.eprintln("btest: cannot check out --baseline $reference")
+        return 2
+    }
+    let current: Vec<str> = [args[0].clone(), "--against-file", report.clone()]
+    let prior: Vec<str> = [btest.shim.get_self_exe(), args[0].clone(), "--repo", target.clone(), "--ledger", report.clone(), "--no-cache"]
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--baseline" { i += 2; continue }
+        current.push(a.clone())
+        if a == "--repo" || a == "--ledger" || a == "--progress-jsonl" || a == "--cache-dir" || a == "--python" {
+            current.push(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if a != "--no-cache" && a != "--cache-shared" {
+            prior.push(if a.starts_with("$repo/") { a[(repo.len() + 1)..a.len()].clone() } else { a.clone() })
+        }
+        i += 1
+    }
+    let cmd = std.sys.argv_command(prior)
+    cmd.cwd = target
+    cmd.env = .Some(child_vars())
+    cmd.stdout = .Null
+    cmd.stderr = .Capture
+    let left = run_remaining()
+    if left == 0 { return 124 }
+    if left != std.u64.MAX { cmd.timeout_ns = left }
+    let out = std.sys.Process.run_status(cmd)?
+    if out.timed_out { return 124 }
+    if exit_status_u8(out.status) > 1 || read_ledger(report).is_none() {
+        std.sys.Stdio.eprintln("btest: --baseline $reference produced no complete ledger")
+        return 2
+    }
+    cmd_python(current)?
+}

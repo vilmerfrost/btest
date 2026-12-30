@@ -1,0 +1,132 @@
+namespace btest
+
+fn duration_ns(raw: str) -> u64 {
+    for (unit, scale) in [("ms", 1000000u64), ("s", 1000000000u64), ("m", 60000000000u64), ("", 1000000000u64)] {
+        if raw.ends_with(unit) {
+            let n = parse_u64_default(raw[0..(raw.len() - unit.len())].clone(), 0)
+            return if n <= 86400000000000 / scale { n * scale } else { 0 }
+        }
+    }
+    0
+}
+
+@derive(Copy, std.Json)
+struct Budget {
+    cores: u64 = 0
+    load: f64 = 0.0
+    memory_mb: u64 = 0
+    db_limit: u64 = 0
+    ordered: bool = false
+    max_pool_rss_mb: u64 = 500
+    jobs: u64 = 1
+}
+
+fn pool_mb(args: Vec<str>) -> u64 { parse_u64_default(find_flag(args, "--max-pool-rss-mb") ?? "500", 500) }
+
+fn budget(args: Vec<str>) -> Budget needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+    let h = btest.e2b.detect_e2b_resources()
+    let load = btest.shim.Shim.load_one()
+    let db = if has_flag(args, "--pg-pool") { 8u64 } else { 0u64 }
+    let jobs = if ordered_targets(args) { 1u64 } else { explicit_jobs(args) }
+    if jobs == 0 {
+        jobs = std.num.min(h.recommended_jobs, available_jobs(h.effective_cpus, load))
+        if db > 0 { jobs = std.num.min(jobs, db) }
+    }
+    // Reserve room per persistent interpreter before starting the pool.
+    jobs = std.num.min(jobs, std.num.max(1u64, pool_mb(args) / 32))
+    Budget { cores: h.effective_cpus, load, memory_mb: h.effective_mem_mb, db_limit: db,
+        ordered: ordered_targets(args), max_pool_rss_mb: pool_mb(args), jobs }
+}
+
+@derive(std.Json)
+struct Planned {
+    module: str
+    file: str
+    engine: str
+    fixtures: Vec<str>
+    estimated_seconds: f64
+}
+
+@derive(std.Json)
+struct Preview {
+    repo: str
+    python: str
+    budget: Budget
+    modules: Vec<Planned>
+    estimated_seconds: f64
+}
+
+fn estimate(repo: str, name: str, path: str, timings: Map<str, f64>) -> f64 needs { std.sys.Fs } {
+    let bytes = btest.shard_proto.file_size_or_zero(if path.starts_with("/") { path.clone() } else { std.path.join(repo, path) })
+    btest.shard_proto.lookup_weight(timings, name, path, true, 0.01 + bytes.to_f64() / 100000.0, bytes)
+}
+
+fn cap_error(args: Vec<str>, count: u64) -> bool needs { std.sys.Stdio } {
+    let cap = parse_u64_default(find_flag(args, "--max-modules") ?? "", std.u64.MAX)
+    if count <= cap { return false }
+    std.sys.Stdio.eprintln("btest: selected $count modules exceeds --max-modules $cap. Narrow with --changed-from or --shard, or preview with --plan.")
+    true
+}
+
+fn preflight(args: Vec<str>, repo: str, pairs: Vec<(str, str)>, engine: str, timings: Map<str, f64>, embed: Set<str>)
+    -> Option<u8> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if cap_error(args, pairs.len()) { return .Some(2) }
+    if !has_flag(args, "--plan") {
+        if has_flag(args, "--verbose") || has_flag(args, "-v") { std.sys.Stdio.eprintln("btest jobs: ${std.json.encode(budget(args))}") }
+        return .None
+    }
+    let plan = Preview { repo: repo.clone(), python: std.sys.Env.var("BTEST_PYTHON") ?? "python3", budget: budget(args), modules: [], estimated_seconds: 0.0 }
+    let longest = 0.0
+    for (name, path) in pairs {
+        let fixtures: Vec<str> = []
+        if !has_flag(args, "--noconftest") && !has_flag(args, "--no-conftest") {
+            for f in btest.graph.fixture_paths(path) {
+                if btest.discover.path_kind(std.path.join(repo, f)) == .File { fixtures.push(f.clone()) }
+            }
+        }
+        let seconds = estimate(repo, name, path, timings)
+        if seconds > longest { longest = seconds }
+        plan.estimated_seconds += seconds
+        let route = if args[0] == "pytest" && (embed.contains(name) || engine == "embed") { "stock-pytest" } else if embed.contains(name) { "embed" } else if engine == "auto" { "bpy" } else { engine.clone() }
+        plan.modules.push(Planned { module: name.clone(), file: path.clone(), engine: route, fixtures, estimated_seconds: seconds })
+    }
+    plan.estimated_seconds /= plan.budget.jobs.to_f64()
+    if plan.estimated_seconds < longest { plan.estimated_seconds = longest }
+    if has_flag(args, "--json") { std.sys.Stdio.write_out("${std.json.encode(plan)}\n")? }
+    else {
+        std.sys.Stdio.write_out("plan: ${pairs.len()} modules in $repo, python=${plan.python} estimated_seconds=${plan.estimated_seconds}\njobs: ${std.json.encode(plan.budget)}\n")?
+        for m in plan.modules { std.sys.Stdio.write_out("  ${m.module}  engine=${m.engine}  fixtures=${std.text.join(m.fixtures, ", ")}\n")? }
+    }
+    .Some(0)
+}
+
+fn plan_run(args: Vec<str>, repo: str, mut units: Vec<WorkUnit>, engine: str, timings: Map<str, f64>)
+    -> Option<u8> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if units.is_empty() { return .Some(no_tests()) }
+    let pairs: Vec<(str, str)> = []
+    let embed = Set.new<str>()
+    let lpt = !ordered_targets(args) && !failed_first_wanted(args) && explicit_jobs(args) != 1
+    for i in 0u64..units.len() {
+        if lpt {
+            let w = estimate(repo, units[i].name, units[i].rel_path, timings)
+            units[i].priority = if w > 1000000000.0 { 1000000000000000u64 } else { (w * 1000000.0).to_u64() }
+        }
+    }
+    if lpt { units.sort_by(|a, b| if a.priority > b.priority { std.Ordering.Less } else if a.priority < b.priority { std.Ordering.Greater } else { std.Ordering.Equal }) }
+    for u in units {
+        pairs.push((u.name.clone(), u.rel_path.clone()))
+        if u.prefers_embed && (find_flag(args, "--engine") ?? "auto") == "auto" && !has_flag(args, "--strict-blood") && !has_flag(args, "--no-fallback") { let _ = embed.insert(u.name.clone()) }
+        if has_flag(args, "--explain-cache") { explain_cache(u.name, u.cache_hit, u.invalidated_by) }
+    }
+    preflight(args, repo, pairs, engine, timings, embed)?
+}
+
+fn explain_cache(label: str, hit: bool, why: Vec<str>) needs { std.sys.Stdio } {
+    let reason = if hit { "hit" } else if why.is_empty() { "miss: no matching pass" } else { "miss: ${std.text.join(why, ", ")}" }
+    std.sys.Stdio.eprintln("btest cache: $label $reason")
+}
+
+test "deadlines reject overflow and accept milliseconds seconds and minutes" {
+    assert duration_ns("500ms") == 500000000 && duration_ns("1m") == duration_ns("60s")
+    assert duration_ns("18446744073709551615m") == 0 && duration_ns("0s") == 0
+}

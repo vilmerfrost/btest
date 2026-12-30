@@ -28,6 +28,8 @@ fn vm_script(script: VmScript) -> btest.bpy.BpyModuleOutcome
 
 @derive(std.Json)
 struct VmCall {
+    version: u64 = 1
+    sequence: i64 = 0
     ordered: Vec<btest.bpy.BpyRunRequest> = []
     ordered_files: Vec<btest.bpy.PytestFileRequest> = []
     rollback: bool = false
@@ -38,6 +40,9 @@ struct VmCall {
 
 @derive(std.Json)
 struct VmAnswer {
+    version: u64 = 0
+    sequence: i64 = 0
+    rss_kb: u64 = 0
     result: Option<btest.py_embed.ModuleRunResult> = .None
     fallback: str = ""
 }
@@ -47,16 +52,19 @@ fn vm_worker() -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.N
     let pool: Vec<btest.pg.PgConn> = []
     defer { std.Vec.drain_with(move pool) { move c => btest.pg.PgConn.close(move c) } }
     let buf = std.bytes.Bytes.new()
+    let previous: i64 = 0
     loop {
         let .Some(line) = read_stdin_line(mut buf)? else { break }
         let call = std.json.decode<VmCall>(line) catch { std.json.Bad { .. } => return 2 }
+        if call.version != 1 || call.sequence <= previous { return 2 }
+        previous = call.sequence
         if !call.ordered.is_empty() || !call.ordered_files.is_empty() {
-            let answer = provide { StreamResults } {
+            let answer = provide { StreamResults(call.sequence) } {
                 if !call.ordered.is_empty() { btest.bpy.run_ordered_modules(call.ordered) }
                 else { btest.bpy.run_ordered_pytest(call.ordered_files, call.rollback) }
             }
-            if answer is .Err(reason) { std.sys.Stdio.write_out("__BTEST_FALLBACK__ ${std.json.encode(reason)}\n")? }
-            else { std.sys.Stdio.write_out("__BTEST_DONE__\n")? }
+            if answer is .Err(reason) { std.sys.Stdio.write_out("__BTEST_FALLBACK_V1__ ${call.sequence} ${std.json.encode(reason)}\n")? }
+            else { std.sys.Stdio.write_out("__BTEST_DONE_V1__ ${call.sequence}\n")? }
             break
         }
         let outcome = if call.module is .Some(req) {
@@ -70,6 +78,9 @@ fn vm_worker() -> u8 needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.N
             .Executed(r) => VmAnswer { result: .Some(move r) },
             .Fallback(why) => VmAnswer { fallback: why },
         }
+        answer.version = 1
+        answer.sequence = call.sequence
+        answer.rss_kb = btest.shim.Shim.peak_rss_kb()
         std.sys.Stdio.write_out("__BTEST_VM__ ${std.json.encode(answer)}\n")?
     }
     0
@@ -96,9 +107,31 @@ fn pooled_file(file: btest.bpy.PytestFileRequest, mut pool: Vec<btest.pg.PgConn>
     }
 }
 
-fn vm_exchange(mut child: std.sys.IoChild, call: VmCall) -> btest.bpy.BpyModuleOutcome
+fn protocol_error(name: str, key: str, why: str) -> btest.py_embed.ModuleRunResult needs { std.sys.Env } {
+    let bad = timeout_result(name, key, [])
+    bad.duration_us = 0
+    bad.tests[0].duration_us = 0
+    bad.tests[0].detail = "btest: worker protocol error: $why"
+    bad
+}
+
+fn matching_frame(version: u64, sequence: i64, expected: i64, bytes: u64) -> bool {
+    version == 1 && sequence > 0 && sequence == expected && bytes > 0 && bytes <= FRAME_LIMIT
+}
+
+pub fn frame_regression() -> bool {
+    matching_frame(1, 21, 21, 20) && !matching_frame(1, 20, 21, 20)
+        && !matching_frame(0, 21, 21, 20) && !matching_frame(1, 21, 21, FRAME_LIMIT + 1)
+}
+
+test "worker rejects legacy, stale and oversized frames" { assert frame_regression() }
+
+fn vm_exchange(mut child: std.sys.IoChild, input: VmCall, mut recycle: bool) -> btest.bpy.BpyModuleOutcome
     needs { btest.shim.Shim, std.sys.Env } fails { std.sys.IoError } {
+    let call = input.clone()
+    call.sequence = btest.shim.Shim.now_ns()
     let line = "${std.json.encode(call)}\n"
+    if line.len() > FRAME_LIMIT { fail std.sys.io(.Invalid, "oversized worker request") }
     child.write_all(std.bytes.of_str(line).view_of())?
     let deadline = btest.shim.Shim.now_ns() + module_budget().to_i64()
     let buf = std.bytes.Bytes.new()
@@ -109,7 +142,16 @@ fn vm_exchange(mut child: std.sys.IoChild, call: VmCall) -> btest.bpy.BpyModuleO
         let answer = std.json.decode<VmAnswer>(raw[tag.len()..raw.len()]) catch {
             std.json.Bad { .. } => fail std.sys.io(.Invalid, "invalid VM reply")
         }
-        if answer.result is .Some(r) { return .Executed(r) }
+        if !matching_frame(answer.version, answer.sequence, call.sequence, raw.len()) { fail std.sys.io(.Invalid, "stale VM reply") }
+        let limit = parse_u64_default(std.sys.Env.var("BTEST_POOL_MB") ?? "", 500) * 1024
+        if answer.rss_kb > limit { fail std.sys.io(.Invalid, "VM exceeded --max-pool-rss-mb") }
+        recycle = answer.rss_kb > limit / 2
+        if answer.result is .Some(r) {
+            if (call.script is .Some(s) && r.module != s.label) || (call.module is .Some(m) && r.module != m.module_name)
+                || (call.file is .Some(f) && r.module != f.module_name) || (r.ok && (r.failed != 0 || r.errors != 0)) { fail std.sys.io(.Invalid, "wrong VM result") }
+            return .Executed(r)
+        }
+        if answer.fallback.is_empty() { fail std.sys.io(.Invalid, "empty VM reply") }
         return .Fallback(answer.fallback)
     }
 }
@@ -124,7 +166,8 @@ fn watched_vm(mut workers: Vec<std.sys.IoChild>, call: VmCall)
         }
         workers.push(move child)
     }
-    let outcome = vm_exchange(mut workers[0], call) catch {
+    let recycle = false
+    let outcome = vm_exchange(mut workers[0], call, mut recycle) catch {
         e => {
             if (try workers.pop()) is .Ok(ch) { ch.abort() }
             if e.kind == .TimedOut {
@@ -132,9 +175,13 @@ fn watched_vm(mut workers: Vec<std.sys.IoChild>, call: VmCall)
                 if call.module is .Some(m) { return .Executed(timeout_result(m.module_name, m.cache_key, m.invalidated_by)) }
                 if call.file is .Some(f) { return .Executed(timeout_result(f.module_name, f.cache_key, f.invalidated_by)) }
             }
+            if call.script is .Some(s) { return .Executed(protocol_error(s.label, s.cache_key, e.kind.message())) }
+            if call.module is .Some(m) { return .Executed(protocol_error(m.module_name, m.cache_key, e.kind.message())) }
+            if call.file is .Some(f) { return .Executed(protocol_error(f.module_name, f.cache_key, e.kind.message())) }
             return .Fallback("VM worker stopped: ${e.kind.message()}")
         }
     }
+    if recycle && (try workers.pop()) is .Ok(ch) { ch.abort() }
     outcome
 }
 
@@ -154,9 +201,9 @@ layer SilentResults: OrderedResults {
     fn send(_result: btest.py_embed.ModuleRunResult) {}
 }
 
-layer StreamResults: OrderedResults needs { std.sys.Stdio } {
+layer StreamResults(sequence: i64): OrderedResults needs { std.sys.Stdio } {
     fn send(result: btest.py_embed.ModuleRunResult) {
-        std.sys.Stdio.write_out("__BTEST_ITEM__ ${std.json.encode(result)}\n") catch {
+        std.sys.Stdio.write_out("__BTEST_ITEM_V1__ $sequence ${std.json.encode(result)}\n") catch {
             std.sys.IoError { .. } => std.sys.Stdio.eprintln("ordered VM response write failed")
         }
     }
@@ -184,12 +231,15 @@ fn ordered_vm(call: VmCall) -> Result<Vec<btest.py_embed.ModuleRunResult>, str>
 
 fn ordered_replies(mut child: std.sys.IoChild, call: VmCall, count: u64) -> Result<Vec<btest.py_embed.ModuleRunResult>, str>
     needs { btest.progress.Live, btest.shim.Shim, std.sys.Env } {
-    let line = "${std.json.encode(call)}\n"
+    let request = call.clone()
+    request.sequence = btest.shim.Shim.now_ns()
+    let line = "${std.json.encode(request)}\n"
+    if line.len() > FRAME_LIMIT { return .Err("ordered request too large") }
     child.write_all(std.bytes.of_str(line).view_of()) catch { e => return .Err(e.kind.message()) }
     let buf = std.bytes.Bytes.new()
     let results: Vec<btest.py_embed.ModuleRunResult> = []
-    let item_tag = "__BTEST_ITEM__ "
-    let fallback_tag = "__BTEST_FALLBACK__ "
+    let item_tag = "__BTEST_ITEM_V1__ ${request.sequence} "
+    let fallback_tag = "__BTEST_FALLBACK_V1__ ${request.sequence} "
     loop {
         let i = std.num.min(results.len(), count - 1)
         let (name, key, deps) = if !call.ordered.is_empty() {
@@ -211,7 +261,10 @@ fn ordered_replies(mut child: std.sys.IoChild, call: VmCall, count: u64) -> Resu
             e => return .Err(e.kind.message())
         }
         let .Some(raw) = reply else { return .Err("ordered VM exited early") }
-        if raw == "__BTEST_DONE__" { return .Ok(results) }
+        if raw == "__BTEST_DONE_V1__ ${request.sequence}" {
+            if results.len() != count && (results.is_empty() || results[results.len() - 1].ok) { return .Err("incomplete ordered VM response") }
+            return .Ok(results)
+        }
         if raw.starts_with(fallback_tag) {
             let why = std.json.decode<str>(raw[fallback_tag.len()..raw.len()]) catch { std.json.Bad { .. } => "bad VM reason" }
             return .Err(why)

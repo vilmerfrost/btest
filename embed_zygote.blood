@@ -1451,7 +1451,7 @@ fn run_embed_zygote_pool(
         return .Err("zygote init write failed")
     }
 
-    let ready_line_opt = read_child_line(mut child, mut out_buf) catch {
+    let ready_line_opt = worker_line(mut child, mut out_buf, btest.shim.Shim.now_ns() + module_budget().to_i64()) catch {
         std.sys.IoError { .. } => .None
     }
     let .Some(ready_line) = ready_line_opt else {
@@ -1501,11 +1501,13 @@ fn run_embed_zygote_pool(
         in_flight += 1
     }
 
+    let replies = Set.new<u64>()
     let parts_seen = Map.new<u64, u64>()
     while in_flight > 0 && !broken {
         let resp_opt: Option<str> = .None
+        let deadline = btest.shim.Shim.now_ns() + std.num.min(run_remaining(), module_budget() + 1000000000).to_i64()
         loop {
-            let line_opt = read_child_line(mut child, mut out_buf) catch {
+            let line_opt = worker_line(mut child, mut out_buf, deadline) catch {
                 std.sys.IoError { .. } => .None
             }
             let .Some(cand) = line_opt else {
@@ -1543,6 +1545,11 @@ fn run_embed_zygote_pool(
             }
         }
         let uidx_seen = decoded.uidx
+        if decoded.slot >= next_send || uidx_seen >= units.len() || slots[decoded.slot].index != uidx_seen
+            || !replies.insert(decoded.slot) || decoded.result.module != units[uidx_seen].name {
+            broken = true
+            break
+        }
         if units[uidx_seen].filter.parts > 1 { btest.progress.Live.leave(units[uidx_seen].name) }
         let prev_seen = match parts_seen.get_view(uidx_seen) { .Some(v) => v, .None => 0u64 }
         parts_seen.insert(uidx_seen, prev_seen + 1)
@@ -1573,8 +1580,9 @@ fn run_embed_zygote_pool(
     if !broken {
         let _ = zygote_send_ctrl(mut child, "quit")
         child.close_stdin()
+        let teardown = btest.shim.Shim.now_ns() + std.num.min(1000000000u64, module_budget()).to_i64()
         loop {
-            let line_opt = read_child_line(mut child, mut out_buf) catch {
+            let line_opt = worker_line(mut child, mut out_buf, teardown) catch {
                 std.sys.IoError { .. } => .None
             }
             let .Some(cand) = line_opt else { break }
@@ -1584,12 +1592,20 @@ fn run_embed_zygote_pool(
                 break
             }
         }
-        let _ = std.sys.IoChild.wait(move child) catch {
-            std.sys.IoError { .. } => std.sys.Exit.Unknown
-        }
+        let gone = child.wait_within(std.num.min(1000000000u64, module_budget())) catch { std.sys.IoError { .. } => .None }
+        child.abort()
+        if gone.is_none() { return .Err("zygote teardown timeout") }
     } else {
         zygote_stop(move child)
-        return .Err("zygote worker terminated mid-batch")
+        for idx in embed_indices {
+            let u = units[idx]
+            if !executed_map.contains(idx) || u.filter.parts > 1 {
+                let r = if run_remaining() == 0 { timeout_result(u.name, u.cache_key, u.invalidated_by) }
+                    else { protocol_error(u.name, u.cache_key, "zygote worker terminated mid-batch") }
+                executed_map.insert(idx, r)
+            }
+        }
+        return .Ok(())
     }
 
     for uidx in embed_indices {
