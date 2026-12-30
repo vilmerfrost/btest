@@ -181,6 +181,10 @@ Failures go to stderr. Tests with the same root cause share one block with a cou
 
 `run` and `pytest` group skip reasons from executed tests, for example `skipped: "offline" x2`. Cached results keep separate pass and skip counts. A fully skipped module also reports `skip` in cached progress events. `--json --compact` keeps all totals and only failing modules in `results`. Use `--ledger PATH` for the full results alongside compact stdout.
 
+Use `btest run --slowest 3` or `btest pytest tests/ --slowest 2 --json` to see which modules took the most time. Choose a whole number from 1 to 100. After the summary, stderr lists up to that many executed modules, longest first, with seconds and engine. Cache hits do not count. Equal times keep result order.
+
+With `--slowest N --json`, stdout uses a `slowest` array of `module`, `seconds`, `duration_us` and `engine` values. It includes passing modules even with `--compact` and is empty if all results came from cache. `slowest_us` gives the first entry’s duration in microseconds, or zero for an empty list. Without the flag, `slowest` remains a single name. Files written with `--ledger` always keep the single name.
+
 | Exit code | Meaning |
 |---:|---|
 | `0` | all tests passed |
@@ -335,7 +339,7 @@ Run `btest --help` for engines, exit codes and environment variables, and `btest
 
 ## Local telemetry
 
-`btelemetry` 0.2.0 appends a local JSON line with the tool, a known command
+`btelemetry` 0.3.0 appends a local JSON line with the tool, a known command
 name, project directory name, elapsed time, peak RSS, stdout bytes written
 by the CLI, estimated tokens and exit status. It records no arguments or
 output content and sends nothing over the network.

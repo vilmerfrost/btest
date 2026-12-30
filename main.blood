@@ -82,7 +82,8 @@ struct RunLedger {
     comparison: Option<Delta> = .None
     classifications: Map<str, str> = Map.new<str, str>()
     budget: Budget = Budget {}
-    slowest: str = ""
+    // A single JSON string in saved ledgers. Only --slowest changes stdout to an array.
+    @std.Json(raw) slowest: str = "\"\""
     slowest_us: u64 = 0
     changed_from: str = ""
     impacted_count: u64 = 0
@@ -136,6 +137,7 @@ struct OutMode {
     verbose: bool
     compact: bool
     summary_only: bool
+    slowest: u64 = 0
     protocol_step: str = ""
 }
 
@@ -145,6 +147,7 @@ fn out_mode(args: Vec<str>) -> OutMode {
         verbose: has_flag(args, "--verbose") || has_flag(args, "-v"),
         compact: has_flag(args, "--compact"),
         summary_only: has_flag(args, "--summary-only"),
+        slowest: parse_u64_default(find_flag(args, "--slowest") ?? "", 0),
         protocol_step: find_flag(args, "--shard-protocol") ?? "",
     }
 }
@@ -1036,6 +1039,7 @@ struct CmdRunExecAcc {
     /// Modules that killed a bpython worker. They run in a child process, never inside btest.
     isolated_indices: Vec<u64>
     executed_map: Map<u64, btest.py_embed.ModuleRunResult>
+    engines: Map<u64, str> = Map.new<u64, str>()
     embed_indices: Vec<u64>
     bpy_executed: u64
     bpy_fallback_to_embed: u64
@@ -1059,7 +1063,8 @@ priv fn cmd_run_blood_passthrough(
     no_cache: bool,
     verbose: bool,
     as_json: bool,
-    ledger_path: str
+    ledger_path: str,
+    slowest: u64
 ) -> u8 needs { btest.progress.Live, btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
     let t_total0 = btest.shim.Shim.now_ns()
     let os_fp = btest.shim.get_os_fingerprint()
@@ -1127,8 +1132,10 @@ priv fn cmd_run_blood_passthrough(
             if !ledger_path.is_empty() {
                 std.sys.write_text(ledger_path, std.json.encode(ledger))?
             }
+            let top = Slowest { limit: slowest }
+            rank_ledger(mut top, ledger)
             if as_json {
-                std.sys.Stdio.write_out("${std.json.encode(ledger)}\n")?
+                write_json_report(mut ledger, false, top)?
             } else {
                 std.sys.Stdio.write_out(
                     "btest run (blood-pkg, ${ledger.python_version}, engine=blood) — ${ledger.modules_total} namespaces (executed=${ledger.modules_executed}, cached=${ledger.modules_cached})\n"
@@ -1140,6 +1147,7 @@ priv fn cmd_run_blood_passthrough(
                     "  time:  exec=${exec_us / 1000}.${(exec_us % 1000) / 10}ms  total=${total_us / 1000}.${(total_us % 1000) / 10}ms  rss=${peak_rss / 1024}MB\n"
                 )?
             }
+            emit_slowest(top)
             if summary.ok { 0 } else { 1 }
         }
     }
@@ -1201,6 +1209,7 @@ fn cmd_run_chaos_phase(
                 }
                 btest.progress.module(acc.progress, rep.result)
                 emit_unit_done(rep.result, acc.out)
+                if acc.out.slowest > 0 { acc.engines.insert(uidx, "bpy-chaos") }
                 acc.executed_map.insert(uidx, move rep.result)
             }
             btest.bpy.ChaosModuleOutcome.Fallback(reason) => {
@@ -1333,14 +1342,7 @@ priv fn resolve_stock_pytest_prefix(repo: str, explicit_python: bool) -> Option<
 
 const STOCK_PYTEST_FLAGS: str = "--lf --last-failed --ff --failed-first -k -x --exitfirst --noconftest --no-conftest --verbose -v --quiet -q"
 
-priv fn run_btest_off_pytest(
-    repo: str,
-    args: Vec<str>
-) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
-    let .Some(prefix) = resolve_stock_pytest_prefix(repo, has_flag(args, "--python")) else {
-        std.sys.Stdio.eprintln("btest pytest: BTEST_OFF=1 stock pytest fallback unavailable (no pytest or python3 -m pytest found)")
-        return 78
-    }
+priv fn stock_pytest_argv(prefix: Vec<str>, args: Vec<str>) -> Vec<str> {
     let argv: Vec<str> = []
     for p in prefix { argv.push(p.clone()) }
     let i: u64 = 1
@@ -1364,6 +1366,26 @@ priv fn run_btest_off_pytest(
         argv.push(a.clone())
         i += 1
     }
+    argv
+}
+
+test "BTEST_OFF=1 drops slowest and its value without dropping stock pytest arguments" {
+    let prefix: Vec<str> = ["pytest"]
+    let separate = stock_pytest_argv(prefix, ["pytest", "--slowest", "3", "tests", "-x"])
+    let inline = stock_pytest_argv(prefix, ["pytest", "tests", "--slowest=3", "-x"])
+    assert std.text.join(separate, " ") == "pytest tests -x"
+    assert std.text.join(inline, " ") == "pytest tests -x"
+}
+
+priv fn run_btest_off_pytest(
+    repo: str,
+    args: Vec<str>
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(prefix) = resolve_stock_pytest_prefix(repo, has_flag(args, "--python")) else {
+        std.sys.Stdio.eprintln("btest pytest: BTEST_OFF=1 stock pytest fallback unavailable (no pytest or python3 -m pytest found)")
+        return 78
+    }
+    let argv = stock_pytest_argv(prefix, args)
     let imports = btest.stock_pytest.file_imports(repo, mut argv)
     let cmd = std.sys.argv_command(argv)
     if imports is .Some(pp) {
@@ -1519,6 +1541,7 @@ priv fn cmd_run_bpython_phase(
                                     "  [bpython] $st_lbl ${item_result.module} (${item_result.passed}p/${item_result.failed}f/${item_result.errors}e, ${item_result.duration_us / 1000}ms)\n"
                                 )?
                             }
+                            if acc.out.slowest > 0 { acc.engines.insert(item_orig_idx, "bpython") }
                             acc.executed_map.insert(item_orig_idx, move item_result)
                         }
                     }
@@ -1641,6 +1664,7 @@ priv fn cmd_run_aot_bpy_phase(
                         )?
                     }
                     btest.progress.module(acc.progress, result)
+                    if acc.out.slowest > 0 { acc.engines.insert(uidx, "aot") }
                     acc.executed_map.insert(uidx, move result)
                 }
                 btest.bpy.AotModuleOutcome.Fallback(reason) => {
@@ -1708,6 +1732,7 @@ priv fn cmd_run_aot_bpy_phase(
                     )?
                 }
                 let stop = !res.ok && u.filter.selection.exitfirst
+                if acc.out.slowest > 0 { acc.engines.insert(uidx, "bpy") }
                 acc.executed_map.insert(uidx, move res)
                 if stop { break }
             }
@@ -1990,15 +2015,20 @@ fn skip_summary(results: Vec<btest.py_embed.ModuleRunResult>) -> str {
 }
 
 // The ledger file always has the complete set of results.
-fn write_json_report(mut ledger: RunLedger, compact: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+fn write_json_report(mut ledger: RunLedger, compact: bool, top: Slowest) needs { std.sys.Stdio } fails { std.sys.IoError } {
     if compact {
         ledger.results.retain(|r| !r.ok)
         // The complete ledger was already written. Do not leak green module
         // names through derived fields when stdout requests failures only.
-        ledger.slowest = ""
+        ledger.slowest = "\"\""
         ledger.slowest_us = 0
         ledger.classifications = Map.new<str, str>()
         annotate(mut ledger)
+    }
+    // An explicit ranking covers every execution, even when compact results contain only failures.
+    if top.limit > 0 {
+        ledger.slowest = std.json.encode(top.rows)
+        ledger.slowest_us = if top.rows.is_empty() { 0 } else { top.rows[0].duration_us }
     }
     std.sys.Stdio.write_out("${std.json.encode(ledger)}\n")?
 }
@@ -2040,6 +2070,7 @@ fn counts_text(ledger: RunLedger) -> str {
 priv fn cmd_run_emit_report_and_parity(
     stream_only: bool,
     out: OutMode,
+    top: Slowest,
     requested: u64,
     repo: str,
     mut ledger: RunLedger,
@@ -2085,7 +2116,7 @@ priv fn cmd_run_emit_report_and_parity(
 
     if stream_only { return parity_failed }
     if as_json {
-        write_json_report(mut ledger, out.compact)?
+        write_json_report(mut ledger, out.compact, top)?
     } else {
         let mode_lbl = if ledger.darwin_only { "${ledger.platform}/darwin-only" } else { ledger.platform.clone() }
         std.sys.Stdio.write_out(
@@ -2248,6 +2279,8 @@ fn invalidate_result(mut cache: Vec<btest.graph.CacheDb>, path: str, name: str)
 priv fn cmd_run_merge_results(
     units: Vec<WorkUnit>,
     mut executed_map: Map<u64, btest.py_embed.ModuleRunResult>,
+    engines: Map<u64, str>,
+    mut top: Slowest,
     mut cache_db: Vec<btest.graph.CacheDb>,
     cache_file: str,
     use_cache: bool
@@ -2271,6 +2304,9 @@ priv fn cmd_run_merge_results(
                 vexec_sandbox_pool_hits: 0, cached_pass: true, cache_key: u.cache_key.clone(), invalidated_by: [], tests: [],
             })
         } else if executed_map.remove(idx) is .Some(res) {
+            if top.limit > 0 && engines.lookup(idx) is .Some(engine) {
+                rank_module(mut top, res.module, res.duration_us, engine)
+            }
             out.modules_executed += 1
             out.tests_passed += res.passed
             out.tests_failed += res.failed
@@ -2636,7 +2672,7 @@ fn cmd_run(args: Vec<str>) -> u8 needs { btest.progress.Live, std.sys.Clock, bte
         if select.active() { std.sys.Stdio.eprintln("btest run: -k and -x need Python modules"); return 2 }
         if time_scale > 1 { std.sys.Stdio.eprintln("btest run: --time-scale has no effect on Blood tests; they run in real time") }
         if preflight(args, repo, [(blood_target.clone(), "package.blood")], "blood", Map.new<str, f64>(), Set.new<str>())? is .Some(code) { return code }
-        return cmd_run_blood_passthrough(blood_target, platform, filter, no_cache, verbose, as_json, ledger_path)?
+        return cmd_run_blood_passthrough(blood_target, platform, filter, no_cache, verbose, as_json, ledger_path, out.slowest)?
     }
 
     let shard_opt: Option<(u64, u64)> = if shard_raw.is_empty() {
@@ -2741,7 +2777,7 @@ fn cmd_run(args: Vec<str>) -> u8 needs { btest.progress.Live, std.sys.Clock, bte
     }
     if !change.reference.is_empty() {
         units.retain(|u| btest.graph.impacted(change, graph, u.rel_path, u.kind == "selftest"))
-        if units.is_empty() { return empty_impact(change, ledger_path, as_json, progress_arg(args))? }
+        if units.is_empty() { return empty_impact(change, ledger_path, out, progress_arg(args))? }
     }
     match cmd_run_apply_lpt_shard(mut units, shard_opt, timings, !timings_paths.is_empty(), shard_skip_csv, shard_protocol, as_json)? {
         .Ok(.Some(code)) => return code,
@@ -2859,7 +2895,8 @@ fn cmd_run(args: Vec<str>) -> u8 needs { btest.progress.Live, std.sys.Clock, bte
 
     // Merge results in deterministic unit order and update cache
     let publish = use_cache && !uncached_indices.is_empty() && can_publish(graph, roots, args)
-    let merged = cmd_run_merge_results(units, mut acc.executed_map, mut cache_db, cache_file, publish)
+    let top = Slowest { limit: out.slowest }
+    let merged = cmd_run_merge_results(units, mut acc.executed_map, acc.engines, mut top, mut cache_db, cache_file, publish)
     let results = merged.results
     if !chaos_mode { record_last_failed(mut cache_db, cache_file, !no_cache, repo, run_verdicts(units, results)) }
     let parity_items = merged.parity_items
@@ -2930,6 +2967,7 @@ fn cmd_run(args: Vec<str>) -> u8 needs { btest.progress.Live, std.sys.Clock, bte
     let parity_failed = cmd_run_emit_report_and_parity(
         progress_arg(args) == "-",
         out,
+        top,
         requested_count,
         repo,
         mut ledger,
@@ -2943,6 +2981,7 @@ fn cmd_run(args: Vec<str>) -> u8 needs { btest.progress.Live, std.sys.Clock, bte
         cmd_run_emit_protocol_summary(units, ledger.results)?
     }
 
+    emit_slowest(top)
     if any_fail || parity_failed { 1 } else if merged.tests_passed + merged.tests_skipped == 0 { no_tests() } else { 0 }
 }
 
@@ -4289,7 +4328,7 @@ priv fn execute_pytest_units(
             units.push((name.clone(), path.clone()))
         }
     }
-    if units.is_empty() { return empty_impact(change, ledger_path, as_json, extra.progress)? }
+    if units.is_empty() { return empty_impact(change, ledger_path, extra.out, extra.progress)? }
     if has_flag(extra.args, "--bisect-order") {
         if cap_error(extra.args, units.len()) { return 2 }
         return bisect_order(BisectJob { args: extra.args.clone(), repo: repo.clone(), files: units, pg_url: pg.dsn.clone(), no_conftest })?
@@ -4474,6 +4513,7 @@ priv fn execute_pytest_units(
     let unmatched_node = false
     let fallbacks: Vec<(str, str)> = []
 
+    let top = Slowest { limit: extra.out.slowest }
     // Index deps by orig_idx for cache recording
     let publish = use_cache && !uncached_items.is_empty() && can_publish(graph, [], extra.args)
     let deps_map = Map.new<u64, Vec<btest.graph.DepEntry>>()
@@ -4489,6 +4529,10 @@ priv fn execute_pytest_units(
             results.push(cr)
         } else if exec_map.remove(i) is .Some(wr) {
             let res = wr.result
+            if top.limit > 0 && (wr.bpy_ran || wr.fallback_ran) {
+                let engine = if wr.fallback_ran { "stock-pytest" } else if use_bpython { "bpython-pytest" } else { "bpy-pytest" }
+                rank_module(mut top, res.module, res.duration_us, engine)
+            }
             modules_executed += 1
             if wr.bpy_ran { bpy_executed += 1 }
             if wr.fallback_ran { bpy_fallback += 1 }
@@ -4604,7 +4648,7 @@ priv fn execute_pytest_units(
     if extra.progress == "-" {
         // NDJSON owns stdout. The full report remains available via --ledger.
     } else if as_json {
-        write_json_report(mut ledger, extra.out.compact)?
+        write_json_report(mut ledger, extra.out.compact, top)?
     } else {
         let pg_note = if pg.pool_flag {
             if pg.tx_rollback {
@@ -4629,6 +4673,7 @@ priv fn execute_pytest_units(
             )?
         }
     }
+    emit_slowest(top)
     if any_fail { 1 } else if tests_passed + tests_skipped == 0 { no_tests() } else if unmatched_node { 4 } else { 0 }
 }
 
