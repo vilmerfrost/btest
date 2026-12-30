@@ -3,7 +3,7 @@
   <img src="logo/wordmark-light.svg" alt="btest" height="56">
 </picture>
 
-btest runs Python and Blood test suites with a native [Blood](https://blood-lang.org) runner and supervised workers, keeping real OS kernel probes (macOS Seatbelt, Linux namespaces/`bwrap`, `sigaction`) and copy-on-write fixtures intact. With `BTEST_OFF=1`, `run`, `pytest` and `selftests` pass through stdout, stderr and the exit status of stock Python, pytest and Bash respectively. Flags that only btest knows are left out. For `run`, `-x` becomes the `-f` of `unittest`; `unittest` has no equal of `-k`, so all tests of the selected modules run and a notice says so. An unavailable runner, `shard` or `canary` exits `78`.
+btest runs Python, Vitest and Blood test suites with a native [Blood](https://blood-lang.org) runner and supervised workers, keeping real OS kernel probes (macOS Seatbelt, Linux namespaces/`bwrap`, `sigaction`) and copy-on-write fixtures intact. With `BTEST_OFF=1`, `run`, `pytest` and `selftests` pass through stdout, stderr and the exit status of stock Python, pytest and Bash respectively. Flags that only btest knows are left out. For `run`, `-x` becomes the `-f` of `unittest`; `unittest` has no equal of `-k`, so all tests of the selected modules run and a notice says so. An unavailable runner, `shard` or `canary` exits `78`.
 
 ### Quick start
 
@@ -97,7 +97,39 @@ btest --lf-only
 btest status --repo . --json
 ```
 
-Use `run` for unittest modules or a Blood package and `pytest` for pytest paths and quoted node IDs. Use the project's Vitest command for JavaScript and Vue. `--plan` previews selected modules, interpreter, initial engine, fixtures, estimates and job limits. It does not execute tests. `--max-modules` returns 2 above the cap. Jobs start longest first using timings or a file size estimate. Explicit serial and ordered runs keep their order. The default pool budget is 500 MiB. `--max-pool-rss-mb` also limits admission to one worker per 32 MiB with a minimum of one. The supervisor samples the full descendant tree every 250 ms. It sums RSS across workers, forked tests and their children. On a pool overrun or total timeout it stops descendant groups and individual processes, then checks again. It protects the runner’s own group. A detected aggregate overrun stops the run with exit 3. VM replies also carry peak RSS. An individual worker over budget produces an error. Sampling can miss a short spike between checks.
+Use `run` for unittest modules or a Blood package and `pytest` for pytest paths and quoted node IDs. Use `run --vitest` for Vitest projects. `--plan` previews selected modules, interpreter, initial engine, fixtures, estimates and job limits. It does not execute tests. `--max-modules` returns 2 above the cap. Jobs start longest first using timings or a file size estimate. Explicit serial and ordered runs keep their order. Python and Vitest default to 500 MiB. Blood packages default to 1536 MiB. Use `--explain-jobs` to see the budget. `--max-pool-rss-mb` also limits admission to one worker per 32 MiB with a minimum of one. The supervisor samples the full descendant tree every 50 ms for automatic jobs and every 250 ms for an explicit count. Automatic pools start with up to two concurrent modules and use the measured footprint to admit additional work. At 70% of the limit, automatic admission pauses additional concurrent work until pressure falls. It sums RSS across workers, forked tests and their children. On a pool overrun or total timeout it stops descendant groups and individual processes, then checks again. It protects the runner’s own group. A detected aggregate overrun stops the run with exit 3. VM replies also carry peak RSS. An individual worker over budget produces an error. Sampling can miss a short spike between checks.
+
+### Repeat runs and compare failures
+
+```sh
+btest run --repeat 20 --seed 40 --until-fail
+btest pytest tests --stress --jobs auto --repeat 10 --json
+btest run --bench --warmup 2 --repeat 10 --json
+btest run --no-cache --ledger after.json
+btest diff-runs before.json after.json --json
+```
+
+`--repeat` accepts 1 through 1000. Iterations bypass the pass cache. The first seed defaults to zero. Each iteration increments it modulo 2⁶⁴. Children receive `BTEST_SEED`, its low 32 bits in `PYTHONHASHSEED`, and the one-based `BTEST_ITERATION`. A red iteration makes the series red. `--until-fail` prints the first failing iteration, seed and replay command. An explicit `--ledger` retains the last completed iteration.
+
+`--stress` runs concurrent module batches and waits for each batch before starting the next. It defaults to ten iterations. The receipt counts passing and failing iterations and lists modules seen both green and red. `--bench` starts with a fresh btest cache, holds the seed fixed and measures one cold run. It discards up to 1000 warmups and measures five warm runs by default. `--repeat` changes the warm sample count. Each phase reports min, median (p50), p95 and max microseconds. The RSS estimate adds sampled descendant peaks to the runner's process high-water mark. Short spikes can fall between samples.
+
+`diff-runs` reads two complete ledgers. It matches case IDs and compares the status and fingerprint of the final diagnostic line, including the exception type when present. It lists `new_failures`, `fixed`, `persisting` and `signature_changed`. Only a passing case confirms a fix. Missing and skipped cases appear in `unobserved`.
+
+### Project runners and migrated databases
+
+```sh
+btest discover --vitest --repo .
+btest run --vitest --compact --slowest 5
+btest discover --blood-pkg .
+btest run --blood-pkg . --explain-jobs
+btest pytest tests --postgres auto --pg-template-sql schema.sql --jobs 4 --json
+```
+
+Vitest runs the project's `node_modules/.bin/vitest` and reads its [JSON reporter](https://vitest.dev/guide/reporters). Discovery and planning list conventional `*.test.*` and `*.spec.*` files without loading JavaScript. Custom configuration can change the files that Vitest runs. Explicit Python modules still take precedence over automatic Blood package detection.
+
+`--pg-template-sql` takes one SQL file and requires a disposable server. btest hashes the SQL and server version, migrates `btest_tpl_<hash prefix>` once per server and clones it for pytest workers or isolated files. The VM and stock pytest both point `TEST_POSTGRES_DSN` or the `--pg-env` alias at the active clone. Unittest uses one serial clone per shard. The JSON result includes `pg_template`, `template_hash`, `cloned_dbs`, `cleaned_up` and `elapsed_ms` after the supervisor exits. The supervisor still owns cleanup if btest dies.
+
+The dependency graph uses `bsafe.index` call edges from the same bytes as the cache key. It keeps conservative identifier references, module-level code, fixture roots and dynamic access. `affected --explain` also explains skipped imports when only comments or unreachable symbols changed.
 
 `btest --lf` means `btest run --lf`. Use `--lf-only` for exit 5 when no recorded files match. A unittest subtest reruns its enclosing method. Quote node IDs with spaces or brackets. `-k` still applies.
 
@@ -263,7 +295,7 @@ In `--engine bpy`, `import psycopg` is a Postgres Wire v3 client in Blood. It co
 
 The loopback Postgres server in `btest`'s own tests also knows `CREATE EXTENSION vector`, `vector(N)` columns, `<->`, `<=>`, `<#>` and `<+>`, roles, `GRANT`/`REVOKE`, `SET LOCAL ROLE`, `set_config`/`current_setting`, and row security with permissive and restrictive policies. It enforces foreign keys. It stores rows in `bsqlite` and is a test server, not PostgreSQL; `btest pg compare` shows where the two differ. Known differences: `DROP TABLE` of a referenced table works (PostgreSQL: `2BP01`), `avg` and `sum` do not return `numeric`, `numeric(p,s)` columns do not pad the scale, and `version()` differs. Other limits: roles belong to one database, and policies with subqueries, column privileges, arrays and functions return SQLSTATE `0A000`.
 
-`btest` `1.7.0` uses Blood `0.0.28`. The following stage measurements come from earlier releases.
+`btest` `2.0.0` uses Blood `0.0.28`. The following stage measurements come from earlier releases.
 
 - **Stage 1 (`--engine embed`):** Supervised CPython with `VExec` in-process subprocess virtualization, persistent macOS Seatbelt micro-child pool (`~17–75 µs/probe`), APFS `clonefile` / Linux reflink CoW fixtures, parallel AST discovery, transitive `bsqlite` skip cache, and native `--blood-pkg` passthrough. Verified at **100% parity across 1,271 real modules (`22,494` test/subtest outcomes)** with **0 false greens, 0 false reds** and **3.8x** aggregate cold speedup (**141.6x** warm).
 - **Stage 2 (`--engine bpy`, default via `--engine auto`):** Pure-Blood Python `.py` compiler, CPython `.pyc` `marshal` v4 decoder, zero-GC bytecode VM, and Blood-native stdlib (`unittest`/`mock`, `json`, `re`->`regex`, `sqlite3`->`bsqlite`, `os`/`pathlib`/`tempfile`/`io`, `hashlib`/`base64`/`collections`/`itertools`/`functools`/`dataclasses`/`datetime`). Runs pure-Python suites with **`libpython_loaded=false`**, `0` `python3` spawns, and **`9–10 MB` RSS** (`3.1x` batch / up to `8.1x` per-module speedup), falling back transparently to Stage 1 only on C extensions.
@@ -328,7 +360,7 @@ blood check && blood lint && blood test   # needs Blood 0.0.28 and a C compiler 
 blood build --release -o btest            # builds the native release binary (22.5 s cold, 2.59 GiB peak footprint)
 ./btest doctor --e2b                      # <10 ms E2B / container cgroup & pure-Blood readiness check
 ./btest mutate-check                      # 50/50 mutation gauntlet (0 false greens)
-./btest torture-check --all               # 46/46 adversarial torture suite
+./btest torture-check --all               # 47/47 adversarial torture suite
 ```
 
 Run `btest --help` for engines, exit codes and environment variables, and `btest COMMAND --help` for the flags of one command (`run`, `pytest`, `shard`, `selftests`, `canary`, `cache`, `doctor`, `watch`, `discover`, `graph`, `affected`, `status`, `merge-ledgers`, `pg`, `verify-parity`, `mutate-check`, `torture-check`, `probe-darwin`, `sandbox-pool-bench`, `clone-bench`, `sig-check`).

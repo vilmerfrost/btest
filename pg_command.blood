@@ -1,5 +1,111 @@
 namespace btest
 
+// Use the server's own version even for mutable container image tags.
+fn template_sql(dsn: str, path: str) -> Result<str, str> needs { btest.shim.Shim, std.sys.Fs, std.sys.Net } {
+    let sql = std.sys.Fs.read_text(path) catch { _e => return .Err("cannot read --pg-template-sql $path") }
+    if sql.trim().is_empty() { return .Err("empty --pg-template-sql $path") }
+    let admin = btest.pg.parse_pg_dsn(dsn)?
+    let conn = match btest.pg.PgConn.connect(admin, true) {
+        .Ok(c) => move c,
+        .Err(e) => return .Err(e.message),
+    }
+    defer btest.pg.PgConn.close(move conn)
+    let reply = match conn.simple_query("SHOW server_version_num") {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e.message),
+    }
+    if reply.rows.is_empty() || reply.rows[0].is_empty() { return .Err("missing PostgreSQL version") }
+    let .Text(version) = reply.rows[0][0] else { return .Err("invalid PostgreSQL version") }
+    .Ok("-- btest postgres $version\n$sql")
+}
+
+@derive(std.Json)
+struct TemplateReceipt {
+    pg_template: str
+    template_hash: str
+    cloned_dbs: u64
+    cleaned_up: bool
+    elapsed_ms: u64
+}
+
+layer TemplateOutput(buffer: std.sync.Mutex<std.bytes.Bytes>): std.sys.Stdio needs { std.sys.Stdio } {
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        buffer.with { mut b => b.push_bytes(bytes) }
+    }
+    ..
+}
+
+struct Migration { dsn: str, label: str, sql: str, hash: str }
+
+fn migrated_run(args: Vec<str>, migration: Migration) -> u8
+    needs { btest.progress.Live, std.sys.Clock, btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    let inner = args.clone()
+    let url = migration.dsn.clone()
+    let sql = migration.sql
+    let label = migration.label
+    let hash = migration.hash
+    btest.progress.Live.clones(0)
+    if args[0] == "pytest" {
+        if !has_flag(args, "--pg-pool") { inner.push("--pg-pool") }
+        inner.push("--pg-dsn")
+        inner.push(url.clone())
+    } else {
+        // Unittest shares a single DSN inside a shard. Keep the shard serial.
+        let opts = btest.pg.PgPoolOpts { admin_dsn: url.clone(), repo: active_repo(args), migrations_dir: "", template_name: "", init_sql: sql.clone() }
+        match btest.pg.init_pg_template_pool_with_opts(opts) {
+            .Err(why) => { std.sys.Stdio.eprintln("btest template: $why"); return 2 },
+            .Ok(pool) => match btest.pg.clone_worker_db(pool, 0) {
+                .Err(why) => { std.sys.Stdio.eprintln("btest clone: $why"); return 2 },
+                .Ok((_, clone)) => { url = clone; btest.progress.Live.clones(1) },
+            },
+        }
+    }
+    let var = find_flag(args, "--pg-env") ?? "TEST_POSTGRES_DSN"
+    let .Some(plain) = server_env(url, var) else { return 2 }
+    let env = std.sys.EnvMap.set(move plain, SERVER_LABEL, "$label|template=$hash") catch { std.Malformed { .. } => return 2 }
+    provide { std.sys.Env.Fixed(move env) } {
+        if args[0] == "pytest" { cmd_pytest_sql(inner, sql)? } else { cmd_run(inner)? }
+    }
+}
+
+fn capture_template(buffer: std.sync.Mutex<std.bytes.Bytes>, args: Vec<str>, migration: Migration) -> u8
+    needs { btest.progress.Live, std.sys.Clock, btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    provide { TemplateOutput(buffer) } { migrated_run(args, migration)? }
+}
+
+fn run_template(args: Vec<str>, move server: btest.pg_server.PgServer, path: str) -> u8
+    needs { btest.progress.Live, std.sys.Clock, btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    let started = std.sys.Clock.now()
+    let ready = server.ready_ms
+    let sql = match template_sql(server.dsn, path) {
+        .Ok(s) => s,
+        .Err(why) => { btest.pg_server.PgServer.stop(move server); std.sys.Stdio.eprintln("btest: $why"); return 2 },
+    }
+    let hash = btest.pg.template_digest(btest.graph.compute_migrations_hash(active_repo(args), ""), sql)
+    let buffer = std.sync.Mutex.new(std.bytes.Bytes.new())
+    let json = has_flag(args, "--json")
+    let migration = Migration { dsn: server.dsn.clone(), label: server.label.clone(), sql, hash: hash.clone() }
+    let result: Result<u8, std.sys.IoError> = try {
+        if json { capture_template(buffer, args, migration)? } else { migrated_run(args, migration)? }
+    }
+    let output = std.sync.Mutex.into_inner(move buffer)
+    let cleaned_up = btest.pg_server.PgServer.stop_checked(move server)
+    let code = result?
+    let receipt = TemplateReceipt { pg_template: "btest_tpl_${hash[0..12]}", template_hash: hash,
+        cloned_dbs: btest.progress.Live.cloned(), cleaned_up, elapsed_ms: ready + (std.sys.Clock.now() - started) / 1000000 }
+    let fields = std.json.encode(receipt)
+    if json {
+        let doc = btest.discover.decode_utf8_ascii_fallback(output.view_of()).trim()
+        if doc.starts_with("{") && doc.ends_with("}") && doc.len() > 2 {
+            std.sys.Stdio.write_out("${doc[0..(doc.len() - 1)]},${fields[1..fields.len()]}\n")?
+        } else { std.sys.Stdio.write_out("$fields\n")? }
+    } else { std.sys.Stdio.eprintln("btest postgres $fields") }
+    if cleaned_up { code } else { 3 }
+}
+
 // `btest pg compare`: arguments, the built-in SQL and the report. The comparison is in `pg_compare.blood`.
 
 /// SQL that both sides must answer the same way. It runs when no file is given.

@@ -1,0 +1,167 @@
+namespace btest
+
+@derive(Copy, std.Json)
+struct PhaseStats {
+    samples: u64 = 0
+    min_us: u64 = 0
+    p50_us: u64 = 0
+    p95_us: u64 = 0
+    max_us: u64 = 0
+    peak_rss_kb: u64 = 0
+}
+
+@derive(std.Json)
+struct Series {
+    mode: str
+    seed: u64
+    pass_iterations: u64 = 0
+    fail_iterations: u64 = 0
+    failing_iteration: u64 = 0
+    failing_seed: u64 = 0
+    rerun: str = ""
+    flaky_modules: Vec<str> = []
+    cold: PhaseStats = PhaseStats {}
+    warm: PhaseStats = PhaseStats {}
+    measured: PhaseStats = PhaseStats {}
+}
+
+fn phase_stats(times: Vec<u64>, peak: u64) -> PhaseStats {
+    if times.is_empty() { return PhaseStats {} }
+    let ordered = times.clone()
+    ordered.sort()
+    let n = ordered.len()
+    PhaseStats { samples: n, min_us: ordered[0], p50_us: ordered[(n - 1) / 2],
+        p95_us: ordered[(95 * n - 1) / 100], max_us: ordered[n - 1], peak_rss_kb: peak }
+}
+
+@overflow(wrap)
+fn iteration_seed(base: u64, offset: u64) -> u64 { base + offset }
+
+fn iteration_env(seed: u64, iteration: u64) -> Option<std.sys.EnvMap> needs { std.sys.Env } {
+    try {
+        let env = std.sys.EnvMap.set(std.sys.Env.snapshot(), "BTEST_SEED", "$seed")?
+        env = std.sys.EnvMap.set(move env, "PYTHONHASHSEED", "${seed % 4294967296}")?
+        env = std.sys.EnvMap.set(move env, "BTEST_ITERATION", "$iteration")?
+        .Some(move env)
+    } catch { std.Malformed { .. } => .None }
+}
+
+fn series_args(args: Vec<str>, bench: bool, path: str, scratch: str) -> Vec<str> {
+    let inner: Vec<str> = []
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        i += 1
+        if a == "--repeat" || a == "--warmup" || a == "--seed" || a == "--ledger" || (bench && a == "--cache-dir") {
+            i += 1
+            continue
+        }
+        if a != "--bench" && a != "--until-fail" && a != "--stress" { inner.push(a.clone()) }
+    }
+    inner.push("--ledger")
+    inner.push(path.clone())
+    if bench {
+        inner.push("--cache-dir")
+        inner.push(scratch.clone())
+    } else if !inner.contains("--no-cache") { inner.push("--no-cache") }
+    inner
+}
+
+fn series_rerun(args: Vec<str>) -> str {
+    let words: Vec<str> = ["btest"]
+    let secret = false
+    for a in args {
+        words.push(if secret { "'<DSN>'" } else { shell_word(a) })
+        secret = a == "--pg-dsn" || a == "--pg-url"
+    }
+    std.text.join(words, " ")
+}
+
+fn print_phase(name: str, p: PhaseStats) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if p.samples > 0 {
+        std.sys.Stdio.write_out("$name samples=${p.samples} min_us=${p.min_us} p50_us=${p.p50_us} p95_us=${p.p95_us} max_us=${p.max_us} peak_rss_kb=${p.peak_rss_kb}\n")?
+    }
+}
+
+// One supervised run owns the wall deadline, the process tree and the slot
+// tracker. Joining the module pool is the barrier between stress iterations.
+fn run_series(args: Vec<str>, state: std.sync.Mutex<btest.progress.State>) -> u8
+    needs { btest.progress.Live, std.sys.Clock, btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    let bench = has_flag(args, "--bench")
+    let stress = has_flag(args, "--stress")
+    let base = parse_u64_default(find_flag(args, "--seed") ?? "0", 0)
+    if !bench && !stress && !has_flag(args, "--repeat") {
+        let .Some(env) = iteration_env(base, 1) else { return 2 }
+        let inner = args.clone()
+        if !has_flag(args, "--no-cache") { inner.push("--no-cache") }
+        provide { std.sys.Env.Fixed(move env) } { return run_entry(inner)? }
+    }
+    let n = parse_u64_default(find_flag(args, "--repeat") ?? "", if bench { 5 } else if stress { 10 } else { 1 })
+    let warmup = parse_u64_default(find_flag(args, "--warmup") ?? "0", 0)
+    let extra = if bench { 1 + warmup } else { 0u64 }
+    let report = Series { mode: if bench { "bench" } else if stress { "stress" } else { "repeat" }, seed: base }
+    let times: Vec<u64> = []
+    let peak = 0u64
+    let green = Set.new<str>()
+    let failed = Set.new<str>()
+    let tmp = std.r#test.TempDir.with_prefix("btest-series-")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let status = 0u8
+    let json = has_flag(args, "--json")
+    for offset in 0u64..(n + extra) {
+        if btest.progress.Live.cancelled() { return 3 }
+        let iteration = offset + 1
+        let seed = if bench { base } else { iteration_seed(base, offset) }
+        let .Some(env) = iteration_env(seed, iteration) else { return 2 }
+        let path = std.path.join(tmp.path(), "$iteration.json")
+        let inner = series_args(args, bench, path, tmp.path())
+        state.with { mut s => s.peak_kb = 0; s.passed = 0; s.failed = 0; s.active.clear() }
+        let start = std.sys.Clock.now()
+        let code = provide { std.sys.Env.Fixed(move env) } {
+            if json { provide { PreviewOnly } { run_entry(inner)? } } else { run_entry(inner)? }
+        }
+        let elapsed = (std.sys.Clock.now() - start) / 1000
+        if code > 1 { return code }
+        let .Some(ledger) = read_ledger(path) else {
+            std.sys.Stdio.eprintln("btest: iteration $iteration did not produce a complete ledger")
+            return 3
+        }
+        if find_flag(args, "--ledger") is .Some(dest) { std.sys.write_text(dest, std.json.encode(ledger))? }
+        let rss = ledger.peak_rss_kb + state.with { mut s => s.peak_kb }
+        if bench && offset == 0 { report.cold = phase_stats([elapsed], rss) }
+        if offset >= extra { times.push(elapsed); peak = std.num.max(peak, rss) }
+        if code == 0 && bench && offset > 0 && offset < extra { continue }
+        for r in ledger.results {
+            if r.ok { let _ = green.insert(r.module.clone()) } else { let _ = failed.insert(r.module.clone()) }
+        }
+        if code == 0 { report.pass_iterations += 1; continue }
+        status = 1
+        report.fail_iterations += 1
+        if report.failing_iteration == 0 {
+            report.failing_iteration = iteration
+            report.failing_seed = seed
+            report.rerun = series_rerun(args)
+            std.sys.Stdio.eprintln("btest: failing iteration $iteration seed=$seed\nrerun: ${report.rerun}")
+        }
+        if has_flag(args, "--until-fail") { break }
+    }
+    for name in failed.items_view() { if green.contains(name) { report.flaky_modules.push(name.clone()) } }
+    report.flaky_modules.sort()
+    if bench { report.warm = phase_stats(times, peak) } else { report.measured = phase_stats(times, peak) }
+    if json { std.sys.Stdio.write_out("${std.json.encode(report)}\n")? }
+    else {
+        std.sys.Stdio.write_out("${report.mode} pass_iterations=${report.pass_iterations} fail_iterations=${report.fail_iterations} flaky_modules=${std.json.encode(report.flaky_modules)}\n")?
+        print_phase("cold", report.cold)?
+        print_phase("warm", report.warm)?
+        print_phase(report.mode, report.measured)?
+    }
+    status
+}
+
+test "repeat wraps the public seed and benchmark uses nearest ranks" {
+    assert iteration_seed(std.u64.MAX, 1) == 0
+    let p = phase_stats([8, 2, 4, 6], 100)
+    assert p.min_us == 2 && p.p50_us == 4 && p.p95_us == 8 && p.max_us == 8
+    assert p.peak_rss_kb == 100
+}

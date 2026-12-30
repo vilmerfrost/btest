@@ -419,6 +419,9 @@ fn cmd_discover(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Fs, std.s
     let platform = selected_platform(args)
     let as_json = has_flag(args, "--json")
     let serial = has_flag(args, "--serial")
+    if has_flag(args, "--vitest") || has_flag(args, "--blood-pkg") {
+        return discover_external(args, repo)?
+    }
 
     let t0 = btest.shim.Shim.now_ns()
     let report = if serial {
@@ -1056,7 +1059,8 @@ struct CmdRunExecAcc {
     chaos_max_virt_ms: u64
 }
 
-priv fn cmd_run_blood_passthrough(
+priv fn cmd_run_external(
+    args: Vec<str>,
     blood_target: str,
     platform: str,
     filter: str,
@@ -1070,7 +1074,11 @@ priv fn cmd_run_blood_passthrough(
     let os_fp = btest.shim.get_os_fingerprint()
     btest.progress.Live.plan(1)
     btest.progress.Live.start(blood_target)
-    let b_res = btest.blood_runner.run_blood_package(
+    let vitest = has_flag(args, "--vitest")
+    let engine = if vitest { "vitest" } else { "blood" }
+    let limits = budget(args)
+    let compact = has_flag(args, "--compact")
+    let b_res = if vitest { run_vitest(blood_target, limits.jobs, no_cache) } else { btest.blood_runner.run_blood_package(
         blood_target,
         btest.blood_runner.BloodRunOpts {
             filter: filter.clone(),
@@ -1078,10 +1086,10 @@ priv fn cmd_run_blood_passthrough(
             verbose,
             as_json,
         }
-    )?
+    )? }
     match b_res {
         .Err(msg) => {
-            std.sys.Stdio.eprintln("btest: blood package run failed: $msg")
+            std.sys.Stdio.eprintln("btest: $engine run failed: $msg")
             1
         }
         .Ok((summary, exec_us)) => {
@@ -1091,9 +1099,9 @@ priv fn cmd_run_blood_passthrough(
                 schema: "btest.dod_ledger_detail.v1",
                 repo: blood_target.clone(),
                 platform: platform.clone(),
-                engine: "blood",
+                engine: engine.clone(), budget: limits,
                 darwin_only: false,
-                jobs: 1,
+                jobs: if vitest { limits.jobs } else { 1 },
                 python_version: summary.blood_version.clone(),
                 os_fingerprint: os_fp,
                 discover_us: 0,
@@ -1134,18 +1142,22 @@ priv fn cmd_run_blood_passthrough(
             }
             let top = Slowest { limit: slowest }
             rank_ledger(mut top, ledger)
+            if !summary.ok {
+                emit_failure_report(out_mode(args), ledger.results, counts_text(ledger), series_rerun(args))
+            }
             if as_json {
-                write_json_report(mut ledger, false, top)?
+                write_json_report(mut ledger, compact, top)?
             } else {
-                std.sys.Stdio.write_out(
+                std.sys.Stdio.write_out("btest run (engine=$engine) — ran ${ledger.results.len()} of ${ledger.modules_total} requested modules\n${tests_line(ledger)}\n")?
+                if compact { std.sys.Stdio.write_out(elapsed_line(total_us, engine))? }
+                else if !vitest {
+                    std.sys.Stdio.write_out(
                     "btest run (blood-pkg, ${ledger.python_version}, engine=blood) — ${ledger.modules_total} namespaces (executed=${ledger.modules_executed}, cached=${ledger.modules_cached})\n"
-                )?
-                std.sys.Stdio.write_out(
-                    "  tests: pass=${ledger.tests_passed}  fail=${ledger.tests_failed}  error=${ledger.tests_errors}  skip=${ledger.tests_skipped}\n"
                 )?
                 std.sys.Stdio.write_out(
                     "  time:  exec=${exec_us / 1000}.${(exec_us % 1000) / 10}ms  total=${total_us / 1000}.${(total_us % 1000) / 10}ms  rss=${peak_rss / 1024}MB\n"
                 )?
+                }
             }
             emit_slowest(top)
             if summary.ok { 0 } else { 1 }
@@ -1353,7 +1365,7 @@ priv fn stock_pytest_argv(prefix: Vec<str>, args: Vec<str>) -> Vec<str> {
         let own = name.starts_with("-") && !STOCK_PYTEST_FLAGS.split(" ").contains(name)
         let spec: Option<str> = .None
         if own {
-            for line in "${flag_table("pytest")}\n${flag_table("shard")}".lines() {
+            for line in "${flag_table("pytest")}\n${flag_table("shard")}\n--vitest | project runner".lines() {
                 let (names, arg, _) = parse_flag_line(line)
                 if names.contains(name) { spec = .Some(arg) }
             }
@@ -1563,6 +1575,8 @@ fn bpy_slots(repo: str, units: [WorkUnit], ids: [u64], next: std.sync.Atomic<u64
         if slot >= ids.len() { break }
         let idx = ids[slot]
         let u = units[idx]
+        if !btest.progress.acquire_slot() { break }
+        defer btest.progress.Live.release()
         btest.progress.Live.start(u.name)
         let outcome = watched_vm(mut workers, VmCall { module: .Some(btest.bpy.BpyRunRequest {
             selection: u.filter.selection.clone(),
@@ -2600,6 +2614,16 @@ fn cmd_run(args: Vec<str>) -> u8 needs { btest.progress.Live, std.sys.Clock, bte
     // The kill switch comes before every check of an engine: stock Python needs none of them.
     if (std.sys.Env.var("BTEST_OFF") ?? "") == "1" { return run_btest_off_unittest(repo, requested, test_selection(args)) }
     let no_cache = has_flag(args, "--no-cache")
+    if has_flag(args, "--vitest") {
+        if has_flag(args, "--plan") || has_flag(args, "--max-modules") || has_flag(args, "--explain-jobs") {
+            let entries = vitest_files(repo)?
+            let pairs: Vec<(str, str)> = []
+            for name in entries { pairs.push((name.clone(), name.clone())) }
+            if preflight(args, repo, pairs, "vitest", Map.new<str, f64>(), Set.new<str>())? is .Some(code) { return code }
+        }
+        let mode = out_mode(args)
+        return cmd_run_external(args, repo, platform, "", no_cache, mode.verbose, mode.as_json, find_flag(args, "--ledger") ?? "", mode.slowest)?
+    }
     let no_vexec = has_flag(args, "--no-vexec")
     let no_network = has_flag(args, "--no-network")
     let isolate_home = has_flag(args, "--isolate-home")
@@ -2672,7 +2696,7 @@ fn cmd_run(args: Vec<str>) -> u8 needs { btest.progress.Live, std.sys.Clock, bte
         if select.active() { std.sys.Stdio.eprintln("btest run: -k and -x need Python modules"); return 2 }
         if time_scale > 1 { std.sys.Stdio.eprintln("btest run: --time-scale has no effect on Blood tests; they run in real time") }
         if preflight(args, repo, [(blood_target.clone(), "package.blood")], "blood", Map.new<str, f64>(), Set.new<str>())? is .Some(code) { return code }
-        return cmd_run_blood_passthrough(blood_target, platform, filter, no_cache, verbose, as_json, ledger_path, out.slowest)?
+        return cmd_run_external(args, blood_target, platform, filter, no_cache, verbose, as_json, ledger_path, out.slowest)?
     }
 
     let shard_opt: Option<(u64, u64)> = if shard_raw.is_empty() {
@@ -3971,6 +3995,8 @@ priv fn pytest_worker_loop(
         let slot = next_slot.fetch_add(1u64, std.sync.Ordering.AcqRel)
         if slot >= items.len() { break }
         let item = items[slot]
+        if !btest.progress.acquire_slot() { break }
+        defer btest.progress.Live.release()
         btest.progress.Live.start(item.label)
 
         if cfg.tx_rollback && cfg.pg_pool_flag && !worker_dsn.is_empty() && cfg.requested_engine != btest.engine.EngineKind.Embed {
@@ -4493,6 +4519,8 @@ priv fn execute_pytest_units(
             return 1
         }
 
+        let isolated = pool_mtx.with { opt => if opt is .Some(pool) { pool.cloned_count } else { 0u64 } }
+        btest.progress.Live.clones(worker_db_names.len() + isolated)
         // Drop persistent worker DBs cleanly after all workers have closed their pooled PgConns
         for wdb in worker_db_names {
             pytest_drop_db_locked(pool_mtx, wdb)
@@ -4865,6 +4893,10 @@ fn cmd_shard(args: Vec<str>) -> u8 needs { btest.progress.Live, std.sys.Clock, b
 }
 
 fn cmd_pytest(args: Vec<str>) -> u8 needs { btest.progress.Live, std.sys.Clock, btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    cmd_pytest_sql(args, "")?
+}
+
+fn cmd_pytest_sql(args: Vec<str>, template: str) -> u8 needs { btest.progress.Live, std.sys.Clock, btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let repo_flag = find_flag(args, "--repo") ?? ""
     // A venv with pytest gives btest a correct stock fallback, so the default engine may use it.
     let has_venv_pytest = btest.python_env.venv_has_pytest(std.sys.Env.var("BTEST_PYTHON") ?? "")
@@ -4881,7 +4913,7 @@ fn cmd_pytest(args: Vec<str>) -> u8 needs { btest.progress.Live, std.sys.Clock, 
     let migrations_dir = find_flag(args, "--migrations-dir") ?? ""
     let pg_image_digest = find_flag(args, "--pg-image-digest") ?? ""
     let pg_template_name = find_flag(args, "--pg-template-name") ?? ""
-    let pg_init_sql = find_flag(args, "--pg-init-sql") ?? ""
+    let pg_init_sql = if template.is_empty() { find_flag(args, "--pg-init-sql") ?? "" } else { template.clone() }
     let no_cache = has_flag(args, "--no-cache")
     let no_conftest = has_flag(args, "--noconftest") || has_flag(args, "--no-conftest")
     let strict_blood = has_flag(args, "--no-fallback") || has_flag(args, "--strict-blood")
@@ -5381,6 +5413,7 @@ fn measured_cli(move args: Vec<str>, help: Option<str>, out: std.sync.Atomic<u64
             return cmd_discover(args)?
         }
         if sub == "status" { return status_command(args)? }
+        if sub == "diff-runs" { return cmd_diff_runs(args)? }
         if sub == "merge-ledgers" { return cmd_merge_ledgers(args)? }
         if sub == "affected" { return cmd_affected(args)? }
         if sub == "pg" { return cmd_pg(args)? }

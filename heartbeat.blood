@@ -3,6 +3,12 @@ namespace btest.progress
 // Report only terminal module outcomes. Provisional VM results and split parts
 // can leave the active set without incrementing either counter.
 pub shareable service Live default Quiet {
+    fn clones(count: u64)
+    fn cloned() -> u64
+    fn cancelled() -> bool
+    fn acquire() -> bool
+    fn release()
+    fn window(maximum: u64) -> u64
     fn plan(total: u64)
     fn start(name: str)
     fn leave(name: str)
@@ -10,6 +16,12 @@ pub shareable service Live default Quiet {
 }
 
 pub layer Quiet: Live {
+    fn clones(_count: u64) {}
+    fn cloned() -> u64 { 0 }
+    fn cancelled() -> bool { false }
+    fn acquire() -> bool { true }
+    fn release() {}
+    fn window(maximum: u64) -> u64 { maximum }
     fn plan(_total: u64) {}
     fn start(_name: str) {}
     fn leave(_name: str) {}
@@ -17,6 +29,15 @@ pub layer Quiet: Live {
 }
 
 pub struct State {
+    slots: u64 = std.u64.MAX
+    // Increase the initial window only after a worker footprint is visible.
+    ramp: u64 = 2
+    leased: u64 = 0
+    databases: u64 = 0
+    automatic: bool = false
+    pressure: bool = false
+    peak_kb: u64 = 0
+    refused: bool = false
     total: u64 = 0
     passed: u64 = 0
     failed: u64 = 0
@@ -32,7 +53,37 @@ fn remove_active(mut state: State, name: str) {
     }
 }
 
+// Hold a permit only while a worker executes. Never block the thread draining a result pipe.
+pub fn acquire_slot() -> bool needs { Live } {
+    if Live.acquire() { return true }
+    let pause = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move pause)
+    while !Live.acquire() {
+        if Live.cancelled() { return false }
+        let _ = pause.wait_timeout(10000000)
+    }
+    true
+}
+
 pub layer Track(state: std.sync.Mutex<State>): Live {
+    fn clones(count: u64) { state.with { mut s => s.databases = count } }
+    fn cloned() -> u64 { state.with { mut s => s.databases } }
+    fn cancelled() -> bool { state.with { mut s => s.refused } }
+    fn acquire() -> bool {
+        state.with { mut s =>
+            let slots = if s.automatic { std.num.min(s.slots, s.ramp) } else { s.slots }
+            let allowed = !s.refused && (s.leased == 0 || (!s.pressure && s.leased < slots))
+            if allowed { s.leased += 1 }
+            allowed
+        }
+    }
+    fn release() { state.with { mut s => s.leased -= 1 } }
+    fn window(maximum: u64) -> u64 {
+        state.with { mut s =>
+            if s.refused { 0u64 } else if s.pressure { 1u64 }
+            else if s.automatic { std.num.min(std.num.min(s.slots, s.ramp), maximum) } else { maximum }
+        }
+    }
     fn plan(total: u64) { state.with { mut s => s.total = total } }
     fn start(name: str) { state.with { mut s => s.active.push(name.clone()) } }
     fn leave(name: str) { state.with { mut s => remove_active(mut s, name) } }

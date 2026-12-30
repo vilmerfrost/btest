@@ -1,0 +1,147 @@
+namespace btest
+
+// Planning must not evaluate a project's configuration or import test code.
+fn vitest_files(repo: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let todo: Vec<str> = [""]
+    let out: Vec<str> = []
+    let i = 0u64
+    while i < todo.len() {
+        let dir = todo[i].clone()
+        i += 1
+        for e in std.sys.Fs.list(std.path.join(repo, dir))? {
+            if e.name.starts_with(".") { continue }
+            let rel = if dir.is_empty() { e.name.clone() } else { "$dir/${e.name}" }
+            if e.kind == .Dir {
+                let ignored: Vec<str> = ["node_modules", "dist", "build", "coverage", "target"]
+                if !ignored.contains(e.name) { todo.push(rel) }
+                continue
+            }
+            if e.kind != .File { continue }
+            for ext in ["js", "ts", "jsx", "tsx", "mjs", "mts", "cjs", "cts"] {
+                if rel.ends_with(".test.$ext") || rel.ends_with(".spec.$ext") { out.push(rel.clone()); break }
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+@derive(std.Json)
+struct ExternalDiscovery { repo: str, engine: str, modules: Vec<str> }
+
+fn discover_external(args: Vec<str>, repo: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let pkg = find_flag(args, "--blood-pkg") ?? ""
+    let vitest = has_flag(args, "--vitest")
+    if !vitest && !btest.blood_runner.is_blood_package_dir(pkg) {
+        std.sys.Stdio.eprintln("btest discover: invalid --blood-pkg $pkg")
+        return 2
+    }
+    let report = ExternalDiscovery {
+        repo: if vitest { repo.clone() } else { pkg.clone() },
+        engine: if vitest { "vitest" } else { "blood" },
+        modules: if vitest { vitest_files(repo)? } else { [std.path.join(pkg, "package.blood")] },
+    }
+    if has_flag(args, "--json") { std.sys.Stdio.write_out("${std.json.encode(report)}\n")? }
+    else { for file in report.modules { std.sys.Stdio.write_out("${report.engine}  $file\n")? } }
+    0
+}
+
+@derive(std.Json)
+struct VitestAssertion {
+    fullName: str
+    status: str
+    duration: Option<f64> = .None
+    failureMessages: Vec<str> = []
+}
+
+@derive(std.Json)
+struct VitestFile {
+    name: str
+    status: str
+    message: str = ""
+    startTime: f64 = 0.0
+    endTime: f64 = 0.0
+    assertionResults: Vec<VitestAssertion>
+}
+
+@derive(std.Json)
+struct VitestReport { success: bool, testResults: Vec<VitestFile> }
+
+fn vitest_us(ms: f64) -> u64 {
+    if ms > 0.0 && ms < 1.0e12 { (ms * 1000.0).to_u64() } else { 0 }
+}
+
+fn vitest_result(root: str, file: VitestFile) -> btest.py_embed.ModuleRunResult {
+    let name = if file.name.starts_with("$root/") { file.name[(root.len() + 1)..file.name.len()].clone() } else { file.name.clone() }
+    let r = btest.py_embed.ModuleRunResult {
+        module: name.clone(), ok: true, passed: 0, failed: 0, errors: 0, skipped: 0,
+        duration_us: vitest_us(file.endTime - file.startTime), path_mutated: false, sigaction_leaked: false,
+        vexec_inproc: 0, vexec_real: 0, vexec_python_real: 0, vexec_sandbox_pool_hits: 0,
+        cached_pass: false, cache_key: "", invalidated_by: [], tests: [],
+    }
+    let elapsed = 0u64
+    for a in file.assertionResults {
+        let status = match a.status {
+            "passed" => { r.passed += 1; "pass" },
+            "failed" => { r.failed += 1; "fail" },
+            "pending" | "skipped" | "todo" | "disabled" => { r.skipped += 1; "skip" },
+            _ => { r.errors += 1; "error" },
+        }
+        let duration_us = vitest_us(a.duration ?? 0.0)
+        elapsed += duration_us
+        r.tests.push(btest.py_embed.TestCaseOutcome { id: "$name::${a.fullName.trim()}", status,
+            duration_us, detail: std.text.join(a.failureMessages, "\n") })
+    }
+    if r.duration_us == 0 { r.duration_us = elapsed }
+    if file.status != "passed" && file.status != "pending" && file.status != "skipped" && r.failed + r.errors == 0 {
+        r.errors += 1
+        r.tests.push(btest.py_embed.TestCaseOutcome { id: name, status: "error", duration_us: 0, detail: file.message.clone() })
+    }
+    r.ok = r.failed + r.errors == 0
+    r
+}
+
+fn run_vitest(repo: str, jobs: u64, fresh: bool) -> Result<(btest.blood_runner.BloodPkgRunSummary, u64), str>
+    needs { std.sys.Env, std.sys.Process, btest.shim.Shim } {
+    let root = btest.shim.get_realpath(repo)
+    let argv: Vec<str> = [std.path.join(root, "node_modules/.bin/vitest"), "run", "--reporter=json", "--maxWorkers=$jobs"]
+    if fresh { argv.push("--no-cache") }
+    let cmd = std.sys.argv_command(argv)
+    cmd.cwd = root.clone()
+    cmd.stdout = .Capture
+    cmd.env = .Some(child_vars())
+    cmd.timeout_ns = module_budget()
+    let start = btest.shim.Shim.now_ns()
+    let out = std.sys.Process.run_status(cmd) catch { e => return .Err("node_modules/.bin/vitest: ${e.kind.message()}") }
+    let elapsed = ((btest.shim.Shim.now_ns() - start) / 1000).to_u64()
+    let report = std.json.decode<VitestReport>(out.stdout) catch {
+        e => return .Err("invalid Vitest JSON at byte ${e.at}, expected ${e.expected}: ${out.stderr.trim()}")
+    }
+    if report.testResults.is_empty() { return .Err("Vitest reported no files") }
+    let ok = report.success && out.status == (std.sys.Exit.Code { code: 0 })
+    let s = btest.blood_runner.BloodPkgRunSummary {
+        results: [], modules_total: report.testResults.len(), modules_cached: 0, modules_executed: report.testResults.len(),
+        tests_passed: 0, tests_failed: 0, tests_errors: 0, tests_skipped: 0, ok, blood_version: "",
+    }
+    for file in report.testResults {
+        let r = vitest_result(root, file)
+        s.ok = s.ok && r.ok
+        s.tests_passed += r.passed
+        s.tests_failed += r.failed
+        s.tests_errors += r.errors
+        s.tests_skipped += r.skipped
+        s.results.push(move r)
+    }
+    if !ok && s.tests_failed + s.tests_errors == 0 {
+        s.tests_errors += 1
+        s.results[0].ok = false
+        s.results[0].errors += 1
+        s.results[0].tests.push(btest.py_embed.TestCaseOutcome { id: "vitest::runner", status: "error", duration_us: 0, detail: out.stderr })
+    }
+    .Ok((s, elapsed))
+}
+
+test "Vitest collection errors cannot turn green" {
+    let r = vitest_result("/project", VitestFile { name: "/project/a.test.ts", status: "failed", message: "import failed", assertionResults: [] })
+    assert !r.ok && r.errors == 1 && r.module == "a.test.ts"
+}

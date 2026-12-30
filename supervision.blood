@@ -129,6 +129,55 @@ test "pool protects the runner, shared groups and unrelated processes" {
     assert descendants("bad row\n1 10 1 180\n13 10 13 1\n", 10, 90).groups.is_empty()
 }
 
+// The monitor supplies the clock and the descendant sample. Tests can replay bursts without sleeping.
+fn fleet_sample(mut s: btest.progress.State, kb: u64, limit: u64, remaining: u64) -> u8 {
+    s.peak_kb = std.num.max(s.peak_kb, kb)
+    s.pressure = s.automatic && kb * 10 >= limit * 7
+    if s.automatic && kb > 0 {
+        let active = std.num.max(s.leased, s.active.len())
+        if s.pressure { s.ramp = 1 }
+        else if active > 0 {
+            let footprint = std.num.max(1u64, kb / active)
+            let capacity = std.num.max(1u64, (limit * 7 / 10) / footprint)
+            s.ramp = std.num.min(s.slots, std.num.min(capacity, s.ramp + 1))
+        }
+    }
+    let code = if kb > limit { 3u8 } else if remaining == 0 { 124u8 } else { 0u8 }
+    if code != 0 { s.refused = true }
+    code
+}
+
+pub fn pressure_regression() -> bool {
+    let state = std.sync.Mutex.new(btest.progress.State { slots: 4, automatic: true })
+    defer { let _ = std.sync.Mutex.into_inner(move state) }
+    exercise_pressure(state)
+}
+
+fn exercise_pressure(state: std.sync.Mutex<btest.progress.State>) -> bool {
+    provide { btest.progress.Track(state) } {
+        if !btest.progress.Live.acquire() { return false }
+        let code = state.with { mut s => fleet_sample(mut s, 360 * 1024, 500 * 1024, 1) }
+        if code != 0 || btest.progress.Live.acquire() || btest.progress.Live.window(4) != 1 { return false }
+        let clear = state.with { mut s => fleet_sample(mut s, 150 * 1024, 500 * 1024, 1) }
+        if clear != 0 || !btest.progress.Live.acquire() { return false }
+        btest.progress.Live.release()
+        btest.progress.Live.release()
+        let stop = state.with { mut s => fleet_sample(mut s, 150 * 1024, 60 * 1024, 1) }
+        stop == 3 && !btest.progress.Live.acquire()
+    }
+}
+
+test "fleet sample throttles auto and preserves hard RSS and clock failures" {
+    assert pressure_regression()
+    let s = btest.progress.State { automatic: true }
+    assert fleet_sample(mut s, 350, 500, 10) == 0 && s.pressure
+    assert fleet_sample(mut s, 349, 500, 1) == 0 && !s.pressure
+    assert fleet_sample(mut s, 349, 500, 0) == 124
+    s.automatic = false
+    assert fleet_sample(mut s, 450, 500, 1) == 0 && !s.pressure
+    assert fleet_sample(mut s, 501, 500, 1) == 3 && s.peak_kb == 501
+}
+
 fn monitor_run(args: Vec<str>, state: std.sync.Mutex<btest.progress.State>, done: std.sync.WaitFlag)
     -> u8 needs { std.sys.Env, std.sys.Clock, btest.shim.Shim, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
     let start = std.sys.Clock.now()
@@ -146,15 +195,18 @@ fn monitor_run(args: Vec<str>, state: std.sync.Mutex<btest.progress.State>, done
             if current is .Some(h) && h.pid == pid { let _removed: Option<()> = try std.sys.Fs.remove(path) }
         }
     }
-    while !done.wait_timeout(std.num.min(250000000u64, std.num.max(10000000u64, run_remaining()))) {
+    let interval = if explicit_jobs(args) == 0 { 50000000u64 } else { 250000000u64 }
+    while !done.wait_timeout(std.num.min(interval, std.num.max(10000000u64, run_remaining()))) {
         let elapsed_ms = (std.sys.Clock.now() - start) / 1000000
         let pool = pool_sample()
         let pool_rss_kb = pool.kb
-        if refusal == 0 && pool_rss_kb > limit {
+        let remaining = run_remaining()
+        let code = state.with { mut s => fleet_sample(mut s, pool_rss_kb, limit, remaining) }
+        if refusal == 0 && code == 3 {
             refusal = 3
             std.sys.Stdio.eprintln("btest: worker pool RSS $pool_rss_kb KiB exceeds --max-pool-rss-mb ${pool_mb(args)}")
         }
-        if refusal == 0 && run_remaining() == 0 { refusal = 124 }
+        if refusal == 0 { refusal = code }
         if refusal != 0 { stop_pool(pool) }
         let (line, active, completed, total) = btest.progress.sample(state, elapsed_ms / 100)
         let rss_kb = btest.shim.Shim.peak_rss_kb()

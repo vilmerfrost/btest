@@ -112,6 +112,36 @@ fn count_triple_quotes_outside_comments(line: str, active_delim: u8) -> u8 {
     cur
 }
 
+// Extract from these exact bytes for both the worktree and Git blobs. A
+// checkout-wide snapshot could refer to a different revision or dirty file.
+pub fn indexed_symbols(path: str, bytes: [u8], text: str, sha: str) -> PyModuleSymbols {
+    let parsed = parse_python_symbols(text, sha)
+    if parsed.symbol_hashes.is_empty() || parsed.has_dynamic_access { return parsed }
+    let facts = bsafe.index.extract_file_facts(path, bytes, bytes.len(), 0)
+    let .Some(index) = facts else { parsed.has_dynamic_access = true; return parsed }
+    // A name can also escape as a value, so keep conservative identifier
+    // references alongside calls. Unknown callers become module roots.
+    let callers = Map.new<str, str>()
+    for symbol in index.symbols {
+        if parsed.symbol_hashes.contains(symbol.name) { callers.insert(symbol.qualified_name.clone(), symbol.name.clone()) }
+    }
+    for edge in index.calls {
+        if !parsed.symbol_hashes.contains(edge.callee_name) { continue }
+        if callers.lookup(edge.caller_sym) is .Some(name) {
+            let refs = parsed.symbol_refs.remove(name) ?? []
+            if !refs.contains(edge.callee_name) { refs.push(edge.callee_name.clone()) }
+            parsed.symbol_refs.insert(name, refs)
+        } else if !parsed.body_refs.contains(edge.callee_name) {
+            parsed.body_refs.push(edge.callee_name.clone())
+        }
+    }
+    let closure = expand_symbol_closure(parsed.body_refs, parsed.symbol_refs)
+    let body = parsed.module_body_sha256.clone()
+    for name in closure { body.push("\0$name=${parsed.symbol_hashes.lookup(name) ?? ""}") }
+    parsed.module_body_sha256 = btest.graph.sha256_hex_str(body)
+    parsed
+}
+
 pub fn parse_python_symbols(text: str, file_sha256: str) -> PyModuleSymbols {
     let lines = text.split("\n")
     let n = lines.len()
@@ -131,14 +161,21 @@ pub fn parse_python_symbols(text: str, file_sha256: str) -> PyModuleSymbols {
         } else if !st.names.is_empty() { from_imports.push((st.module.clone(), st.names.clone())) }
     }
     let has_dynamic = false
+    let all_idents = Set.new<str>()
 
     let i: u64 = 0
     while i < n {
         let line = lines[i]
         let t = line.trim()
 
+        if triple_delim == 0u8 && t.starts_with("#") && !t.contains("coding") {
+            i += 1
+            continue
+        }
+        for id in scan_identifiers(line).items_view() { let _ = all_idents.insert(id.clone()) }
         if triple_delim == 0u8 {
             if t.contains("importlib") || t.contains("__import__") || t.contains("getattr(")
+                || t.contains("globals(") || t.contains("locals(") || t.contains("__getattr__")
                 || t.contains("vars(") || t.contains(".__dict__") || t.contains("exec(") || t.contains("eval(") {
                 has_dynamic = true
             }
@@ -262,7 +299,7 @@ pub fn parse_python_symbols(text: str, file_sha256: str) -> PyModuleSymbols {
     }
     let module_body_sha256 = std.enc.hex_32(body_hasher.finish())
 
-    let all_idents = scan_identifiers(text)
+
 
     PyModuleSymbols {
         file_sha256: file_sha256.clone(),
