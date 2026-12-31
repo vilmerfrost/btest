@@ -77,10 +77,132 @@ fn reachability47(base: T45) -> Result<(), str> needs { std.sys.Fs, std.sys.Proc
     t45_write(c, [("helper.py", "# comment\n${original.replace("return 2", "return 3")}")])?
     if t45_all(c, [
         s45(["affected", "--explain"], 0, ["unreachable symbols", "dead"]),
-        s45(["run"], 0, ["(from cache)"]),
+        s45(["run"], 0, ["pass=1", "!(from cache)"]),
     ])? is .Err(m) { return .Err(m) }
     t45_write(c, [("helper.py", original.replace("return 7", "return 6"))])?
     t45_all(c, [s45(["affected", "--explain"], 0, ["helper.py", "used"]), s45(["run"], 1, ["fail=1"])])?
+}
+
+// A source reader can observe even a comment. A continued string also changes
+// the module value, so both comparison and ordinary cache lookup must see it.
+priv fn source47(base: T45, inspect: bool, changed: bool) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let c = t45_case(base, if inspect { "inspect" } else if changed { "changed" } else { "color" })?
+    let src = if inspect { "def actual():\n    # done\n    return 7\n" } else { "COLOR = \"x\\\n#fff\"\n" }
+    let check = if inspect { "self.assertNotIn('TODO', inspect.getsource(h.actual))" } else { "self.assertEqual(h.COLOR, 'x#fff')" }
+    t45_write(c, [("h.py", src.clone()), ("tests/test_source.py",
+        "import unittest, inspect, h\nclass Source(unittest.TestCase):\n    def test_source(self): $check\n")])?
+    if !t45_git(c, ["."])? { return .Err("cannot commit source fixture") }
+    let run: Vec<str> = ["run", "--engine", "embed"]
+    if t45_all(c, [s45(run, 0, ["pass=1"]), s45(run, 0, ["(from cache)"])])? is .Err(m) { return .Err(m) }
+    t45_write(c, [("h.py", src.replace("done", "TODO").replace("#fff", "#000"))])?
+    if changed { run.push("--changed-from"); run.push("HEAD") }
+    t45_all(c, [s45(run, 1, ["fail=1", "!(from cache)"])])?
+}
+
+fn last47(base: T45, flag: str, count: u64) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let c = t45_case(base, "last$flag")?
+    t45_write(c, [
+        ("tests/test_flaky.py", r#"import os, unittest
+class T(unittest.TestCase):
+    def test_flaky(self):
+        self.assertNotIn(os.environ.get('BTEST_ITERATION', '0'), ('0', '2'))
+    def test_other(self):
+        self.assertNotIn('BTEST_ITERATION', os.environ)
+"#),
+        ("tests/test_extra.py", "import os, unittest\nclass Extra(unittest.TestCase):\n    def test_extra(self): self.assertNotIn('BTEST_ITERATION', os.environ)\n"),
+    ])?
+    t45_all(c, [
+        s45(["run", "--engine", "embed"], 1, ["pass=2", "fail=1"]),
+        s45(["run", "--engine", "embed", flag.clone(), "--repeat", "$count", "--json"], 1,
+            ["\"pass_iterations\":${count - 1}", r#""fail_iterations":1"#, r#""failing_iteration":2"#,
+             r#""flaky_modules":["test_flaky"]"#, "\"samples\":$count", "!no matching failures", "!all selected tests run"]),
+    ])?
+}
+
+// Run the printed command from the original directory after all scratch files are gone.
+fn replay47(base: T45) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let c = t45_case(base, "replay")?
+    t45_write(c, [("tests/test_red.py",
+        "import os, unittest\nclass T(unittest.TestCase):\n    def test_red(self): self.assertNotEqual(os.environ.get('BTEST_SEED'), '1')\n")])?
+    let cmd = std.sys.argv_command([c.exe.clone(), "run", "--engine", "embed", "--repeat", "3", "--cache-dir", c.cache.clone()])
+    cmd.cwd = c.repo.clone()
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let out = std.sys.Process.run_status(cmd)?
+    let replay = ""
+    for line in "${out.stdout}\n${out.stderr}".lines() {
+        if !line.starts_with("rerun: ") { continue }
+        if !line.starts_with("rerun: btest ") || line.contains("btest-series-") || !line.contains("--seed ") || !replay.is_empty() {
+            return .Err("bad series rerun: $line")
+        }
+        replay = line["rerun: btest ".len()..line.len()].clone()
+    }
+    if replay.is_empty() || out.status != (std.sys.Exit.Code { code: 1 }) { return .Err("missing red replay: ${out.stderr}") }
+    let retry = std.sys.argv_command(["sh", "-c", "exec \"$$1\" $replay", "replay", c.exe.clone()])
+    retry.cwd = c.repo.clone()
+    retry.stdout = .Capture
+    retry.stderr = .Capture
+    let again = std.sys.Process.run_status(retry)?
+    if again.status != (std.sys.Exit.Code { code: 1 }) || !again.stderr.contains("failing iteration 2 seed=1") {
+        return .Err("replay failed: ${again.stderr}")
+    }
+    .Ok(())
+}
+
+fn signature47(base: T45, kind: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let c = t45_case(base, "signature-$kind")?
+    for i in 0u64..2 {
+        let n = 3 + i
+        let args: Vec<str> = ["run", "--engine", "embed"]
+        if kind == "unittest" {
+            let value = if i == 0 { "one" } else { "different" }
+            t45_write(c, [("tests/test_diff.py", "import unittest\nclass T(unittest.TestCase):\n    def test_diff(self): self.assertEqual('$value', 'expected')\n")])?
+        } else {
+            args = ["pytest", "tests", "--engine", "bpy"]
+            // Use a fixed pytest explanation suffix even without a stock pytest installation.
+            let body = if kind == "bpy" { "assert 2 == $n" } else { "raise AssertionError('assert 2 == $n\\nwhere 2 = value()')" }
+            t45_write(c, [("tests/test_diff.py", "def test_diff():\n    $body\n")])?
+        }
+        args.push("--ledger")
+        args.push("$i.json")
+        let wants: Vec<str> = ["fail=1"]
+        if kind == "pytest" { wants.push("where 2 = value()") }
+        if t45(c, s45(args, 1, wants))? is .Err(m) { return .Err(m) }
+    }
+    t45_all(c, [s45(["diff-runs", "0.json", "1.json"], 0, ["signature_changed (1)", "persisting (0)"])])?
+}
+
+fn file_report47(base: T45) -> Result<(), str> needs { btest.shim.Shim, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let c = t45_case(base, "file-report")?
+    let bin = "node_modules/.bin/vitest"
+    t45_write(c, [("a.test.ts", ""), (bin.clone(), r#"#!/bin/sh
+for arg do
+    case "$arg" in --outputFile=*) file=${arg#*=} ;; esac
+done
+echo 'JSON report written'
+[ -n "$file" ] || exit 9
+printf '%s' "$file" > destination
+echo '{"success":true,"testResults":[{"name":"a.test.ts","status":"passed","assertionResults":[{"fullName":"green","status":"passed"}]}]}' > "$file"
+"#)])?
+    if btest.shim.Shim.fs_chmod(std.bytes.of_str("${c.repo}/$bin").view_of(), 0o755u32) != 0 { return .Err("shim permissions") }
+    if t45(c, s45(["run", "--vitest"], 0, ["pass=1"]))? is .Err(m) { return .Err(m) }
+    let path: Option<str> = try std.sys.Fs.read_text("${c.repo}/destination")
+    let .Some(file) = path else { return .Err("missing Vitest destination") }
+    if std.sys.Fs.exists(file)? { return .Err("Vitest output left behind") }
+    .Ok(())
+}
+
+fn regression47(base: T45) -> Result<(), str> needs { btest.shim.Shim, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let errors: Vec<str> = []
+    for (name, check) in [
+        ("color", source47(base, false, false)?), ("changed", source47(base, false, true)?), ("inspect", source47(base, true, false)?),
+        ("unittest", signature47(base, "unittest")?), ("pytest", signature47(base, "pytest")?), ("bpy", signature47(base, "bpy")?),
+        ("strict", last47(base, "--lf-only", 5)?), ("lf", last47(base, "--lf", 3)?),
+        ("replay", replay47(base)?), ("Vitest", file_report47(base)?),
+    ] {
+        if check is .Err(m) { errors.push("$name $m") }
+    }
+    if errors.is_empty() { .Ok(()) } else { .Err(std.text.join(errors, "\n")) }
 }
 
 fn run_torture_47(exe: str) -> Result<str, str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
@@ -89,6 +211,7 @@ fn run_torture_47(exe: str) -> Result<str, str> needs { btest.shim.Shim, std.sys
     defer std.r#test.TempDir.close_quiet(move tmp)
     let root = std.path.resolve(tmp.path())?
     let base = T45 { exe: exe.clone(), root: root.clone(), repo: root.clone(), cache: "$root/cache" }
+    if regression47(base)? is .Err(m) { return .Err(m) }
     if series47(base)? is .Err(why) { return .Err(why) }
     if projects47(base)? is .Err(why) { return .Err(why) }
     if reachability47(base)? is .Err(why) { return .Err(why) }

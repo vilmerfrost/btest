@@ -97,7 +97,7 @@ btest --lf-only
 btest status --repo . --json
 ```
 
-Use `run` for unittest modules or a Blood package and `pytest` for pytest paths and quoted node IDs. Use `run --vitest` for Vitest projects. `--plan` previews selected modules, interpreter, initial engine, fixtures, estimates and job limits. It does not execute tests. `--max-modules` returns 2 above the cap. Jobs start longest first using timings or a file size estimate. Explicit serial and ordered runs keep their order. Python and Vitest default to 500 MiB. Blood packages default to 1536 MiB. Use `--explain-jobs` to see the budget. `--max-pool-rss-mb` also limits admission to one worker per 32 MiB with a minimum of one. The supervisor samples the full descendant tree every 50 ms for automatic pools with multiple slots and every 250 ms for a single slot or an explicit job count. Automatic pools start with up to two concurrent modules and use the measured footprint to admit additional work. At 70% of the limit, automatic admission pauses additional concurrent work until pressure falls. It sums RSS across workers, forked tests and their children. On a pool overrun or total timeout it stops descendant groups and individual processes, then checks again. It protects the runner’s own group. A detected aggregate overrun stops the run with exit 3. VM replies also carry peak RSS. An individual worker over budget produces an error. Sampling can miss a short spike between checks. `status` reads the latest sample from `.btest-status/` inside the cache directory. Heartbeats there cannot invalidate a run that uses an in-repo cache.
+Use `run` for unittest modules or a Blood package and `pytest` for pytest paths and quoted node IDs. Use `run --vitest` for Vitest projects. `--plan` previews selected modules, interpreter, initial engine, fixtures, estimates and job limits. It does not execute tests. `--max-modules` returns 2 above the cap. Jobs start longest first using timings or a file size estimate. Explicit serial and ordered runs keep their order. Python and Vitest default to 500 MiB. Blood packages default to 1536 MiB. Automatic scheduling limits database pools to eight workers. Explicit `--jobs` bypasses that limit. The memory budget and serial execution rules still apply. Use `--explain-jobs` to see the budget. `--max-pool-rss-mb` also limits admission to one worker per 32 MiB with a minimum of one. The supervisor samples the full descendant tree every 50 ms for automatic pools with multiple slots and every 250 ms for a single slot or an explicit job count. Automatic pools start with up to two concurrent modules and use the measured footprint to admit additional work. At 70% of the limit, automatic admission pauses additional concurrent work until pressure falls. It sums RSS across workers, forked tests and their children. On a pool overrun or total timeout it stops descendant groups and individual processes, then checks again. It protects the runner’s own group. A detected aggregate overrun stops the run with exit 3. VM replies also carry peak RSS. An individual worker over budget produces an error. Sampling can miss a short spike between checks. `status` reads the latest sample from `.btest-status/` inside the cache directory. Heartbeats there cannot invalidate a run that uses an in-repo cache.
 
 ### Repeat runs and compare failures
 
@@ -109,11 +109,11 @@ btest run --no-cache --ledger after.json
 btest diff-runs before.json after.json --json
 ```
 
-`--repeat` accepts 1 through 1000. Iterations bypass the pass cache. The first seed defaults to zero. Each iteration increments it modulo 2⁶⁴. Children receive `BTEST_SEED`, its low 32 bits in `PYTHONHASHSEED`, and the one-based `BTEST_ITERATION`. A red iteration makes the series red. `--until-fail` prints the first failing iteration, seed and replay command. An explicit `--ledger` retains the last completed iteration.
+`--repeat` accepts 1 through 1000. Iterations bypass the pass cache. With `--lf` or `--lf-only`, every iteration uses the failure list from the start of the series. A green first iteration cannot clear that selection. The first seed defaults to zero. Each iteration increments it modulo 2⁶⁴. Children receive `BTEST_SEED`, its low 32 bits in `PYTHONHASHSEED`, and the one-based `BTEST_ITERATION`. A red iteration makes the series red. The first failure prints its iteration and seed. One `rerun:` command replays the series from the initial seed, including the default `--seed 0`. `--until-fail` stops at that failure. An explicit `--ledger` retains the last completed iteration.
 
 `--stress` runs concurrent module batches and waits for each batch before starting the next. It defaults to ten iterations. The receipt counts passing and failing iterations and lists modules seen both green and red. `--bench` starts with a fresh btest cache, holds the seed fixed and measures one cold run. It discards up to 1000 warmups and measures five warm runs by default. `--repeat` changes the warm sample count. Each phase reports min, median (p50), p95 and max microseconds. The RSS estimate adds sampled descendant peaks to the runner's process high-water mark. Short spikes can fall between samples.
 
-`diff-runs` reads two complete ledgers. It matches case IDs and compares the status and fingerprint of the final diagnostic line, including the exception type when present. It lists `new_failures`, `fixed`, `persisting` and `signature_changed`. Only a passing case confirms a fix. Missing and skipped cases appear in `unobserved`.
+`diff-runs` reads two complete ledgers. It matches case IDs and compares status and the full diagnostic, including assertion values, exception messages and multiline diffs. It ignores traceback locations, memory addresses and temporary paths. `bpy` includes the source line for a failed assertion. It lists `new_failures`, `fixed`, `persisting` and `signature_changed`. Only a passing case confirms a fix. Missing and skipped cases appear in `unobserved`.
 
 ### Project runners and migrated databases
 
@@ -125,11 +125,11 @@ btest run --blood-pkg . --explain-jobs
 btest pytest tests --postgres auto --pg-template-sql schema.sql --jobs 4 --json
 ```
 
-Vitest runs the project's `node_modules/.bin/vitest` and reads its [JSON reporter](https://vitest.dev/guide/reporters). Discovery and planning list conventional `*.test.*` and `*.spec.*` files without loading JavaScript. Custom configuration can change the files that Vitest runs. Explicit Python modules still take precedence over automatic Blood package detection.
+Vitest runs the project's `node_modules/.bin/vitest` and reads its [JSON reporter](https://vitest.dev/guide/reporters). btest passes `--outputFile` and reads the temporary report before cleanup. If the file is absent or empty, it reads JSON from stdout. Discovery and planning list conventional `*.test.*` and `*.spec.*` files without loading JavaScript. Custom configuration can change the files that Vitest runs. Explicit Python modules still take precedence over automatic Blood package detection.
 
 `--pg-template-sql` takes one SQL file and requires a disposable server. btest hashes the SQL and server version, migrates `btest_tpl_<hash prefix>` once per server and clones it for pytest workers or isolated files. The VM and stock pytest both point `TEST_POSTGRES_DSN` or the `--pg-env` alias at the active clone. Unittest uses one serial clone per shard. The JSON result includes `pg_template`, `template_hash`, `cloned_dbs`, `cleaned_up` and `elapsed_ms` after the supervisor exits. The supervisor still owns cleanup if btest dies.
 
-The dependency graph uses `bsafe.index` call edges from the same bytes as the cache key. It keeps conservative identifier references, module-level code, fixture roots and dynamic access. `affected --explain` also explains skipped imports when only comments or unreachable symbols changed.
+The pass cache hashes the exact bytes of each imported file, including comments and docstrings. The CPython fork pool uses `-B` to avoid writing timestamp-based bytecode that could hide a same-second edit. For `--changed-from` and `affected`, the dependency graph uses `bsafe.index` call edges from the same source bytes. It keeps conservative identifier references, module-level code, fixture roots and dynamic access. `affected --explain` also explains skipped imports when only comments or unreachable symbols changed.
 
 `btest --lf` means `btest run --lf`. Use `--lf-only` for exit 5 when no recorded files match. A unittest subtest reruns its enclosing method. Quote node IDs with spaces or brackets. `-k` still applies.
 
@@ -221,11 +221,13 @@ With `--slowest N --json`, stdout uses a `slowest` array of `module`, `seconds`,
 |---:|---|
 | `0` | all tests passed |
 | `1` | a test failed |
-| `2` | refused recursion, invalid flag or value, including a missing `--repo` or `--blood-pkg` directory, or unknown module |
-| `3` | `--boat`: no verdict, because a shard did not answer completely |
+| `2` | invalid flag or value, including a missing `--repo` or `--blood-pkg` directory, or unknown module |
+| `3` | pool memory limit exceeded or incomplete Boat shard report |
 | `4` | missing pytest test path or invalid collection target |
 | `5` | no tests collected |
+| `76` | recursion or nesting depth refused |
 | `78` | no stock runner for `BTEST_OFF=1` |
+| `124` | total run exceeded `--timeout` |
 
 `BTEST_BPY_MAX_STEPS` sets the step limit of the `bpy` engine per file or per shared ordered VM (`0`: no limit). Tests in `bpy` write files as CPython does: in place, through symlinks, with the normal file mode and the same error classes. `os.chmod` and `os.fchmod` change the real mode there and need no fallback to `embed`. The VM preserves the system error number on exceptions from these calls. A bad descriptor gives `errno.EBADF`. Both `errno.EPERM` and `errno.EACCES` raise `PermissionError` with their original numbers.
 
@@ -324,7 +326,7 @@ The loopback Postgres server in `btest`'s own tests also knows `CREATE EXTENSION
   - **5-Tier Engine Ladder & Persistent `bpython` Pool (`bpython_worker.blood`, `engine.blood`):** Adds `--engine bpython`, `--no-fallback` / `--strict-blood`, and `--bpython-bin` auto-discovery (`--engine auto` routes Tier 0 `bsqlite` warm cache -> Tier 1 `bpy-aot` -> Tier 2 persistent `bpython --btest-worker` multi-core JSONL pool -> Tier 3 `bpy` -> Tier 4 `embed` only when `--no-fallback` is unset). Runs `100/100` isolated modules in **`1.04 s`** with `0` leaks, `libpython_loaded=false`, and `0` `python3` spawns.
   - **Pure-Blood `bpy_pg` Unix-Socket RPC Bridge (`pg_bridge.blood`) + Zero-Repo-Write Pure-Python Shims (`bpython_shims_pkg.blood`, `bpython_shims_harness.blood`):** Exposes a per-worker `AF_UNIX` bridge (`BTEST_PG_BRIDGE`) backed by live pre-authenticated `btest.pg.PgConn` in `BEGIN`/`SAVEPOINT`/`ROLLBACK` Turbo mode with concurrent per-connection stream handlers, exact Postgres `SQLSTATE` -> `psycopg.errors.*` propagation, and automatic isolated-clone fallback. Injects pure-Python shims (`psycopg`/`psycopg_pool`, `cryptography` AES-GCM/Fernet/PBKDF2, `pydantic`, `dotenv`, `httpx`, full `conftest.py` `pytest` harness) from a content-hashed cache directory with zero target-repo writes — pushing real read-only full-`conftest.py` pure-Blood Docker `pgvector:pg17` green modules from `58/270` to **`238/270` (`88.1%`, `4.1x` jump)** with `libpython_loaded=false`, `0` `python3` spawns, and **`636/636`** (`0` false greens / `0` false reds) parity on a 40-module real DB+unit+crypto+pydantic benchmark (**`1,069x`** warm cache speedup).
   - Flake radar ignores single-line and multiline triple-quoted Python fixtures in every rule. It still checks code around triple-quoted strings. The port rule also skips lines that begin with quoted examples.
-  - **Agent-First Superpowers (`fn_hash.blood`, `agent_output.blood`, `flake_radar.blood`):** Sound function-level SHA-256 cache invalidation (editing `fn_b()` leaves `fn_a()` tests at `0.0 ms` warm cache HIT while re-running `fn_b()` tests; module-level edits re-run all dependents); `--compact` zero-noise agent failure output (strips internal frames, one line per cause with `xN` for duplicates, then a rerun command with every original flag — **`89.4%` / `9.4x`** smaller on 12 distinct failures, **`>97%`** on duplicate failures); and `< 50 ms` static `--flake-check` / `--flake-strict` / `--flake-only` parallel-flake radar (`1,304` files scanned in `56.6 ms`, `270` files in `5.4 ms`, detecting hardcoded `/tmp` I/O paths, hardcoded ports, unguarded `os.chdir`, and module-global mutable caches; `--flake-only` runs only the static scan and exits immediately without executing tests).
+  - **Agent-First Superpowers (`fn_hash.blood`, `agent_output.blood`, `flake_radar.blood`):** Symbol-level change selection with whole-file SHA-256 pass keys, `--compact` zero-noise agent failure output (strips internal frames, one line per cause with `xN` for duplicates, then a rerun command with every original flag — **`89.4%` / `9.4x`** smaller on 12 distinct failures, **`>97%`** on duplicate failures); and `< 50 ms` static `--flake-check` / `--flake-strict` / `--flake-only` parallel-flake radar (`1,304` files scanned in `56.6 ms`, `270` files in `5.4 ms`, detecting hardcoded `/tmp` I/O paths, hardcoded ports, unguarded `os.chdir`, and module-global mutable caches; `--flake-only` runs only the static scan and exits immediately without executing tests).
 
 ## Slice 0 -> Stage 7B highlights
 
@@ -344,7 +346,7 @@ Measured on Apple Silicon macOS (Blood `0.0.23`–`0.0.25` release builds) again
 - **E2B-native runner, pure-Blood `pytest` & Postgres Wire v3:** `btest doctor --e2b` runs in **11.5 ms** at **2.7 MB** RSS (`libpython_loaded=false`); portable SHA-256 shard packs (`2,958 B`, 0 host paths) wake fresh ephemeral VMs at **0.00 ms exec**; pure-Blood `btest pytest` + `bpy_pg` (`SCRAM-SHA-256`, Extended Query, `--pg-pool`) runs at **7–8 MB** RSS with **0** `python3` spawns and **10.9x** single-module / **27.0x** warm speedup on real `pytest` modules.
 - **Pure-Blood `selftests`, Linux `bwrap_pool` & `canary`:** Read-only `132`-unit `selftests --units` discovery finishes in **7.46 ms** at **4.05 MB** RSS (**315.4x** faster than Bash); warm `bsqlite` hits execute in **0.00 ms** for both `selftests` (**21.8x**) and 8-part `canary` (**11.3x**) with `libpython_loaded=false` and `BTEST_OFF=1` stock output and exit status for `pytest` and `selftests`, with exit `78` for `shard` and `canary`.
 - **Turbo cold Docker Postgres (`--pg-tx-rollback` + `--jobs N`):** Transparent `BEGIN`/`SAVEPOINT`/`ROLLBACK` isolation + migration-hashed persistent warm templates + pre-authenticated TCP workers run a 160-test real unmodified `pgvector/pgvector:pg17` SQL suite **`10.0x–12.4x`** faster cold on disk PG17 (`0.671 s` vs `8.332 s` stock `pytest -n 0`) and **`13.4x–18.5x`** faster cold on stock `tmpfs` PG17 (`0.263 s` vs `4.857 s` `-n 0` / `10.4x` vs `-n 8`, `8.2 MB` footprint, `libpython_loaded=false`).
-- **Zero false greens:** `1,271/1,271` monorepo modules (`22,494` outcomes), **`238/270` (`88.1%`)** real Docker `pgvector:pg17` full-`conftest.py` pure-Blood `bpython` + `bpy_pg` green modules (`636/636` 1:1 stock `pytest` parity on 40-module real DB+unit+crypto+pydantic slice, `libpython_loaded=false`, `0` `python3` spawns, `1,069x` warm speedup), `50/50` `mutate-check`, and `45/45` `torture-check --all` in the earlier release. The current gate has 46 checks. [All measurements](BENCHMARKS.md)
+- **Zero false greens:** `1,271/1,271` monorepo modules (`22,494` outcomes), **`238/270` (`88.1%`)** real Docker `pgvector:pg17` full-`conftest.py` pure-Blood `bpython` + `bpy_pg` green modules (`636/636` 1:1 stock `pytest` parity on 40-module real DB+unit+crypto+pydantic slice, `libpython_loaded=false`, `0` `python3` spawns, `1,069x` warm speedup), `50/50` `mutate-check`, and `45/45` `torture-check --all` in the earlier release. The current gate has 47 checks. [All measurements](BENCHMARKS.md)
 
 ## Build & Verify
 
@@ -363,7 +365,7 @@ blood build --release -o btest            # builds the native release binary (22
 ./btest torture-check --all               # 47/47 adversarial torture suite
 ```
 
-Run `btest --help` for engines, exit codes and environment variables, and `btest COMMAND --help` for the flags of one command (`run`, `pytest`, `shard`, `selftests`, `canary`, `cache`, `doctor`, `watch`, `discover`, `graph`, `affected`, `status`, `merge-ledgers`, `pg`, `verify-parity`, `mutate-check`, `torture-check`, `probe-darwin`, `sandbox-pool-bench`, `clone-bench`, `sig-check`).
+Run `btest --help` for engines, exit codes and environment variables, and `btest COMMAND --help` for the flags of one command (`run`, `pytest`, `shard`, `selftests`, `canary`, `cache`, `doctor`, `watch`, `discover`, `graph`, `affected`, `status`, `diff-runs`, `merge-ledgers`, `pg`, `verify-parity`, `mutate-check`, `torture-check`, `probe-darwin`, `sandbox-pool-bench`, `clone-bench`, `sig-check`).
 
 `--platform` defaults to `linux` on Linux and `darwin` on macOS. An explicit value selects the platform rules and appears in the run ledger. In `bpy`, `sys.platform`, `platform.system()` and `platform.machine()` always describe the host running the tests.
 
@@ -371,7 +373,7 @@ Run `btest --help` for engines, exit codes and environment variables, and `btest
 
 ## Local telemetry
 
-`btelemetry` 0.3.0 appends a local JSON line with the tool, a known command
+`btelemetry` 0.4.0 appends a local JSON line with the tool, a known command
 name, project directory name, elapsed time, peak RSS, stdout bytes written
 by the CLI, estimated tokens and exit status. It records no arguments or
 output content and sends nothing over the network.

@@ -1,12 +1,12 @@
 namespace btest.fn_hash
 
-// Stage 7B Pillar 3: Sound Function-Level Cache Invalidation (`fn_hash`).
+// Symbol hashes for affected and --changed-from. Pass keys use exact file bytes.
 //
 // Parses top-level `def` / `async def` / `class` definitions (including attached
 // decorators) vs `<module_body>` statements in Python `.py` files, hashing each
 // symbol body independently with SHA-256.
 //
-// Soundness guarantees (ZERO false hits):
+// Selection rules:
 //   1. Any change to module-level statements (`<module_body>`) invalidates all
 //      importers of the module.
 //   2. Any symbol referenced inside `<module_body>` (e.g. `REGISTRY = [fn_a, fn_b]`)
@@ -71,45 +71,34 @@ fn scan_identifiers(text: str) -> Set<str> {
     out
 }
 
-fn count_triple_quotes_outside_comments(line: str, active_delim: u8) -> u8 {
-    let cur = active_delim
+// Track both triple quotes and escaped physical newlines. A leading '#'
+// on the next line is string data while either kind of quote is open.
+@derive(Copy)
+struct Quote { delim: u8 = 0, triple: bool = false }
+
+fn next_quote(line: str, active: Quote) -> Quote {
+    let q = active
     let n = line.len()
-    let i: u64 = 0
+    let i = 0u64
     while i < n {
         let b = line.byte(i)
-        if cur == 0u8 {
+        let triple = i + 2 < n && line.byte(i + 1) == b && line.byte(i + 2) == b
+        if q.delim == 0 {
             if b == '#' { break }
-            if (b == '"' || b == '\'') && i + 2 < n && line.byte(i + 1) == b && line.byte(i + 2) == b {
-                cur = b
-                i += 3
-                continue
-            }
             if b == '"' || b == '\'' {
-                let q = b
-                i += 1
-                while i < n {
-                    let c = line.byte(i)
-                    if c == '\\' && i + 1 < n { i += 2; continue }
-                    if c == q { i += 1; break }
-                    i += 1
-                }
-                continue
+                q = Quote { delim: b, triple }
+                if triple { i += 2 }
             }
+        } else if b == '\\' {
+            if i + 1 == n || (i + 2 == n && line.byte(i + 1) == '\r') { return q }
             i += 1
-        } else {
-            if b == '\\' && i + 1 < n {
-                i += 2
-                continue
-            }
-            if b == cur && i + 2 < n && line.byte(i + 1) == cur && line.byte(i + 2) == cur {
-                cur = 0u8
-                i += 3
-                continue
-            }
-            i += 1
+        } else if b == q.delim && (!q.triple || triple) {
+            if q.triple { i += 2 }
+            q = Quote {}
         }
+        i += 1
     }
-    cur
+    if q.triple { q } else { Quote {} }
 }
 
 // Extract from these exact bytes for both the worktree and Git blobs. A
@@ -150,7 +139,7 @@ pub fn parse_python_symbols(text: str, file_sha256: str) -> PyModuleSymbols {
     let sym_bodies = Map.new<str, std.bytes.Bytes>()
     let pending_decs = std.bytes.Bytes.new()
     let cur_sym = ""
-    let triple_delim: u8 = 0u8
+    let quote = Quote {}
 
     let from_imports: Vec<(str, Vec<str>)> = []
     let wildcard_modules: Vec<str> = []
@@ -168,12 +157,12 @@ pub fn parse_python_symbols(text: str, file_sha256: str) -> PyModuleSymbols {
         let line = lines[i]
         let t = line.trim()
 
-        if triple_delim == 0u8 && t.starts_with("#") && !t.contains("coding") {
+        if quote.delim == 0u8 && t.starts_with("#") && !t.contains("coding") {
             i += 1
             continue
         }
         for id in scan_identifiers(line).items_view() { let _ = all_idents.insert(id.clone()) }
-        if triple_delim == 0u8 {
+        if quote.delim == 0u8 {
             if t.contains("importlib") || t.contains("__import__") || t.contains("getattr(")
                 || t.contains("globals(") || t.contains("locals(") || t.contains("__getattr__")
                 || t.contains("vars(") || t.contains(".__dict__") || t.contains("exec(") || t.contains("eval(") {
@@ -182,14 +171,14 @@ pub fn parse_python_symbols(text: str, file_sha256: str) -> PyModuleSymbols {
         }
 
         let is_col0 = !line.is_empty() && line.byte(0) != ' ' && line.byte(0) != '\t'
-        if triple_delim == 0u8 && is_col0 {
+        if quote.delim == 0u8 && is_col0 {
             if line.starts_with("@") {
                 if !cur_sym.is_empty() {
                     cur_sym = ""
                 }
                 pending_decs.push_str(line)
                 pending_decs.push_byte('\n')
-                triple_delim = count_triple_quotes_outside_comments(line, triple_delim)
+                quote = next_quote(line, quote)
                 i += 1
                 continue
             }
@@ -215,7 +204,7 @@ pub fn parse_python_symbols(text: str, file_sha256: str) -> PyModuleSymbols {
                 b.push_str(line)
                 b.push_byte('\n')
                 sym_bodies.insert(cur_sym.clone(), b)
-                triple_delim = count_triple_quotes_outside_comments(line, triple_delim)
+                quote = next_quote(line, quote)
                 i += 1
                 continue
             }
@@ -243,7 +232,7 @@ pub fn parse_python_symbols(text: str, file_sha256: str) -> PyModuleSymbols {
             body_buf.push_byte('\n')
         }
 
-        triple_delim = count_triple_quotes_outside_comments(line, triple_delim)
+        quote = next_quote(line, quote)
         i += 1
     }
 
@@ -377,6 +366,15 @@ pub fn compute_effective_dep_hash(
     let digest = std.enc.hex_32(hasher.finish())
     let h64 = btest.discover.fnv1a_bytes(std.bytes.of_str(digest).view_of())
     (digest, h64)
+}
+
+test "continued single and double quotes protect leading hashes from comment filtering" {
+    for q in ["'", "\""] {
+        let src = "COLOR = ${q}x\\\n#fff$q\n# note\n"
+        let a = parse_python_symbols(src, "").module_body_sha256
+        assert a != parse_python_symbols(src.replace("#fff", "#000"), "").module_body_sha256
+        assert a == parse_python_symbols(src.replace("note", "other"), "").module_body_sha256
+    }
 }
 
 test "fn_hash isolates independent symbols and invalidates on transitive call or module-level edit" {
