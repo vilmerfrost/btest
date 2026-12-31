@@ -64,6 +64,7 @@ struct WorkUnit {
     touches_kernel: bool = false
     prefers_embed: bool = false
     prefers_bpython: bool = false
+    uses_pytest_fixtures: bool = false
     /// Outside the repository (PYTHONPATH): the dependency graph does not cover it, so it always runs.
     external: bool = false
     cache_key: str
@@ -1730,7 +1731,40 @@ priv fn cmd_run_aot_bpy_phase(
     } else {
         for uidx in uncached_indices {
             if units[uidx].kind == "module" {
-                bpy_candidates.push(uidx)
+                if units[uidx].uses_pytest_fixtures && (strict || requested_engine == btest.engine.EngineKind.Bpy) {
+                    let u = units[uidx]
+                    acc.bpy_fallback_to_embed += 1
+                    let fix_err = btest.py_embed.ModuleRunResult {
+                        module: u.name.clone(),
+                        ok: false,
+                        passed: 0,
+                        failed: 0,
+                        errors: 1,
+                        skipped: 0,
+                        duration_us: 0,
+                        path_mutated: false,
+                        sigaction_leaked: false,
+                        vexec_inproc: 0,
+                        vexec_real: 0,
+                        vexec_python_real: 0,
+                        vexec_sandbox_pool_hits: 0,
+                        cached_pass: false,
+                        cache_key: u.cache_key.clone(),
+                        invalidated_by: u.invalidated_by.clone(),
+                        tests: [btest.py_embed.TestCaseOutcome {
+                            id: u.name.clone(),
+                            status: "error",
+                            duration_us: 0,
+                            detail: "pytest fixtures require bpython or CPython pytest runner (plain bpy unittest cannot run autouse/usefixtures)",
+                        }],
+                    }
+                    emit_live_failure(fix_err, acc.out)
+                    emit_unit_done(fix_err, acc.out)
+                    btest.progress.module(acc.progress, fix_err)
+                    acc.executed_map.insert(uidx, move fix_err)
+                } else {
+                    bpy_candidates.push(uidx)
+                }
             } else if requested_engine == btest.engine.EngineKind.Auto {
                 acc.embed_indices.push(uidx)
                 acc.fallbacks.push((units[uidx].name.clone(), "selftest scripts need CPython"))
@@ -2221,7 +2255,7 @@ priv fn cmd_run_select_units(
     disc: btest.discover.DiscoverReport,
     graph: btest.graph.DepGraph,
     mut cache_db: Vec<btest.graph.CacheDb>
-) -> Vec<WorkUnit> needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+) -> Vec<WorkUnit> needs { btest.shim.Shim, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let units: Vec<WorkUnit> = []
     let matched_idx: u64 = 0
     let order = ordered_indices(disc, if opts.ordered { opts.modules } else { [] })
@@ -2253,15 +2287,18 @@ priv fn cmd_run_select_units(
         } else {
             false
         }
+        let full_path = if external { m.path.clone() } else { std.path.join(opts.repo, m.path) }
+        let uses_pytest_fixtures = unit_may_use_pytest_fixtures(opts.repo, m.path, full_path)
         units.push(WorkUnit {
             kind: "module", name: m.name.clone(), rel_path: m.path.clone(), external,
-            full_path: if external { m.path.clone() } else { std.path.join(opts.repo, m.path) },
+            full_path,
             test_count: if proof.hit { proof.test_count } else { m.test_count }, priority: prio,
             skip_count: proof.skip_count,
             uses_subprocess: m.uses_subprocess || dep_subproc,
             touches_kernel: m.touches_kernel,
             prefers_embed: m.prefers_embed || dep_subproc,
             prefers_bpython: m.prefers_bpython && !dep_subproc,
+            uses_pytest_fixtures,
             cache_key: proof.cache_key, cache_hit: proof.hit,
             invalidated_by: proof.invalidated_by, deps: proof.deps,
         })
@@ -2960,7 +2997,7 @@ fn cmd_run(args: Vec<str>) -> u8 needs { btest.progress.Live, std.sys.Clock, bte
     }
     let run_opts = WorkerOpts { ordered, no_vexec, no_network, isolate_home, as_json, verbose, out: out.clone() }
     let phases_ok = if ordered {
-        ordered_run(repo, units, uncached_indices, requested_engine, strict_blood, run_opts,
+        ordered_run(repo, cache_dir, units, uncached_indices, requested_engine, strict_blood, run_opts,
             mut host_opt, mut py_ver, mut worker_rss_sum, mut used_embed_stage1, mut acc)?
     } else if time_scale > 1 {
         cmd_run_dilated(
@@ -4029,7 +4066,7 @@ priv fn has_ancestor_conftest_fixtures(start_dir: str, repo_abs: str) -> bool ne
     while !cur.is_empty() {
         let cf = std.path.join(cur, "conftest.py")
         let cf_opt: Option<str> = try std.sys.Fs.read_text(cf)
-        if cf_opt is .Some(cf_src) && src_uses_pytest_testcase_fixtures(cf_src) { return true }
+        if cf_opt is .Some(cf_src) && (src_uses_pytest_testcase_fixtures(cf_src) || cf_src.contains("pytest_plugins")) { return true }
         if cur == repo_abs { break }
         let up = std.path.parent(cur) ?? ""
         if up.is_empty() || up == cur { break }
@@ -4099,6 +4136,51 @@ pub fn embed_missed_bpython_failure(
         if !em_ids.contains(norm_test_id_for_reconcile(tc.id, mod_lbl)) { return true }
     }
     !saw_failure
+}
+
+/// Runs `WorkUnit` indices that use pytest fixtures (`autouse` / `usefixtures` / ancestor `conftest.py`)
+/// via the real CPython pytest runner (`stock_pytest` when available, else `run_cpython_pytest_one`),
+/// never via plain `unittest` (`embed`) which ignores pytest fixtures.
+priv fn run_cpython_pytest_indices(
+    repo: str,
+    cache_dir: str,
+    units: Vec<WorkUnit>,
+    indices: Vec<u64>,
+    mut acc: CmdRunExecAcc
+) needs { btest.progress.Live, btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    if indices.is_empty() { return () }
+    let has_sp = stock_pytest_works()
+    let eng_name = if has_sp { "stock-pytest" } else { "embed" }
+    for uidx in indices {
+        let u = units[uidx]
+        let bp_red_opt = acc.prior_red.remove(uidx)
+        btest.progress.Live.start(u.name)
+        let pt_item = btest.stock_pytest.Item {
+            selection: u.filter.selection.clone(),
+            orig_idx: uidx,
+            label: u.name.clone(),
+            rel_path: u.rel_path.clone(),
+            cache_key: u.cache_key.clone(),
+            invalidated_by: u.invalidated_by.clone(),
+            deps: u.deps.clone(),
+        }
+        let ran = run_stock_pytest_one(repo, cache_dir, pt_item, "", false, has_sp)?
+        let ran_total = ran.passed + ran.failed + ran.errors + ran.skipped
+        let final_res = if !ran.ok || ran_total > 0 {
+            ran
+        } else if bp_red_opt is .Some(bp_red) {
+            bp_red
+        } else {
+            ran
+        }
+        let stop = !final_res.ok && u.filter.selection.exitfirst
+        emit_live_failure(final_res, acc.out)
+        emit_unit_done(final_res, acc.out)
+        btest.progress.module(acc.progress, final_res)
+        if acc.out.slowest > 0 { acc.engines.insert(uidx, eng_name.clone()) }
+        acc.executed_map.insert(uidx, move final_res)
+        if stop { break }
+    }
 }
 
 /// Blocker 5 / B1 guard: whenever `embed` (`unittest`) returned green on a module that failed in `bpython`,

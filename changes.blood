@@ -6,12 +6,20 @@ pub struct Changes {
     /// The changed file that makes `fallback_full` necessary.
     pub fallback_path: str = ""
     pub scoped: Vec<str> = []
+    /// `(pkg_dir, changed_path)` pairs for subdirectory package configs and package-local SQL migrations.
+    pub scoped_pkg_dirs: Vec<(str, str)> = []
+    /// Cross-package `.py` files whose source references a package-scoped data/migration file.
+    pub scoped_file_hits: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+    /// Polyglot source files enclosed in a subdirectory package (e.g. `web/src/a.ts` -> `web`).
+    pub subdir_polyglot_pkg: Map<str, str> = Map.new<str, str>()
+    /// Top-level multi-service directories detected in the repo (active when >= 2 independent services exist).
+    pub service_roots: Set<str> = Set.new<str>()
     pub paths: Set<str> = Set.new<str>()
     pub prior: Option<DepGraph> = .None
 }
 
 fn global_config(path: str, name: str) -> bool {
-    name == "conftest.py" || name == "setup.py" || name == "uv.lock"
+    path == "conftest.py" || path == "tests/conftest.py" || name == "setup.py" || name == "uv.lock"
         || (name.starts_with("requirements") && name.ends_with(".txt"))
         || (!path.contains("/") && (name.ends_with(".lock") || name.ends_with(".config")
             || name.ends_with("rc") || name == ".gitignore" || name == ".gitattributes"
@@ -132,6 +140,159 @@ pub fn may_run_or_read_external_code(f: LocalPyFile, graph: DepGraph) -> bool {
     !is_provably_pure_py_file(f, graph)
 }
 
+fn enclosing_subdir_marker(repo: str, rel: str, markers: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    let dir: Option<str> = try std.path.parent(rel)
+    let cur = match dir {
+        .Some(d) if d != "." => d,
+        _ => "",
+    }
+    while !cur.is_empty() {
+        let base = std.path.join(repo, cur)
+        for m in markers {
+            if (std.sys.Fs.exists(std.path.join(base, m)) catch { std.sys.IoError { .. } => false }) {
+                return .Some(cur)
+            }
+        }
+        let up: Option<str> = try std.path.parent(cur)
+        cur = match up {
+            .Some(d) if d != "." && d != cur => d,
+            _ => "",
+        }
+    }
+    .None
+}
+
+fn is_py_pkg_config(name: str) -> bool {
+    name == "pyproject.toml" || name == "pytest.ini" || name == "setup.cfg"
+        || name == "setup.py" || name == "uv.lock" || name == "Pipfile"
+        || (name.starts_with("requirements") && name.ends_with(".txt"))
+}
+
+fn is_fe_pkg_config(name: str) -> bool {
+    name == "package.json" || name == "package-lock.json" || name == "pnpm-lock.yaml"
+        || name == "yarn.lock" || name == "bun.lock" || name == "bun.lockb"
+        || name == "pnpm-workspace.yaml" || name == "jsconfig.json"
+        || name.starts_with("vitest.config.") || name.starts_with("vite.config.")
+        || name.starts_with("vitest.workspace.") || name.starts_with("jest.config.")
+        || name.starts_with("babel.config.") || name.starts_with("nuxt.config.")
+        || name.starts_with("next.config.")
+        || (name.starts_with("tsconfig") && name.ends_with(".json"))
+}
+
+fn is_linter_only_file(name: str) -> bool {
+    name == "ruff.toml" || name == ".ruff.toml" || name == ".flake8"
+        || name == ".mypy.ini" || name == "mypy.ini" || name == ".editorconfig"
+        || name == "biome.json" || name == "LICENSE" || name.starts_with("LICENSE.")
+        || name.starts_with(".prettierrc") || name.starts_with(".eslintrc")
+}
+
+fn is_non_test_section_header(hdr: str, is_toml: bool) -> bool {
+    let h = hdr.trim().lower()
+    if is_toml {
+        h == "project.urls"
+            || h == "tool.ruff" || h.starts_with("tool.ruff.")
+            || h == "tool.black" || h.starts_with("tool.black.")
+            || h == "tool.isort" || h.starts_with("tool.isort.")
+            || h == "tool.mypy" || h.starts_with("tool.mypy.")
+            || h == "tool.pyright" || h.starts_with("tool.pyright.")
+            || h == "tool.flake8" || h.starts_with("tool.flake8.")
+            || h == "tool.pylint" || h.starts_with("tool.pylint.")
+            || h == "tool.bandit" || h.starts_with("tool.bandit.")
+    } else {
+        h == "flake8" || h.starts_with("flake8:")
+            || h == "mypy" || h.starts_with("mypy-")
+            || h == "isort" || h == "pycodestyle" || h == "bandit"
+            || h == "pylint" || h.starts_with("pylint.")
+    }
+}
+
+pub fn strip_non_test_sections(text: str, is_toml: bool) -> str {
+    let out = ""
+    let skipping = false
+    for raw in text.lines() {
+        let t = raw.trim()
+        if t.starts_with("[") && t.ends_with("]") && t.len() >= 2 {
+            let inner = if t.starts_with("[[") && t.ends_with("]]") && t.len() >= 4 {
+                t[2..(t.len() - 2)].clone()
+            } else {
+                t[1..(t.len() - 1)].clone()
+            }
+            skipping = is_non_test_section_header(inner, is_toml)
+            if skipping { continue }
+        }
+        if !skipping {
+            out.push(raw)
+            out.push("\n")
+        }
+    }
+    out
+}
+
+fn is_non_test_config_edit(repo: str, rev_spec: str, path: str, is_toml: bool) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let .Some(old_text) = git_text(repo, ["show", rev_spec.clone()]) else { return false }
+    let cur_opt: Option<str> = try std.sys.Fs.read_text(std.path.join(repo, path))
+    let .Some(cur_text) = cur_opt else { return false }
+    strip_non_test_sections(old_text, is_toml) == strip_non_test_sections(cur_text, is_toml)
+}
+
+fn detect_service_roots(repo: str, graph: DepGraph) -> Set<str> needs { std.sys.Fs } {
+    let candidates = Set.new<str>()
+    for rel in graph.files.keys_view() {
+        let .Ok(slash) = try rel.find("/") else { continue }
+        let top = rel[0..slash].clone()
+        if top == "tests" || top == "test" || top == "src" || top == "lib" || top == "config" || top == "ci" || top == "scripts" {
+            continue
+        }
+        let rest = rel[(slash + 1)..rel.len()]
+        if rest.starts_with("tests/") || rest.starts_with("test/") {
+            let _ = candidates.insert(top)
+        }
+    }
+    let out = Set.new<str>()
+    if candidates.len() < 2 { return out }
+    // Only treat top-level directories as isolated services when the repo root itself has no top-level `tests/` suite.
+    let root_tests = std.path.join(repo, "tests")
+    if (std.sys.Fs.exists(root_tests) catch { std.sys.IoError { .. } => false }) { return out }
+    candidates
+}
+
+fn scan_pkg_data_refs(
+    repo: str,
+    graph: DepGraph,
+    pkg_data: Vec<(str, str)>,
+    mut hits: Map<str, Vec<str>>
+) needs { std.sys.Fs } {
+    if pkg_data.is_empty() { return () }
+    let patterns: Vec<(str, str, str, str, str)> = []
+    for (pkg_dir, path) in pkg_data {
+        let name = std.path.file_name(path) ?? path.clone()
+        let stem = name.split(".")[0].clone()
+        let parent_dir = std.path.parent(path) ?? ""
+        let sub_name = if parent_dir != pkg_dir && !parent_dir.is_empty() {
+            std.path.file_name(parent_dir) ?? ""
+        } else { "" }
+        patterns.push((pkg_dir.clone(), path.clone(), stem, parent_dir, sub_name))
+    }
+    for rel in graph.files.keys_view() {
+        let text_opt: Option<str> = .None
+        let matched: Vec<str> = []
+        for (pkg_dir, path, stem, parent_dir, sub_name) in patterns {
+            if rel.starts_with("$pkg_dir/") { continue }
+            if text_opt is .None {
+                let r: Option<str> = try std.sys.Fs.read_text(std.path.join(repo, rel))
+                text_opt = .Some(r ?? "")
+            }
+            let txt = text_opt ?? ""
+            let hit = txt.contains(path)
+                || (!stem.is_empty() && txt.contains(stem))
+                || (!parent_dir.is_empty() && parent_dir != pkg_dir && txt.contains(parent_dir))
+                || (!sub_name.is_empty() && txt.contains(pkg_dir) && txt.contains(sub_name))
+            if hit && !matched.contains(path) { matched.push(path.clone()) }
+        }
+        if !matched.is_empty() { hits.insert(rel.clone(), matched) }
+    }
+}
+
 /// `complete` goes on after `fallback_full`, so that `btest affected` can still explain the Python files.
 pub fn change_set(graph: DepGraph, reference: str, complete: bool) -> Option<Changes> needs { std.sys.Fs, std.sys.Process } {
     if reference.is_empty() { return .Some(Changes {}) }
@@ -139,6 +300,8 @@ pub fn change_set(graph: DepGraph, reference: str, complete: bool) -> Option<Cha
     let .Some(rev) = git_text(repo, ["rev-parse", "--verify", "--end-of-options", "${reference}^{commit}"]) else { return .None }
     let .Some(common) = git_text(repo, ["merge-base", rev.trim(), "HEAD"]) else { return .None }
     let base = common.trim()
+    let prefix_raw = git_text(repo, ["rev-parse", "--show-prefix"]) ?? ""
+    let prefix = prefix_raw.trim()
     let result = Changes { reference: reference.clone() }
     let commands: Vec<Vec<str>> = [
         ["diff", "--relative", "--name-only", "--no-renames", "-z", base.clone(), "HEAD", "--", "."],
@@ -147,10 +310,12 @@ pub fn change_set(graph: DepGraph, reference: str, complete: bool) -> Option<Cha
         ["ls-files", "-z", "--others", "--exclude-standard", "--", "."],
     ]
     let py = Set.new<str>()
+    let pkg_data: Vec<(str, str)> = []
     let fe_markers: Vec<str> = [
         "package.json", "tsconfig.json", "jsconfig.json",
         "vite.config.ts", "vite.config.js", "vitest.config.ts", "vitest.config.js",
     ]
+    let py_markers: Vec<str> = ["pyproject.toml", "pytest.ini", "setup.cfg"]
     let go_markers: Vec<str> = ["go.mod"]
     let rs_markers: Vec<str> = ["Cargo.toml"]
     for command in commands {
@@ -169,14 +334,48 @@ pub fn change_set(graph: DepGraph, reference: str, complete: bool) -> Option<Cha
             let scoped_go = path.ends_with(".go") && has_enclosing_marker(repo, path, go_markers)
             let scoped_rs = path.ends_with(".rs") && has_enclosing_marker(repo, path, rs_markers)
             if path.ends_with(".md") || path.ends_with(".ts") || path.ends_with(".tsx") || path.ends_with(".vue")
-                || scoped_fe || scoped_go || scoped_rs
+                || scoped_fe || scoped_go || scoped_rs || is_linter_only_file(name)
+            {
+                if is_polyglot_code_input(path) {
+                    let sub_pkg: Option<str> = if path.ends_with(".go") {
+                        enclosing_subdir_marker(repo, path, go_markers)
+                    } else if path.ends_with(".rs") {
+                        enclosing_subdir_marker(repo, path, rs_markers)
+                    } else {
+                        enclosing_subdir_marker(repo, path, fe_markers)
+                    }
+                    if sub_pkg is .Some(pd) {
+                        result.subdir_polyglot_pkg.insert(path.clone(), pd)
+                    }
+                }
+                result.scoped.push(path.clone())
+                continue
+            }
+            if path.contains("/") && (is_py_pkg_config(name) || is_fe_pkg_config(name)
+                || name == "go.mod" || name == "go.sum" || name == "Cargo.toml" || name == "Cargo.lock")
+            {
+                let parent_dir = std.path.parent(path) ?? ""
+                result.scoped.push(path.clone())
+                if !parent_dir.is_empty() { result.scoped_pkg_dirs.push((parent_dir, path.clone())) }
+                continue
+            }
+            if !path.contains("/") && is_fe_pkg_config(name) {
+                result.scoped.push(path.clone())
+                continue
+            }
+            if (path == "pyproject.toml" && is_non_test_config_edit(repo, "$base:$prefix$path", path, true))
+                || (path == "setup.cfg" && is_non_test_config_edit(repo, "$base:$prefix$path", path, false))
             {
                 result.scoped.push(path.clone())
                 continue
             }
-            if path.contains("/") && (name == "pyproject.toml" || name == "pytest.ini" || name == "uv.lock" || name == "requirements.txt") {
-                result.scoped.push(path.clone())
-                continue
+            if path.contains("/") && path.ends_with(".sql") {
+                if enclosing_subdir_marker(repo, path, py_markers) is .Some(pkg_dir) {
+                    result.scoped.push(path.clone())
+                    result.scoped_pkg_dirs.push((pkg_dir.clone(), path.clone()))
+                    pkg_data.push((pkg_dir, path.clone()))
+                    continue
+                }
             }
             // Unknown inputs (including secret paths) require no content read.
             // Never abort early: always collect every changed path so polyglot/FE callers see all edits.
@@ -188,15 +387,18 @@ pub fn change_set(graph: DepGraph, reference: str, complete: bool) -> Option<Cha
             let _ = py.insert(path.clone())
         }
     }
+    if !pkg_data.is_empty() && !result.fallback_full {
+        scan_pkg_data_refs(repo, graph, pkg_data, mut result.scoped_file_hits)
+    }
+    result.service_roots = detect_service_roots(repo, graph)
     if py.len() == 0 || (result.fallback_full && !complete) { return .Some(result) }
     let .Some(list) = git_text(repo, ["ls-tree", "-r", "-z", "--name-only", base.clone(), "--", "."]) else { return .None }
-    let .Some(prefix) = git_text(repo, ["rev-parse", "--show-prefix"]) else { return .None }
     let files = graph.files.clone()
     let aliases = Map.new<str, Vec<str>>()
     for path in py.items_view() { let _ = files.remove(path) }
     for path in list.split("\0") {
         if !py.contains(path) { continue }
-        let .Some(blob) = git_text(repo, ["show", "$base:${prefix.trim()}$path"]) else { return .None }
+        let .Some(blob) = git_text(repo, ["show", "$base:$prefix$path"]) else { return .None }
         files.insert(path.clone(), parse_source(path, std.bytes.of_str(blob).view_of()))
     }
     for path in files.keys_view() { register_file_aliases(mut aliases, path) }
@@ -210,25 +412,48 @@ pub fn change_set(graph: DepGraph, reference: str, complete: bool) -> Option<Cha
     .Some(result)
 }
 
-fn app_root(path: str) -> str {
+fn app_root(path: str, service_roots: Set<str>) -> str {
     let parts = path.split("/")
     if parts.len() > 2 && (parts[0] == "apps" || parts[0] == "packages" || parts[0] == "services") { return "${parts[0]}/${parts[1]}" }
+    if parts.len() >= 2 && service_roots.contains(parts[0]) { return parts[0].clone() }
     ""
 }
 
 pub fn impacted(change: Changes, graph: DepGraph, path: str, selftest: bool) -> bool {
     if change.reference.is_empty() || change.fallback_full || change.paths.contains(path) { return true }
     if !selftest && !graph.files.contains(path) { return true }
+    for (pkg_dir, _) in change.scoped_pkg_dirs {
+        if path.starts_with("$pkg_dir/") { return true }
+    }
     if !change.scoped.is_empty() {
         let (_, deps) = compute_module_deps(graph, path, "", "")
+        for d in deps {
+            if change.scoped_file_hits.contains(d.path) { return true }
+        }
         for input in change.scoped {
             let name = std.path.file_name(input) ?? input.clone()
-            if (name == "pyproject.toml" || name == "pytest.ini" || name == "uv.lock" || name == "requirements.txt") && path.starts_with("${std.path.parent(input) ?? ""}/") { return true }
+            let stem = name.split(".")[0].clone()
             let poly_code = is_polyglot_code_input(input)
+            let sub_pkg = change.subdir_polyglot_pkg.lookup(input)
+            if sub_pkg is .Some(pd) {
+                if path.starts_with("$pd/") { return true }
+                // A polyglot source inside its own subdirectory package (e.g. `web/src/api/content.ts`)
+                // is already tracked by `fe_graph` / Go / Rust; do not trigger unrelated Python services
+                // just because they use `Path`/`os` or share a generic variable name like `content`/`jobs`.
+                continue
+            }
+            let is_subdir_md = input.ends_with(".md") && input.contains("/")
+            let md_top = if is_subdir_md { input.split("/")[0].clone() } else { "" }
             for d in deps {
                 if graph.files.get_view(d.path) is .Some(f) {
-                    if f.symbols.all_idents.contains(name.split(".")[0]) { return true }
-                    if poly_code && may_run_or_read_external_code(f, graph) { return true }
+                    if is_subdir_md {
+                        if f.symbols.all_idents.contains(stem) && (path.starts_with("$md_top/") || f.symbols.all_idents.contains(md_top)) {
+                            return true
+                        }
+                    } else {
+                        if f.symbols.all_idents.contains(stem) { return true }
+                        if poly_code && may_run_or_read_external_code(f, graph) { return true }
+                    }
                 }
             }
         }
@@ -238,19 +463,19 @@ pub fn impacted(change: Changes, graph: DepGraph, path: str, selftest: bool) -> 
         let (before, _) = dependency_hash(old, path, "", "", true)
         let (after, _) = dependency_hash(graph, path, "", "", true)
         if before == after { return false }
-        // A subprocess edge is conservative inside one app. An actual import
+        // A subprocess edge is conservative inside one app/service. An actual import
         // across apps still wins, even if it disappeared from the new graph.
-        let scope = app_root(path)
+        let scope = app_root(path, change.service_roots)
         if scope.is_empty() { return true }
         for changed in change.paths.items_view() {
             if !changed.ends_with(".py") { continue }
-            let other = app_root(changed)
+            let other = app_root(changed, change.service_roots)
             if other.is_empty() || other == scope { return true }
         }
         let (_, old_deps) = compute_module_deps(old, path, "", "")
         let (_, new_deps) = compute_module_deps(graph, path, "", "")
-        for d in old_deps { if change.paths.contains(d.path) { return true } }
-        for d in new_deps { if change.paths.contains(d.path) { return true } }
+        for d in old_deps { if d.path.ends_with(".py") && change.paths.contains(d.path) { return true } }
+        for d in new_deps { if d.path.ends_with(".py") && change.paths.contains(d.path) { return true } }
         return false
     }
     false
@@ -282,4 +507,18 @@ test "inverted external-file check skips pure Python tests and catches shutil/fi
         assert !is_provably_pure_py_file(f, empty_graph)
         assert may_run_or_read_external_code(f, empty_graph)
     }
+}
+
+test "strip_non_test_sections ignores linter-only edits while preserving pytest and dependency sections" {
+    let base_toml = "[project]\nname = 'app'\n\n[tool.ruff]\nline-length = 100\n\n[tool.pytest.ini_options]\naddopts = '-q'\n"
+    let ruff_edit = "[project]\nname = 'app'\n\n[tool.ruff]\nline-length = 120\n\n[tool.pytest.ini_options]\naddopts = '-q'\n"
+    let pytest_edit = "[project]\nname = 'app'\n\n[tool.ruff]\nline-length = 100\n\n[tool.pytest.ini_options]\naddopts = '-ra'\n"
+    assert strip_non_test_sections(base_toml, true) == strip_non_test_sections(ruff_edit, true)
+    assert strip_non_test_sections(base_toml, true) != strip_non_test_sections(pytest_edit, true)
+
+    let base_cfg = "[flake8]\nmax-line-length = 100\n[tool:pytest]\naddopts = -q\n"
+    let flake_edit = "[flake8]\nmax-line-length = 120\n[tool:pytest]\naddopts = -q\n"
+    let cfg_pytest = "[flake8]\nmax-line-length = 100\n[tool:pytest]\naddopts = -v\n"
+    assert strip_non_test_sections(base_cfg, false) == strip_non_test_sections(flake_edit, false)
+    assert strip_non_test_sections(base_cfg, false) != strip_non_test_sections(cfg_pytest, false)
 }

@@ -33,8 +33,28 @@ struct AffectedReport {
     affected: Vec<AffectedTest>
 }
 
-/// How the import graph reaches each file from one test. The first way found is a shortest one.
-fn ways_from(g: btest.graph.DepGraph, start: str) -> Map<str, str> {
+/// Precomputes deduplicated resolved import edges once per graph so per-test BFS avoids repeated alias lookups.
+fn build_adj(g: btest.graph.DepGraph) -> Map<str, Vec<str>> {
+    let adj = Map.new<str, Vec<str>>()
+    for cur in g.files.keys_view() {
+        let .Some(file) = g.files.get_view(cur) else { continue }
+        let edges: Vec<str> = []
+        let seen = Set.new<str>()
+        for imp in file.imports.view_of() {
+            for key in btest.graph.import_candidates(imp) {
+                let .Some(paths) = g.by_module.get_view(key) else { continue }
+                for p in btest.graph.resolve_import_paths(cur, paths.view_of()) {
+                    if p != cur && seen.insert(p.clone()) { edges.push(p.clone()) }
+                }
+            }
+        }
+        adj.insert(cur.clone(), edges)
+    }
+    adj
+}
+
+/// How the import graph reaches each file from one test using precomputed adjacency lists.
+fn ways_from_adj(adj: Map<str, Vec<str>>, g: btest.graph.DepGraph, start: str) -> Map<str, str> {
     let parent = Map.new<str, str>()
     let queue: Vec<str> = [start.clone()]
     parent.insert(start.clone(), "")
@@ -45,16 +65,11 @@ fn ways_from(g: btest.graph.DepGraph, start: str) -> Map<str, str> {
     while i < queue.len() {
         let cur = queue[i].clone()
         i += 1
-        let .Some(file) = g.files.get_view(cur) else { continue }
-        for imp in file.imports.view_of() {
-            for key in btest.graph.import_candidates(imp) {
-                let .Some(paths) = g.by_module.get_view(key) else { continue }
-                for p in paths.view_of() {
-                    if parent.contains(p) { continue }
-                    parent.insert(p.clone(), cur.clone())
-                    queue.push(p.clone())
-                }
-            }
+        let .Some(edges) = adj.get_view(cur) else { continue }
+        for p in edges.view_of() {
+            if parent.contains(p) { continue }
+            parent.insert(p.clone(), cur.clone())
+            queue.push(p.clone())
         }
     }
     parent
@@ -87,21 +102,6 @@ fn changed_symbols(old: Option<btest.graph.LocalPyFile>, new: Option<btest.graph
     out
 }
 
-fn differing_deps(old: btest.graph.DepGraph, new: btest.graph.DepGraph, path: str) -> Vec<str> {
-    let (_, a) = btest.graph.compute_module_deps(old, path, "", "")
-    let (_, b) = btest.graph.compute_module_deps(new, path, "", "")
-    let before = Map.new<str, u64>()
-    for d in a { before.insert(d.path.clone(), d.hash) }
-    let out: Vec<str> = []
-    for d in b {
-        if before.lookup(d.path) != .Some(d.hash) { out.push(d.path.clone()) }
-        let _ = before.remove(d.path)
-    }
-    for p in before.keys_view() { out.push(p.clone()) }
-    out.sort()
-    out
-}
-
 fn is_conftest(path: str) -> bool { path == "conftest.py" || path.ends_with("/conftest.py") }
 
 /// The fixtures of the conftest file on `way` that the test names.
@@ -115,71 +115,196 @@ fn fixtures_on(g: btest.graph.DepGraph, way: Vec<str>) -> Vec<str> {
     out
 }
 
-fn reasons_for(change: btest.graph.Changes, g: btest.graph.DepGraph, path: str) -> Vec<Reason> {
+struct AffectedCtx {
+    adj_new: Map<str, Vec<str>>
+    adj_old: Option<Map<str, Vec<str>>>
+    changed_py: Vec<str>
+    changed_syms: Map<str, Vec<str>>
+    changed_inputs: Vec<str>
+    input_name_counts: Map<str, u64>
+    need_old_ways: bool
+}
+
+fn build_affected_ctx(change: btest.graph.Changes, g: btest.graph.DepGraph) -> AffectedCtx {
+    let adj_new = build_adj(g)
+    let changed_py: Vec<str> = []
+    let changed_inputs: Vec<str> = []
+    let input_name_counts = Map.new<str, u64>()
+    for p in change.paths.items_view() {
+        if p.ends_with(".py") {
+            changed_py.push(p.clone())
+        } else {
+            changed_inputs.push(p.clone())
+            let nm = std.path.file_name(p) ?? p.clone()
+            input_name_counts.insert(nm.clone(), (input_name_counts.lookup(nm) ?? 0u64) + 1u64)
+        }
+    }
+    changed_py.sort()
+    changed_inputs.sort()
+    let changed_syms = Map.new<str, Vec<str>>()
+    let need_old_ways = false
+    let adj_old: Option<Map<str, Vec<str>>> = .None
+    if change.prior is .Some(old) {
+        for p in changed_py {
+            let old_f = old.files.lookup(p)
+            let new_f = g.files.lookup(p)
+            changed_syms.insert(p.clone(), changed_symbols(old_f, new_f))
+            if new_f is .None {
+                need_old_ways = true
+            } else if old_f is .Some(of) && new_f is .Some(nf) {
+                for imp in of.imports {
+                    if !nf.imports.contains(imp) { need_old_ways = true; break }
+                }
+            }
+        }
+        if need_old_ways { adj_old = .Some(build_adj(old)) }
+    }
+    AffectedCtx { adj_new, adj_old, changed_py, changed_syms, changed_inputs, input_name_counts, need_old_ways }
+}
+
+fn reasons_for_fast(
+    ctx: AffectedCtx,
+    change: btest.graph.Changes,
+    g: btest.graph.DepGraph,
+    path: str,
+    now: Map<str, str>
+) -> Vec<Reason> {
     let out: Vec<Reason> = []
-    let old_file: Option<btest.graph.LocalPyFile> = if change.prior is .Some(old) { old.files.lookup(path) } else { .None }
     if change.paths.contains(path) {
-        out.push(Reason { kind: "direct", changed: path.clone(), via: [path.clone()], symbols: changed_symbols(old_file, g.files.lookup(path)), fixtures: [] })
+        let syms = ctx.changed_syms.lookup(path) ?? []
+        out.push(Reason { kind: "direct", changed: path.clone(), via: [path.clone()], symbols: syms, fixtures: [] })
     }
     if !g.files.contains(path) {
         out.push(Reason { kind: "outside", changed: path.clone(), via: [], symbols: [], fixtures: [] })
         return out
     }
     let .Some(old) = change.prior else { return out }
-    let now = ways_from(g, path)
-    let then = ways_from(old, path)
-    for dep in differing_deps(old, g, path) {
-        if dep == path || (for r in out { if r.changed == dep { break true } } else { false }) { continue }
-        if dep == "<repo_sources>" {
-            // The first file on the way that starts programs or imports by name.
-            for p in now.keys_view() {
-                if !(g.files.get_view(p) is .Some(f) && f.uses_subprocess) { continue }
-                let way = way_to(now, p)
-                if out.is_empty() || out[out.len() - 1].kind != "dynamic" {
-                    out.push(Reason { kind: "dynamic", changed: "", via: way, symbols: [], fixtures: [] })
-                } else if way.len() < out[out.len() - 1].via.len() { out[out.len() - 1].via = way }
-            }
-            continue
+    let then_opt: Option<Map<str, str>> = if ctx.need_old_ways && ctx.adj_old is .Some(ao) {
+        .Some(ways_from_adj(ao, old, path))
+    } else { .None }
+    if !ctx.changed_py.is_empty() {
+        let best_dyn: Vec<str> = []
+        for p in now.keys_view() {
+            if !(g.files.get_view(p) is .Some(f) && f.uses_subprocess) { continue }
+            let way = way_to(now, p)
+            if best_dyn.is_empty() || way.len() < best_dyn.len() { best_dyn = way }
         }
-        // Another file can count differently because a changed one uses more of it. The changed one is the reason.
-        if !change.paths.contains(dep) || !dep.ends_with(".py") { continue }
-        let way = if now.contains(dep) { way_to(now, dep) } else { way_to(then, dep) }
+        if !best_dyn.is_empty() {
+            out.push(Reason { kind: "dynamic", changed: "", via: best_dyn, symbols: [], fixtures: [] })
+        }
+    }
+    for dep in ctx.changed_py {
+        if dep == path { continue }
+        let in_now = now.contains(dep)
+        let in_then = if !in_now && then_opt is .Some(then) { then.contains(dep) } else { false }
+        if !in_now && !in_then { continue }
+        let way = if in_now {
+            way_to(now, dep)
+        } else if then_opt is .Some(then) {
+            way_to(then, dep)
+        } else { continue }
         let conf = way.len() >= 2 && is_conftest(way[1])
         out.push(Reason {
-            kind: if conf { "conftest" } else { "import" }, changed: dep.clone(),
-            symbols: changed_symbols(old.files.lookup(dep), g.files.lookup(dep)), fixtures: fixtures_on(g, way), via: way,
+            kind: if conf { "conftest" } else { "import" },
+            changed: dep.clone(),
+            symbols: ctx.changed_syms.lookup(dep) ?? [],
+            fixtures: fixtures_on(g, way),
+            via: way,
         })
     }
     out
 }
 
-/// A changed file that is no Python source: the first file of a test that names it.
-fn input_reasons(change: btest.graph.Changes, g: btest.graph.DepGraph, path: str, mut texts: Map<str, str>) -> Vec<Reason> needs { std.sys.Fs } {
-    let out: Vec<Reason> = []
-    let ways = ways_from(g, path)
+fn input_matches_text(text: str, input: str, name: str, unique_name: bool) -> bool {
+    if text.contains(input) { return true }
+    if name.contains(".") {
+        if unique_name { return text.contains(name) }
+        if (try std.path.parent(input)) is .Ok(par) && !par.is_empty() {
+            let tail = std.path.file_name(par) ?? par.clone()
+            return text.contains("$tail/$name")
+        }
+        return text.contains(name)
+    }
+    text.contains("/$name") || text.contains("\"$name\"") || text.contains("'$name'")
+}
+
+fn file_matched_inputs(
+    g: btest.graph.DepGraph,
+    p: str,
+    inputs: Vec<str>,
+    name_counts: Map<str, u64>,
+    mut file_hits: Map<str, Vec<str>>
+) -> Vec<str> needs { std.sys.Fs } {
+    if file_hits.lookup(p) is .Some(cached) { return cached }
+    let read: Option<str> = try std.sys.Fs.read_text(std.path.join(g.repo, p))
+    let txt = read ?? ""
+    let matched: Vec<str> = []
+    if !txt.is_empty() {
+        for input in inputs {
+            let name = std.path.file_name(input) ?? input.clone()
+            let unique_name = (name_counts.lookup(name) ?? 0u64) <= 1u64
+            if input_matches_text(txt, input, name, unique_name) {
+                matched.push(input.clone())
+            }
+        }
+    }
+    file_hits.insert(p.clone(), matched.clone())
+    matched
+}
+
+/// A changed file that is no Python source: the first file of a test that names it (cached per file).
+fn input_reasons_fast(
+    ctx: AffectedCtx,
+    g: btest.graph.DepGraph,
+    ways: Map<str, str>,
+    mut file_hits: Map<str, Vec<str>>
+) -> Vec<Reason> needs { std.sys.Fs } {
+    if ctx.changed_inputs.is_empty() { return [] }
+    let best_by_input = Map.new<str, Vec<str>>()
     let files: Vec<str> = []
     for p in ways.keys_view() { files.push(p.clone()) }
     files.sort()
-    let inputs: Vec<str> = []
-    for c in change.paths.items_view() { if !c.ends_with(".py") { inputs.push(c.clone()) } }
-    inputs.sort()
-    for input in inputs {
-        let name = std.path.file_name(input) ?? input.clone()
-        let best: Vec<str> = []
-        for p in files {
-            if !texts.contains(p) {
-                let read: Option<str> = try std.sys.Fs.read_text(std.path.join(g.repo, p))
-                texts.insert(p.clone(), read ?? "")
+    for p in files {
+        let hits = file_matched_inputs(g, p, ctx.changed_inputs, ctx.input_name_counts, mut file_hits)
+        if hits.is_empty() { continue }
+        let way = way_to(ways, p)
+        for input in hits {
+            let replace = match best_by_input.get_view(input) {
+                .Some(prev) => way.len() < prev.len(),
+                .None => true,
             }
-            if !(texts.get_view(p) is .Some(t) && t.contains(name)) { continue }
-            let way = way_to(ways, p)
-            if best.is_empty() || way.len() < best.len() { best = way }
+            if replace { best_by_input.insert(input.clone(), way.clone()) }
         }
-        if best.is_empty() { continue }
-        best.push(input.clone())
-        out.push(Reason { kind: "input", changed: input.clone(), fixtures: fixtures_on(g, best), via: best, symbols: [] })
+    }
+    let out: Vec<Reason> = []
+    for input in ctx.changed_inputs {
+        let .Some(best) = best_by_input.lookup(input) else { continue }
+        let via = best.clone()
+        via.push(input.clone())
+        out.push(Reason { kind: "input", changed: input.clone(), fixtures: fixtures_on(g, via), via, symbols: [] })
     }
     out
+}
+
+fn reason_priority(r: Reason) -> u64 {
+    match r.kind {
+        "direct" => 0,
+        "conftest" => 1,
+        "import" => if r.via.len() <= 2 { 2 } else { 4 },
+        "input" => if r.via.len() <= 2 { 3 } else { 5 },
+        "dynamic" => 6,
+        _ => 7,
+    }
+}
+
+fn sort_reasons(mut reasons: Vec<Reason>) {
+    reasons.sort_by(|a, b| {
+        let pa = reason_priority(a)
+        let pb = reason_priority(b)
+        if pa != pb { return std.Ord.cmp(pa, pb) }
+        if a.via.len() != b.via.len() { return std.Ord.cmp(a.via.len(), b.via.len()) }
+        std.Ord.cmp(a.changed, b.changed)
+    })
 }
 
 fn reason_line(r: Reason) -> str {
@@ -299,7 +424,11 @@ fn cmd_affected(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sy
     let suites = btest.fe_graph.detect_polyglot_suites(repo, tests.len(), fe_graph.test_files)
     let total_tests = tests.len() + fe_graph.test_files.len()
     let explain = has_flag(args, "--explain") && !has_flag(args, "--files-only")
-    let texts = Map.new<str, str>()
+    let as_json = has_flag(args, "--json")
+    let verbose = has_flag(args, "--verbose") || has_flag(args, "-v")
+    let need_reasons = explain || as_json
+    let ctx = build_affected_ctx(change, graph)
+    let file_hits = Map.new<str, Vec<str>>()
     let changed: Vec<str> = []
     for p in change.paths.items_view() { changed.push(p.clone()) }
     changed.sort()
@@ -308,13 +437,15 @@ fn cmd_affected(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sy
         full_run: change.fallback_full, full_run_because: change.fallback_path.clone(),
         suites, affected: [],
     }
+    let tiers: Vec<str> = ["changed", "fixture", "direct", "indirect", "conservative"]
+    let large_full = change.fallback_full && tests.len() > 50 && !verbose
     for t in tests {
         if !btest.graph.impacted(change, graph, t, false) {
-            if explain && change.prior is .Some(before) {
-                let paths = ways_from(graph, t)
-                for dep in out.changed_files {
-                    if !paths.contains(dep) || !dep.ends_with(".py") { continue }
-                    let names = changed_symbols(before.files.lookup(dep), graph.files.lookup(dep))
+            if explain && change.prior is .Some(_) {
+                let paths = ways_from_adj(ctx.adj_new, graph, t)
+                for dep in ctx.changed_py {
+                    if !paths.contains(dep) { continue }
+                    let names = ctx.changed_syms.lookup(dep) ?? []
                     let why = if names.is_empty() { "comments or unchanged symbols" } else { "unreachable symbols: ${std.text.join(names, ", ")}" }
                     let note = "$dep ($why)"
                     if !out.unchanged_reachability.contains(note) { out.unchanged_reachability.push(note) }
@@ -323,9 +454,32 @@ fn cmd_affected(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sy
             continue
         }
         out.closure.push(t.clone())
-        let reasons = reasons_for(change, graph, t)
-        if change.fallback_full || !change.scoped.is_empty() {
-            for r in input_reasons(change, graph, t, mut texts) { reasons.push(r.clone()) }
+        let reasons: Vec<Reason> = []
+        let rank: u64 = if change.paths.contains(t) { 0u64 } else { 4u64 }
+        if need_reasons {
+            let now = ways_from_adj(ctx.adj_new, graph, t)
+            reasons = reasons_for_fast(ctx, change, graph, t, now)
+            if !large_full && (change.fallback_full || !change.scoped.is_empty()) {
+                for r in input_reasons_fast(ctx, graph, now, mut file_hits) { reasons.push(r.clone()) }
+            }
+            if reasons.is_empty() && !change.fallback_full {
+                for (pkg_dir, sc) in change.scoped_pkg_dirs {
+                    if t.starts_with("$pkg_dir/") {
+                        reasons.push(Reason { kind: "input", changed: sc.clone(), via: [t.clone(), sc.clone()], symbols: [], fixtures: [] })
+                        break
+                    }
+                }
+            }
+            if reasons.is_empty() && !change.fallback_full && !change.scoped_file_hits.is_empty() {
+                for p in now.keys_view() {
+                    if change.scoped_file_hits.lookup(p) is .Some(sc_list) && !sc_list.is_empty() {
+                        let via = way_to(now, p)
+                        via.push(sc_list[0].clone())
+                        reasons.push(Reason { kind: "input", changed: sc_list[0].clone(), via, symbols: [], fixtures: [] })
+                        break
+                    }
+                }
+            }
             if reasons.is_empty() && !change.fallback_full {
                 for sc in change.scoped {
                     if btest.graph.is_polyglot_code_input(sc) {
@@ -334,14 +488,13 @@ fn cmd_affected(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sy
                     }
                 }
             }
+            sort_reasons(mut reasons)
+            for reason in reasons {
+                let tier = if reason.kind == "direct" { 0u64 } else if reason.kind == "conftest" { 1u64 }
+                    else if reason.kind == "dynamic" { 4u64 } else if reason.via.len() <= 2 { 2u64 } else { 3u64 }
+                rank = std.num.min(rank, tier)
+            }
         }
-        let rank: u64 = 4
-        for reason in reasons {
-            let tier = if reason.kind == "direct" { 0u64 } else if reason.kind == "conftest" { 1u64 }
-                else if reason.kind == "dynamic" { 4u64 } else if reason.via.len() <= 2 { 2u64 } else { 3u64 }
-            rank = std.num.min(rank, tier)
-        }
-        let tiers: Vec<str> = ["changed", "fixture", "direct", "indirect", "conservative"]
         out.affected.push(AffectedTest { path: t.clone(), rank, tier: tiers[rank].clone(), reasons })
     }
     collect_polyglot_affected(repo, change, fe_graph, mut out)
@@ -359,14 +512,14 @@ fn cmd_affected(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sy
         }
         let run: Vec<str> = ["pytest", "--repo", repo.clone(), "--max-modules", find_flag(args, "--max-modules") ?? "50"]
         if cap_error(run, py_sel.len()) { return 2 }
-        if has_flag(args, "--json") { run.push("--json") }
+        if as_json { run.push("--json") }
         for p in py_sel { run.push(p.clone()) }
         if recursive_run(run) { std.sys.Stdio.eprintln("btest affected: recursive test run refused"); return 76 }
         let .Some(selected) = python_env_map(run, repo) else { return 2 }
         let .Some(env) = test_env(move selected, run) else { return 2 }
         provide { std.sys.Env.Fixed(move env) } { return supervised_run(run)? }
     }
-    if has_flag(args, "--json") { std.sys.Stdio.write_out("${std.json.encode(out)}\n")?; return 0 }
+    if as_json { std.sys.Stdio.write_out("${std.json.encode(out)}\n")?; return 0 }
     let since = "changes since $reference (${out.changed_files.len()} changed ${if out.changed_files.len() == 1 { "file" } else { "files" }})"
     let head = if out.full_run {
         "btest affected: all ${total_tests} test files, $since: ${out.full_run_because} can reach any test, so --changed-from does not narrow the run"
@@ -374,11 +527,22 @@ fn cmd_affected(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sy
     if !has_flag(args, "--files-only") { std.sys.Stdio.eprintln(head) }
     let text = ""
     for line in out.unchanged_reachability { std.sys.Stdio.eprintln("btest affected: $line") }
+    let max_per_test: u64 = if verbose { 1000000u64 } else if out.full_run && out.affected.len() > 50 { 2u64 } else { 8u64 }
     for a in out.affected {
         text.push("${a.path}\n")
         if !explain { continue }
-        for r in a.reasons { text.push("${reason_line(r)}\n") }
-        if a.reasons.is_empty() { text.push("  full run  no way to a changed file was found; it runs because of ${out.full_run_because}\n") }
+        let shown = std.num.min(a.reasons.len(), max_per_test)
+        for ri in 0u64..shown { text.push("${reason_line(a.reasons[ri])}\n") }
+        if a.reasons.len() > shown {
+            text.push("  ... +${a.reasons.len() - shown} more reasons (--verbose for all)\n")
+        }
+        if a.reasons.is_empty() {
+            if out.full_run && out.affected.len() > 50 && !verbose {
+                text.push("  full run  runs via ${out.full_run_because}\n")
+            } else {
+                text.push("  full run  no way to a changed file was found; it runs because of ${out.full_run_because}\n")
+            }
+        }
     }
     std.sys.Stdio.write_out(text)?
     if explain { emit_affected_next_steps(repo, reference, out) }
@@ -417,11 +581,21 @@ test "affected tests are explained by the way to the change" {
         let g = btest.graph.build_dep_graph(td.path())?
         let .Some(change) = btest.graph.change_set(g, "HEAD", true) else { assert false; return () }
         assert !change.fallback_full && !btest.graph.impacted(change, g, "tests/test_free.py", false)
-        let far = reasons_for(change, g, "tests/test_helper.py")
+        let ctx = build_affected_ctx(change, g)
+        let far = reasons_for_fast(ctx, change, g, "tests/test_helper.py", ways_from_adj(ctx.adj_new, g, "tests/test_helper.py"))
         assert far.len() == 1 && far[0].kind == "import" && far[0].symbols == ["connect"]
         assert far[0].via == ["tests/test_helper.py", "src/helper.py", "src/db.py"]
-        let near = reasons_for(change, g, "tests/a/test_fixture.py")
+        let near = reasons_for_fast(ctx, change, g, "tests/a/test_fixture.py", ways_from_adj(ctx.adj_new, g, "tests/a/test_fixture.py"))
         assert near.len() == 1 && near[0].kind == "conftest" && near[0].fixtures == ["conn"]
         assert near[0].via == ["tests/a/test_fixture.py", "tests/a/conftest.py", "src/db.py"]
     }
+}
+
+test "input_matches_text avoids false hits on prose words and ambiguous basenames" {
+    assert input_matches_text("open('schema.sql')", "schema.sql", "schema.sql", true)
+    assert !input_matches_text("# why does this happen", "config/bin/why", "why", true)
+    assert input_matches_text("run(['config/bin/why'])", "config/bin/why", "why", true)
+    assert input_matches_text("bin_dir / 'why'", "config/bin/why", "why", true)
+    assert !input_matches_text("open('web/README.md')", "infra/README.md", "README.md", false)
+    assert input_matches_text("open('infra/README.md')", "infra/README.md", "README.md", false)
 }

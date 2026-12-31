@@ -388,9 +388,13 @@ priv fn cmd_run_execute_one_pass(
     for idx in pending {
         let auto_mode = requested_engine == btest.engine.EngineKind.Auto && !strict_blood
             && active_engine != btest.engine.EngineKind.Bpython
-        let auto_to_bpython = auto_mode && bpython_auto_ok
-            && units[idx].kind == "module" && units[idx].prefers_bpython
-        let auto_to_embed = auto_mode && !auto_to_bpython && (units[idx].prefers_embed || units[idx].kind == "selftest")
+        let fixture_auto = auto_mode && units[idx].kind == "module" && units[idx].uses_pytest_fixtures
+        let auto_to_bpython = auto_mode && bpython_auto_ok && units[idx].kind == "module"
+            && (units[idx].prefers_bpython
+                || (fixture_auto && active_engine != btest.engine.EngineKind.Embed
+                    && !units[idx].prefers_embed && !units[idx].touches_kernel && !units[idx].uses_subprocess))
+        let auto_to_embed = auto_mode && !auto_to_bpython
+            && (units[idx].prefers_embed || units[idx].kind == "selftest" || fixture_auto)
         if !chaos.on && auto_to_bpython && units[idx].filter.parts <= 1 {
             bpython_indices.push(idx)
         } else if !chaos.on && (active_engine == btest.engine.EngineKind.Embed || units[idx].filter.parts > 1 || auto_to_embed) {
@@ -421,53 +425,111 @@ priv fn cmd_run_execute_one_pass(
         let any_exitfirst = for idx in acc.embed_indices {
             if units[idx].filter.selection.exitfirst { break true }
         } else { false }
+        let auto_pytest_ok = requested_engine == btest.engine.EngineKind.Auto && !strict_blood
         if any_exitfirst && !acc.prior_red.is_empty() {
-            let confirm_first: Vec<u64> = []
-            let other_embed: Vec<u64> = []
+            let confirm_pt: Vec<u64> = []
+            let confirm_em: Vec<u64> = []
+            let other_pt: Vec<u64> = []
+            let other_em: Vec<u64> = []
             for idx in acc.embed_indices {
-                if acc.prior_red.contains(idx) { confirm_first.push(idx) } else { other_embed.push(idx) }
+                let is_pt = auto_pytest_ok && units[idx].kind == "module" && units[idx].uses_pytest_fixtures
+                if acc.prior_red.contains(idx) {
+                    if is_pt { confirm_pt.push(idx) } else { confirm_em.push(idx) }
+                } else {
+                    if is_pt { other_pt.push(idx) } else { other_em.push(idx) }
+                }
             }
-            let ok_cf = provide { std.sys.Env.Fixed(env.clone()) } {
-                cmd_run_embed_phase(
-                    repo, acc.progress, units, confirm_first, requested_jobs, worker_opts,
-                    acc.bpy_executed + acc.bpython_executed, mut host_opt, mut py_ver, mut worker_rss_sum, mut acc.executed_map
-                )?
+            if !confirm_pt.is_empty() {
+                provide { std.sys.Env.Fixed(env.clone()) } {
+                    run_cpython_pytest_indices(repo, cache_dir, units, confirm_pt, mut acc)?
+                }
             }
-            if !ok_cf { return false }
-            if acc.out.slowest > 0 { for idx in confirm_first { acc.engines.insert(idx, "embed") } }
-            provide { std.sys.Env.Fixed(env.clone()) } {
-                reconcile_bpython_red_confirmations(repo, cache_dir, units, confirm_first, mut acc)?
-            }
-            let confirmed_red = for idx in confirm_first {
+            let confirmed_red = for idx in confirm_pt {
                 if acc.executed_map.get_view(idx) is .Some(r) && !r.ok { break true }
             } else { false }
-            if !confirmed_red && !other_embed.is_empty() {
+            if !confirmed_red && !confirm_em.is_empty() {
+                let ok_cf = provide { std.sys.Env.Fixed(env.clone()) } {
+                    cmd_run_embed_phase(
+                        repo, acc.progress, units, confirm_em, requested_jobs, worker_opts,
+                        acc.bpy_executed + acc.bpython_executed, mut host_opt, mut py_ver, mut worker_rss_sum, mut acc.executed_map
+                    )?
+                }
+                if !ok_cf { return false }
+                if acc.out.slowest > 0 { for idx in confirm_em { acc.engines.insert(idx, "embed") } }
+                provide { std.sys.Env.Fixed(env.clone()) } {
+                    reconcile_bpython_red_confirmations(repo, cache_dir, units, confirm_em, mut acc)?
+                }
+                for idx in confirm_em {
+                    if acc.executed_map.get_view(idx) is .Some(r) && !r.ok { confirmed_red = true; break }
+                }
+            }
+            if !confirmed_red && !other_pt.is_empty() {
+                provide { std.sys.Env.Fixed(env.clone()) } {
+                    run_cpython_pytest_indices(repo, cache_dir, units, other_pt, mut acc)?
+                }
+                for idx in other_pt {
+                    if acc.executed_map.get_view(idx) is .Some(r) && !r.ok { confirmed_red = true; break }
+                }
+            }
+            if !confirmed_red && !other_em.is_empty() {
                 let ok_rest = provide { std.sys.Env.Fixed(env.clone()) } {
                     cmd_run_embed_phase(
-                        repo, acc.progress, units, other_embed, requested_jobs, worker_opts,
+                        repo, acc.progress, units, other_em, requested_jobs, worker_opts,
                         acc.bpy_executed + acc.bpython_executed, mut host_opt, mut py_ver, mut worker_rss_sum, mut acc.executed_map
                     )?
                 }
                 if !ok_rest { return false }
-                if acc.out.slowest > 0 { for idx in other_embed { acc.engines.insert(idx, "embed") } }
+                if acc.out.slowest > 0 { for idx in other_em { acc.engines.insert(idx, "embed") } }
             }
         } else {
-            let ok_embed = provide { std.sys.Env.Fixed(env.clone()) } {
-                cmd_run_embed_phase(
-                    repo, acc.progress, units, acc.embed_indices, requested_jobs, worker_opts,
-                    acc.bpy_executed + acc.bpython_executed, mut host_opt, mut py_ver, mut worker_rss_sum, mut acc.executed_map
-                )?
+            let pt_indices: Vec<u64> = []
+            let em_indices: Vec<u64> = []
+            for idx in acc.embed_indices {
+                let is_pt = auto_pytest_ok && units[idx].kind == "module" && units[idx].uses_pytest_fixtures
+                if is_pt { pt_indices.push(idx) } else { em_indices.push(idx) }
             }
-            if !ok_embed { return false }
-            if acc.out.slowest > 0 { for idx in acc.embed_indices { acc.engines.insert(idx, "embed") } }
-            provide { std.sys.Env.Fixed(env.clone()) } {
-                reconcile_bpython_red_confirmations(repo, cache_dir, units, acc.embed_indices, mut acc)?
+            if !pt_indices.is_empty() {
+                provide { std.sys.Env.Fixed(env.clone()) } {
+                    run_cpython_pytest_indices(repo, cache_dir, units, pt_indices, mut acc)?
+                }
+            }
+            let pt_stopped = any_exitfirst && (for idx in pt_indices {
+                if acc.executed_map.get_view(idx) is .Some(r) && !r.ok { break true }
+            } else { false })
+            if !pt_stopped && !em_indices.is_empty() {
+                let ok_embed = provide { std.sys.Env.Fixed(env.clone()) } {
+                    cmd_run_embed_phase(
+                        repo, acc.progress, units, em_indices, requested_jobs, worker_opts,
+                        acc.bpy_executed + acc.bpython_executed, mut host_opt, mut py_ver, mut worker_rss_sum, mut acc.executed_map
+                    )?
+                }
+                if !ok_embed { return false }
+                if acc.out.slowest > 0 { for idx in em_indices { acc.engines.insert(idx, "embed") } }
+                provide { std.sys.Env.Fixed(env.clone()) } {
+                    reconcile_bpython_red_confirmations(repo, cache_dir, units, em_indices, mut acc)?
+                }
             }
         }
     }
     // A dilated run leaves these and any `-x` overturns to the 1x pass.
     if !site_dir.is_empty() { return true }
+    let iso_pt: Vec<u64> = []
+    let iso_plain: Vec<u64> = []
+    let auto_iso_pt = requested_engine == btest.engine.EngineKind.Auto && !strict_blood
     for uidx in acc.isolated_indices {
+        if auto_iso_pt && units[uidx].kind == "module" && units[uidx].uses_pytest_fixtures {
+            iso_pt.push(uidx)
+        } else {
+            iso_plain.push(uidx)
+        }
+    }
+    if !iso_pt.is_empty() {
+        used_embed_stage1 = true
+        provide { std.sys.Env.Fixed(env.clone()) } {
+            run_cpython_pytest_indices(repo, cache_dir, units, iso_pt, mut acc)?
+        }
+    }
+    for uidx in iso_plain {
         used_embed_stage1 = true
         let exe = std.sys.Env.var("BTEST_PYTHON") ?? "python3"
         btest.progress.Live.start(units[uidx].name)
