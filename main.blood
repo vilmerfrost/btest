@@ -3983,31 +3983,27 @@ priv fn norm_test_id_for_reconcile(id: str, module_label: str) -> str {
 }
 
 priv fn is_unittest_lifecycle_or_module_id(id: str, module_label: str) -> bool {
-    if id.is_empty() || id == module_label || id.ends_with(".py") { return true }
-    id.contains("setUpClass") || id.contains("tearDownClass")
-        || id.contains("setUpModule") || id.contains("tearDownModule")
-        || id.contains("setup_class") || id.contains("teardown_class")
-        || id.contains("setup_module") || id.contains("teardown_module")
-        || id.ends_with(" teardown") || id.ends_with("::teardown")
-        || id.contains("::pytest_")
+    if id.is_empty() || id == module_label { return true }
+    if !id.contains("::") && id.ends_with(".py") { return true }
+    let parts = id.split("::")
+    let tail = if parts.is_empty() { id.clone() } else { parts[parts.len() - 1].clone() }
+    if !tail.ends_with(")") { return false }
+    tail.starts_with("setUpClass (")
+        || tail.starts_with("tearDownClass (")
+        || tail.starts_with("setUpModule (")
+        || tail.starts_with("tearDownModule (")
 }
 
-priv fn file_has_uncollected_plain_tests(src: str) -> bool {
-    for line in src.lines() {
-        if line.starts_with("def test") || line.starts_with("async def test") {
-            return true
-        }
-        if line.starts_with("class Test") && !line.contains("TestCase") {
-            return true
-        }
-    }
-    false
-}
-
-/// True when `em` (`unittest` / `embed`) returned green while running 0 tests OR failing to execute
-/// a plain test (outside `unittest.TestCase`) that failed/errored in `bp_red` (`bpython`).
-/// Unittest-only failures (`TestCase`, `setUpClass`, `setUpModule`, `subTest`, or module import/setup)
-/// are cleared when CPython `embed` passes cleanly with `tests_run > 0`.
+/// True when `em` (`unittest` / `embed`) returned green but CANNOT prove the module passed in CPython
+/// without running the real CPython function/pytest runner:
+/// - `embed` ran 0 tests, OR
+/// - `bp_red` had no recorded failing/errored test IDs, OR
+/// - `bp_red` hit a unittest lifecycle (`setUpClass`/`tearDownClass`/`setUpModule`/`tearDownModule`) or
+///   module-level import/load error (which aborts before plain/imported/conditional tests run), OR
+/// - ANY collected or failed ID in `bp_red` (including plain functions, fixture ` teardown` errors,
+///   or non-`TestCase` classes) was NOT demonstrably run by `embed`.
+/// ONLY returns `false` when `!em.ok`, OR when every collected & failed ID in `bp_red` is an exact
+/// `unittest.TestCase` method (including `subTest`) that `embed` itself ran and passed.
 pub fn embed_missed_bpython_failure(
     em: btest.py_embed.ModuleRunResult,
     bp_red: btest.py_embed.ModuleRunResult
@@ -4015,23 +4011,25 @@ pub fn embed_missed_bpython_failure(
     if !em.ok { return false }
     let em_total = em.passed + em.failed + em.errors + em.skipped
     if em_total == 0 { return true }
+    if bp_red.tests.is_empty() { return true }
     let mod_lbl = if !bp_red.module.is_empty() { bp_red.module.clone() } else { em.module.clone() }
     let em_ids = Set.new<str>()
     for tc in em.tests {
         let _ = em_ids.insert(norm_test_id_for_reconcile(tc.id, mod_lbl))
     }
+    let saw_failure = false
     for tc in bp_red.tests {
-        if tc.status == "fail" || tc.status == "error" {
-            if is_unittest_lifecycle_or_module_id(tc.id, mod_lbl) { continue }
-            if !em_ids.contains(norm_test_id_for_reconcile(tc.id, mod_lbl)) { return true }
-        }
+        if tc.status == "fail" || tc.status == "error" { saw_failure = true }
+        if is_unittest_lifecycle_or_module_id(tc.id, mod_lbl) { return true }
+        if !em_ids.contains(norm_test_id_for_reconcile(tc.id, mod_lbl)) { return true }
     }
-    false
+    !saw_failure
 }
 
-/// Blocker 5 guard: if `embed` (`unittest`) returned green while missing tests that failed in `bpython`
-/// (e.g. plain `def test_a():` or mixed `TestCase` + plain `def test_a():`), confirm with pytest/CPython
-/// function runner or preserve the real failure.
+/// Blocker 5 / B1 guard: whenever `embed` (`unittest`) returned green on a module that failed in `bpython`,
+/// confirm using the real CPython function/pytest runner (`stock_pytest` when available, else
+/// `run_cpython_pytest_one`) unless `embed` demonstrably ran every collected & failed `TestCase` method
+/// (and `-x` did not truncate collection/execution).
 priv fn reconcile_bpython_red_confirmations(
     repo: str,
     cache_dir: str,
@@ -4045,23 +4043,7 @@ priv fn reconcile_bpython_red_confirmations(
         let .Some(bp_red) = acc.prior_red.remove(uidx) else { continue }
         let u = units[uidx]
         let needs_confirm = if acc.executed_map.get_view(uidx) is .Some(em) {
-            if !em.ok {
-                false
-            } else if embed_missed_bpython_failure(em, bp_red) {
-                true
-            } else {
-                let mod_lvl_fail = for tc in bp_red.tests {
-                    if (tc.status == "fail" || tc.status == "error") && is_unittest_lifecycle_or_module_id(tc.id, bp_red.module) {
-                        break true
-                    }
-                } else { false }
-                if mod_lvl_fail {
-                    let src: Option<str> = try std.sys.Fs.read_text(u.full_path)
-                    file_has_uncollected_plain_tests(src ?? "")
-                } else {
-                    false
-                }
-            }
+            em.ok && (u.filter.selection.exitfirst || embed_missed_bpython_failure(em, bp_red))
         } else { false }
         if !needs_confirm { continue }
         let pt_item = btest.stock_pytest.Item {
@@ -5634,7 +5616,22 @@ layer CountStdout(total: std.sync.Atomic<u64>): std.sys.Stdio needs { std.sys.St
     ..
 }
 
-test "embed_missed_bpython_failure catches 0-test, mixed TestCase+def, and -x mismatched-ID misses" {
+test "embed_missed_bpython_failure enforces strict lifecycle matching and real CPython confirmation" {
+    // Strict lifecycle / module-level matching: exact unittest forms only, NEVER setup_class substring or teardown!
+    assert is_unittest_lifecycle_or_module_id("setUpClass (test_mixed.OkSuite)", "test_mixed")
+    assert is_unittest_lifecycle_or_module_id("test_mixed::setUpClass (test_mixed.OkSuite)", "test_mixed")
+    assert is_unittest_lifecycle_or_module_id("tearDownClass (test_mixed.OkSuite)", "test_mixed")
+    assert is_unittest_lifecycle_or_module_id("setUpModule (test_mixed)", "test_mixed")
+    assert is_unittest_lifecycle_or_module_id("tearDownModule (test_mixed)", "test_mixed")
+    assert is_unittest_lifecycle_or_module_id("/tmp/r/tests/test_mixed.py", "test_mixed")
+    assert is_unittest_lifecycle_or_module_id("test_mixed", "test_mixed")
+    assert !is_unittest_lifecycle_or_module_id("test_mixed::test_setup_class_bad", "test_mixed")
+    assert !is_unittest_lifecycle_or_module_id("test_mixed::test_setUpClass_bad", "test_mixed")
+    assert !is_unittest_lifecycle_or_module_id("/tmp/r/tests/test_mixed.py::function teardown", "test_mixed")
+    assert !is_unittest_lifecycle_or_module_id("test_mixed::module teardown", "test_mixed")
+    assert !is_unittest_lifecycle_or_module_id("test_mixed::teardown", "test_mixed")
+    assert !is_unittest_lifecycle_or_module_id("test_mixed::pytest_configure", "test_mixed")
+
     let bp_mixed = btest.py_embed.ModuleRunResult {
         module: "test_mixed", ok: false, passed: 1, failed: 1, errors: 0, skipped: 0, duration_us: 10,
         path_mutated: false, sigaction_leaked: false, vexec_inproc: 0, vexec_real: 0, vexec_python_real: 0,
@@ -5660,12 +5657,36 @@ test "embed_missed_bpython_failure catches 0-test, mixed TestCase+def, and -x mi
     bp_x.tests = [btest.py_embed.TestCaseOutcome { id: "test_mixed::test_a", status: "fail", duration_us: 5, detail: "AssertionError" }]
     assert embed_missed_bpython_failure(em_only_tc, bp_x)
 
-    // Genuine bpython quirk overturned by CPython unittest running the exact same TestCase method
+    // Plain test named test_setup_class_* and fixture teardown errors MUST require CPython function/pytest confirmation!
+    let bp_sc_name = bp_mixed.clone()
+    bp_sc_name.tests[1].id = "test_mixed::test_setup_class_bad"
+    assert embed_missed_bpython_failure(em_only_tc, bp_sc_name)
+
+    let bp_td = bp_mixed.clone()
+    bp_td.passed = 2
+    bp_td.failed = 0
+    bp_td.errors = 1
+    bp_td.tests = [
+        btest.py_embed.TestCaseOutcome { id: "test_mixed::OkSuite::test_ok", status: "pass", duration_us: 5, detail: "" },
+        btest.py_embed.TestCaseOutcome { id: "test_mixed::test_imported", status: "pass", duration_us: 5, detail: "" },
+        btest.py_embed.TestCaseOutcome { id: "/tmp/r/tests/test_mixed.py::function teardown", status: "error", duration_us: 5, detail: "boom" },
+    ]
+    assert embed_missed_bpython_failure(em_only_tc, bp_td)
+
+    // Lifecycle/module-import errors MUST also go through real CPython function/pytest confirmation so hidden plain tests cannot slip by!
+    for lifecycle_id in ["setUpClass (test_mixed.OkSuite)", "test_mixed::setUpClass (test_mixed.OkSuite)", "setUpModule (test_mixed)", "/tmp/r/tests/test_mixed.py"] {
+        let bp_lc = bp_x.clone()
+        bp_lc.failed = 0
+        bp_lc.errors = 1
+        bp_lc.tests = [btest.py_embed.TestCaseOutcome { id: lifecycle_id.clone(), status: "error", duration_us: 5, detail: "bpython quirk" }]
+        assert embed_missed_bpython_failure(em_only_tc, bp_lc)
+    }
+
+    // Genuine bpython quirk overturned ONLY when EVERY collected & failed ID is an exact TestCase method passed by embed!
     let bp_quirk = bp_x.clone()
     bp_quirk.tests = [btest.py_embed.TestCaseOutcome { id: "test_mixed::OkSuite::test_ok", status: "fail", duration_us: 5, detail: "quirk" }]
     assert !embed_missed_bpython_failure(em_only_tc, bp_quirk)
 
-    // B1: Duplicated module prefix, subTest, setUpClass, setUpModule, and module import errors are cleared by green embed
     let bp_dup = bp_x.clone()
     bp_dup.tests = [btest.py_embed.TestCaseOutcome { id: "test_mixed::test_mixed::OkSuite::test_ok", status: "fail", duration_us: 5, detail: "56 != 64" }]
     assert !embed_missed_bpython_failure(em_only_tc, bp_dup)
@@ -5677,14 +5698,6 @@ test "embed_missed_bpython_failure catches 0-test, mixed TestCase+def, and -x mi
         btest.py_embed.TestCaseOutcome { id: "test_mixed::OkSuite::test_ok (i=1)", status: "fail", duration_us: 5, detail: "sub1" },
     ]
     assert !embed_missed_bpython_failure(em_only_tc, bp_sub)
-
-    for lifecycle_id in ["setUpClass (test_mixed.OkSuite)", "test_mixed::setUpClass (test_mixed.OkSuite)", "setUpModule (test_mixed)", "/tmp/r/tests/test_mixed.py"] {
-        let bp_lc = bp_x.clone()
-        bp_lc.failed = 0
-        bp_lc.errors = 1
-        bp_lc.tests = [btest.py_embed.TestCaseOutcome { id: lifecycle_id.clone(), status: "error", duration_us: 5, detail: "bpython quirk" }]
-        assert !embed_missed_bpython_failure(em_only_tc, bp_lc)
-    }
 
     // 0-test embed must NEVER clear a bpython red
     let em_zero = em_only_tc.clone()
