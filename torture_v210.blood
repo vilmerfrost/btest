@@ -1505,18 +1505,103 @@ fn cs3_blocker5_signal_tree48(base: T45) -> Result<(), str> needs { btest.shim.S
             return .Err("cs3 b5 ($sig_name) did not exit after signal")
         }
         let _ = child.close()?
+        // Bug 4: immediately after btest's waitpid returns (0 ms sleep!), zero descendants may remain alive.
+        let raw_pids: Option<str> = try std.sys.Fs.read_text(pids_file)
+        let pid_count: u64 = 0
+        for line in (raw_pids ?? "").lines() {
+            let p_opt: Option<i32> = try std.num.parse_i32(line.trim())
+            if p_opt is .Some(pid) && pid > 1 {
+                pid_count += 1
+                if btest.shim.Shim.proc_kill(pid, 0) == 0 {
+                    let _ = btest.shim.Shim.proc_kill(pid, std.sys.SIGKILL)
+                    return .Err("cs3 b5 ($sig_name): descendant pid $pid still alive immediately after btest exit")
+                }
+            }
+        }
+        if pid_count < 3 {
+            return .Err("cs3 b5 ($sig_name): expected >=3 recorded descendant pids, saw $pid_count")
+        }
         let _ = std.sys.Process.run_status(std.sys.argv_command(["sleep", "4"]))?
         if (std.sys.Fs.exists(finished) catch { std.sys.IoError { .. } => false }) {
             return .Err("cs3 b5 ($sig_name): grandchild survived and created finished marker")
         }
-        let raw_pids: Option<str> = try std.sys.Fs.read_text(pids_file)
-        for line in (raw_pids ?? "").lines() {
-            let p_opt: Option<i32> = try std.num.parse_i32(line.trim())
-            if p_opt is .Some(pid) && pid > 1 && btest.shim.Shim.proc_kill(pid, 0) == 0 {
-                let _ = btest.shim.Shim.proc_kill(pid, std.sys.SIGKILL)
-                return .Err("cs3 b5 ($sig_name): descendant pid $pid survived signal")
-            }
+    }
+    .Ok(())
+}
+
+fn qa11_xfail_config_precedence_and_bare_pytestmark48(base: T45) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let modes: Vec<Vec<str>> = [
+        ["--engine", "auto"],
+        ["--engine", "bpy"],
+        ["--engine", "embed"],
+        ["--strict-blood"],
+        ["--engine", "auto", "--in-order"],
+        ["--engine", "bpy", "--in-order"],
+    ]
+
+    // Bug 1: Overlapping @pytest.mark.xfail marks (function & class+method) NEVER merge options
+    let c1 = t45_case(base, "qa11_b1_overlap")?
+    t45_write(c1, [
+        ("tests/test_fn.py", "import pytest\n@pytest.mark.xfail(run=False)\n@pytest.mark.xfail(raises=ValueError)\ndef test_price():\n    raise TypeError('PRICE')\n"),
+        ("tests/test_cls.py", "import pytest\n@pytest.mark.xfail(run=False)\nclass TestPrice:\n    @pytest.mark.xfail(raises=ValueError)\n    def test_price(self):\n        raise TypeError('PRICE')\n"),
+        ("tests/test_rev.py", "import pytest\n@pytest.mark.xfail(raises=ValueError)\n@pytest.mark.xfail(run=False)\ndef test_price():\n    raise TypeError('PRICE')\n"),
+    ])?
+    for extra in modes {
+        for tf in ["tests/test_fn.py", "tests/test_cls.py"] {
+            let args: Vec<str> = ["pytest", tf.clone(), "--no-cache"]
+            for x in extra { args.push(x.clone()) }
+            if t45(c1, s45(args, 1, []))? is .Err(m) { return .Err("qa11 b1 fail ($tf): $m") }
         }
+        let rev_args: Vec<str> = ["pytest", "tests/test_rev.py", "--no-cache"]
+        for x in extra { rev_args.push(x.clone()) }
+        if t45(c1, s45(rev_args, 0, ["fail=0  error=0"]))? is .Err(m) { return .Err("qa11 b1 rev: $m") }
+    }
+
+    // Bug 2: pytest 9 config precedence (pytest.toml > pytest.ini) + strict_xfail & strict aliases
+    let c2 = t45_case(base, "qa11_b2_prec")?
+    t45_write(c2, [
+        ("pytest.ini", "[pytest]\nxfail_strict = false\n"),
+        ("pytest.toml", "[pytest]\nxfail_strict = true\n"),
+        ("tests/test_xs.py", "import pytest\n@pytest.mark.xfail\ndef test_p():\n    pass\n"),
+    ])?
+    for extra in modes {
+        let args: Vec<str> = ["pytest", "tests/test_xs.py", "--no-cache"]
+        for x in extra { args.push(x.clone()) }
+        if t45(c2, s45(args, 1, []))? is .Err(m) { return .Err("qa11 b2 toml>ini: $m") }
+    }
+
+    let alias_cfgs: Vec<(str, str, str)> = [
+        ("toml_sx", "pytest.toml", "[pytest]\nstrict_xfail = true\n"),
+        ("toml_s", "pytest.toml", "[pytest]\nstrict = true\n"),
+        ("dot_s", ".pytest.toml", "[pytest]\nstrict = true\n"),
+        ("pp_sx", "pyproject.toml", "[tool.pytest.ini_options]\nstrict_xfail = true\n"),
+        ("pp_s", "pyproject.toml", "[tool.pytest]\nstrict = true\n"),
+        ("ini_sx", "pytest.ini", "[pytest]\nstrict_xfail = true\n"),
+        ("ini_s", "pytest.ini", "[pytest]\nstrict = true\n"),
+    ]
+    for (tag, fname, body) in alias_cfgs {
+        let ca = t45_case(base, "qa11_b2_$tag")?
+        t45_write(ca, [
+            (fname.clone(), body.clone()),
+            ("tests/test_xs.py", "import pytest\n@pytest.mark.xfail\ndef test_p():\n    pass\n"),
+        ])?
+        for extra in modes {
+            let args: Vec<str> = ["pytest", "tests/test_xs.py", "--no-cache"]
+            for x in extra { args.push(x.clone()) }
+            if t45(ca, s45(args, 1, []))? is .Err(m) { return .Err("qa11 b2 alias ($tag): $m") }
+        }
+    }
+
+    // Bug 3: bare module-level `pytestmark = pytest.mark.xfail` under xfail_strict = true
+    let c3 = t45_case(base, "qa11_b3_bare")?
+    t45_write(c3, [
+        ("pytest.ini", "[pytest]\nxfail_strict = true\n"),
+        ("tests/test_bare.py", "import pytest\npytestmark = pytest.mark.xfail\ndef test_price():\n    pass\n"),
+    ])?
+    for extra in modes {
+        let args: Vec<str> = ["pytest", "tests/test_bare.py", "--no-cache"]
+        for x in extra { args.push(x.clone()) }
+        if t45(c3, s45(args, 1, []))? is .Err(m) { return .Err("qa11 b3 bare: $m") }
     }
     .Ok(())
 }
@@ -1539,6 +1624,7 @@ fn run_torture_48(exe: str) -> Result<str, str> needs { btest.shim.Shim, std.sys
     if qa10_usefixtures_toml_kw_embed48(base)? is .Err(m) { return .Err(m) }
     if cs3_blockers_1_to_4_48(base)? is .Err(m) { return .Err(m) }
     if cs3_blocker5_signal_tree48(base)? is .Err(m) { return .Err(m) }
+    if qa11_xfail_config_precedence_and_bare_pytestmark48(base)? is .Err(m) { return .Err(m) }
     if polyglot_vue_and_compact48(base)? is .Err(m) { return .Err(m) }
     if blockers_1_to_4_and_polyglot48(base)? is .Err(m) { return .Err(m) }
     if fe_recheck_and_rust_ws48(base)? is .Err(m) { return .Err(m) }

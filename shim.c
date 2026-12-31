@@ -349,9 +349,11 @@ static volatile int32_t g_pgids[BTEST_PGID_SLOTS];
 
 static void btest_cleanup_signal(int sig) {
     // Only async-signal-safe calls (never acquire g_guard_mu here).
+    int any_pg = 0;
     for (int i = 0; i < BTEST_PGID_SLOTS; i++) {
         int32_t pg = __atomic_load_n(&g_pgids[i], __ATOMIC_ACQUIRE);
         if (pg > 1) {
+            any_pg = 1;
             (void)kill(-(pid_t)pg, SIGTERM);
         }
     }
@@ -359,6 +361,25 @@ static void btest_cleanup_signal(int sig) {
         int32_t pg = __atomic_load_n(&g_pgids[i], __ATOMIC_ACQUIRE);
         if (pg > 1) {
             (void)kill(-(pid_t)pg, SIGKILL);
+        }
+    }
+    // Reap direct children in guarded PGIDs and wait (bounded) until all descendants
+    // have exited so zero survivors remain once btest's own waitpid returns.
+    if (any_pg) {
+        for (int attempt = 0; attempt < 250; attempt++) {
+            int alive = 0;
+            for (int i = 0; i < BTEST_PGID_SLOTS; i++) {
+                int32_t pg = __atomic_load_n(&g_pgids[i], __ATOMIC_ACQUIRE);
+                if (pg <= 1) continue;
+                while (waitpid(-(pid_t)pg, NULL, WNOHANG) > 0) {}
+                if (kill(-(pid_t)pg, 0) == 0) {
+                    (void)kill(-(pid_t)pg, SIGKILL);
+                    alive = 1;
+                }
+            }
+            if (!alive) break;
+            struct timespec nap = { 0, 1000000 };
+            (void)nanosleep(&nap, NULL);
         }
     }
     for (int i = 0; i < BTEST_GUARD_SLOTS; i++) {
