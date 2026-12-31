@@ -237,6 +237,31 @@ pub fn affected_go_tests(repo: str, changed_paths: Set<str>) -> Vec<(str, str, V
     out
 }
 
+fn cargo_dep_table_name(section: str) -> Option<str> {
+    if section.starts_with("workspace.") { return .None }
+    for prefix in ["dependencies.", "dev-dependencies.", "build-dependencies."] {
+        if section.starts_with(prefix) {
+            let rest = section[prefix.len()..section.len()].trim()
+            let dep = rest.split(".")[0].trim().replace("\"", "").replace("'", "")
+            return if dep.is_empty() { .None } else { .Some(dep) }
+        }
+        let mid = ".$prefix"
+        if (try section.find(mid)) is .Ok(pos) {
+            let rest = section[(pos + mid.len())..section.len()].trim()
+            let dep = rest.split(".")[0].trim().replace("\"", "").replace("'", "")
+            return if dep.is_empty() { .None } else { .Some(dep) }
+        }
+    }
+    .None
+}
+
+fn extract_toml_inline_field(rhs: str, field: str) -> Option<str> {
+    let .Ok(fp) = (try rhs.find(field)) else { return .None }
+    let .Ok(feq) = (try rhs.find_from("=", fp + field.len())) else { return .None }
+    let q = skip_ws(rhs, feq + 1)
+    if read_js_string(rhs, q) is .Some((val, _)) { .Some(val.trim()) } else { .None }
+}
+
 fn parse_cargo_toml(dir: str, raw: str) -> RustCrateInfo {
     let name = ""
     let dep_names: Vec<str> = []
@@ -250,6 +275,9 @@ fn parse_cargo_toml(dir: str, raw: str) -> RustCrateInfo {
         if line.starts_with("[") && line.ends_with("]") {
             section = line[1..(line.len() - 1)].trim()
             if section == "workspace" || section.starts_with("workspace.") { is_workspace = true }
+            if cargo_dep_table_name(section) is .Some(tdep) {
+                if !dep_names.contains(tdep) { dep_names.push(tdep) }
+            }
             continue
         }
         if section == "package" && name.is_empty() && line.starts_with("name") {
@@ -259,20 +287,56 @@ fn parse_cargo_toml(dir: str, raw: str) -> RustCrateInfo {
             }
             continue
         }
-        let in_deps = section == "dependencies" || section == "dev-dependencies" || section == "build-dependencies"
-            || section.ends_with(".dependencies") || section.ends_with(".dev-dependencies")
+        if cargo_dep_table_name(section).is_some() {
+            if (try line.find("=")) is .Ok(eq) {
+                let k = line[0..eq].trim().replace("\"", "").replace("'", "")
+                let rhs = line[(eq + 1)..line.len()].trim()
+                if k == "path" {
+                    if read_js_string(rhs, 0) is .Some((rel_p, _)) {
+                        let target = join_rel(dir, rel_p)
+                        if !dep_paths.contains(target) { dep_paths.push(target) }
+                    }
+                } else if k == "package" {
+                    if read_js_string(rhs, 0) is .Some((pkg_n, _)) {
+                        let pn = pkg_n.trim()
+                        if !pn.is_empty() && !dep_names.contains(pn) { dep_names.push(pn) }
+                    }
+                }
+            }
+            continue
+        }
+        let in_deps = !section.starts_with("workspace.") && (
+            section == "dependencies" || section == "dev-dependencies" || section == "build-dependencies"
+            || section.ends_with(".dependencies") || section.ends_with(".dev-dependencies") || section.ends_with(".build-dependencies")
+        )
         if in_deps {
             if (try line.find("=")) is .Ok(eq) {
-                let key = line[0..eq].trim().replace("\"", "").replace("'", "")
-                if !key.is_empty() && !dep_names.contains(key) { dep_names.push(key) }
+                let raw_key = line[0..eq].trim()
                 let rhs = line[(eq + 1)..line.len()].trim()
-                if (try rhs.find("path")) is .Ok(pp) {
-                    if (try rhs.find_from("=", pp + 4)) is .Ok(peq) {
-                        let q = skip_ws(rhs, peq + 1)
-                        if read_js_string(rhs, q) is .Some((rel_p, _)) {
-                            let target = join_rel(dir, rel_p)
-                            if !dep_paths.contains(target) { dep_paths.push(target) }
-                        }
+                let (dep_key, sub_key) = if (try raw_key.find(".")) is .Ok(dp) {
+                    (raw_key[0..dp].trim().replace("\"", "").replace("'", ""),
+                     raw_key[(dp + 1)..raw_key.len()].trim().replace("\"", "").replace("'", ""))
+                } else {
+                    (raw_key.replace("\"", "").replace("'", ""), "")
+                }
+                if !dep_key.is_empty() && !dep_names.contains(dep_key) { dep_names.push(dep_key) }
+                if sub_key == "path" {
+                    if read_js_string(rhs, 0) is .Some((rel_p, _)) {
+                        let target = join_rel(dir, rel_p)
+                        if !dep_paths.contains(target) { dep_paths.push(target) }
+                    }
+                } else if sub_key == "package" {
+                    if read_js_string(rhs, 0) is .Some((pkg_n, _)) {
+                        let pn = pkg_n.trim()
+                        if !pn.is_empty() && !dep_names.contains(pn) { dep_names.push(pn) }
+                    }
+                } else {
+                    if extract_toml_inline_field(rhs, "path") is .Some(rel_p) {
+                        let target = join_rel(dir, rel_p)
+                        if !dep_paths.contains(target) { dep_paths.push(target) }
+                    }
+                    if extract_toml_inline_field(rhs, "package") is .Some(pkg_n) {
+                        if !pkg_n.is_empty() && !dep_names.contains(pkg_n) { dep_names.push(pkg_n) }
                     }
                 }
             }
@@ -454,16 +518,22 @@ test "Go cross-package + nested go.mod and Rust inline cfg(test) + workspace cra
         assert go_paths.contains("services/api/cmd/srv/srv_test.go")
         assert !go_paths.contains("services/api/pkg/other/other_test.go")
 
-        // Rust workspace with inline #[cfg(test)] and dependent crate
+        // Rust workspace with inline #[cfg(test)], x.workspace = true, and [dependencies.x] table section
         std.sys.Fs.make_dir_all("$r/crates/core/src")?
         std.sys.Fs.make_dir_all("$r/crates/app/src")?
         std.sys.Fs.make_dir_all("$r/crates/app/tests")?
+        std.sys.Fs.make_dir_all("$r/crates/wsdep/tests")?
+        std.sys.Fs.make_dir_all("$r/crates/tbl/tests")?
         std.sys.Fs.make_dir_all("$r/crates/other/src")?
-        std.sys.write_text("$r/Cargo.toml", "[workspace]\nmembers = [\"crates/core\", \"crates/app\", \"crates/other\"]\n")?
+        std.sys.write_text("$r/Cargo.toml", "[workspace]\nmembers = [\"crates/core\", \"crates/app\", \"crates/wsdep\", \"crates/tbl\", \"crates/other\"]\n[workspace.dependencies]\nmy-core = { path = \"crates/core\" }\n")?
         std.sys.write_text("$r/crates/core/Cargo.toml", "[package]\nname = \"my-core\"\nversion = \"0.1.0\"\n")?
         std.sys.write_text("$r/crates/core/src/lib.rs", "pub fn val() -> i32 { 1 }\n#[cfg(test)]\nmod tests { #[test] fn ok() { assert_eq!(super::val(), 1); } }\n")?
         std.sys.write_text("$r/crates/app/Cargo.toml", "[package]\nname = \"my-app\"\nversion = \"0.1.0\"\n[dependencies]\nmy-core = { path = \"../core\" }\n")?
         std.sys.write_text("$r/crates/app/tests/integ.rs", "#[test] fn integ() {}\n")?
+        std.sys.write_text("$r/crates/wsdep/Cargo.toml", "[package]\nname = \"my-wsdep\"\nversion = \"0.1.0\"\n[dependencies]\nmy-core.workspace = true\n")?
+        std.sys.write_text("$r/crates/wsdep/tests/ws.rs", "#[test] fn ws() {}\n")?
+        std.sys.write_text("$r/crates/tbl/Cargo.toml", "[package]\nname = \"my-tbl\"\nversion = \"0.1.0\"\n[dependencies.my-core]\nworkspace = true\n")?
+        std.sys.write_text("$r/crates/tbl/tests/tbl.rs", "#[test] fn tbl() {}\n")?
         std.sys.write_text("$r/crates/other/Cargo.toml", "[package]\nname = \"my-other\"\nversion = \"0.1.0\"\n")?
         std.sys.write_text("$r/crates/other/src/lib.rs", "#[cfg(test)]\nmod t { #[test] fn ok() {} }\n")?
 
@@ -474,6 +544,8 @@ test "Go cross-package + nested go.mod and Rust inline cfg(test) + workspace cra
         for (p, _, _) in rs_hits { rs_paths.push(p.clone()) }
         assert rs_paths.contains("crates/core/src/lib.rs")
         assert rs_paths.contains("crates/app/tests/integ.rs")
+        assert rs_paths.contains("crates/wsdep/tests/ws.rs")
+        assert rs_paths.contains("crates/tbl/tests/tbl.rs")
         assert !rs_paths.contains("crates/other/src/lib.rs")
     }
 }

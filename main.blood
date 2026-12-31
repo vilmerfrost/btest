@@ -3939,22 +3939,53 @@ priv fn run_stock_pytest_one(
     btest.bpython_worker.run_cpython_pytest_one(repo, cache_dir, item, pg_url, no_conftest)
 }
 
-/// Blocker 5 guard: if `embed` (`unittest`) collected 0 tests for a module that failed in `bpython`
-/// (e.g. plain `def test_a():` functions), confirm with pytest/CPython function runner or preserve the real failure.
+priv fn norm_test_id_for_reconcile(id: str) -> str {
+    let s = id.replace("::", ".")
+    if s.starts_with("tests.") { s = s[6..s.len()].clone() }
+    else if s.starts_with("tests/") { s = s[6..s.len()].clone() }
+    s
+}
+
+/// True when `em` (`unittest` / `embed`) returned green while running fewer total tests than
+/// `bp_red` (`bpython`) OR failing to execute any test ID that failed/errored in `bp_red`.
+pub fn embed_missed_bpython_failure(
+    em: btest.py_embed.ModuleRunResult,
+    bp_red: btest.py_embed.ModuleRunResult
+) -> bool {
+    if !em.ok { return false }
+    let em_total = em.passed + em.failed + em.errors + em.skipped
+    let bp_total = bp_red.passed + bp_red.failed + bp_red.errors + bp_red.skipped
+    if em_total == 0 || em_total < bp_total { return true }
+    let em_ids = Set.new<str>()
+    for tc in em.tests {
+        let _ = em_ids.insert(norm_test_id_for_reconcile(tc.id))
+    }
+    for tc in bp_red.tests {
+        if tc.status == "fail" || tc.status == "error" {
+            if !em_ids.contains(norm_test_id_for_reconcile(tc.id)) { return true }
+        }
+    }
+    false
+}
+
+/// Blocker 5 guard: if `embed` (`unittest`) returned green while missing tests that failed in `bpython`
+/// (e.g. plain `def test_a():` or mixed `TestCase` + plain `def test_a():`), confirm with pytest/CPython
+/// function runner or preserve the real failure.
 priv fn reconcile_bpython_red_confirmations(
     repo: str,
     cache_dir: str,
     units: Vec<WorkUnit>,
+    indices: Vec<u64>,
     mut acc: CmdRunExecAcc
 ) needs { btest.progress.Live, btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
     if acc.prior_red.is_empty() { return () }
     let has_sp = stock_pytest_works()
-    for uidx in acc.embed_indices {
+    for uidx in indices {
         let .Some(bp_red) = acc.prior_red.remove(uidx) else { continue }
-        let zero_green = if acc.executed_map.get_view(uidx) is .Some(em) {
-            em.ok && (em.passed + em.failed + em.errors + em.skipped == 0)
+        let missed = if acc.executed_map.get_view(uidx) is .Some(em) {
+            embed_missed_bpython_failure(em, bp_red)
         } else { false }
-        if !zero_green { continue }
+        if !missed { continue }
         let u = units[uidx]
         let pt_item = btest.stock_pytest.Item {
             selection: u.filter.selection.clone(),
@@ -3966,7 +3997,7 @@ priv fn reconcile_bpython_red_confirmations(
             deps: u.deps.clone(),
         }
         let confirmed = run_stock_pytest_one(repo, cache_dir, pt_item, "", false, has_sp)?
-        let final_res = if !confirmed.ok || (confirmed.passed + confirmed.failed + confirmed.errors + confirmed.skipped > 0) {
+        let final_res = if !confirmed.ok || !embed_missed_bpython_failure(confirmed, bp_red) {
             confirmed
         } else {
             bp_red
@@ -5523,6 +5554,38 @@ layer CountStdout(total: std.sync.Atomic<u64>): std.sys.Stdio needs { std.sys.St
         let _ = total.fetch_add(bytes.len(), .Relaxed)
     }
     ..
+}
+
+test "embed_missed_bpython_failure catches 0-test, mixed TestCase+def, and -x mismatched-ID misses" {
+    let bp_mixed = btest.py_embed.ModuleRunResult {
+        module: "test_mixed", ok: false, passed: 1, failed: 1, errors: 0, skipped: 0, duration_us: 10,
+        path_mutated: false, sigaction_leaked: false, vexec_inproc: 0, vexec_real: 0, vexec_python_real: 0,
+        vexec_sandbox_pool_hits: 0, cached_pass: false, cache_key: "", invalidated_by: [],
+        tests: [
+            btest.py_embed.TestCaseOutcome { id: "test_mixed::OkSuite::test_ok", status: "pass", duration_us: 5, detail: "" },
+            btest.py_embed.TestCaseOutcome { id: "test_mixed::test_a", status: "fail", duration_us: 5, detail: "AssertionError" },
+        ],
+    }
+    let em_only_tc = btest.py_embed.ModuleRunResult {
+        module: "test_mixed", ok: true, passed: 1, failed: 0, errors: 0, skipped: 0, duration_us: 10,
+        path_mutated: false, sigaction_leaked: false, vexec_inproc: 0, vexec_real: 0, vexec_python_real: 0,
+        vexec_sandbox_pool_hits: 0, cached_pass: false, cache_key: "", invalidated_by: [],
+        tests: [
+            btest.py_embed.TestCaseOutcome { id: "test_mixed.OkSuite.test_ok", status: "pass", duration_us: 5, detail: "" },
+        ],
+    }
+    assert embed_missed_bpython_failure(em_only_tc, bp_mixed)
+
+    // Same total count (1 vs 1 under -x), but unittest ran OkSuite.test_ok while bpython failed plain test_a!
+    let bp_x = bp_mixed.clone()
+    bp_x.passed = 0
+    bp_x.tests = [btest.py_embed.TestCaseOutcome { id: "test_mixed::test_a", status: "fail", duration_us: 5, detail: "AssertionError" }]
+    assert embed_missed_bpython_failure(em_only_tc, bp_x)
+
+    // Genuine bpython quirk overturned by CPython unittest running the exact same TestCase method
+    let bp_quirk = bp_x.clone()
+    bp_quirk.tests = [btest.py_embed.TestCaseOutcome { id: "test_mixed::OkSuite::test_ok", status: "fail", duration_us: 5, detail: "quirk" }]
+    assert !embed_missed_bpython_failure(em_only_tc, bp_quirk)
 }
 
 test "telemetry uses only known command labels" {
