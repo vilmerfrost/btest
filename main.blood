@@ -3994,16 +3994,88 @@ priv fn is_unittest_lifecycle_or_module_id(id: str, module_label: str) -> bool {
         || tail.starts_with("tearDownModule (")
 }
 
+priv fn is_bpython_fixture_setup_detail(detail: str) -> bool {
+    detail.contains("in resolve_fixture")
+        || detail.contains("self.resolve_fixture(")
+        || detail.contains("in run_test_callable")
+        || detail.contains("in _call_method_hook")
+        || detail.contains("fixture '")
+}
+
+priv fn src_uses_pytest_testcase_fixtures(src: str) -> bool {
+    if src.contains("usefixtures(") { return true }
+    let bs = std.bytes.of_str(src)
+    let v = bs.view_of()
+    let n = v.len()
+    let pos: u64 = 0
+    while (try src.find_from("autouse", pos)) is .Ok(at) {
+        let i = at + 7
+        while i < n && (v[i] == ' ' || v[i] == '\t' || v[i] == '\r' || v[i] == '\n') { i += 1 }
+        if i < n && v[i] == '=' && (i + 1 >= n || v[i + 1] != '=') {
+            i += 1
+            while i < n && (v[i] == ' ' || v[i] == '\t' || v[i] == '\r' || v[i] == '\n') { i += 1 }
+            let rest = src[i..n]
+            if !rest.starts_with("False") && !rest.starts_with("None") && !rest.starts_with("0") {
+                return true
+            }
+        }
+        pos = at + 7
+    }
+    false
+}
+
+priv fn has_ancestor_conftest_fixtures(start_dir: str, repo_abs: str) -> bool needs { std.sys.Fs } {
+    let cur = start_dir.clone()
+    while !cur.is_empty() {
+        let cf = std.path.join(cur, "conftest.py")
+        let cf_opt: Option<str> = try std.sys.Fs.read_text(cf)
+        if cf_opt is .Some(cf_src) && src_uses_pytest_testcase_fixtures(cf_src) { return true }
+        if cur == repo_abs { break }
+        let up = std.path.parent(cur) ?? ""
+        if up.is_empty() || up == cur { break }
+        cur = up
+    }
+    false
+}
+
+priv fn unit_may_use_pytest_fixtures(
+    repo: str,
+    rel_path: str,
+    full_path: str
+) -> bool needs { btest.shim.Shim, std.sys.Fs } {
+    let repo_abs = btest.shim.get_realpath(repo)
+    let target = if !full_path.is_empty() {
+        full_path.clone()
+    } else if rel_path.starts_with("/") {
+        rel_path.clone()
+    } else {
+        std.path.join(repo_abs, rel_path)
+    }
+    let file_abs = btest.shim.get_realpath(target)
+    let src_opt: Option<str> = try std.sys.Fs.read_text(file_abs)
+    if src_opt is .Some(src) && src_uses_pytest_testcase_fixtures(src) { return true }
+    let real_dir = std.path.parent(file_abs) ?? ""
+    if has_ancestor_conftest_fixtures(real_dir, repo_abs) { return true }
+    if !rel_path.is_empty() && !rel_path.starts_with("/") {
+        let logical_dir = std.path.parent(std.path.join(repo_abs, rel_path)) ?? ""
+        if !logical_dir.is_empty() && logical_dir != real_dir && has_ancestor_conftest_fixtures(logical_dir, repo_abs) {
+            return true
+        }
+    }
+    false
+}
+
 /// True when `em` (`unittest` / `embed`) returned green but CANNOT prove the module passed in CPython
 /// without running the real CPython function/pytest runner:
 /// - `embed` ran 0 tests, OR
 /// - `bp_red` had no recorded failing/errored test IDs, OR
 /// - `bp_red` hit a unittest lifecycle (`setUpClass`/`tearDownClass`/`setUpModule`/`tearDownModule`) or
 ///   module-level import/load error (which aborts before plain/imported/conditional tests run), OR
+/// - `bp_red` failed during pytest fixture setup on a `TestCase` method (`resolve_fixture` / `run_test_callable`), OR
 /// - ANY collected or failed ID in `bp_red` (including plain functions, fixture ` teardown` errors,
 ///   or non-`TestCase` classes) was NOT demonstrably run by `embed`.
 /// ONLY returns `false` when `!em.ok`, OR when every collected & failed ID in `bp_red` is an exact
-/// `unittest.TestCase` method (including `subTest`) that `embed` itself ran and passed.
+/// `unittest.TestCase` method (including `subTest`) that `embed` itself ran and passed without a fixture setup error.
 pub fn embed_missed_bpython_failure(
     em: btest.py_embed.ModuleRunResult,
     bp_red: btest.py_embed.ModuleRunResult
@@ -4019,7 +4091,10 @@ pub fn embed_missed_bpython_failure(
     }
     let saw_failure = false
     for tc in bp_red.tests {
-        if tc.status == "fail" || tc.status == "error" { saw_failure = true }
+        if tc.status == "fail" || tc.status == "error" {
+            saw_failure = true
+            if is_bpython_fixture_setup_detail(tc.detail) { return true }
+        }
         if is_unittest_lifecycle_or_module_id(tc.id, mod_lbl) { return true }
         if !em_ids.contains(norm_test_id_for_reconcile(tc.id, mod_lbl)) { return true }
     }
@@ -4029,7 +4104,7 @@ pub fn embed_missed_bpython_failure(
 /// Blocker 5 / B1 guard: whenever `embed` (`unittest`) returned green on a module that failed in `bpython`,
 /// confirm using the real CPython function/pytest runner (`stock_pytest` when available, else
 /// `run_cpython_pytest_one`) unless `embed` demonstrably ran every collected & failed `TestCase` method
-/// (and `-x` did not truncate collection/execution).
+/// without pytest `autouse`/`usefixtures` setup semantics (and `-x` did not truncate collection/execution).
 priv fn reconcile_bpython_red_confirmations(
     repo: str,
     cache_dir: str,
@@ -4043,7 +4118,11 @@ priv fn reconcile_bpython_red_confirmations(
         let .Some(bp_red) = acc.prior_red.remove(uidx) else { continue }
         let u = units[uidx]
         let needs_confirm = if acc.executed_map.get_view(uidx) is .Some(em) {
-            em.ok && (u.filter.selection.exitfirst || embed_missed_bpython_failure(em, bp_red))
+            em.ok && (
+                u.filter.selection.exitfirst
+                || embed_missed_bpython_failure(em, bp_red)
+                || unit_may_use_pytest_fixtures(repo, u.rel_path, u.full_path)
+            )
         } else { false }
         if !needs_confirm { continue }
         let pt_item = btest.stock_pytest.Item {
@@ -5698,6 +5777,38 @@ test "embed_missed_bpython_failure enforces strict lifecycle matching and real C
         btest.py_embed.TestCaseOutcome { id: "test_mixed::OkSuite::test_ok (i=1)", status: "fail", duration_us: 5, detail: "sub1" },
     ]
     assert !embed_missed_bpython_failure(em_only_tc, bp_sub)
+
+    // Fixture setup failures on a TestCase method MUST require real CPython pytest/function confirmation!
+    let bp_fix = bp_x.clone()
+    bp_fix.failed = 0
+    bp_fix.errors = 1
+    bp_fix.tests = [btest.py_embed.TestCaseOutcome {
+        id: "test_mixed::OkSuite::test_ok",
+        status: "error",
+        duration_us: 5,
+        detail: "Traceback:\n  File \"_btest_harness.py\", line 1100, in run_test_callable\n    self.resolve_fixture(af, req)\n  File \"_btest_harness.py\", line 980, in resolve_fixture\nRuntimeError: boom",
+    }]
+    assert embed_missed_bpython_failure(em_only_tc, bp_fix)
+
+    assert src_uses_pytest_testcase_fixtures("@pytest.fixture(autouse=True)\ndef f(): pass\n")
+    assert src_uses_pytest_testcase_fixtures("@pytest.fixture(scope='class', autouse = True)\ndef f(): pass\n")
+    assert src_uses_pytest_testcase_fixtures("@pytest.mark.usefixtures('db')\nclass T(unittest.TestCase): pass\n")
+    assert !src_uses_pytest_testcase_fixtures("@pytest.fixture(autouse=False)\ndef f(): pass\n")
+    assert !src_uses_pytest_testcase_fixtures("if autouse == True:\n    pass\n")
+    assert !src_uses_pytest_testcase_fixtures("import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): pass\n")
+
+    provide { std.sys.Host, btest.shim.Shim } {
+        let tmp = std.r#test.TempDir.with_prefix("btest-unit-fix-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = tmp.path().clone()
+        std.sys.Fs.make_dir_all("$repo/tests/cf/nested")?
+        std.sys.Fs.make_dir_all("$repo/tests/plain")?
+        std.sys.write_text("$repo/tests/cf/conftest.py", "import pytest\n@pytest.fixture(autouse = True)\ndef bad(): raise RuntimeError('x')\n")?
+        std.sys.write_text("$repo/tests/cf/nested/test_a.py", "import unittest\nclass A(unittest.TestCase):\n    def test_ok(self): pass\n")?
+        std.sys.write_text("$repo/tests/plain/test_b.py", "import unittest\nclass B(unittest.TestCase):\n    def test_ok(self): pass\n")?
+        assert unit_may_use_pytest_fixtures(repo, "tests/cf/nested/test_a.py", "$repo/tests/cf/nested/test_a.py")
+        assert !unit_may_use_pytest_fixtures(repo, "tests/plain/test_b.py", "$repo/tests/plain/test_b.py")
+    }
 
     // 0-test embed must NEVER clear a bpython red
     let em_zero = em_only_tc.clone()
