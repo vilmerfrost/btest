@@ -103,6 +103,65 @@ pub fn venv_has_pytest(python: str) -> bool needs { std.sys.Fs } {
     std.sys.Fs.exists(std.path.join(sp, "pytest")) catch { std.sys.IoError { .. } => false }
 }
 
+/// Parses `(major, minor)` from `"Python 3.12.12"`, `"version = 3.14.0"`, or `"3.13.1"`.
+pub fn parse_python_minor(raw: str) -> Option<(u64, u64)> {
+    let bytes = std.bytes.of_str(raw).view_of()
+    let n = bytes.len()
+    let i: u64 = 0
+    while i < n {
+        if bytes[i] >= '0' && bytes[i] <= '9' {
+            let maj_s = i
+            while i < n && bytes[i] >= '0' && bytes[i] <= '9' { i += 1 }
+            if i < n && bytes[i] == '.' && i + 1 < n && bytes[i + 1] >= '0' && bytes[i + 1] <= '9' {
+                let maj_str = raw[maj_s..i].clone()
+                i += 1
+                let min_s = i
+                while i < n && bytes[i] >= '0' && bytes[i] <= '9' { i += 1 }
+                let min_str = raw[min_s..i].clone()
+                let maj: Option<u64> = try std.num.parse_u64(maj_str)
+                let min: Option<u64> = try std.num.parse_u64(min_str)
+                if maj is .Some(a) && min is .Some(b) { return .Some((a, b)) }
+            }
+            continue
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Resolves the active target Python interpreter's `(major, minor)` version.
+/// Reads `pyvenv.cfg` directly for virtualenvs (0 spawns) and falls back to `python --version`.
+pub fn target_python_minor() -> Option<(u64, u64)> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let python = std.sys.Env.var("BTEST_PYTHON") ?? "python3"
+    if venv_of(python) is .Some(dir) {
+        let cfg: Option<str> = try std.sys.Fs.read_text(std.path.join(dir, "pyvenv.cfg"))
+        if cfg is .Some(text) {
+            for line in text.lines() {
+                let t = line.trim()
+                if t.starts_with("version") && t.contains("=") {
+                    if parse_python_minor(t) is .Some(v) { return .Some(v) }
+                }
+            }
+        }
+    }
+    let cmd = std.sys.argv_command([python, "--version"])
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd.timeout_ns = 5000000000
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return .None }
+    if out.status != (std.sys.Exit.Code { code: 0 }) { return .None }
+    let combined = "${out.stdout}\n${out.stderr}"
+    parse_python_minor(combined)
+}
+
+/// True only when the target Python interpreter is 3.12 (matching `bpython`'s 3.12.12 runtime).
+pub fn target_python_is_312() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match target_python_minor() {
+        .Some((3u64, 12u64)) => true,
+        _ => false,
+    }
+}
+
 /// Cache identity of the selected interpreter: the venv's Python version, its installed packages, and the
 /// text of loose modules and `.pth` files. It holds no absolute path, so worktrees with equal environments share warm results. Empty for plain `python3`.
 pub fn active_identity() -> str needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
@@ -176,5 +235,12 @@ test "python resolution prefers the flag, then BTEST_PYTHON, repo venv, active v
         std.sys.Fs.make_dir_all(std.path.join(repo, ".venv/lib/python3.12/site-packages/acme-2.0.dist-info"))?
         let after = provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("BTEST_PYTHON", repo_py.clone())])?) } { active_identity() }
         assert after != before
+        // Python version parity guard (Blocker 6)
+        assert parse_python_minor("Python 3.12.12") == .Some((3u64, 12u64))
+        assert parse_python_minor("version = 3.14.0a1") == .Some((3u64, 14u64))
+        assert parse_python_minor("Python 3.15.3") == .Some((3u64, 15u64))
+        assert provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("BTEST_PYTHON", repo_py.clone())])?) } { target_python_is_312() }
+        std.sys.write_text(std.path.join(repo, ".venv/pyvenv.cfg"), "home = /usr/bin\nversion = 3.14.0\n")?
+        assert !provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("BTEST_PYTHON", repo_py.clone())])?) } { target_python_is_312() }
     }
 }

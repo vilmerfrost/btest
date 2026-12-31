@@ -170,16 +170,28 @@ fn polyglot_frame_location(line: str) -> str {
 fn is_html_dump_line(line: str) -> bool {
     let t = line.trim()
     if t.is_empty() { return false }
-    if t.starts_with("<") && (t.contains(">") || t.starts_with("</") || t.starts_with("<div")
-        || t.starts_with("<span") || t.starts_with("<body") || t.starts_with("<ul")
-        || t.starts_with("<li") || t.starts_with("<button") || t.starts_with("<section")
-        || t.starts_with("<header") || t.starts_with("<main") || t.starts_with("<form")
-        || t.starts_with("<input") || t.starts_with("<p") || t.starts_with("<table")
-        || t.starts_with("<tr") || t.starts_with("<td") || t.starts_with("<!--"))
-    {
+    if t.starts_with("Ignored nodes:") || t.starts_with("class=\"") || t.starts_with("data-") {
         return true
     }
-    t.starts_with("Ignored nodes:") || t.starts_with("class=\"") || t.starts_with("data-")
+    if !t.starts_with("<") { return false }
+    for py_marker in ["<module>", "<locals>", "<string>", "<stdin>", "<lambda>", "<function ", "<class ", "<object ", "<bound method ", "<btest-worker>", "<frozen "] {
+        if t.starts_with(py_marker) { return false }
+    }
+    if t.starts_with("</") || t.starts_with("<!--") { return true }
+    if t.len() >= 2 {
+        let b1 = t.byte(1)
+        let alpha = (b1 >= 'a' && b1 <= 'z') || (b1 >= 'A' && b1 <= 'Z')
+        if alpha && (t.contains(">") || t.starts_with("<div") || t.starts_with("<span")
+            || t.starts_with("<body") || t.starts_with("<ul") || t.starts_with("<li")
+            || t.starts_with("<button") || t.starts_with("<section") || t.starts_with("<header")
+            || t.starts_with("<main") || t.starts_with("<form") || t.starts_with("<input")
+            || t.starts_with("<p") || t.starts_with("<table") || t.starts_with("<tr")
+            || t.starts_with("<td"))
+        {
+            return true
+        }
+    }
+    false
 }
 
 /// Extracts short `Expected` / `Received` assertion lines from Vitest/Jest output.
@@ -210,16 +222,42 @@ fn extract_expected_received(lines: Vec<str>) -> (str, str) {
     (exp, rec)
 }
 
-/// When a Vue/Vitest failure includes a large HTML DOM dump, puts the headline, Expected/Received
-/// diff, and user stack frames FIRST and bounds the HTML dump cleanly.
+/// Collapses contiguous HTML tag blocks while ALWAYS preserving plain text, assertion,
+/// diff, and error lines before AND after the HTML dump (never drops trailing reasons!).
 fn compact_dom_traceback(raw_detail: str) -> str {
     let detail = strip_ansi(raw_detail).trim_end()
     let lines = detail.split("\n")
     let html_count: u64 = 0
     for l in lines { if is_html_dump_line(l) { html_count += 1 } }
     if html_count < 10 { return "" }
+
+    // For Python tracebacks containing HTML, collapse contiguous HTML runs in place so
+    // traceback frames and trailing exception/reason lines stay intact.
+    if detail.contains("Traceback (most recent call last):") {
+        let out: Vec<str> = []
+        let i: u64 = 0
+        while i < lines.len() {
+            if !is_html_dump_line(lines[i]) {
+                out.push(lines[i].clone())
+                i += 1
+                continue
+            }
+            let start = i
+            while i < lines.len() && is_html_dump_line(lines[i]) { i += 1 }
+            let run_len = i - start
+            if run_len < 10 {
+                for k in start..i { out.push(lines[k].clone()) }
+            } else {
+                for k in start..(start + 4) { out.push(clip(lines[k], 160)) }
+                out.push("... (omitted ${run_len - 4} lines of HTML DOM dump; pass --verbose for full output)")
+            }
+        }
+        return std.text.join(out, "\n")
+    }
+
     let head_lines: Vec<str> = []
     let diff_lines: Vec<str> = []
+    let tail_plain: Vec<str> = []
     let user_frames: Vec<str> = []
     let html_preview: Vec<str> = []
     let html_omitted: u64 = 0
@@ -243,13 +281,18 @@ fn compact_dom_traceback(raw_detail: str) -> str {
             if diff_lines.len() < 12 { diff_lines.push(clip(l, 200)) }
             continue
         }
-        if !seen_dom && !t.is_empty() && head_lines.len() < 6 {
-            head_lines.push(clip(l, 240))
+        if !t.is_empty() {
+            if !seen_dom {
+                if head_lines.len() < 6 { head_lines.push(clip(l, 240)) }
+            } else if tail_plain.len() < 12 {
+                tail_plain.push(clip(l, 240))
+            }
         }
     }
     let out: Vec<str> = []
     for l in head_lines { out.push(l.clone()) }
     for l in diff_lines { out.push(l.clone()) }
+    for l in tail_plain { out.push(l.clone()) }
     for l in user_frames { out.push(l.clone()) }
     if !html_preview.is_empty() {
         out.push("DOM preview:")
@@ -522,28 +565,56 @@ pub struct NextStepsCtx {
     pub already_lf: bool = false
     pub already_slowest: bool = false
     pub rerun: str = ""
+    pub repo: str = ""
+    pub engine: str = ""
+    pub cache_dir: str = ""
+    pub changed_from: str = ""
+}
+
+fn shell_quote(w: str) -> str {
+    let plain = !w.is_empty()
+    for b in std.bytes.of_str(w).view_of() {
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '_' || b == '-' || b == '.' || b == '/' || b == ':' || b == ',' || b == '=' || b == '+' || b == '@' || b == '%'
+        if !ok { plain = false }
+    }
+    if plain { return w.clone() }
+    let q = "'"
+    let esc = "'\\''"
+    "$q${w.replace(q, esc)}$q"
+}
+
+fn next_steps_flags(ctx: NextStepsCtx) -> str {
+    let out = ""
+    if !ctx.repo.is_empty() && ctx.repo != "." { out.push(" --repo ${shell_quote(ctx.repo)}") }
+    if !ctx.engine.is_empty() { out.push(" --engine ${shell_quote(ctx.engine)}") }
+    if !ctx.cache_dir.is_empty() { out.push(" --cache-dir ${shell_quote(ctx.cache_dir)}") }
+    out
 }
 
 /// Progressive drill-down `Next:` / `Explore deeper:` commands for stderr (never changes stdout contract).
 pub fn format_next_steps(ctx: NextStepsCtx) -> str {
     let lines: Vec<str> = []
+    let flags = next_steps_flags(ctx)
+    let repo_flag = if !ctx.repo.is_empty() && ctx.repo != "." { " --repo ${shell_quote(ctx.repo)}" } else { "" }
+    let ref_q = shell_quote(if ctx.changed_from.is_empty() { "main" } else { ctx.changed_from })
     if ctx.failed {
         if ctx.vitest {
-            lines.push("Next: btest run --vitest --compact")
-            lines.push("Explore deeper: btest run --vitest --verbose | btest affected --changed-from main --explain")
+            lines.push("Next: btest run --vitest --compact$flags")
+            lines.push("Explore deeper: btest run --vitest --verbose$flags | btest affected$repo_flag --changed-from $ref_q --explain")
         } else {
-            let next_cmd = if !ctx.already_lf { "btest ${ctx.sub} --lf --compact" } else if !ctx.rerun.is_empty() { ctx.rerun.clone() } else { "btest ${ctx.sub} --verbose" }
+            let next_cmd = if !ctx.already_lf { "btest ${ctx.sub} --lf --compact$flags" } else if !ctx.rerun.is_empty() { ctx.rerun.clone() } else { "btest ${ctx.sub} --verbose$flags" }
             lines.push("Next: $next_cmd")
             let deeper: Vec<str> = []
-            if ctx.multi_module { deeper.push("btest ${ctx.sub} --bisect-order") }
-            if ctx.slow && !ctx.already_slowest { deeper.push("btest ${ctx.sub} --slowest 10 --compact") }
-            deeper.push("btest ${ctx.sub} --verbose")
-            if !ctx.rerun.is_empty() { deeper.push("bprove --base main -- ${ctx.rerun}") }
+            if ctx.multi_module { deeper.push("btest ${ctx.sub} --bisect-order$flags") }
+            if ctx.slow && !ctx.already_slowest { deeper.push("btest ${ctx.sub} --slowest 10 --compact$flags") }
+            deeper.push("btest ${ctx.sub} --verbose$flags")
+            if !ctx.rerun.is_empty() { deeper.push("bprove --base $ref_q -- ${ctx.rerun}") }
             lines.push("Explore deeper: ${std.text.join(deeper, " | ")}")
         }
     } else if ctx.slow && !ctx.already_slowest && ctx.multi_module {
         let base = if ctx.vitest { "btest run --vitest" } else { "btest ${ctx.sub}" }
-        lines.push("Explore deeper: $base --slowest 10 --compact")
+        lines.push("Explore deeper: $base --slowest 10 --compact$flags")
     }
     std.text.join(lines, "\n")
 }
@@ -650,10 +721,30 @@ test "Vue and Vitest 500-line HTML DOM dumps prioritize test name, file:line, an
 
     let hint = format_next_steps(NextStepsCtx {
         sub: "pytest", vitest: false, failed: true, multi_module: true, slow: true,
-        already_lf: false, already_slowest: false, rerun: "btest pytest tests/test_a.py",
+        already_lf: false, already_slowest: false, rerun: "btest pytest --pg-dsn '<DSN>' tests/test_a.py",
+        repo: "/tmp/my repo", engine: "bpython", cache_dir: "/tmp/my cache", changed_from: "v1&x",
     })
-    assert hint.contains("Next: btest pytest --lf --compact")
+    assert hint.contains("Next: btest pytest --lf --compact --repo '/tmp/my repo' --engine bpython --cache-dir '/tmp/my cache'")
     assert hint.contains("--bisect-order")
     assert hint.contains("--slowest 10")
-    assert hint.contains("bprove --base main --")
+    assert hint.contains("bprove --base 'v1&x' --")
+
+    // Plain assertion/error lines AFTER collapsed HTML DOM block MUST survive!
+    let dom_tail = "TestingLibraryElementError: Unable to find element\n<body>\n"
+    for i in 0u64..40 { dom_tail.push("  <div class=\"n-$i\"><span>Item $i</span></div>\n") }
+    dom_tail.push("</body>\nREAL_REASON: db down\n    at /repo/web/App.test.ts:19:5\n")
+    let trimmed = compact_dom_traceback(dom_tail)
+    assert trimmed.contains("REAL_REASON: db down")
+    assert trimmed.contains("App.test.ts:19")
+    assert !trimmed.contains("n-39")
+
+    // Python traceback with HTML + trailing reason keeps traceback intact
+    let py_html = "Traceback (most recent call last):\n  File \"/r/tests/test_view.py\", line 11, in test_page\n    assert 'ok' in html\n<html>\n"
+    for i in 0u64..20 { py_html.push("  <p>line $i</p>\n") }
+    py_html.push("</html>\nAssertionError: REAL_REASON: db down\n")
+    let py_clean = clean_traceback(py_html)
+    assert py_clean.contains("Traceback (most recent call last):")
+    assert py_clean.contains("AssertionError: REAL_REASON: db down")
+    assert py_clean.contains("omitted ")
+    assert !py_clean.contains("line 19")
 }

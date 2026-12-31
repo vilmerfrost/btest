@@ -1,0 +1,479 @@
+namespace btest.fe_graph
+
+// Polyglot Go & Rust dependency graph and suite detection:
+// - Go: nested `go.mod` discovery, `module <path>` parsing, cross-package import resolution,
+//   transitive package reverse-reachability, and `go.mod`/`go.sum` invalidation.
+// - Rust: root & nested/workspace `Cargo.toml` discovery, inline `#[cfg(test)]` / `#[test]`
+//   detection alongside `tests/**/*.rs`, inter-crate workspace dependency edges, and
+//   `Cargo.toml`/`Cargo.lock` invalidation.
+
+struct GoModInfo {
+    dir: str
+    module_path: str
+}
+
+struct RustCrateInfo {
+    dir: str
+    name: str
+    dep_names: Vec<str>
+    dep_paths: Vec<str>
+    is_workspace: bool
+}
+
+fn collect_named_files(repo: str, rel_dir: str, depth: u64, target_name: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    if depth > 10 { return }
+    let full = if rel_dir.is_empty() { repo.clone() } else { std.path.join(repo, rel_dir) }
+    let entries = std.sys.Fs.list(full) catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        if e.name.starts_with(".") { continue }
+        let rel = if rel_dir.is_empty() { e.name.clone() } else { "$rel_dir/${e.name}" }
+        if e.kind == .Dir {
+            if !is_fe_skip_dir(e.name) { collect_named_files(repo, rel, depth + 1, target_name, mut out) }
+        } else if e.kind == .File && e.name == target_name {
+            out.push(rel)
+        }
+    }
+}
+
+fn parse_go_mod_path(raw: str) -> str {
+    for line in raw.lines() {
+        let t = line.trim()
+        if t.starts_with("module ") || t.starts_with("module\t") {
+            let rest = t[6..t.len()].trim()
+            if (try rest.find("//")) is .Ok(cp) { rest = rest[0..cp].trim() }
+            return rest.replace("\"", "")
+        }
+    }
+    ""
+}
+
+/// Extracts all quoted Go import paths from a `.go` source file (single and grouped `import (...)`).
+pub fn extract_go_imports(raw: str) -> Vec<str> {
+    let code = strip_js_comments(raw)
+    let out: Vec<str> = []
+    let seen = Set.new<str>()
+    let lines = code.lines()
+    let in_block = false
+    for raw_line in lines {
+        let line = raw_line.trim()
+        if line.is_empty() { continue }
+        if in_block {
+            if line.starts_with(")") { in_block = false; continue }
+            if (try line.find("\"")) is .Ok(q1) {
+                if (try line.find_from("\"", q1 + 1)) is .Ok(q2) {
+                    let pkg = line[(q1 + 1)..q2].trim()
+                    if !pkg.is_empty() && seen.insert(pkg.clone()) { out.push(pkg) }
+                }
+            }
+            continue
+        }
+        if line.starts_with("import") && (line.len() == 6 || line.byte(6) == ' ' || line.byte(6) == '\t' || line.byte(6) == '(') {
+            if line.contains("(") {
+                in_block = !line.contains(")")
+                let after_open = match try line.find("(") { .Ok(p) => line[(p + 1)..line.len()].clone(), .Err(_) => "" }
+                if (try after_open.find("\"")) is .Ok(q1) {
+                    if (try after_open.find_from("\"", q1 + 1)) is .Ok(q2) {
+                        let pkg = after_open[(q1 + 1)..q2].trim()
+                        if !pkg.is_empty() && seen.insert(pkg.clone()) { out.push(pkg) }
+                    }
+                }
+            } else if (try line.find("\"")) is .Ok(q1) {
+                if (try line.find_from("\"", q1 + 1)) is .Ok(q2) {
+                    let pkg = line[(q1 + 1)..q2].trim()
+                    if !pkg.is_empty() && seen.insert(pkg.clone()) { out.push(pkg) }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn dir_encloses(dir: str, path: str) -> bool {
+    dir.is_empty() || path == dir || path.starts_with("$dir/")
+}
+
+fn find_enclosing_go_mod(path: str, mods: Vec<GoModInfo>) -> Option<GoModInfo> {
+    let best: Option<GoModInfo> = .None
+    let best_len: u64 = 0
+    for m in mods {
+        if dir_encloses(m.dir, path) && (best.is_none() || m.dir.len() >= best_len) {
+            best_len = m.dir.len()
+            best = .Some(m.clone())
+        }
+    }
+    best
+}
+
+fn resolve_go_import_dir(imp: str, m: GoModInfo) -> Option<str> {
+    if m.module_path.is_empty() { return .None }
+    if imp == m.module_path { return .Some(m.dir.clone()) }
+    let prefix = "${m.module_path}/"
+    if imp.starts_with(prefix) {
+        let sub = imp[prefix.len()..imp.len()].clone()
+        return .Some(if m.dir.is_empty() { norm_rel(sub) } else { norm_rel("${m.dir}/$sub") })
+    }
+    .None
+}
+
+/// Collects Go `*_test.go` files affected by changed `.go`, `go.mod`, or `go.sum` files,
+/// supporting nested `go.mod` modules and transitive cross-package imports.
+pub fn affected_go_tests(repo: str, changed_paths: Set<str>) -> Vec<(str, str, Vec<str>)> needs { std.sys.Fs } {
+    let mod_files: Vec<str> = []
+    collect_named_files(repo, "", 0, "go.mod", mut mod_files)
+    if mod_files.is_empty() { return [] }
+    mod_files.sort()
+
+    let mods: Vec<GoModInfo> = []
+    for mf in mod_files {
+        let txt: Option<str> = try std.sys.Fs.read_text(std.path.join(repo, mf))
+        let mp = parse_go_mod_path(txt ?? "")
+        mods.push(GoModInfo { dir: parent_rel(mf), module_path: mp })
+    }
+
+    let changed_pkg_src = Map.new<str, str>()
+    let full_mod_dirs = Map.new<str, str>()
+    for p in changed_paths.items_view() {
+        let name = std.path.file_name(p) ?? p.clone()
+        if name == "go.mod" || name == "go.sum" {
+            let mdir = parent_rel(p)
+            if !full_mod_dirs.contains(mdir) { full_mod_dirs.insert(mdir, p.clone()) }
+            continue
+        }
+        if !p.ends_with(".go") { continue }
+        let pdir = parent_rel(p)
+        if !changed_pkg_src.contains(pdir) { changed_pkg_src.insert(pdir, p.clone()) }
+    }
+    if changed_pkg_src.is_empty() && full_mod_dirs.is_empty() { return [] }
+
+    let all_go: Vec<str> = []
+    collect_suffix_files(repo, "", 0, ".go", mut all_go)
+    all_go.sort()
+
+    // Map each package dir -> imported local package dirs (and sample file for chain reporting).
+    let pkg_deps = Map.new<str, Vec<str>>()
+    let pkg_sample = Map.new<str, str>()
+    let test_files: Vec<str> = []
+    for gf in all_go {
+        let pdir = parent_rel(gf)
+        if gf.ends_with("_test.go") {
+            test_files.push(gf.clone())
+        } else if !pkg_sample.contains(pdir) {
+            pkg_sample.insert(pdir.clone(), gf.clone())
+        }
+        let .Some(gm) = find_enclosing_go_mod(gf, mods) else { continue }
+        let txt: Option<str> = try std.sys.Fs.read_text(std.path.join(repo, gf))
+        let imps = extract_go_imports(txt ?? "")
+        let deps = pkg_deps.lookup(pdir) ?? []
+        for imp in imps {
+            if resolve_go_import_dir(imp, gm) is .Some(target_dir) {
+                if target_dir != pdir && !deps.contains(target_dir) { deps.push(target_dir) }
+            }
+        }
+        pkg_deps.insert(pdir, deps)
+    }
+
+    let out: Vec<(str, str, Vec<str>)> = []
+    for t in test_files {
+        if changed_paths.contains(t) {
+            out.push((t.clone(), t.clone(), [t.clone()]))
+            continue
+        }
+        let tdir = parent_rel(t)
+        if changed_pkg_src.lookup(tdir) is .Some(src) {
+            out.push((t.clone(), src.clone(), [t.clone(), src]))
+            continue
+        }
+        // Check go.mod / go.sum change in enclosing module.
+        let mod_cause = ""
+        for md in full_mod_dirs.keys_view() {
+            if dir_encloses(md, t) {
+                mod_cause = full_mod_dirs.lookup(md) ?? ""
+                break
+            }
+        }
+        if !mod_cause.is_empty() {
+            out.push((t.clone(), mod_cause.clone(), [t.clone(), mod_cause]))
+            continue
+        }
+        // BFS across package imports to find shortest chain to any changed package.
+        let parent_pkg = Map.new<str, str>()
+        let q: Vec<str> = [tdir.clone()]
+        parent_pkg.insert(tdir.clone(), "")
+        let qi: u64 = 0
+        let hit_dir = ""
+        while qi < q.len() && hit_dir.is_empty() {
+            let cur = q[qi].clone()
+            qi += 1
+            for dep_dir in pkg_deps.lookup(cur) ?? [] {
+                if parent_pkg.contains(dep_dir) { continue }
+                parent_pkg.insert(dep_dir.clone(), cur.clone())
+                if changed_pkg_src.contains(dep_dir) {
+                    hit_dir = dep_dir.clone()
+                    break
+                }
+                q.push(dep_dir.clone())
+            }
+        }
+        if !hit_dir.is_empty() {
+            let src = changed_pkg_src.lookup(hit_dir) ?? hit_dir.clone()
+            let chain_dirs: Vec<str> = []
+            let cur = hit_dir.clone()
+            while !cur.is_empty() && cur != tdir && chain_dirs.len() < 32 {
+                chain_dirs.push(cur.clone())
+                cur = parent_pkg.lookup(cur) ?? ""
+            }
+            chain_dirs.reverse()
+            let via: Vec<str> = [t.clone()]
+            for i in 0u64..chain_dirs.len() {
+                if i + 1 == chain_dirs.len() {
+                    via.push(src.clone())
+                } else {
+                    via.push(pkg_sample.lookup(chain_dirs[i]) ?? chain_dirs[i].clone())
+                }
+            }
+            out.push((t.clone(), src, via))
+        }
+    }
+    out
+}
+
+fn parse_cargo_toml(dir: str, raw: str) -> RustCrateInfo {
+    let name = ""
+    let dep_names: Vec<str> = []
+    let dep_paths: Vec<str> = []
+    let is_workspace = false
+    let section = ""
+    for raw_line in raw.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        if (try line.find("#")) is .Ok(hp) { line = line[0..hp].trim() }
+        if line.starts_with("[") && line.ends_with("]") {
+            section = line[1..(line.len() - 1)].trim()
+            if section == "workspace" || section.starts_with("workspace.") { is_workspace = true }
+            continue
+        }
+        if section == "package" && name.is_empty() && line.starts_with("name") {
+            if (try line.find("=")) is .Ok(eq) {
+                let v = line[(eq + 1)..line.len()].trim().replace("\"", "").replace("'", "")
+                if !v.is_empty() { name = v }
+            }
+            continue
+        }
+        let in_deps = section == "dependencies" || section == "dev-dependencies" || section == "build-dependencies"
+            || section.ends_with(".dependencies") || section.ends_with(".dev-dependencies")
+        if in_deps {
+            if (try line.find("=")) is .Ok(eq) {
+                let key = line[0..eq].trim().replace("\"", "").replace("'", "")
+                if !key.is_empty() && !dep_names.contains(key) { dep_names.push(key) }
+                let rhs = line[(eq + 1)..line.len()].trim()
+                if (try rhs.find("path")) is .Ok(pp) {
+                    if (try rhs.find_from("=", pp + 4)) is .Ok(peq) {
+                        let q = skip_ws(rhs, peq + 1)
+                        if read_js_string(rhs, q) is .Some((rel_p, _)) {
+                            let target = join_rel(dir, rel_p)
+                            if !dep_paths.contains(target) { dep_paths.push(target) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    RustCrateInfo { dir: dir.clone(), name, dep_names, dep_paths, is_workspace }
+}
+
+fn find_enclosing_crate(path: str, crates: Vec<RustCrateInfo>) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_len: u64 = 0
+    for i in 0u64..crates.len() {
+        let c = crates[i]
+        if dir_encloses(c.dir, path) && (best.is_none() || c.dir.len() >= best_len) {
+            best_len = c.dir.len()
+            best = .Some(i)
+        }
+    }
+    best
+}
+
+fn has_rust_inline_tests(src: str) -> bool {
+    src.contains("#[cfg(test)]") || src.contains("#[test]") || src.contains("#[tokio::test]") || src.contains("#[async_std::test]")
+}
+
+fn is_rust_integration_test(rel: str, crate_dir: str) -> bool {
+    let sub = if crate_dir.is_empty() { rel.clone() } else if rel.starts_with("$crate_dir/") { rel[(crate_dir.len() + 1)..rel.len()].clone() } else { return false }
+    sub.starts_with("tests/") && sub.ends_with(".rs")
+}
+
+/// Collects Rust test files (both `tests/**/*.rs` and inline `#[cfg(test)]`/`#[test]` files)
+/// affected by changed `.rs`, `Cargo.toml`, or `Cargo.lock` files across single-crate and workspace repos.
+pub fn affected_rust_tests(repo: str, changed_paths: Set<str>) -> Vec<(str, str, Vec<str>)> needs { std.sys.Fs } {
+    let manifests: Vec<str> = []
+    collect_named_files(repo, "", 0, "Cargo.toml", mut manifests)
+    if manifests.is_empty() { return [] }
+    manifests.sort()
+
+    let crates: Vec<RustCrateInfo> = []
+    for mf in manifests {
+        let txt: Option<str> = try std.sys.Fs.read_text(std.path.join(repo, mf))
+        crates.push(parse_cargo_toml(parent_rel(mf), txt ?? ""))
+    }
+
+    let changed_crates = Map.new<u64, str>()
+    let workspace_wide_cause = ""
+    for p in changed_paths.items_view() {
+        let name = std.path.file_name(p) ?? p.clone()
+        if name == "Cargo.lock" {
+            if workspace_wide_cause.is_empty() { workspace_wide_cause = p.clone() }
+            continue
+        }
+        if !p.ends_with(".rs") && name != "Cargo.toml" { continue }
+        if find_enclosing_crate(p, crates) is .Some(ci) {
+            if name == "Cargo.toml" && crates[ci].is_workspace && crates[ci].name.is_empty() {
+                if workspace_wide_cause.is_empty() { workspace_wide_cause = p.clone() }
+            } else if !changed_crates.contains(ci) {
+                changed_crates.insert(ci, p.clone())
+            }
+        }
+    }
+    if changed_crates.is_empty() && workspace_wide_cause.is_empty() { return [] }
+
+    // Propagate impact to dependent workspace crates (BFS over reverse crate dependency edges).
+    let impacted_crates = Map.new<u64, str>()
+    if !workspace_wide_cause.is_empty() {
+        for i in 0u64..crates.len() { impacted_crates.insert(i, workspace_wide_cause.clone()) }
+    } else {
+        let queue: Vec<u64> = []
+        for ci in changed_crates.keys_view() {
+            impacted_crates.insert(ci, changed_crates.lookup(ci) ?? "")
+            queue.push(ci)
+        }
+        let qi: u64 = 0
+        while qi < queue.len() {
+            let src_i = queue[qi]
+            qi += 1
+            let src_c = crates[src_i]
+            let cause = impacted_crates.lookup(src_i) ?? ""
+            for j in 0u64..crates.len() {
+                if impacted_crates.contains(j) { continue }
+                let dep_c = crates[j]
+                let depends = (!src_c.name.is_empty() && dep_c.dep_names.contains(src_c.name))
+                    || dep_c.dep_paths.contains(src_c.dir)
+                if depends {
+                    impacted_crates.insert(j, cause.clone())
+                    queue.push(j)
+                }
+            }
+        }
+    }
+
+    let all_rs: Vec<str> = []
+    collect_suffix_files(repo, "", 0, ".rs", mut all_rs)
+    all_rs.sort()
+
+    let out: Vec<(str, str, Vec<str>)> = []
+    for rf in all_rs {
+        let .Some(ci) = find_enclosing_crate(rf, crates) else { continue }
+        let .Some(cause) = impacted_crates.lookup(ci) else { continue }
+        let is_test = is_rust_integration_test(rf, crates[ci].dir)
+        if !is_test {
+            let txt: Option<str> = try std.sys.Fs.read_text(std.path.join(repo, rf))
+            is_test = has_rust_inline_tests(txt ?? "")
+        }
+        if !is_test { continue }
+        if changed_paths.contains(rf) {
+            out.push((rf.clone(), rf.clone(), [rf.clone()]))
+        } else {
+            out.push((rf.clone(), cause.clone(), [rf.clone(), cause]))
+        }
+    }
+    out
+}
+
+/// Counts Go and Rust suites (supporting nested `go.mod` / `Cargo.toml` and inline `#[cfg(test)]`).
+pub fn detect_go_rust_suites(repo: str, mut suites: Vec<PolyglotSuite>) needs { std.sys.Fs } {
+    let go_mods: Vec<str> = []
+    collect_named_files(repo, "", 0, "go.mod", mut go_mods)
+    go_mods.sort()
+    if !go_mods.is_empty() {
+        let go_n = count_matching_files(repo, "", 0, "_test.go")
+        if go_n > 0 {
+            let root_dir = parent_rel(go_mods[0])
+            suites.push(PolyglotSuite {
+                kind: "go",
+                root: if root_dir.is_empty() { "." } else { root_dir },
+                test_count: go_n,
+                config: go_mods[0].clone(),
+            })
+        }
+    }
+    let cargo_files: Vec<str> = []
+    collect_named_files(repo, "", 0, "Cargo.toml", mut cargo_files)
+    cargo_files.sort()
+    if !cargo_files.is_empty() {
+        let all_rs: Vec<str> = []
+        collect_suffix_files(repo, "", 0, ".rs", mut all_rs)
+        let rs_tests: u64 = 0
+        for rf in all_rs {
+            if rf.contains("/tests/") || rf.starts_with("tests/") {
+                rs_tests += 1
+            } else {
+                let txt: Option<str> = try std.sys.Fs.read_text(std.path.join(repo, rf))
+                if has_rust_inline_tests(txt ?? "") { rs_tests += 1 }
+            }
+        }
+        let root_dir = parent_rel(cargo_files[0])
+        suites.push(PolyglotSuite {
+            kind: "rust",
+            root: if root_dir.is_empty() { "." } else { root_dir },
+            test_count: std.num.max(1u64, rs_tests),
+            config: cargo_files[0].clone(),
+        })
+    }
+}
+
+test "Go cross-package + nested go.mod and Rust inline cfg(test) + workspace crates resolve transitively" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("btest-polygraph-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = tmp.path()
+        // Nested Go module with cross-package import
+        std.sys.Fs.make_dir_all("$r/services/api/pkg/auth")?
+        std.sys.Fs.make_dir_all("$r/services/api/cmd/srv")?
+        std.sys.Fs.make_dir_all("$r/services/api/pkg/other")?
+        std.sys.write_text("$r/services/api/go.mod", "module example.com/api\ngo 1.22\n")?
+        std.sys.write_text("$r/services/api/pkg/auth/auth.go", "package auth\nfunc Ok() bool { return true }\n")?
+        std.sys.write_text("$r/services/api/pkg/auth/auth_test.go", "package auth\nimport \"testing\"\nfunc TestOk(t *testing.T) {}\n")?
+        std.sys.write_text("$r/services/api/cmd/srv/srv_test.go", "package srv\nimport (\n  \"testing\"\n  \"example.com/api/pkg/auth\"\n)\nfunc TestSrv(t *testing.T) { _ = auth.Ok() }\n")?
+        std.sys.write_text("$r/services/api/pkg/other/other_test.go", "package other\nimport \"testing\"\nfunc TestOther(t *testing.T) {}\n")?
+
+        let gch = Set.new<str>()
+        let _ = gch.insert("services/api/pkg/auth/auth.go")
+        let go_hits = affected_go_tests(r, gch)
+        let go_paths: Vec<str> = []
+        for (p, _, _) in go_hits { go_paths.push(p.clone()) }
+        assert go_paths.contains("services/api/pkg/auth/auth_test.go")
+        assert go_paths.contains("services/api/cmd/srv/srv_test.go")
+        assert !go_paths.contains("services/api/pkg/other/other_test.go")
+
+        // Rust workspace with inline #[cfg(test)] and dependent crate
+        std.sys.Fs.make_dir_all("$r/crates/core/src")?
+        std.sys.Fs.make_dir_all("$r/crates/app/src")?
+        std.sys.Fs.make_dir_all("$r/crates/app/tests")?
+        std.sys.Fs.make_dir_all("$r/crates/other/src")?
+        std.sys.write_text("$r/Cargo.toml", "[workspace]\nmembers = [\"crates/core\", \"crates/app\", \"crates/other\"]\n")?
+        std.sys.write_text("$r/crates/core/Cargo.toml", "[package]\nname = \"my-core\"\nversion = \"0.1.0\"\n")?
+        std.sys.write_text("$r/crates/core/src/lib.rs", "pub fn val() -> i32 { 1 }\n#[cfg(test)]\nmod tests { #[test] fn ok() { assert_eq!(super::val(), 1); } }\n")?
+        std.sys.write_text("$r/crates/app/Cargo.toml", "[package]\nname = \"my-app\"\nversion = \"0.1.0\"\n[dependencies]\nmy-core = { path = \"../core\" }\n")?
+        std.sys.write_text("$r/crates/app/tests/integ.rs", "#[test] fn integ() {}\n")?
+        std.sys.write_text("$r/crates/other/Cargo.toml", "[package]\nname = \"my-other\"\nversion = \"0.1.0\"\n")?
+        std.sys.write_text("$r/crates/other/src/lib.rs", "#[cfg(test)]\nmod t { #[test] fn ok() {} }\n")?
+
+        let rch = Set.new<str>()
+        let _ = rch.insert("crates/core/src/lib.rs")
+        let rs_hits = affected_rust_tests(r, rch)
+        let rs_paths: Vec<str> = []
+        for (p, _, _) in rs_hits { rs_paths.push(p.clone()) }
+        assert rs_paths.contains("crates/core/src/lib.rs")
+        assert rs_paths.contains("crates/app/tests/integ.rs")
+        assert !rs_paths.contains("crates/other/src/lib.rs")
+    }
+}

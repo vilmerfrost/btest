@@ -1,6 +1,23 @@
 namespace btest.torture
 
-// Torture #48: SOTA Polyglot + Pure-Blood Routing + Strict-Blood + bpython Selection + Vue/TS Graph + RSS Guidance.
+// Torture #48: SOTA Polyglot + Pure-Blood Routing + Strict-Blood + bpython Parity/Selection
+// + Blocker 1-9 Regressions + Compact DOM/Hint/DSN Hygiene + RSS Auto.
+
+fn make_venv_stub48(root: str, name: str, py_ver: str) -> Result<str, str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let found_py = std.sys.Env.var("BTEST_PYTHON") ?? (std.sys.which("python3", .BinaryOnly) ?? "")
+    if found_py.is_empty() { return .Err("python3 not found on PATH") }
+    let real_py = btest.shim.get_realpath(found_py)
+    let py_home = std.path.parent(real_py) ?? "/usr/bin"
+    let vdir = "$root/$name"
+    std.sys.Fs.make_dir_all("$vdir/bin")?
+    std.sys.write_text("$vdir/pyvenv.cfg", "home = $py_home\nversion = $py_ver\n")?
+    let dst = "$vdir/bin/python"
+    std.sys.write_text(dst, "#!/bin/sh\nexec \"$real_py\" \"$$@\"\n")?
+    if btest.shim.Shim.fs_chmod(std.bytes.of_str(dst).view_of(), 0o755u32) != 0 {
+        return .Err("failed chmod $dst")
+    }
+    .Ok(dst)
+}
 
 fn strict_zero_cpython48(base: T45) -> Result<(), str> needs { btest.shim.Shim, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let c = t45_case(base, "strict48")?
@@ -13,11 +30,9 @@ fn strict_zero_cpython48(base: T45) -> Result<(), str> needs { btest.shim.Shim, 
     ])?
     if btest.shim.Shim.fs_chmod(std.bytes.of_str(trap_bin).view_of(), 0o755u32) != 0 { return .Err("trap chmod") }
     let env_vars: Vec<str> = ["BTEST_PYTHON=$trap_bin", "BTEST_PYTEST_BIN=$trap_bin"]
-    // 1. --engine embed --strict-blood must refuse up front with exit 2
     if t45(c, e45(env_vars, ["pytest", "tests/test_need_c.py", "--engine", "embed", "--strict-blood"], 2, ["--strict-blood"]))? is .Err(m) {
         return .Err("embed+strict: $m")
     }
-    // 2. Non-ordered pytest --engine auto --strict-blood / --no-fallback without bpython AND with -k / -x must refuse fallback with 0 CPython spawns
     let strict_cases: Vec<Vec<str>> = [
         ["pytest", "tests/test_need_c.py", "--engine", "auto", "--strict-blood", "--bpython-bin", "/nonexistent/bpython", "--no-cache"],
         ["pytest", "tests/test_need_c.py", "--engine", "auto", "--no-fallback", "--bpython-bin", "/nonexistent/bpython", "-k", "test_c_call", "-x", "--no-cache"],
@@ -38,6 +53,9 @@ fn bpython_auto_and_selection48(base: T45) -> Result<(), str> needs { btest.shim
         return .Ok(())
     }
     let c = t45_case(base, "bp48")?
+    let py312 = match make_venv_stub48(c.root, "venv312", "3.12.12")? { .Ok(p) => p, .Err(m) => return .Err(m) }
+    let py314 = match make_venv_stub48(c.root, "venv314", "3.14.0")? { .Ok(p) => p, .Err(m) => return .Err(m) }
+    let canary_hit = "${c.root}/canary_x.hit"
     t45_write(c, [
         ("tests/test_fast.py", "import json, unittest\nclass Fast(unittest.TestCase):\n    def test_j(self): self.assertEqual(json.loads('[1,2]'), [1, 2])\n"),
         ("tests/test_gaps.py", """
@@ -70,12 +88,23 @@ class GapSuite(unittest.TestCase):
         self.assertEqual(tarfile.open(fileobj=tb).getnames(), ['m'])
 """),
         ("tests/test_gap_red.py", "import pickle, unittest\nclass RedGap(unittest.TestCase):\n    def test_red(self): self.assertEqual(pickle.loads(pickle.dumps(1)), 2)\n"),
-        ("tests/test_lf_bp.py", """
-def test_lf_green():
+        // Blocker 5: plain def test_a() failing in bpython must NEVER be overwritten to ok by 0-test unittest confirm
+        ("tests/test_plain_gap_red.py", "import pickle\ndef test_a():\n    assert pickle.loads(pickle.dumps(1)) == 2\n"),
+        // Blocker 8a + CPython confirm without pytest: fails in bpython, passes when confirmed in real CPython
+        ("tests/test_confirm_x.py", "import pickle, os, sys\ndef test_needs_cpython_confirm():\n    assert pickle.loads(pickle.dumps(1)) == 1\n    assert os.path.basename(sys.executable) != 'bpython'\n"),
+        // Blocker 8b: bpy module that must NOT execute after confirmed bpython failure under -x
+        ("tests/test_canary_stop.py", "def test_should_not_run():\n    with open('$canary_hit', 'w') as f:\n        f.write('RAN')\n    assert True\n"),
+        ("tests/test_lf_bp.py", "def test_lf_green():\n    assert True\n\ndef test_lf_red():\n    assert 1 == 2\n"),
+        // Smaller finding: --lf with `.` and `::` in param IDs
+        ("tests/test_lf_param.py", """
+import pytest
+
+def test_sibling_ok():
     assert True
 
-def test_lf_red():
-    assert 1 == 2
+@pytest.mark.parametrize('v', [1.5, 'a::b'])
+def test_param_red(v):
+    assert False
 """),
         ("tests/test_sel.py", """
 import pytest
@@ -104,31 +133,70 @@ def test_fail_second():
     assert 3 == 4
 """),
     ])?
-    // 1. Pre-execution bpython routing in --engine auto: fast -> bpy, stdlib-gaps -> bpython, ZERO libpython!
-    if t45_all(c, [
-        s45(["run", "test_fast", "test_gaps", "--engine", "auto", "--plan", "--json"], 0, [r#""engine":"bpy""#, r#""engine":"bpython""#]),
-        s45(["run", "test_fast", "test_gaps", "--engine", "auto", "--json"], 0,
-            [r#""bpy_executed":1"#, r#""bpython_executed":1"#, r#""libpython_loaded":false"#, r#""tests_passed":2"#]),
-        // Warm cache hit on run 2
-        s45(["run", "test_fast", "test_gaps", "--engine", "auto"], 0, ["(from cache)", "pass=2"]),
-        // Red stdlib-gap test stays red in auto (0 false greens)
-        s45(["run", "test_gap_red", "--engine", "auto", "--no-cache"], 1, ["fail=1"]),
-        // Pytest auto pre-execution route to bpython (0 stock pytest)
-        s45(["pytest", "tests/test_gaps.py", "--engine", "auto", "--no-cache", "--json"], 0,
-            [r#""bpython_executed":1"#, r#""libpython_loaded":false"#, r#""tests_passed":1"#]),
-    ])? is .Err(m) { return .Err("auto bpython routing: $m") }
 
-    // 2. Full -k, -x, --lf, and parametrized node IDs in bpython worker harness
+    // 1. Target Python 3.12 -> pre-execution bpython routing works in --engine auto (ZERO libpython!)
+    if t45_all(c, [
+        s45(["run", "--python", py312.clone(), "test_fast", "test_gaps", "--engine", "auto", "--plan", "--json"], 0, [r#""engine":"bpy""#, r#""engine":"bpython""#]),
+        s45(["run", "--python", py312.clone(), "test_fast", "test_gaps", "--engine", "auto", "--json"], 0,
+            [r#""bpy_executed":1"#, r#""bpython_executed":1"#, r#""libpython_loaded":false"#, r#""tests_passed":2"#]),
+        s45(["run", "--python", py312.clone(), "test_fast", "test_gaps", "--engine", "auto"], 0, ["(from cache)", "pass=2"]),
+        s45(["run", "--python", py312.clone(), "test_gap_red", "--engine", "auto", "--no-cache"], 1, ["fail=1"]),
+        // Blocker 5: plain def test_a() stays RED in run --engine auto!
+        s45(["run", "--python", py312.clone(), "test_fast", "test_plain_gap_red", "--engine", "auto", "--no-cache"], 1, ["fail=1"]),
+        // Pytest auto pre-execution route to bpython on 3.12
+        s45(["pytest", "--python", py312.clone(), "tests/test_gaps.py", "--engine", "auto", "--no-cache", "--json"], 0,
+            [r#""bpython_executed":1"#, r#""libpython_loaded":false"#, r#""tests_passed":1"#]),
+    ])? is .Err(m) { return .Err("auto bpython 3.12 routing: $m") }
+
+    // 2. Blocker 6: Python 3.13+ version parity guard — NEVER auto-route to bpython 3.12 on 3.14!
+    if t45_all(c, [
+        s45(["run", "--python", py314.clone(), "test_gaps", "--engine", "auto", "--plan", "--json"], 0, [r#"!"engine":"bpython""#]),
+        s45(["run", "--python", py314.clone(), "test_gaps", "--engine", "auto", "--no-cache", "--json"], 0, [r#""bpython_executed":0"#]),
+    ])? is .Err(m) { return .Err("blocker 6 version guard: $m") }
+    // On hosts whose real python3 is >= 3.13, also prove version-skew defects stay RED in --engine auto!
+    if btest.python_env.target_python_minor() is .Some((maj, min)) && (maj > 3 || (maj == 3 && min >= 13)) {
+        t45_write(c, [
+            ("tests/test_py313_skew.py", "import struct, pickle, ast\ndef test_skew():\n    import cgi\n    assert pickle.DEFAULT_PROTOCOL == 4\n    assert hasattr(ast, 'Num')\n"),
+        ])?
+        if t45_all(c, [
+            s45(["pytest", "tests/test_py313_skew.py", "--engine", "auto", "--no-cache"], 1, []),
+        ])? is .Err(m) { return .Err("blocker 6 real 3.13+ skew: $m") }
+    }
+
+    // 3. Blocker 8 (8a confirm under -x + CPython confirm without pytest; 8b early stop before bpy/embed!)
+    if t45_all(c, [
+        s45(["pytest", "--python", py312.clone(), "tests/test_confirm_x.py", "--engine", "auto", "-x", "--no-cache"], 0, ["pass=1  fail=0"]),
+        s45(["pytest", "--python", py312.clone(), "tests/test_gap_red.py", "tests/test_canary_stop.py", "--engine", "auto", "-x", "--no-cache"], 1, ["fail=1"]),
+    ])? is .Err(m) { return .Err("blocker 8 pytest -x auto: $m") }
+    if std.sys.Fs.exists(canary_hit)? {
+        return .Err("blocker 8b: bpy/embed module executed after confirmed bpython failure under -x!")
+    }
+
+    // 4. Full -k, -x, --lf (including `.` and `::` param IDs!), and parametrized node IDs in bpython
     if t45_all(c, [
         s45(["pytest", "tests/test_sel.py", "--engine", "bpython", "-k", "login and not slow"], 0, ["pass=1  fail=0"]),
         s45(["pytest", "tests/test_sel.py", "--engine", "bpython", "-k", "no_such_test_name"], 5, ["no tests collected"]),
         s45(["pytest", "tests/test_sel.py", "--engine", "bpython", "-k", "fail_first or fail_second", "-x"], 1, ["pass=0  fail=1  error=0"]),
         s45(["pytest", "tests/test_sel.py::test_color[gold]", "--engine", "bpython"], 0, ["pass=1  fail=0"]),
         s45(["pytest", "tests/test_sel.py::test_color[violet]", "--engine", "bpython"], 1, ["pass=0  fail=1"]),
-        // Record failure on test_lf_red (alongside passing test_lf_green), then --lf runs ONLY test_lf_red
         s45(["pytest", "tests/test_lf_bp.py", "--engine", "bpython"], 1, ["pass=1  fail=1"]),
         s45(["pytest", "tests/test_lf_bp.py", "--engine", "bpython", "--lf"], 1, ["pass=0  fail=1"]),
-    ])? is .Err(m) { return .Err("bpython selection: $m") }
+        s45(["pytest", "tests/test_lf_param.py", "--engine", "bpython"], 1, ["pass=1  fail=2"]),
+        s45(["pytest", "tests/test_lf_param.py", "--engine", "bpython", "--lf"], 1, ["pass=0  fail=2"]),
+    ])? is .Err(m) { return .Err("bpython selection/lf: $m") }
+
+    // 5. Blocker 7: >= 16 modules parallel discovery preserves prefers_bpython!
+    let c20 = t45_case(base, "bp20")?
+    let files20: Vec<(str, str)> = []
+    for i in 0u64..18 {
+        files20.push(("tests/test_m$i.py", "import unittest\nclass M$i(unittest.TestCase):\n    def test_ok(self): self.assertEqual(1, 1)\n"))
+    }
+    files20.push(("tests/test_gap_p0.py", "import pickle, unittest\nclass G0(unittest.TestCase):\n    def test_p(self): self.assertEqual(pickle.loads(pickle.dumps(7)), 7)\n"))
+    files20.push(("tests/test_gap_p1.py", "import struct, unittest\nclass G1(unittest.TestCase):\n    def test_s(self): self.assertEqual(struct.unpack('>H', struct.pack('>H', 9)), (9,))\n"))
+    t45_write(c20, files20)?
+    if t45(c20, s45(["run", "--python", py312, "--engine", "auto", "--no-cache", "--json"], 0, [r#""bpython_executed":2"#, r#""tests_passed":20"#]))? is .Err(m) {
+        return .Err("blocker 7 >=16 modules parallel discovery: $m")
+    }
     .Ok(())
 }
 
@@ -138,7 +206,7 @@ fn polyglot_vue_and_compact48(base: T45) -> Result<(), str> needs { btest.shim.S
     let vitest_bin = "node_modules/.bin/vitest"
     let dom = "AssertionError: expected 'viewer' to be 'admin'\\n\\nExpected: \\\"admin\\\"\\nReceived: \\\"viewer\\\"\\n\\nIgnored nodes: comments, script, style\\n<body>\\n  <div id=\\\"app\\\">\\n"
     for i in 0u64..500 { dom.push("    <div class=\\\"row-$i\\\"><span>Item $i</span></div>\\n") }
-    dom.push("  </div>\\n</body>\\n    at Object.getElementError (/repo/node_modules/@testing-library/dom/dist/config.js:37:19)\\n    at /repo/web/src/views/Admin.test.ts:42:17")
+    dom.push("  </div>\\n</body>\\nREAL_REASON: db down\\n    at Object.getElementError (/repo/node_modules/@testing-library/dom/dist/config.js:37:19)\\n    at /repo/web/src/views/Admin.test.ts:42:17")
     let fail_report = "{\"success\":false,\"testResults\":[{\"name\":\"web/src/views/Admin.test.ts\",\"status\":\"failed\",\"assertionResults\":[{\"fullName\":\"loads page\",\"status\":\"passed\",\"duration\":4},{\"fullName\":\"renders admin badge\",\"status\":\"failed\",\"duration\":9,\"failureMessages\":[\"$dom\"]},{\"fullName\":\"enables edit button\",\"status\":\"failed\",\"duration\":7,\"failureMessages\":[\"$dom\"]}]}]}"
     t45_write(c, [
         ("tests/test_backend.py", GREEN_CASE.clone()),
@@ -159,12 +227,10 @@ fn polyglot_vue_and_compact48(base: T45) -> Result<(), str> needs { btest.shim.S
     if btest.shim.Shim.fs_chmod(std.bytes.of_str("${c.repo}/$vitest_bin").view_of(), 0o755u32) != 0 { return .Err("vitest chmod") }
     if !t45_git(c, ["."])? { return .Err("polyglot git commit") }
 
-    // 1. Polyglot discovery sees python, vitest, and go suites
     if t45(c, s45(["discover", "--polyglot", "--json"], 0, [r#""kind":"python""#, r#""kind":"vitest""#, r#""kind":"go""#]))? is .Err(m) {
         return .Err("polyglot discover: $m")
     }
 
-    // 2. Modify web/src/api/accessLevel.ts -> traces Vue SFC + barrel + alias to Admin.test.ts ONLY
     t45_write(c, [("web/src/api/accessLevel.ts", "export const canEdit = (role: string) => role === 'superadmin'\n")])?
     if t45_all(c, [
         s45(["affected", "--changed-from", "HEAD", "--explain"], 0, [
@@ -177,7 +243,11 @@ fn polyglot_vue_and_compact48(base: T45) -> Result<(), str> needs { btest.shim.S
         ]),
     ])? is .Err(m) { return .Err("vue affected: $m") }
 
-    // 3. Vitest --changed-from passes ONLY Admin.test.ts, and --compact bounds 500-line HTML dump + groups duplicate causes!
+    // Default (non-compact) output MUST keep REAL_REASON: db down after collapsed 500-line HTML dump!
+    if t45(c, s45(["run", "--vitest", "--changed-from", "HEAD"], 1, ["REAL_REASON: db down", "!row-499", "--cache-dir"]))? is .Err(m) {
+        return .Err("dom trailing reason: $m")
+    }
+
     let v_cmd = s45(["run", "--vitest", "--changed-from", "HEAD", "--compact"], 1, [
         "ran 1 of 1 requested modules",
         "tests: pass=1  fail=2  error=0  skip=0",
@@ -187,6 +257,7 @@ fn polyglot_vue_and_compact48(base: T45) -> Result<(), str> needs { btest.shim.S
         "renders admin badge",
         "enables edit button",
         "Next: btest run --vitest --compact",
+        "--cache-dir",
         "Explore deeper:",
         "!row-499",
     ])
@@ -200,10 +271,113 @@ fn polyglot_vue_and_compact48(base: T45) -> Result<(), str> needs { btest.shim.S
         return .Err("vitest --changed-from passed wrong targets: $vargs")
     }
 
-    // 4. Modify pkg/auth.go -> Go affected test detected
     t45_write(c, [("pkg/auth.go", "package pkg\nfunc Allow() bool { return false }\n")])?
     if t45(c, s45(["affected", "--changed-from", "HEAD", "--files-only"], 0, ["pkg/auth_test.go", "web/src/views/Admin.test.ts", "!test_backend.py"]))? is .Err(m) {
         return .Err("go affected: $m")
+    }
+    .Ok(())
+}
+
+fn blockers_1_to_4_and_polyglot48(base: T45) -> Result<(), str> needs { btest.shim.Shim, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    // Blockers 1, 2, 3: unknown file scan stop, conservative FE fallback, and single-line Vite aliases
+    let c = t45_case(base, "fe_b123")?
+    let vitest_bin = "node_modules/.bin/vitest"
+    t45_write(c, [
+        ("package.json", "{\"name\":\"app\"}\n"),
+        ("vitest.config.ts", "export default { resolve: { alias: { '@': path.resolve(__dirname, './src'), '~': path.resolve(__dirname, './shared') } }, test: { setupFiles: ['./src/setup.ts'] } }\n"),
+        ("src/setup.ts", "export const setupOk = true\n"),
+        ("src/a.ts", "export const a = 1\n"),
+        ("src/m.json", "{\"v\":1}\n"),
+        ("src/z.ts", "export const z = 1\n"),
+        ("src/dead.ts", "export const dead = 1\n"),
+        ("src/data.json", "{\"d\":1}\n"),
+        ("shared/s.ts", "export const s = 1\n"),
+        ("packages/ui/package.json", "{\"name\":\"@acme/ui\",\"main\":\"./dist/index.js\"}\n"),
+        ("packages/ui/src/btn.ts", "export const Btn = 1\n"),
+        ("src/a.test.ts", "import { a } from '@/a'\nimport data from './data.json'\nexport const x = [a, data]\n"),
+        ("src/s.test.ts", "import { s } from '~/s'\nexport const x = s\n"),
+        ("src/z.test.ts", "import { z } from '@/z'\nimport { Btn } from '@acme/ui'\nexport const x = [z, Btn]\n"),
+        // Fake vitest fails whenever src/z.test.ts is passed, passes otherwise
+        (vitest_bin.clone(), "#!/bin/sh\nfile=''\nhas_z=0\nfor arg do\n  case \"$$arg\" in\n    --outputFile=*) file=$${arg#*=} ;;\n    *z.test.ts*) has_z=1 ;;\n  esac\ndone\nif [ \"$$has_z\" = 1 ]; then\n  printf '{\"success\":false,\"testResults\":[{\"name\":\"src/z.test.ts\",\"status\":\"failed\",\"assertionResults\":[{\"fullName\":\"z fails\",\"status\":\"failed\",\"failureMessages\":[\"boom\"]}]}]}' > \"$$file\"\n  exit 1\nfi\nprintf '{\"success\":true,\"testResults\":[{\"name\":\"src/a.test.ts\",\"status\":\"passed\",\"assertionResults\":[{\"fullName\":\"a ok\",\"status\":\"passed\"}]}]}' > \"$$file\"\nexit 0\n"),
+    ])?
+    if btest.shim.Shim.fs_chmod(std.bytes.of_str("${c.repo}/$vitest_bin").view_of(), 0o755u32) != 0 { return .Err("fe_b123 vitest chmod") }
+    if !t45_git(c, ["."])? { return .Err("fe_b123 git commit") }
+
+    // Blocker 3: single-line Vite aliases must NOT swap `@` and `~`
+    t45_write(c, [("shared/s.ts", "export const s = 2\n")])?
+    if t45(c, s45(["affected", "--changed-from", "HEAD", "--files-only"], 0, ["src/s.test.ts", "!src/a.test.ts", "!src/z.test.ts"]))? is .Err(m) {
+        return .Err("blocker 3 single-line ~ alias: $m")
+    }
+    t45_write(c, [("shared/s.ts", "export const s = 1\n"), ("src/a.ts", "export const a = 2\n")])?
+    if t45(c, s45(["affected", "--changed-from", "HEAD", "--files-only"], 0, ["src/a.test.ts", "!src/s.test.ts"]))? is .Err(m) {
+        return .Err("blocker 3 single-line @ alias: $m")
+    }
+
+    // Blocker 1: changing a.ts + m.json + z.ts MUST NOT stop at m.json — z.test.ts MUST run and FAIL!
+    t45_write(c, [("src/m.json", "{\"v\":2}\n"), ("src/z.ts", "export const z = 2\n")])?
+    if t45(c, s45(["run", "--vitest", "--changed-from", "HEAD", "--compact"], 1, ["z fails"]))? is .Err(m) {
+        return .Err("blocker 1 vitest changed-from unknown ext: $m")
+    }
+
+    // Reset worktree cleanly and test Blocker 2 repros (deleted file, config, setup, package.json, json import, workspace pkg)
+    let _ = std.sys.Process.run_status(std.sys.argv_command(["git", "-C", c.repo.clone(), "checkout", "--", "."]))?
+    std.sys.Fs.remove("${c.repo}/src/dead.ts")?
+    if t45(c, s45(["affected", "--changed-from", "HEAD", "--files-only"], 0, ["src/a.test.ts", "src/z.test.ts"]))? is .Err(m) {
+        return .Err("blocker 2 deleted source: $m")
+    }
+    let _ = std.sys.Process.run_status(std.sys.argv_command(["git", "-C", c.repo.clone(), "checkout", "--", "."]))?
+    t45_write(c, [("src/setup.ts", "export const setupOk = false\n")])?
+    if t45(c, s45(["affected", "--changed-from", "HEAD", "--files-only"], 0, ["src/a.test.ts", "src/z.test.ts"]))? is .Err(m) {
+        return .Err("blocker 2 setup file: $m")
+    }
+    let _ = std.sys.Process.run_status(std.sys.argv_command(["git", "-C", c.repo.clone(), "checkout", "--", "."]))?
+    t45_write(c, [("vitest.config.ts", "// changed\nexport default { resolve: { alias: { '@': path.resolve(__dirname, './src'), '~': path.resolve(__dirname, './shared') } }, test: { setupFiles: ['./src/setup.ts'] } }\n")])?
+    if t45(c, s45(["affected", "--changed-from", "HEAD", "--files-only"], 0, ["src/a.test.ts", "src/z.test.ts"]))? is .Err(m) {
+        return .Err("blocker 2 vitest.config.ts: $m")
+    }
+    let _ = std.sys.Process.run_status(std.sys.argv_command(["git", "-C", c.repo.clone(), "checkout", "--", "."]))?
+    t45_write(c, [("package.json", "{\"name\":\"app\",\"version\":\"1.0.1\"}\n")])?
+    if t45(c, s45(["affected", "--changed-from", "HEAD", "--files-only"], 0, ["src/a.test.ts", "src/z.test.ts"]))? is .Err(m) {
+        return .Err("blocker 2 package.json: $m")
+    }
+    let _ = std.sys.Process.run_status(std.sys.argv_command(["git", "-C", c.repo.clone(), "checkout", "--", "."]))?
+    t45_write(c, [("src/data.json", "{\"d\":2}\n")])?
+    if t45(c, s45(["affected", "--changed-from", "HEAD", "--files-only"], 0, ["src/a.test.ts"]))? is .Err(m) {
+        return .Err("blocker 2 imported json: $m")
+    }
+    let _ = std.sys.Process.run_status(std.sys.argv_command(["git", "-C", c.repo.clone(), "checkout", "--", "."]))?
+    t45_write(c, [("packages/ui/src/btn.ts", "export const Btn = 2\n")])?
+    if t45(c, s45(["affected", "--changed-from", "HEAD", "--files-only"], 0, ["src/z.test.ts"]))? is .Err(m) {
+        return .Err("blocker 2 workspace @acme/ui: $m")
+    }
+
+    // Blocker 4: Python repo globbing lib/* and running .mjs / .go / .rs must NEVER be dropped!
+    let cpy = t45_case(base, "py_b4")?
+    t45_write(cpy, [
+        ("lib/tool.mjs", "console.log('ok')\n"),
+        ("lib/tool.go", "package main\n"),
+        ("lib/tool.rs", "fn main() {}\n"),
+        ("tests/test_glob_runner.py", "import glob, unittest\nclass G(unittest.TestCase):\n    def test_files(self):\n        self.assertTrue(len(glob.glob('lib/*')) >= 1)\n"),
+    ])?
+    if !t45_git(cpy, ["."])? { return .Err("py_b4 git commit") }
+    for target in ["lib/tool.mjs", "lib/tool.go", "lib/tool.rs"] {
+        let _ = std.sys.Process.run_status(std.sys.argv_command(["git", "-C", cpy.repo.clone(), "checkout", "--", "."]))?
+        t45_write(cpy, [(target.clone(), "// edited\n")])?
+        if t45(cpy, s45(["affected", "--changed-from", "HEAD", "--files-only"], 0, ["tests/test_glob_runner.py"]))? is .Err(m) {
+            return .Err("blocker 4 Python fallback for $target: $m")
+        }
+    }
+
+    // Smaller finding: hints redact --pg-dsn credentials and quote git refs with `&`!
+    t45_write(cpy, [("tests/test_red_dsn.py", "def test_bad():\n    assert 1 == 2\n")])?
+    if t45(cpy, s45(["pytest", "tests/test_red_dsn.py", "--engine", "bpy", "--pg-dsn", "postgresql://u:S3CR3T_PW@127.0.0.1:1/db", "--no-cache"], 1,
+        ["--pg-dsn '<DSN>'", "!S3CR3T_PW", "--engine bpy"]))? is .Err(m) {
+        return .Err("pg-dsn redaction in rerun/hints: $m")
+    }
+    let _ = std.sys.Process.run_status(std.sys.argv_command(["git", "-C", cpy.repo.clone(), "tag", "v1&x"]))?
+    t45_write(cpy, [("lib/tool.mjs", "// tag edit\n")])?
+    if t45(cpy, s45(["affected", "--changed-from", "v1&x", "--explain"], 0, ["'v1&x'"]))? is .Err(m) {
+        return .Err("shell-quoted git ref in affected hints: $m")
     }
     .Ok(())
 }
@@ -219,7 +393,6 @@ fn pool_rss_auto_and_hint48(base: T45) -> Result<(), str> needs { std.sys.Fs, st
         s45(["run", "test_ok", "--plan", "--max-pool-rss-mb", "auto", "--json"], 0, [r#""max_pool_rss_mb":"#]),
         s45(["pytest", "tests/test_ok.py", "--plan", "--max-pool-rss-mb=auto", "--json"], 0, [r#""max_pool_rss_mb":"#]),
         s45(["run", "--max-pool-rss-mb", "bogus"], 2, ["or auto"]),
-        // Actionable 1-line RSS hint on real pool cap hit (exit 3)
         s45(["run", "test_hold", "--engine", "embed", "--max-pool-rss-mb", "1", "--no-cache"], 3,
             ["worker pool RSS", "exceeds --max-pool-rss-mb 1", "stopped workers", "rerun: btest run", "--max-pool-rss-mb 2048"]),
     ])? is .Err(m) { return .Err("rss auto/hint: $m") }
@@ -238,6 +411,7 @@ fn run_torture_48(exe: str) -> Result<str, str> needs { btest.shim.Shim, std.sys
     if strict_zero_cpython48(base)? is .Err(m) { return .Err(m) }
     if bpython_auto_and_selection48(base)? is .Err(m) { return .Err(m) }
     if polyglot_vue_and_compact48(base)? is .Err(m) { return .Err(m) }
+    if blockers_1_to_4_and_polyglot48(base)? is .Err(m) { return .Err(m) }
     if pool_rss_auto_and_hint48(base)? is .Err(m) { return .Err(m) }
-    .Ok("strict-blood 0-CPython, auto bpython routing, bpython -k/-x/--lf/node-ID, Vue/TS/Go polyglot affected, compact 500L HTML triage & --max-pool-rss-mb auto")
+    .Ok("strict-blood 0-CPython, 3.12 parity bpython auto, >=16 parallel discover, -x confirm/stop, Blocker 1-9 & polyglot/DOM/DSN regressions")
 }

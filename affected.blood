@@ -208,26 +208,31 @@ fn collect_polyglot_affected(
     mut out: AffectedReport
 ) needs { std.sys.Fs } {
     let tiers: Vec<str> = ["changed", "fixture", "direct", "indirect", "conservative"]
-    for t in fe_graph.test_files {
-        let reasons: Vec<Reason> = []
-        if change.paths.contains(t) {
-            reasons.push(Reason { kind: "direct", changed: t.clone(), via: [t.clone()], symbols: [], fixtures: [] })
+    let fe_reasons = Map.new<str, Vec<Reason>>()
+    let fe_order: Vec<str> = []
+    for (t, kind, goal, chain) in btest.fe_graph.fe_affected_details(fe_graph, change.paths) {
+        if !fe_reasons.contains(t) {
+            fe_order.push(t.clone())
+            fe_reasons.insert(t.clone(), [])
         }
-        for (goal, chain) in btest.fe_graph.fe_import_chains(fe_graph, change.paths, t) {
-            reasons.push(Reason { kind: "import", changed: goal.clone(), via: chain.clone(), symbols: [], fixtures: [] })
-        }
+        let list = fe_reasons.lookup(t) ?? []
+        list.push(Reason { kind: kind.clone(), changed: goal.clone(), via: chain.clone(), symbols: [], fixtures: [] })
+        fe_reasons.insert(t.clone(), list)
+    }
+    for t in fe_order {
+        let reasons = fe_reasons.lookup(t) ?? []
         if reasons.is_empty() { continue }
         out.closure.push(t.clone())
         let rank: u64 = 4
         for reason in reasons {
-            let tier = if reason.kind == "direct" { 0u64 } else if reason.via.len() <= 2 { 2u64 } else { 3u64 }
+            let tier = if reason.kind == "direct" { 0u64 } else if reason.kind == "input" { 4u64 } else if reason.via.len() <= 2 { 2u64 } else { 3u64 }
             rank = std.num.min(rank, tier)
         }
         out.affected.push(AffectedTest { path: t.clone(), rank, tier: tiers[rank].clone(), reasons })
     }
     for (t, changed_src, via) in btest.fe_graph.affected_go_tests(repo, change.paths) {
         let direct = t == changed_src
-        let rank: u64 = if direct { 0 } else { 2 }
+        let rank: u64 = if direct { 0 } else if via.len() <= 2 { 2 } else { 3 }
         out.closure.push(t.clone())
         out.affected.push(AffectedTest {
             path: t.clone(), rank, tier: tiers[rank].clone(),
@@ -236,7 +241,7 @@ fn collect_polyglot_affected(
     }
     for (t, changed_src, via) in btest.fe_graph.affected_rust_tests(repo, change.paths) {
         let direct = t == changed_src
-        let rank: u64 = if direct { 0 } else { 2 }
+        let rank: u64 = if direct { 0 } else if via.len() <= 2 { 2 } else { 3 }
         out.closure.push(t.clone())
         out.affected.push(AffectedTest {
             path: t.clone(), rank, tier: tiers[rank].clone(),
@@ -245,9 +250,11 @@ fn collect_polyglot_affected(
     }
 }
 
-fn emit_affected_next_steps(reference: str, out: AffectedReport) needs { std.sys.Stdio } {
+fn emit_affected_next_steps(repo: str, reference: str, out: AffectedReport) needs { std.sys.Stdio } {
+    let ref_q = shell_word(reference)
+    let repo_flag = if !repo.is_empty() && repo != "." { " --repo ${shell_word(repo)}" } else { "" }
     if out.affected.is_empty() {
-        std.sys.Stdio.eprintln("Next: no tests need to run for changes since $reference")
+        std.sys.Stdio.eprintln("Next: no tests need to run for changes since $ref_q")
         return
     }
     let has_py = false
@@ -261,19 +268,19 @@ fn emit_affected_next_steps(reference: str, out: AffectedReport) needs { std.sys
         else if a.path.ends_with(".rs") { has_rs = true }
     }
     let next_cmds: Vec<str> = []
-    if has_py { next_cmds.push("btest affected --changed-from $reference --run") }
-    if has_fe { next_cmds.push("btest run --vitest --changed-from $reference --compact") }
+    if has_py { next_cmds.push("btest affected$repo_flag --changed-from $ref_q --run") }
+    if has_fe { next_cmds.push("btest run$repo_flag --vitest --changed-from $ref_q --compact") }
     if has_go { next_cmds.push("go test ./...") }
     if has_rs { next_cmds.push("cargo test") }
     if !next_cmds.is_empty() {
         std.sys.Stdio.eprintln("Next: ${std.text.join(next_cmds, "  &&  ")}")
     }
     let prove_cmd = if has_fe && !has_py {
-        "bprove --base $reference -- btest run --vitest --changed-from $reference --compact"
+        "bprove --base $ref_q -- btest run$repo_flag --vitest --changed-from $ref_q --compact"
     } else {
-        "bprove --base $reference -- btest run --changed-from $reference --compact"
+        "bprove --base $ref_q -- btest run$repo_flag --changed-from $ref_q --compact"
     }
-    std.sys.Stdio.eprintln("Explore deeper: btest affected --changed-from $reference --json | $prove_cmd")
+    std.sys.Stdio.eprintln("Explore deeper: btest affected$repo_flag --changed-from $ref_q --json | $prove_cmd")
 }
 
 fn cmd_affected(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Net, btest.shim.Shim, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
@@ -317,7 +324,17 @@ fn cmd_affected(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sy
         }
         out.closure.push(t.clone())
         let reasons = reasons_for(change, graph, t)
-        if change.fallback_full || !change.scoped.is_empty() { for r in input_reasons(change, graph, t, mut texts) { reasons.push(r.clone()) } }
+        if change.fallback_full || !change.scoped.is_empty() {
+            for r in input_reasons(change, graph, t, mut texts) { reasons.push(r.clone()) }
+            if reasons.is_empty() && !change.fallback_full {
+                for sc in change.scoped {
+                    if btest.graph.is_polyglot_code_input(sc) {
+                        reasons.push(Reason { kind: "input", changed: sc.clone(), via: [t.clone(), sc.clone()], symbols: [], fixtures: [] })
+                        break
+                    }
+                }
+            }
+        }
         let rank: u64 = 4
         for reason in reasons {
             let tier = if reason.kind == "direct" { 0u64 } else if reason.kind == "conftest" { 1u64 }
@@ -364,7 +381,7 @@ fn cmd_affected(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sy
         if a.reasons.is_empty() { text.push("  full run  no way to a changed file was found; it runs because of ${out.full_run_because}\n") }
     }
     std.sys.Stdio.write_out(text)?
-    if explain { emit_affected_next_steps(reference, out) }
+    if explain { emit_affected_next_steps(repo, reference, out) }
     0
 }
 

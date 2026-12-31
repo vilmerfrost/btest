@@ -52,12 +52,50 @@ pub fn shared_dir(repo: str) -> Option<str> needs { std.sys.Process, std.sys.Env
 
 // Use the cache's import traversal with symbol filtering for revision comparisons.
 // Only changed Python blobs need a Git read. Rebuild aliases to cover removals and renames.
-pub fn changes(graph: DepGraph, reference: str) -> Option<Changes> needs { std.sys.Process } {
+pub fn changes(graph: DepGraph, reference: str) -> Option<Changes> needs { std.sys.Fs, std.sys.Process } {
     change_set(graph, reference, false)
 }
 
+fn has_enclosing_marker(repo: str, rel: str, markers: Vec<str>) -> bool needs { std.sys.Fs } {
+    let dir: Option<str> = try std.path.parent(rel)
+    let cur = match dir {
+        .Some(d) if d != "." => d,
+        _ => "",
+    }
+    loop {
+        let base = if cur.is_empty() { repo } else { std.path.join(repo, cur) }
+        for m in markers {
+            if (std.sys.Fs.exists(std.path.join(base, m)) catch { std.sys.IoError { .. } => false }) {
+                return true
+            }
+        }
+        if cur.is_empty() { return false }
+        let up: Option<str> = try std.path.parent(cur)
+        cur = match up {
+            .Some(d) if d != "." && d != cur => d,
+            _ => "",
+        }
+    }
+}
+
+pub fn is_polyglot_code_input(path: str) -> bool {
+    path.ends_with(".mjs") || path.ends_with(".cjs") || path.ends_with(".js")
+        || path.ends_with(".jsx") || path.ends_with(".mts") || path.ends_with(".cts")
+        || path.ends_with(".go") || path.ends_with(".rs")
+}
+
+pub fn may_run_or_read_external_code(f: LocalPyFile) -> bool {
+    if f.uses_subprocess { return true }
+    for ident in ["subprocess", "popen", "system", "Popen", "glob", "rglob", "iglob",
+                  "scandir", "listdir", "walk", "open", "read_text", "read_bytes",
+                  "execv", "execve", "spawn", "spawnv"] {
+        if f.symbols.all_idents.contains(ident) { return true }
+    }
+    false
+}
+
 /// `complete` goes on after `fallback_full`, so that `btest affected` can still explain the Python files.
-pub fn change_set(graph: DepGraph, reference: str, complete: bool) -> Option<Changes> needs { std.sys.Process } {
+pub fn change_set(graph: DepGraph, reference: str, complete: bool) -> Option<Changes> needs { std.sys.Fs, std.sys.Process } {
     if reference.is_empty() { return .Some(Changes {}) }
     let repo = graph.repo
     let .Some(rev) = git_text(repo, ["rev-parse", "--verify", "--end-of-options", "${reference}^{commit}"]) else { return .None }
@@ -71,6 +109,12 @@ pub fn change_set(graph: DepGraph, reference: str, complete: bool) -> Option<Cha
         ["ls-files", "-z", "--others", "--exclude-standard", "--", "."],
     ]
     let py = Set.new<str>()
+    let fe_markers: Vec<str> = [
+        "package.json", "tsconfig.json", "jsconfig.json",
+        "vite.config.ts", "vite.config.js", "vitest.config.ts", "vitest.config.js",
+    ]
+    let go_markers: Vec<str> = ["go.mod"]
+    let rs_markers: Vec<str> = ["Cargo.toml"]
     for command in commands {
         let .Some(raw) = git_text(repo, command) else { return .None }
         for path in raw.split("\0") {
@@ -78,17 +122,16 @@ pub fn change_set(graph: DepGraph, reference: str, complete: bool) -> Option<Cha
             if path.ends_with(".pyc") && path.contains("__pycache__/") { continue }
             if path.is_empty() || !result.paths.insert(path.clone()) { continue }
             let name = std.path.file_name(path) ?? path.clone()
-            // Front-end files, polyglot sources, and documentation count only for Python tests
-            // that name them (frontend/Go/Rust impact is traced by `fe_graph`).
-            let fe_repo = graph.runtime_file_sha256.contains("package.json")
-                || graph.runtime_file_sha256.contains("tsconfig.json")
-                || graph.runtime_file_sha256.contains("web/package.json")
-                || graph.runtime_file_sha256.contains("frontend/package.json")
+            // Documentation and TS/Vue files are scoped as in 2.0.0. JS/MJS/CJS/Go/Rust files
+            // are only scoped when enclosed by an active project marker of that language (and still
+            // conservatively trigger Python tests that run subprocesses or scan files).
+            let scoped_fe = (path.ends_with(".js") || path.ends_with(".jsx") || path.ends_with(".mts")
+                || path.ends_with(".mjs") || path.ends_with(".cts") || path.ends_with(".cjs"))
+                && has_enclosing_marker(repo, path, fe_markers)
+            let scoped_go = path.ends_with(".go") && has_enclosing_marker(repo, path, go_markers)
+            let scoped_rs = path.ends_with(".rs") && has_enclosing_marker(repo, path, rs_markers)
             if path.ends_with(".md") || path.ends_with(".ts") || path.ends_with(".tsx") || path.ends_with(".vue")
-                || path.ends_with(".jsx") || path.ends_with(".mts") || path.ends_with(".mjs")
-                || path.ends_with(".cts") || path.ends_with(".cjs")
-                || (path.ends_with(".js") && fe_repo)
-                || path.ends_with(".go") || path.ends_with(".rs")
+                || scoped_fe || scoped_go || scoped_rs
             {
                 result.scoped.push(path.clone())
                 continue
@@ -98,16 +141,16 @@ pub fn change_set(graph: DepGraph, reference: str, complete: bool) -> Option<Cha
                 continue
             }
             // Unknown inputs (including secret paths) require no content read.
+            // Never abort early: always collect every changed path so polyglot/FE callers see all edits.
             if path == "conftest.py" || path == "tests/conftest.py" || (name != "conftest.py" && (!path.ends_with(".py") || is_env_file(name) || is_runtime_input_file(path, name))) {
                 if !result.fallback_full { result.fallback_path = path.clone() }
                 result.fallback_full = true
-                if !complete { return .Some(result) }
                 continue
             }
             let _ = py.insert(path.clone())
         }
     }
-    if py.len() == 0 { return .Some(result) }
+    if py.len() == 0 || (result.fallback_full && !complete) { return .Some(result) }
     let .Some(list) = git_text(repo, ["ls-tree", "-r", "-z", "--name-only", base.clone(), "--", "."]) else { return .None }
     let .Some(prefix) = git_text(repo, ["rev-parse", "--show-prefix"]) else { return .None }
     let files = graph.files.clone()
@@ -143,8 +186,12 @@ pub fn impacted(change: Changes, graph: DepGraph, path: str, selftest: bool) -> 
         for input in change.scoped {
             let name = std.path.file_name(input) ?? input.clone()
             if (name == "pyproject.toml" || name == "pytest.ini" || name == "uv.lock" || name == "requirements.txt") && path.starts_with("${std.path.parent(input) ?? ""}/") { return true }
+            let poly_code = is_polyglot_code_input(input)
             for d in deps {
-                if graph.files.get_view(d.path) is .Some(f) && f.symbols.all_idents.contains(name.split(".")[0]) { return true }
+                if graph.files.get_view(d.path) is .Some(f) {
+                    if f.symbols.all_idents.contains(name.split(".")[0]) { return true }
+                    if poly_code && may_run_or_read_external_code(f) { return true }
+                }
             }
         }
     }
