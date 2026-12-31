@@ -578,6 +578,9 @@ pub fn vm_pytest_pg_getattr(
         if attr == "xfail" {
             return .Ok(.Some(vm_make_builtin(mut vm, "pytest.mark.xfail")))
         }
+        if attr == "usefixtures" {
+            return .Ok(.Some(vm_make_builtin(mut vm, "pytest.mark.usefixtures")))
+        }
         // Any other `@pytest.mark.<name>` only leaves its name for `-k`.
         return .Ok(.Some(make_mark(mut vm, attr, "noop", [])))
     }
@@ -1386,6 +1389,9 @@ fn call_stage4a_builtin_part_7(mut vm: Vm,
             py_str(vm, pos_args[1])
         } else { "skipif condition true" }
         return .Ok(.Some(make_mark(mut vm, "skipif", "skip", [("cond", PyVal.Bool(cond)), ("reason", PyVal.Str(reason))])))
+    }
+    if id == "pytest.mark.usefixtures" {
+        return .Err(vm_unsupported(mut vm, "pytest.mark.usefixtures"))
     }
     if id == "pytest.mark.custom" {
         // `pytest.hookimpl`: a decorator without a mark.
@@ -2221,6 +2227,9 @@ fn expand_parametrize(mut vm: Vm, fn_val: PyVal) -> Result<Vec<ParamCase>, VmErr
 fn dir_has_python_root_marker(dir: str) -> bool needs { std.sys.Fs } {
     if dir.is_empty() { return false }
     if (std.sys.Fs.exists(std.path.join(dir, "pyproject.toml")) catch { std.sys.IoError { .. } => false }) { return true }
+    if (std.sys.Fs.exists(std.path.join(dir, "pytest.ini")) catch { std.sys.IoError { .. } => false }) { return true }
+    if (std.sys.Fs.exists(std.path.join(dir, ".pytest.ini")) catch { std.sys.IoError { .. } => false }) { return true }
+    if (std.sys.Fs.exists(std.path.join(dir, "tox.ini")) catch { std.sys.IoError { .. } => false }) { return true }
     if (std.sys.Fs.exists(std.path.join(dir, "setup.py")) catch { std.sys.IoError { .. } => false }) { return true }
     if (std.sys.Fs.exists(std.path.join(dir, "setup.cfg")) catch { std.sys.IoError { .. } => false }) { return true }
     // A `src/` directory alongside `tests/` is a standard Python src-layout root
@@ -2551,6 +2560,167 @@ fn check_pytest_plugins_unsupported(src: str) -> Result<(), VmErr> {
         return .Err(VmErr.Unsupported("pytest_plugins"))
     }
     .Ok(())
+}
+
+fn strip_toml_line_comment(line: str) -> str {
+    let bytes = std.bytes.of_str(line)
+    let v = bytes.view_of()
+    let in_dq = false
+    let in_sq = false
+    let i: u64 = 0
+    while i < v.len() {
+        let b = v[i]
+        if in_dq {
+            if b == '\\' { i += 2; continue }
+            if b == '"' { in_dq = false }
+        } else if in_sq {
+            if b == '\'' { in_sq = false }
+        } else {
+            if b == '"' { in_dq = true }
+            else if b == '\'' { in_sq = true }
+            else if b == '#' { return line[0..i].clone() }
+        }
+        i += 1
+    }
+    line.clone()
+}
+
+pub fn ini_section_has_usefixtures(text: str, want_section: str) -> bool {
+    let in_section = false
+    let in_usefixtures = false
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") || trimmed.starts_with(";") {
+            continue
+        }
+        if trimmed.starts_with("[") {
+            let close_opt: Option<u64> = try trimmed.find("]")
+            if close_opt is .Some(close) {
+                let hdr = trimmed[1..close].trim().lower()
+                in_section = hdr == want_section
+                in_usefixtures = false
+                continue
+            }
+        }
+        if !in_section { continue }
+        let b0 = line.byte(0)
+        if b0 == ' ' || b0 == '\t' {
+            if in_usefixtures { return true }
+            continue
+        }
+        in_usefixtures = false
+        let eq_opt: Option<u64> = try trimmed.find("=")
+        let col_opt: Option<u64> = try trimmed.find(":")
+        let sep_opt: Option<u64> = match (eq_opt, col_opt) {
+            (.Some(a), .Some(b)) => .Some(if a < b { a } else { b }),
+            (.Some(a), .None) => .Some(a),
+            (.None, .Some(b)) => .Some(b),
+            (.None, .None) => .None,
+        }
+        let .Some(sep) = sep_opt else { continue }
+        let key = trimmed[0..sep].trim().lower()
+        if key == "usefixtures" {
+            in_usefixtures = true
+            let val = trimmed[(sep + 1)..trimmed.len()].trim()
+            if !val.is_empty() && !val.starts_with("#") && !val.starts_with(";") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn toml_array_has_item(chunk: str) -> bool {
+    for b in std.bytes.of_str(chunk).view_of() {
+        if b != ' ' && b != '\t' && b != '\r' && b != '[' && b != ']' && b != ',' {
+            return true
+        }
+    }
+    false
+}
+
+pub fn toml_pytest_has_usefixtures(text: str) -> bool {
+    let in_section = false
+    let in_array = false
+    for line in text.lines() {
+        let t = strip_toml_line_comment(line).trim()
+        if t.is_empty() { continue }
+        if in_array {
+            if toml_array_has_item(t) { return true }
+            if t.contains("]") { in_array = false }
+            continue
+        }
+        if t.starts_with("[[") {
+            in_section = false
+            continue
+        }
+        if t.starts_with("[") {
+            let close_opt: Option<u64> = try t.find("]")
+            if close_opt is .Some(close) {
+                let hdr = t[1..close].trim().lower()
+                in_section = hdr == "tool.pytest.ini_options" || hdr == "tool.pytest"
+                continue
+            }
+        }
+        if !in_section { continue }
+        let eq_opt: Option<u64> = try t.find("=")
+        let .Some(eq) = eq_opt else { continue }
+        let key = t[0..eq].trim()
+        if key == "usefixtures" {
+            let val = t[(eq + 1)..t.len()].trim()
+            if val.starts_with("[") {
+                let body = if (try val.find("]")) is .Ok(end) { val[1..end].clone() } else { val[1..val.len()].clone() }
+                if toml_array_has_item(body) { return true }
+                if !val.contains("]") { in_array = true }
+            } else if !val.is_empty() && val != "\"\"" && val != "''" {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn dir_has_pytest_config_usefixtures(dir: str) -> bool needs { std.sys.Fs } {
+    for (fname, sec) in [("pytest.ini", "pytest"), (".pytest.ini", "pytest"), ("tox.ini", "pytest"), ("setup.cfg", "tool:pytest")] {
+        let txt_opt: Option<str> = try std.sys.Fs.read_text(std.path.join(dir, fname))
+        if txt_opt is .Some(txt) && ini_section_has_usefixtures(txt, sec) {
+            return true
+        }
+    }
+    let toml_opt: Option<str> = try std.sys.Fs.read_text(std.path.join(dir, "pyproject.toml"))
+    if toml_opt is .Some(txt) && toml_pytest_has_usefixtures(txt) {
+        return true
+    }
+    false
+}
+
+fn walk_ancestors_pytest_config_usefixtures(start_dir: str, stop_a: str, stop_b: str) -> bool needs { std.sys.Fs } {
+    let cur = start_dir.clone()
+    let steps: u64 = 0
+    while steps < 16 && !cur.is_empty() && cur != "/" {
+        if dir_has_pytest_config_usefixtures(cur) { return true }
+        if cur == stop_a || cur == stop_b { break }
+        if (std.sys.Fs.exists(std.path.join(cur, ".git")) catch { std.sys.IoError { .. } => false }) { break }
+        let up = path_parent_str(cur)
+        if up.is_empty() || up == cur || up == "/" || up == "/tmp" || up == "/private/tmp" { break }
+        cur = up
+        steps += 1
+    }
+    false
+}
+
+pub fn has_pytest_config_usefixtures(repo: str, file_path: str) -> bool needs { btest.shim.Shim, std.sys.Fs } {
+    let repo_abs = btest.shim.get_realpath(repo)
+    let file_abs = btest.shim.get_realpath(file_path)
+    let proj_root = detect_python_project_root(file_abs) ?? repo_abs.clone()
+    let start_dir = if file_abs.ends_with(".py") { path_parent_str(file_abs) } else { file_abs.clone() }
+    if walk_ancestors_pytest_config_usefixtures(start_dir, repo_abs, proj_root) { return true }
+    let logical_dir = if file_path.ends_with(".py") { path_parent_str(file_path) } else { file_path.clone() }
+    if !logical_dir.is_empty() && logical_dir != start_dir {
+        if walk_ancestors_pytest_config_usefixtures(logical_dir, repo_abs, proj_root) { return true }
+    }
+    if !repo_abs.is_empty() && dir_has_pytest_config_usefixtures(repo_abs) { return true }
+    false
 }
 
 fn pytest_load_conftests(
@@ -3004,6 +3174,9 @@ pub fn run_pytest_file_bpy_pooled(
 ) -> (PooledPytestOutcome, Option<btest.pg.PgConn>) needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
     let t0 = btest.shim.Shim.now_ns()
     let full_path = if req.rel_path.starts_with("/") { req.rel_path.clone() } else { std.path.join(req.repo, req.rel_path) }
+    if has_pytest_config_usefixtures(req.repo, full_path) {
+        return (PooledPytestOutcome.Fallback("pytest config usefixtures"), move pooled_conn)
+    }
     let raw = std.sys.Fs.read(full_path) catch {
         std.sys.IoError { .. } => return (PooledPytestOutcome.Fallback("cannot read ${req.rel_path}"), move pooled_conn)
     }
@@ -3091,6 +3264,9 @@ priv fn pytest_run_module(
 
     if vm_mod_get(vm, mod_id, "pytest_plugins").is_some() {
         return BpyModuleOutcome.Fallback("pytest_plugins")
+    }
+    if has_usefixtures_mark(vm, vm_mod_get(vm, mod_id, "pytestmark")) {
+        return BpyModuleOutcome.Fallback("pytest.mark.usefixtures")
     }
     collect_fixtures_from_module(vm, mod_id, mut fixtures)
     vm.pytest.fixtures = fixtures.clone()
@@ -3307,6 +3483,102 @@ test "bpy_pytest rejects pytest_plugins in conftest.py and test modules" {
         match out_mod {
             BpyModuleOutcome.Fallback(why) => assert why.contains("pytest_plugins"),
             BpyModuleOutcome.Executed(_) => assert false,
+        }
+    }
+}
+
+test "bpy_pytest rejects usefixtures decorators, pytestmark, and project config usefixtures" {
+    assert ini_section_has_usefixtures("[pytest]\nusefixtures = guard\n", "pytest")
+    assert ini_section_has_usefixtures("[pytest]\nusefixtures =\n    guard\n", "pytest")
+    assert !ini_section_has_usefixtures("[pytest]\n# usefixtures = guard\n; usefixtures = other\n", "pytest")
+    assert !ini_section_has_usefixtures("[pytest]\nusefixtures =\n    # commented\n", "pytest")
+    assert ini_section_has_usefixtures("[tool:pytest]\nusefixtures = guard\n", "tool:pytest")
+    assert !ini_section_has_usefixtures("[metadata]\nusefixtures = guard\n", "tool:pytest")
+    assert !ini_section_has_usefixtures("[tox]\nusefixtures = guard\n", "pytest")
+
+    assert toml_pytest_has_usefixtures("[tool.pytest.ini_options]\nusefixtures = [\"guard\"]\n")
+    assert toml_pytest_has_usefixtures("[tool.pytest.ini_options] # cfg\nusefixtures = [\n  'guard',\n]\n")
+    assert toml_pytest_has_usefixtures("[tool.pytest]\nusefixtures = [\"guard\"]\n")
+    assert !toml_pytest_has_usefixtures("[tool.pytest.ini_options]\nusefixtures = []\n")
+    assert !toml_pytest_has_usefixtures("[tool.pytest.ini_options]\n# usefixtures = [\"guard\"]\n")
+    assert !toml_pytest_has_usefixtures("[tool.ruff]\nusefixtures = [\"guard\"]\n")
+
+    provide { std.sys.Host, btest.shim.Shim } {
+        let tmp = std.r#test.TempDir.with_prefix("btest-usefix-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let tests_dir = std.path.join(root, "tests")
+        std.sys.Fs.make_dir_all(tests_dir)?
+        std.sys.write_text(
+            std.path.join(root, "conftest.py"),
+            "import pytest\n@pytest.fixture\ndef guard():\n    raise RuntimeError('guard ran')\n"
+        )?
+
+        let cases: Vec<(str, str)> = [
+            ("test_a_fn.py", "import pytest\n@pytest.mark.usefixtures('guard')\ndef test_ok():\n    assert True\n"),
+            ("test_a_cls.py", "import pytest\n@pytest.mark.usefixtures('guard')\nclass TestA:\n    def test_ok(self):\n        assert True\n"),
+            ("test_a_alias.py", "from pytest import mark\n@mark.usefixtures('guard')\ndef test_ok():\n    assert True\n"),
+            ("test_b_single.py", "import pytest\npytestmark = pytest.mark.usefixtures('guard')\ndef test_ok():\n    assert True\n"),
+            ("test_b_list.py", "import pytest\npytestmark = [pytest.mark.usefixtures('guard'), pytest.mark.slow]\ndef test_ok():\n    assert True\n"),
+        ]
+        for (fname, src) in cases {
+            std.sys.write_text(std.path.join(tests_dir, fname), src)?
+            let out = run_pytest_file_bpy(PytestFileRequest {
+                repo: root.clone(),
+                module_name: "tests/$fname",
+                rel_path: "tests/$fname",
+                cache_key: "uf-$fname",
+                invalidated_by: [],
+                pg_url: "",
+                no_conftest: false,
+            })
+            match out {
+                BpyModuleOutcome.Fallback(why) => assert why.contains("usefixtures"),
+                BpyModuleOutcome.Executed(_) => assert false,
+            }
+        }
+
+        // Variant C: each project config format must refuse in bpy, while comments/empty stay green
+        let cfgs: Vec<(str, str, str)> = [
+            ("pytest.ini", "[pytest]\nusefixtures = guard\n", "[pytest]\n# usefixtures = guard\n"),
+            ("pyproject.toml", "[tool.pytest.ini_options]\nusefixtures = [\"guard\"]\n", "[tool.pytest.ini_options]\nusefixtures = []\n"),
+            ("setup.cfg", "[tool:pytest]\nusefixtures = guard\n", "[metadata]\nusefixtures = guard\n"),
+            ("tox.ini", "[pytest]\nusefixtures = guard\n", "[tox]\nusefixtures = guard\n"),
+        ]
+        for (cfg_name, active_cfg, benign_cfg) in cfgs {
+            let sub = std.path.join(root, "cfg_${cfg_name.replace(".", "_")}")
+            let sub_tests = std.path.join(sub, "tests")
+            std.sys.Fs.make_dir_all(sub_tests)?
+            std.sys.write_text(std.path.join(sub, "conftest.py"), "import pytest\n@pytest.fixture\ndef guard():\n    raise RuntimeError('guard ran')\n")?
+            std.sys.write_text(std.path.join(sub_tests, "test_plain.py"), "def test_ok():\n    assert True\n")?
+            std.sys.write_text(std.path.join(sub, cfg_name), active_cfg)?
+            let out_bad = run_pytest_file_bpy(PytestFileRequest {
+                repo: sub.clone(),
+                module_name: "tests/test_plain",
+                rel_path: "tests/test_plain.py",
+                cache_key: "uf-cfg-bad",
+                invalidated_by: [],
+                pg_url: "",
+                no_conftest: false,
+            })
+            match out_bad {
+                BpyModuleOutcome.Fallback(why) => assert why.contains("usefixtures"),
+                BpyModuleOutcome.Executed(_) => assert false,
+            }
+            std.sys.write_text(std.path.join(sub, cfg_name), benign_cfg)?
+            let out_ok = run_pytest_file_bpy(PytestFileRequest {
+                repo: sub.clone(),
+                module_name: "tests/test_plain",
+                rel_path: "tests/test_plain.py",
+                cache_key: "uf-cfg-ok",
+                invalidated_by: [],
+                pg_url: "",
+                no_conftest: false,
+            })
+            match out_ok {
+                BpyModuleOutcome.Executed(res) => assert res.ok && res.passed == 1,
+                BpyModuleOutcome.Fallback(_) => assert false,
+            }
         }
     }
 }

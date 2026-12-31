@@ -62,15 +62,17 @@ class Mark:
         self.kwargs = dict(kwargs or {})
 
     def __call__(self, *args, **kwargs):
-        if len(args) == 1 and not kwargs and (callable(args[0]) or isinstance(args[0], type)) and not self.args and not self.kwargs:
+        if (
+            len(args) == 1
+            and not kwargs
+            and (callable(args[0]) or isinstance(args[0], type))
+            and not isinstance(args[0], Mark)
+            and (self.args or self.kwargs or self.name not in ("skipif", "usefixtures", "parametrize"))
+        ):
             obj = args[0]
-            _attach_mark(obj, Mark(self.name, (), {}))
+            _attach_mark(obj, Mark(self.name, self.args, self.kwargs))
             return obj
-        m = Mark(self.name, args, kwargs)
-        def deco(obj):
-            _attach_mark(obj, m)
-            return obj
-        return deco
+        return Mark(self.name, self.args + args, {**self.kwargs, **kwargs})
 
     def __repr__(self):
         return f"Mark(name={self.name!r}, args={self.args!r}, kwargs={self.kwargs!r})"
@@ -356,10 +358,14 @@ class Config:
         self.rootpath = Path(rootpath)
         self.option = type("Opt", (), {})()
         self._markers = []
+        self._usefixtures = []
 
     def addinivalue_line(self, name, line):
         if name == "markers":
             self._markers.append(line)
+        elif name == "usefixtures":
+            import shlex
+            self._usefixtures.extend(shlex.split(str(line)))
 
     def getoption(self, name, default=None, skip=False):
         return getattr(self.option, name.lstrip("-").replace("-", "_"), default)
@@ -896,6 +902,90 @@ _UNSUPPORTED_PLUGIN_HOOKS = (
 )
 
 
+def _parse_ini_usefixtures(path, section):
+    import configparser, shlex
+    cp = configparser.ConfigParser(interpolation=None)
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            cp.read_file(fh)
+    except Exception as exc:
+        if _can_fall_back:
+            raise _HarnessFallbackNeeded(f"pytest config parse error ({path}): {exc}")
+        raise
+    if not cp.has_section(section):
+        return None
+    if not cp.has_option(section, "usefixtures"):
+        return []
+    raw = cp.get(section, "usefixtures") or ""
+    out = []
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s or s.startswith('#') or s.startswith(';'):
+            continue
+        out.extend(shlex.split(s))
+    return out
+
+
+def _parse_toml_usefixtures(path):
+    import shlex
+    try:
+        import tomllib
+        with open(path, "rb") as fh:
+            data = tomllib.load(fh)
+    except Exception as exc:
+        if _can_fall_back:
+            raise _HarnessFallbackNeeded(f"pyproject.toml parse error ({path}): {exc}")
+        raise
+    tool = data.get("tool")
+    if not isinstance(tool, dict):
+        return None
+    pt = tool.get("pytest")
+    if not isinstance(pt, dict):
+        return None
+    sec = pt.get("ini_options") if isinstance(pt.get("ini_options"), dict) else pt
+    if not isinstance(sec, dict):
+        return None
+    if "usefixtures" not in sec:
+        return []
+    val = sec["usefixtures"]
+    if isinstance(val, str):
+        return shlex.split(val)
+    if isinstance(val, (list, tuple)):
+        return [str(x).strip() for x in val if str(x).strip()]
+    return []
+
+
+def _load_config_usefixtures(repo, filepath):
+    start = Path(filepath).resolve().parent if filepath else Path(repo or ".").resolve()
+    repo_abs = Path(repo or ".").resolve()
+    cur = start
+    for _ in range(16):
+        for fname in ("pytest.ini", ".pytest.ini"):
+            p = cur / fname
+            if p.is_file():
+                res = _parse_ini_usefixtures(str(p), "pytest")
+                return res if res is not None else []
+        pp = cur / "pyproject.toml"
+        if pp.is_file():
+            res = _parse_toml_usefixtures(str(pp))
+            if res is not None:
+                return res
+        tx = cur / "tox.ini"
+        if tx.is_file():
+            res = _parse_ini_usefixtures(str(tx), "pytest")
+            if res is not None:
+                return res
+        sc = cur / "setup.cfg"
+        if sc.is_file():
+            res = _parse_ini_usefixtures(str(sc), "tool:pytest")
+            if res is not None:
+                return res
+        if cur == repo_abs or (cur / ".git").exists() or cur.parent == cur:
+            break
+        cur = cur.parent
+    return []
+
+
 class _PytestModuleRunner:
     def __init__(self, repo, filepath, mod_name, pg_url, no_conftest, tx_rollback, session_state=None):
         self.repo = repo
@@ -915,6 +1005,7 @@ class _PytestModuleRunner:
             self.tmp_factory = _TempPathFactory()
         self.fixtures = {}
         self.autouse_fixtures = []
+        self.config_usefixtures = _load_config_usefixtures(repo, filepath)
         self.teardown_errors = []
         self.conftest_mods = []
         self._loaded_plugins = set()
@@ -1206,7 +1297,7 @@ class _PytestModuleRunner:
         self.scope_cache[eff_scope][cache_key] = res
         return res
 
-    def collect_param_fixture_combos(self, fn, param_map):
+    def collect_param_fixture_combos(self, fn, param_map, marks=()):
         needed = []
         seen = set()
         def _walk(f):
@@ -1223,7 +1314,11 @@ class _PytestModuleRunner:
                     _walk(ffn)
                     if finfo["params"] is not None:
                         needed.append((pname, finfo["params"], finfo.get("ids")))
-        for af in self.autouse_fixtures:
+        extra_fix = list(self.autouse_fixtures) + list(self.config_usefixtures) + list(getattr(self.config, "_usefixtures", ()))
+        for m in marks:
+            if getattr(m, "name", "") == "usefixtures":
+                extra_fix.extend(m.args)
+        for af in extra_fix:
             if af not in seen and af in self.fixtures:
                 seen.add(af)
                 ffn, finfo = self.fixtures[af]
@@ -1293,9 +1388,13 @@ class _PytestModuleRunner:
             if instance is not None:
                 _call_method_hook(instance, "setup_method", fn)
                 method_ready = True
-            # Run autouse fixtures first (session/module/class/function)
+            # Run autouse fixtures first (session/module/class/function), then config & mark usefixtures
             for af in self.autouse_fixtures:
                 self.resolve_fixture(af, req)
+            for ufname in self.config_usefixtures:
+                self.resolve_fixture(ufname, req)
+            for ufname in getattr(self.config, "_usefixtures", ()):
+                self.resolve_fixture(ufname, req)
             for m in marks:
                 if m.name == "usefixtures":
                     for ufname in m.args:
@@ -1655,7 +1754,7 @@ def _run_pytest_full(req, mod_name, session_state=None):
                     for mname, raw_m in methods:
                         m_marks = cls_marks + _get_marks(raw_m)
                         for pid, pmap, emarks in _expand_parametrize(raw_m, m_marks):
-                            for fpid, fmap in runner.collect_param_fixture_combos(raw_m, pmap):
+                            for fpid, fmap in runner.collect_param_fixture_combos(raw_m, pmap, m_marks + emarks):
                                 full_pid = f"{fpid}-{pid}" if (fpid and pid) else (fpid or pid)
                                 if param_sel and full_pid != param_sel:
                                     continue
@@ -1670,7 +1769,7 @@ def _run_pytest_full(req, mod_name, session_state=None):
                 fn_marks = mod_marks + _get_marks(obj)
                 kept_fn = []
                 for pid, pmap, emarks in _expand_parametrize(obj, fn_marks):
-                    for fpid, fmap in runner.collect_param_fixture_combos(obj, pmap):
+                    for fpid, fmap in runner.collect_param_fixture_combos(obj, pmap, fn_marks + emarks):
                         full_pid = f"{fpid}-{pid}" if (fpid and pid) else (fpid or pid)
                         if param_sel and full_pid != param_sel:
                             continue

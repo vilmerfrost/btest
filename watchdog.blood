@@ -39,7 +39,14 @@ fn supervised_run(args: Vec<str>) -> u8
             tracked_run(args, state)?
         }
         let stop = monitor_run(args, state, done)
-        if stop == 124 { std.sys.Stdio.eprintln("btest: total run timeout") }
+        if stop == 124 {
+            let raw_t = find_flag(args, "--timeout") ?? ""
+            if raw_t.is_empty() {
+                std.sys.Stdio.eprintln("btest: total run timeout")
+            } else {
+                std.sys.Stdio.eprintln("btest: total run timeout after $raw_t")
+            }
+        }
         match std.tasks.Task.join(move task) {
             .Ok(status) => if stop != 0 { stop } else { status },
             .Err(e) => fail e,
@@ -116,9 +123,11 @@ fn test_env(move env: std.sys.EnvMap, args: Vec<str>) -> Option<std.sys.EnvMap>
             env = std.sys.EnvMap.set(move env, "BTEST_ANCESTORS", "$chain:$id")?
         }
         env = std.sys.EnvMap.set(move env, "BTEST_ACTIVE_REPO", repo)?
-        let duration = duration_ns(find_flag(args, "--timeout") ?? "")
+        let raw_timeout = find_flag(args, "--timeout") ?? ""
+        let duration = duration_ns(raw_timeout)
         let until = if duration == 0 { 0u64 } else { btest.shim.Shim.now_ns().to_u64() + duration }
         env = std.sys.EnvMap.set(move env, "BTEST_RUN_UNTIL", "$until")?
+        env = std.sys.EnvMap.set(move env, "BTEST_RUN_TIMEOUT", raw_timeout)?
         env = std.sys.EnvMap.set(move env, "BTEST_POOL_MB", "${pool_mb(args)}")?
         if std.sys.Env.var("TMPDIR") is .Some(tmp) && (tmp.is_empty() || (tmp != "/tmp" && !writable_temp())) {
             env = std.sys.EnvMap.set(move env, "TMPDIR", "/tmp")?
@@ -146,10 +155,27 @@ pub fn module_budget() -> u64 needs { std.sys.Env, btest.shim.Shim } {
     std.num.max(1u64, std.num.min(run_remaining(), module_seconds() * 1000000000))
 }
 
-pub fn timeout_detail() -> str needs { std.sys.Env } { "btest: module timeout after ${module_seconds()}s" }
+pub fn run_timeout_detail() -> str needs { std.sys.Env } {
+    let raw = std.sys.Env.var("BTEST_RUN_TIMEOUT") ?? ""
+    if raw.is_empty() { "btest: total run timeout" } else { "btest: total run timeout after $raw" }
+}
 
-pub fn timeout_result(name: str, key: str, invalidated: Vec<str>) -> btest.py_embed.ModuleRunResult needs { std.sys.Env } {
-    let elapsed = module_seconds() * 1000000
+pub fn is_timeout_detail(detail: str) -> bool {
+    detail.starts_with("btest: module timeout after ") || detail.starts_with("btest: total run timeout")
+}
+
+pub fn timeout_detail() -> str needs { std.sys.Env, btest.shim.Shim } {
+    if run_remaining() == 0 { return run_timeout_detail() }
+    "btest: module timeout after ${module_seconds()}s"
+}
+
+pub fn timeout_result(name: str, key: str, invalidated: Vec<str>) -> btest.py_embed.ModuleRunResult needs { std.sys.Env, btest.shim.Shim } {
+    let elapsed = if run_remaining() == 0 {
+        let d = duration_ns(std.sys.Env.var("BTEST_RUN_TIMEOUT") ?? "")
+        if d > 0 { d / 1000 } else { 0 }
+    } else {
+        module_seconds() * 1000000
+    }
     btest.py_embed.ModuleRunResult {
         module: name.clone(), ok: false, passed: 0, failed: 0, errors: 1, skipped: 0, duration_us: elapsed,
         path_mutated: false, sigaction_leaked: false, vexec_inproc: 0, vexec_real: 0, vexec_python_real: 0,
@@ -159,7 +185,7 @@ pub fn timeout_result(name: str, key: str, invalidated: Vec<str>) -> btest.py_em
 }
 
 pub fn timed_out(r: btest.py_embed.ModuleRunResult) -> bool {
-    !r.ok && r.tests.len() == 1 && (r.tests[0].detail.starts_with("btest: module timeout after ") || r.tests[0].detail.starts_with("btest: worker protocol error:"))
+    !r.ok && r.tests.len() == 1 && (is_timeout_detail(r.tests[0].detail) || r.tests[0].detail.starts_with("btest: worker protocol error:"))
 }
 
 // One absolute deadline for the entire reply. Stray stdout and partial frames cannot buy more time.
@@ -200,5 +226,37 @@ test "runner watchdog flags have one positive bounded value" {
         }
         assert check_args([sub.clone(), "--module-timeout", "2", "--module-timeout=3"]).is_err()
         assert check_args([sub.clone(), "--allow-nested-self", "--allow-nested-self"]).is_err()
+    }
+}
+
+test "timeout_detail attributes expired run deadline to total run timeout" {
+    provide { std.sys.Host, btest.shim.Shim } {
+        let expired_env = std.sys.EnvMap.from([
+            ("BTEST_RUN_UNTIL", "1"),
+            ("BTEST_RUN_TIMEOUT", "1s"),
+            ("BTEST_MODULE_TIMEOUT", "120"),
+        ])?
+        provide { std.sys.Env.Fixed(move expired_env) } {
+            let det = timeout_detail()
+            assert det == "btest: total run timeout after 1s"
+            assert !det.contains("module timeout")
+            let r = timeout_result("test_slow", "k1", [])
+            assert r.tests[0].detail == "btest: total run timeout after 1s"
+            assert r.duration_us == 1000000
+            assert timed_out(r)
+        }
+        let mod_env = std.sys.EnvMap.from([
+            ("BTEST_RUN_UNTIL", "0"),
+            ("BTEST_RUN_TIMEOUT", ""),
+            ("BTEST_MODULE_TIMEOUT", "30"),
+        ])?
+        provide { std.sys.Env.Fixed(move mod_env) } {
+            let det = timeout_detail()
+            assert det == "btest: module timeout after 30s"
+            let r = timeout_result("test_slow", "k2", [])
+            assert r.tests[0].detail == "btest: module timeout after 30s"
+            assert r.duration_us == 30000000
+            assert timed_out(r)
+        }
     }
 }
