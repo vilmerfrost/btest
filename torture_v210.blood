@@ -996,6 +996,7 @@ fn qa8_dynamic_conftest_and_proxy48(base: T45) -> Result<(), str> needs { btest.
     let py312_nosp = match make_venv_stub48_no_pytest(c.root, "v312_qa8_nosp", "3.12.12")? { .Ok(p) => p, .Err(m) => return .Err(m) }
     let py314 = match make_venv_stub48(c.root, "v314_qa8_sp", "3.14.0")? { .Ok(p) => p, .Err(m) => return .Err(m) }
     let py314_nosp = match make_venv_stub48_no_pytest(c.root, "v314_qa8_nosp", "3.14.0")? { .Ok(p) => p, .Err(m) => return .Err(m) }
+    let proxy_hit = "${c.root}/qa8_proxy_getattr.hit"
     t45_write(c, [
         // 1: Dynamic ancestor conftest.py (importlib and __import__)
         ("tests/cf_dyn1/conftest.py", "import importlib\nfx = importlib.import_module('py' + 'test').fixture\n@fx(**{'auto' + 'use': True})\ndef bad():\n    raise RuntimeError('QA_cf')\n"),
@@ -1005,11 +1006,34 @@ fn qa8_dynamic_conftest_and_proxy48(base: T45) -> Result<(), str> needs { btest.
         // 2: Direct dynamic pytest import with zero static tokens (failing + passing control) without pytest installed
         ("tests/test_dyn_direct_fail.py", "import importlib, unittest\npt = importlib.import_module('py' + 'test')\nfx = getattr(pt, 'fix' + 'ture')\n@fx(**{'auto' + 'use': True})\ndef bad():\n    raise RuntimeError('BAD_SETUP')\nclass TestDynFail(unittest.TestCase):\n    def test_it(self): pass\n"),
         ("tests/test_dyn_direct_pass.py", "import importlib, unittest\npt = importlib.import_module('py' + 'test')\nfx = getattr(pt, 'fix' + 'ture')\nseen = []\n@fx(**{'auto' + 'use': True})\ndef ok():\n    seen.append('ran')\nclass TestDynPass(unittest.TestCase):\n    def test_it(self):\n        self.assertEqual(seen, ['ran'])\n"),
-        // 3: Lazy proxy global, slotted proxy, class attr proxy, and metaclass proxy raising in __getattr__
-        ("tests/test_lazy_proxy.py", "import subprocess, unittest\nclass LazyProxy:\n    def __getattr__(self, name):\n        raise RuntimeError('QA_proxy')\nclass SlottedProxy:\n    __slots__ = ()\n    def __getattr__(self, name):\n        raise RuntimeError('QA_proxy')\nclass BadMeta(type):\n    def __getattr__(cls, name):\n        raise RuntimeError('QA_proxy')\nclass MetaObj(metaclass=BadMeta):\n    pass\nPROXY = LazyProxy()\nSLOTTED = SlottedProxy()\nclass TestLazy(unittest.TestCase):\n    cls_proxy = LazyProxy()\n    cls_slotted = SlottedProxy()\n    cls_meta = MetaObj\n    def test_ok(self):\n        self.assertIsNotNone(subprocess)\n        self.assertIsNotNone(PROXY)\n        self.assertIsNotNone(SLOTTED)\n"),
+        // 3: Lazy proxy global, slotted proxy, class attr proxy, and metaclass proxy recording persistent hits before raising in __getattr__
+        ("tests/test_lazy_proxy.py", "import subprocess, unittest\nHIT_PATH = '$proxy_hit'\ndef _mark_hit(kind, name):\n    with open(HIT_PATH, 'a') as fh:\n        fh.write(f'{kind}:{name}\\n')\nclass LazyProxy:\n    def __getattr__(self, name):\n        _mark_hit('lazy', name)\n        raise RuntimeError('QA_proxy')\nclass SlottedProxy:\n    __slots__ = ()\n    def __getattr__(self, name):\n        _mark_hit('slotted', name)\n        raise RuntimeError('QA_proxy')\nclass BadMeta(type):\n    def __getattr__(cls, name):\n        _mark_hit('meta', name)\n        raise RuntimeError('QA_proxy')\nclass MetaObj(metaclass=BadMeta):\n    pass\nPROXY = LazyProxy()\nSLOTTED = SlottedProxy()\nclass TestLazy(unittest.TestCase):\n    cls_proxy = LazyProxy()\n    cls_slotted = SlottedProxy()\n    cls_meta = MetaObj\n    def test_ok(self):\n        self.assertIsNotNone(subprocess)\n        self.assertIsNotNone(PROXY)\n        self.assertIsNotNone(SLOTTED)\n"),
     ])?
 
-    for py in [py312, py312_nosp, py314, py314_nosp] {
+    for (py, is_nosp) in [(py312, false), (py312_nosp, true), (py314, false), (py314_nosp, true)] {
+        // Native btest run paths (auto, embed, in-order) must NEVER invoke proxy __getattr__ (persistent sentinel check)
+        let _ = btest.shim.Shim.fs_unlink(std.bytes.of_str(proxy_hit).view_of())
+        if t45_all(c, [
+            s45(["run", "--python", py.clone(), "tests/test_lazy_proxy.py", "--engine", "auto", "--no-cache"], 0, ["pass=1  fail=0  error=0", "!QA_proxy"]),
+            s45(["run", "--python", py.clone(), "tests/test_lazy_proxy.py", "--engine", "embed", "--no-cache"], 0, ["pass=1  fail=0  error=0", "!QA_proxy"]),
+            s45(["run", "--python", py.clone(), "tests/test_lazy_proxy.py", "--in-order", "--engine", "auto", "--no-cache"], 0, ["pass=1  fail=0  error=0", "!QA_proxy"]),
+        ])? is .Err(m) { return .Err("qa8 proxy run ($py): $m") }
+        if std.sys.Fs.exists(proxy_hit)? {
+            let hits_opt: Option<str> = try std.sys.Fs.read_text(proxy_hit)
+            let hits = hits_opt ?? "unreadable"
+            return .Err("qa8 proxy __getattr__ invoked on native run path ($py): $hits")
+        }
+        // Without stock pytest, btest's own pytest harness must ALSO never invoke proxy __getattr__
+        if is_nosp {
+            if t45(c, s45(["pytest", "--python", py.clone(), "tests/test_lazy_proxy.py", "--engine", "auto", "--no-cache"], 0, ["pass=1  fail=0  error=0", "!QA_proxy"]))? is .Err(m) {
+                return .Err("qa8 proxy pytest-nosp ($py): $m")
+            }
+            if std.sys.Fs.exists(proxy_hit)? {
+                let hits_opt: Option<str> = try std.sys.Fs.read_text(proxy_hit)
+                let hits = hits_opt ?? "unreadable"
+                return .Err("qa8 proxy __getattr__ invoked in btest pytest harness ($py): $hits")
+            }
+        }
         for sub in ["run", "pytest"] {
             if t45_all(c, [
                 s45([sub.clone(), "--python", py.clone(), "tests/cf_dyn1/sub/test_cf1.py", "--engine", "auto", "--no-cache"], 1, ["error=1", "QA_cf", "!ModuleNotFoundError"]),
@@ -1023,10 +1047,66 @@ fn qa8_dynamic_conftest_and_proxy48(base: T45) -> Result<(), str> needs { btest.
             s45(["run", "--python", py.clone(), "tests/cf_dyn1/sub/test_cf1.py", "--in-order", "--engine", "auto", "--no-cache"], 1, ["error=1", "QA_cf", "!ModuleNotFoundError"]),
             s45(["run", "--python", py.clone(), "tests/test_dyn_direct_fail.py", "--in-order", "--engine", "auto", "--no-cache"], 1, ["error=1", "BAD_SETUP", "!ModuleNotFoundError"]),
             s45(["run", "--python", py.clone(), "tests/test_dyn_direct_pass.py", "--in-order", "--engine", "auto", "--no-cache"], 0, ["pass=1  fail=0  error=0"]),
-            s45(["run", "--python", py.clone(), "tests/test_lazy_proxy.py", "--engine", "embed", "--no-cache"], 0, ["pass=1  fail=0  error=0", "!QA_proxy"]),
-            s45(["run", "--python", py.clone(), "tests/test_lazy_proxy.py", "--in-order", "--engine", "auto", "--no-cache"], 0, ["pass=1  fail=0  error=0", "!QA_proxy"]),
-        ])? is .Err(m) { return .Err("qa8 ordered/embed ($py): $m") }
+        ])? is .Err(m) { return .Err("qa8 ordered ($py): $m") }
     }
+    .Ok(())
+}
+
+fn qa9_pytest_plugins48(base: T45) -> Result<(), str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    // QA Re-Check #9: root conftest.py AND test-module `pytest_plugins` (failing BAD_SETUP + passing controls + missing plugin)
+    let c_fail = t45_case(base, "qa9_fail48")?
+    let c_pass = t45_case(base, "qa9_pass48")?
+    let c_mod = t45_case(base, "qa9_mod48")?
+    let py312 = match make_venv_stub48(base.root, "v312_qa9_sp", "3.12.12")? { .Ok(p) => p, .Err(m) => return .Err(m) }
+    let py312_nosp = match make_venv_stub48_no_pytest(base.root, "v312_qa9_nosp", "3.12.12")? { .Ok(p) => p, .Err(m) => return .Err(m) }
+    let py314 = match make_venv_stub48(base.root, "v314_qa9_sp", "3.14.0")? { .Ok(p) => p, .Err(m) => return .Err(m) }
+    let py314_nosp = match make_venv_stub48_no_pytest(base.root, "v314_qa9_nosp", "3.14.0")? { .Ok(p) => p, .Err(m) => return .Err(m) }
+
+    t45_write(c_fail, [
+        ("qa_plugin.py", "import pytest\n@pytest.fixture(autouse=True)\ndef bad():\n    raise RuntimeError('BAD_SETUP')\n"),
+        ("conftest.py", "pytest_plugins = ['qa_plugin']\n"),
+        ("tests/test_tc.py", "import unittest\nclass TestPlugFail(unittest.TestCase):\n    def test_ok(self): self.assertTrue(True)\n"),
+        ("tests/test_fn.py", "def test_ok():\n    assert True\n"),
+    ])?
+    t45_write(c_pass, [
+        ("qa_plugin.py", "import pytest\n@pytest.fixture(autouse=True)\ndef seed_env(monkeypatch):\n    monkeypatch.setenv('QA_PLUG_OK', 'yes')\n@pytest.fixture\ndef plug_val():\n    return 42\n"),
+        ("conftest.py", "pytest_plugins = ['qa_plugin']\n"),
+        ("tests/test_tc.py", "import os, unittest\nclass TestPlugPass(unittest.TestCase):\n    def test_ok(self): self.assertEqual(os.environ.get('QA_PLUG_OK'), 'yes')\n"),
+        ("tests/test_fn.py", "import os\ndef test_ok(plug_val):\n    assert os.environ.get('QA_PLUG_OK') == 'yes' and plug_val == 42\n"),
+    ])?
+    t45_write(c_mod, [
+        ("qa_plugin_fail.py", "import pytest\n@pytest.fixture(autouse=True)\ndef bad():\n    raise RuntimeError('BAD_SETUP')\n"),
+        ("qa_plugin_pass.py", "import pytest\n@pytest.fixture\ndef plug_val():\n    return 99\n"),
+        ("tests/test_mod_fail.py", "pytest_plugins = 'qa_plugin_fail'\ndef test_ok():\n    assert True\n"),
+        ("tests/test_mod_pass.py", "pytest_plugins = 'qa_plugin_pass'\ndef test_ok(plug_val):\n    assert plug_val == 99\n"),
+        ("tests/test_mod_missing.py", "pytest_plugins = ['no_such_qa_plugin']\ndef test_ok():\n    assert True\n"),
+    ])?
+
+    for py in [py312, py312_nosp, py314, py314_nosp] {
+        for sub in ["run", "pytest"] {
+            if t45_all(c_fail, [
+                s45([sub.clone(), "--python", py.clone(), "tests/test_tc.py", "--engine", "auto", "--no-cache"], 1, ["error=1", "BAD_SETUP", "!ModuleNotFoundError"]),
+                s45([sub.clone(), "--python", py.clone(), "tests/test_fn.py", "--engine", "auto", "--no-cache"], 1, ["error=1", "BAD_SETUP", "!ModuleNotFoundError"]),
+                s45([sub.clone(), "--python", py.clone(), "tests/test_tc.py", "--in-order", "--engine", "auto", "--no-cache"], 1, ["error=1", "BAD_SETUP", "!ModuleNotFoundError"]),
+            ])? is .Err(m) { return .Err("qa9 fail $sub ($py): $m") }
+            if t45_all(c_pass, [
+                s45([sub.clone(), "--python", py.clone(), "tests/test_tc.py", "--engine", "auto", "--no-cache"], 0, ["pass=1  fail=0  error=0"]),
+                s45([sub.clone(), "--python", py.clone(), "tests/test_fn.py", "--engine", "auto", "--no-cache"], 0, ["pass=1  fail=0  error=0"]),
+                s45([sub.clone(), "--python", py.clone(), "tests/test_tc.py", "--in-order", "--engine", "auto", "--no-cache"], 0, ["pass=1  fail=0  error=0"]),
+            ])? is .Err(m) { return .Err("qa9 pass $sub ($py): $m") }
+            if t45_all(c_mod, [
+                s45([sub.clone(), "--python", py.clone(), "tests/test_mod_fail.py", "--engine", "auto", "--no-cache"], 1, ["error=1", "BAD_SETUP", "!ModuleNotFoundError"]),
+                s45([sub.clone(), "--python", py.clone(), "tests/test_mod_pass.py", "--engine", "auto", "--no-cache"], 0, ["pass=1  fail=0  error=0"]),
+                s45([sub.clone(), "--python", py.clone(), "tests/test_mod_missing.py", "--engine", "auto", "--no-cache"], 1, ["error=1", "no_such_qa_plugin"]),
+            ])? is .Err(m) { return .Err("qa9 mod $sub ($py): $m") }
+        }
+    }
+    // Pure bpy must refuse pytest_plugins loudly (never false green)
+    if t45_all(c_fail, [
+        s45(["pytest", "tests/test_fn.py", "--engine", "bpy", "--no-cache"], 1, ["error=1", "pytest_plugins"]),
+        s45(["run", "tests/test_tc.py", "--engine", "bpy", "--no-cache"], 1, ["error=1"]),
+        s45(["run", "tests/test_tc.py", "--in-order", "--engine", "bpy", "--no-cache"], 1, ["error=1"]),
+    ])? is .Err(m) { return .Err("qa9 strict bpy: $m") }
     .Ok(())
 }
 
@@ -1043,6 +1123,7 @@ fn run_torture_48(exe: str) -> Result<str, str> needs { btest.shim.Shim, std.sys
     if qa6_fixture_routing_and_descriptors48(base)? is .Err(m) { return .Err(m) }
     if qa7_reexport_override_and_classification48(base)? is .Err(m) { return .Err(m) }
     if qa8_dynamic_conftest_and_proxy48(base)? is .Err(m) { return .Err(m) }
+    if qa9_pytest_plugins48(base)? is .Err(m) { return .Err(m) }
     if polyglot_vue_and_compact48(base)? is .Err(m) { return .Err(m) }
     if blockers_1_to_4_and_polyglot48(base)? is .Err(m) { return .Err(m) }
     if fe_recheck_and_rust_ws48(base)? is .Err(m) { return .Err(m) }

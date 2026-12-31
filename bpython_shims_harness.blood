@@ -855,6 +855,8 @@ def _extract_cls_fixture(cls, name):
     if finfo is not None:
         bind_inst = inspect.getattr_static(raw, "__get__", None) is not None and not inspect.ismethod(raw)
         return raw, dict(finfo), bind_inst
+    if inspect.getattr_static(raw, "__get__", None) is None:
+        return None
     try:
         obj = getattr(cls, name, None)
     except Exception:
@@ -866,6 +868,32 @@ def _extract_cls_fixture(cls, name):
         bind_inst = inspect.getattr_static(obj, "__get__", None) is not None and not inspect.ismethod(obj)
         return obj, dict(finfo), bind_inst
     return None
+
+
+class _HarnessFallbackNeeded(Exception):
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason
+
+
+_UNSUPPORTED_PLUGIN_HOOKS = (
+    "pytest_generate_tests",
+    "pytest_ignore_collect",
+    "pytest_collect_file",
+    "pytest_pycollect_makeitem",
+    "pytest_pycollect_makemodule",
+    "pytest_collection",
+    "pytest_collection_modifyitems",
+    "pytest_runtestloop",
+    "pytest_runtest_protocol",
+    "pytest_runtest_setup",
+    "pytest_runtest_call",
+    "pytest_runtest_teardown",
+    "pytest_runtest_makereport",
+    "pytest_pyfunc_call",
+    "pytest_fixture_setup",
+    "pytest_addoption",
+)
 
 
 class _PytestModuleRunner:
@@ -889,6 +917,7 @@ class _PytestModuleRunner:
         self.autouse_fixtures = []
         self.teardown_errors = []
         self.conftest_mods = []
+        self._loaded_plugins = set()
         self.scope_cache = {
             "session": session_state["cache"] if session_state is not None else {},
             "module": {},
@@ -943,6 +972,52 @@ class _PytestModuleRunner:
                     if eff_info["autouse"] and fname not in self.autouse_fixtures:
                         self.autouse_fixtures.append(fname)
 
+    def load_pytest_plugins(self, mod, base_dir=""):
+        raw = inspect.getattr_static(mod, "pytest_plugins", None)
+        if raw is None:
+            return []
+        if isinstance(raw, str):
+            names = [raw]
+        elif isinstance(raw, (list, tuple)):
+            names = list(raw)
+        else:
+            raise TypeError(f"pytest_plugins must be str or list/tuple, got {type(raw).__name__}")
+        if not names:
+            return []
+        if _can_fall_back:
+            raise _HarnessFallbackNeeded("pytest_plugins")
+        if base_dir and os.path.isdir(base_dir) and base_dir not in sys.path:
+            sys.path.insert(1 if _shim_dir and sys.path and sys.path[0] == _shim_dir else 0, base_dir)
+        new_mods = []
+        for pname in names:
+            if not isinstance(pname, str) or not pname.strip():
+                raise TypeError(f"pytest_plugins entry must be a non-empty str, got {pname!r}")
+            pname = pname.strip()
+            if pname in self._loaded_plugins:
+                continue
+            self._loaded_plugins.add(pname)
+            if self.session_state is not None and pname in self.session_state["plugins"]:
+                pmod = self.session_state["plugins"][pname]
+                is_new = False
+            else:
+                pmod = importlib.import_module(pname)
+                for hook in _UNSUPPORTED_PLUGIN_HOOKS:
+                    if inspect.getattr_static(pmod, hook, None) is not None:
+                        raise RuntimeError(f"pytest plugin {pname!r} defines unsupported hook {hook!r} (requires pytest)")
+                if self.session_state is not None:
+                    self.session_state["plugins"][pname] = pmod
+                    self.session_state["conftest_mods"].append(pmod)
+                is_new = True
+            pfile = inspect.getattr_static(pmod, "__file__", None)
+            pdir = os.path.dirname(os.path.abspath(pfile)) if isinstance(pfile, str) and pfile else base_dir
+            new_mods.extend(self.load_pytest_plugins(pmod, pdir))
+            if pmod not in self.conftest_mods:
+                self.conftest_mods.append(pmod)
+            self.register_fixtures_from_mod(pmod)
+            if is_new:
+                new_mods.append(pmod)
+        return new_mods
+
     def load_conftests(self):
         if self.no_conftest:
             return
@@ -960,6 +1035,7 @@ class _PytestModuleRunner:
             cf = d / "conftest.py"
             if cf.is_file():
                 cf_key = str(cf.resolve())
+                is_new_cf = False
                 if self.session_state is not None and cf_key in self.session_state["conftests"]:
                     mod = self.session_state["conftests"][cf_key]
                 else:
@@ -970,6 +1046,9 @@ class _PytestModuleRunner:
                     if self.session_state is not None:
                         self.session_state["conftests"][cf_key] = mod
                         self.session_state["conftest_mods"].append(mod)
+                    is_new_cf = True
+                new_mods.extend(self.load_pytest_plugins(mod, str(d)))
+                if is_new_cf:
                     new_mods.append(mod)
                 self.conftest_mods.append(mod)
                 self.register_fixtures_from_mod(mod)
@@ -982,6 +1061,8 @@ class _PytestModuleRunner:
 
     def run_hook_mods(self, mods, name, **have):
         for mod in mods:
+            if inspect.getattr_static(mod, name, None) is None:
+                continue
             hook = getattr(mod, name, None)
             if callable(hook):
                 try:
@@ -1379,6 +1460,8 @@ def _call_method_hook(instance, name, method):
 
 
 def _call_hook(owner, name):
+    if inspect.getattr_static(owner, name, None) is None:
+        return
     hook = getattr(owner, name, None)
     if callable(hook):
         if inspect.signature(hook).parameters:
@@ -1405,6 +1488,8 @@ def _collect_class(name, cls, selector, ancestors=()):
         if selector and selector not in (name, f"{name}::{key}"):
             continue
         if _extract_cls_fixture(cls, key) is not None:
+            continue
+        if inspect.getattr_static(value, "__get__", None) is None and not callable(value):
             continue
         fn = getattr(cls, key)
         if callable(fn) and inspect.getattr_static(fn, "_btest_fixture", None) is None:
@@ -1537,6 +1622,11 @@ def _run_pytest_full(req, mod_name, session_state=None):
             mod = _load_py_module(filepath, mod_name)
             if session_state is not None:
                 session_state["mods"][abs_fp] = mod
+        mod_dir = os.path.dirname(abs_fp) if abs_fp else ""
+        new_plug_mods = runner.load_pytest_plugins(mod, mod_dir)
+        if new_plug_mods:
+            runner.run_hook_mods(new_plug_mods, "pytest_configure", config=runner.config)
+            runner.run_hook_mods(new_plug_mods, "pytest_sessionstart", session=runner.session)
         runner.register_fixtures_from_mod(mod)
         mod_marks = _get_marks(mod)
 
@@ -1662,6 +1752,8 @@ def _run_pytest_full(req, mod_name, session_state=None):
         if type(exc).__name__ == "_CloneFallbackNeeded":
             needs_clone_fb = True
             fallback_reason = getattr(exc, "reason", "tx_rollback_incompat")
+        elif type(exc).__name__ == "_HarnessFallbackNeeded":
+            fallback_reason = getattr(exc, "reason", "harness_fallback")
         else:
             fb = _detect_c_ext_fallback(exc)
             if fb is not None:
@@ -1729,6 +1821,7 @@ def handle_ordered_session(reqs, out_stream=None):
         "teardowns": [],
         "conftests": {},
         "conftest_mods": [],
+        "plugins": {},
         "mods": {},
     }
     any_failed = False

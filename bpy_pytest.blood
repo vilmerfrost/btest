@@ -2507,6 +2507,52 @@ fn pytest_exec_call_and_await(
     .Ok(ret_val)
 }
 
+fn is_py_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+fn has_pytest_plugins_assign(src: str) -> bool {
+    if !src.contains("pytest_plugins") { return false }
+    let code = btest.engine.blank_text(src)
+    let bytes = std.bytes.of_str(code)
+    let v = bytes.view_of()
+    let n = v.len()
+    let needle = "pytest_plugins"
+    let nlen = needle.len()
+    let pos: u64 = 0
+    while pos + nlen <= n {
+        let hit = code.find_from(needle, pos) catch { std.NotFound { .. } => return false }
+        let before_ok = hit == 0 || !is_py_word_byte(v[hit - 1])
+        let after = hit + nlen
+        let after_ok = after >= n || !is_py_word_byte(v[after])
+        if before_ok && after_ok {
+            let j = after
+            while j < n && (v[j] == ' ' || v[j] == '\t') { j += 1 }
+            if j < n && (v[j] == '=' || v[j] == ':') {
+                if !(v[j] == '=' && j + 1 < n && v[j + 1] == '=') {
+                    return true
+                }
+            }
+            if j + 1 < n && v[j] == '+' && v[j + 1] == '=' { return true }
+            let ls = hit
+            while ls > 0 && v[ls - 1] != '\n' { ls -= 1 }
+            let line_prefix = code[ls..hit].trim()
+            if line_prefix.starts_with("from ") || line_prefix.starts_with("import ") || line_prefix.ends_with(" as") {
+                return true
+            }
+        }
+        pos = after
+    }
+    false
+}
+
+fn check_pytest_plugins_unsupported(src: str) -> Result<(), VmErr> {
+    if has_pytest_plugins_assign(src) {
+        return .Err(VmErr.Unsupported("pytest_plugins"))
+    }
+    .Ok(())
+}
+
 fn pytest_load_conftests(
     mut vm: Vm,
     req: PytestFileRequest,
@@ -2518,6 +2564,9 @@ fn pytest_load_conftests(
     for ct_path in conftests {
         let ct_raw = std.sys.Fs.read(ct_path) catch { std.sys.IoError { .. } => continue }
         let ct_src = btest.discover.decode_utf8_ascii_fallback(ct_raw.view_of())
+        if check_pytest_plugins_unsupported(ct_src) is .Err(VmErr.Unsupported(u)) {
+            return .Some(BpyModuleOutcome.Fallback("conftest: $u"))
+        }
         let ct_name = if cti == 0 { "conftest" } else { "conftest_$cti" }
         let ct_mid = vm_alloc(mut vm, move HeapObj.Module(PyModule {
             name: ct_name.clone(),
@@ -2531,7 +2580,13 @@ fn pytest_load_conftests(
         vm.modules.insert(ct_name, ct_mid)
         vm.modules.insert("conftest", ct_mid)
         match vm_exec_source_in_module(mut vm, ct_src, ct_path, ct_mid) {
-            .Ok(_) => { collect_fixtures_from_module(vm, ct_mid, mut fixtures); vm.pytest.conftests.push(ct_mid) }
+            .Ok(_) => {
+                if vm_mod_get(vm, ct_mid, "pytest_plugins").is_some() {
+                    return .Some(BpyModuleOutcome.Fallback("conftest: pytest_plugins"))
+                }
+                collect_fixtures_from_module(vm, ct_mid, mut fixtures)
+                vm.pytest.conftests.push(ct_mid)
+            }
             .Err(VmErr.Unsupported(u)) => return .Some(BpyModuleOutcome.Fallback("conftest: $u")),
             .Err(VmErr.PyExc(ex)) => {
                 if vm.unsupported_reason is .Some(ur) { return .Some(BpyModuleOutcome.Fallback(ur.clone())) }
@@ -3004,6 +3059,9 @@ priv fn pytest_run_module(
     mut vm: Vm, req: PytestFileRequest, src: str, full_path: str, t0: i64, mut fixtures: Map<str, FixtureDef>,
     mut ses_scope: PytestScopeState, mut mod_scope: PytestScopeState, boundary: PytestBoundary
 ) -> BpyModuleOutcome needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    if check_pytest_plugins_unsupported(src) is .Err(VmErr.Unsupported(u)) {
+        return BpyModuleOutcome.Fallback(u)
+    }
     // Selectors label results. They must never create a second instance of the same file.
     let name = req.module_name.split("::")[0].clone()
     let mod_id = if vm.modules.get_view(name) is .Some(mid) && vm.heap[mid] is HeapObj.Module(m) && m.file == full_path {
@@ -3031,6 +3089,9 @@ priv fn pytest_run_module(
         id
     }
 
+    if vm_mod_get(vm, mod_id, "pytest_plugins").is_some() {
+        return BpyModuleOutcome.Fallback("pytest_plugins")
+    }
     collect_fixtures_from_module(vm, mod_id, mut fixtures)
     vm.pytest.fixtures = fixtures.clone()
     vm.pytest.module = .Some(mod_id)
@@ -3200,6 +3261,52 @@ def test_psycopg_errors_adapt_and_sql():
                 assert res.errors == 0
             }
             BpyModuleOutcome.Fallback(_) => assert false,
+        }
+    }
+}
+
+test "bpy_pytest rejects pytest_plugins in conftest.py and test modules" {
+    assert has_pytest_plugins_assign("pytest_plugins = ['qa_plugin']\n")
+    assert has_pytest_plugins_assign("pytest_plugins: list[str] = ['qa_plugin']\n")
+    assert has_pytest_plugins_assign("from helper import pytest_plugins\n")
+    assert !has_pytest_plugins_assign("# pytest_plugins = ['qa_plugin']\nx = 'pytest_plugins = 1'\n")
+    assert !has_pytest_plugins_assign("assert pytest_plugins == []\n")
+
+    provide { std.sys.Host, btest.shim.Shim } {
+        let tmp = std.r#test.TempDir.with_prefix("btest-ptplug-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let tests_dir = std.path.join(root, "tests")
+        std.sys.Fs.make_dir_all(tests_dir)?
+        std.sys.write_text(std.path.join(root, "conftest.py"), "pytest_plugins = ['qa_plugin']\n")?
+        std.sys.write_text(std.path.join(tests_dir, "test_cf.py"), "def test_ok():\n    assert True\n")?
+        let out_cf = run_pytest_file_bpy(PytestFileRequest {
+            repo: root.clone(),
+            module_name: "tests/test_cf",
+            rel_path: "tests/test_cf.py",
+            cache_key: "ptplug-cf",
+            invalidated_by: [],
+            pg_url: "",
+            no_conftest: false,
+        })
+        match out_cf {
+            BpyModuleOutcome.Fallback(why) => assert why.contains("pytest_plugins"),
+            BpyModuleOutcome.Executed(_) => assert false,
+        }
+
+        std.sys.write_text(std.path.join(tests_dir, "test_mod.py"), "pytest_plugins = 'qa_plugin'\ndef test_ok():\n    assert True\n")?
+        let out_mod = run_pytest_file_bpy(PytestFileRequest {
+            repo: root.clone(),
+            module_name: "tests/test_mod",
+            rel_path: "tests/test_mod.py",
+            cache_key: "ptplug-mod",
+            invalidated_by: [],
+            pg_url: "",
+            no_conftest: true,
+        })
+        match out_mod {
+            BpyModuleOutcome.Fallback(why) => assert why.contains("pytest_plugins"),
+            BpyModuleOutcome.Executed(_) => assert false,
         }
     }
 }
