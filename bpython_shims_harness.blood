@@ -108,15 +108,17 @@ def param(*values, marks=(), id=None):
 
 def fixture(fixture_function=None, *, scope="function", params=None, autouse=False, ids=None, name=None):
     def deco(fn):
+        inner = fn.__func__ if isinstance(fn, (classmethod, staticmethod)) else fn
+        fname = name or getattr(fn, "__name__", None) or getattr(inner, "__name__", "")
         fn._btest_fixture = {
             "scope": scope,
             "params": list(params) if params is not None else None,
             "autouse": bool(autouse),
             "ids": ids,
-            "name": name or fn.__name__,
+            "name": fname,
         }
         return fn
-    if callable(fixture_function):
+    if callable(fixture_function) or isinstance(fixture_function, (classmethod, staticmethod)):
         return deco(fixture_function)
     return deco
 
@@ -827,6 +829,40 @@ def _expand_parametrize(fn, marks):
     return out
 
 
+def _extract_cls_fixture(cls, name):
+    try:
+        raw = inspect.getattr_static(cls, name)
+    except AttributeError:
+        return None
+    if isinstance(raw, property):
+        return None
+    if isinstance(raw, classmethod):
+        finfo = getattr(raw, "_btest_fixture", None)
+        if finfo is not None:
+            return raw.__get__(None, cls), dict(finfo), False
+        return None
+    if isinstance(raw, staticmethod):
+        finfo = getattr(raw, "_btest_fixture", None)
+        if finfo is None:
+            finfo = getattr(raw.__func__, "_btest_fixture", None)
+        if finfo is not None:
+            return raw.__func__, dict(finfo), False
+        return None
+    finfo = getattr(raw, "_btest_fixture", None)
+    if finfo is not None:
+        bind_inst = hasattr(raw, "__get__") and not inspect.ismethod(raw)
+        return raw, dict(finfo), bind_inst
+    try:
+        obj = getattr(cls, name, None)
+    except Exception:
+        return None
+    finfo = getattr(obj, "_btest_fixture", None)
+    if finfo is not None:
+        bind_inst = hasattr(obj, "__get__") and not inspect.ismethod(obj)
+        return obj, dict(finfo), bind_inst
+    return None
+
+
 class _PytestModuleRunner:
     def __init__(self, repo, filepath, mod_name, pg_url, no_conftest, tx_rollback, session_state=None):
         self.repo = repo
@@ -871,25 +907,28 @@ class _PytestModuleRunner:
     def register_fixtures_from_mod(self, mod):
         for name, obj in list(mod.__dict__.items()):
             finfo = getattr(obj, "_btest_fixture", None)
+            if finfo is None and isinstance(obj, staticmethod):
+                finfo = getattr(obj.__func__, "_btest_fixture", None)
             if finfo is not None:
+                fn = obj.__func__ if isinstance(obj, staticmethod) else obj
                 fname = finfo["name"]
-                self.fixtures[fname] = (obj, finfo)
+                self.fixtures[fname] = (fn, finfo)
                 if finfo["autouse"] and fname not in self.autouse_fixtures:
                     self.autouse_fixtures.append(fname)
 
     def register_fixtures_from_cls(self, cls):
         for name in dir(cls):
-            obj = getattr(cls, name, None)
-            finfo = getattr(obj, "_btest_fixture", None)
-            if finfo is not None:
-                raw = inspect.getattr_static(cls, name, None)
-                bind_inst = not isinstance(raw, (staticmethod, classmethod)) and hasattr(obj, "__get__") and not inspect.ismethod(obj)
-                eff_info = dict(finfo)
+            extracted = _extract_cls_fixture(cls, name)
+            if extracted is not None:
+                obj, eff_info, bind_inst = extracted
                 eff_info["_bind_instance"] = bind_inst
                 fname = eff_info["name"]
                 self.fixtures[fname] = (obj, eff_info)
-                if eff_info["autouse"] and fname not in self.autouse_fixtures:
-                    self.autouse_fixtures.append(fname)
+                if eff_info["autouse"]:
+                    if fname not in self.autouse_fixtures:
+                        self.autouse_fixtures.append(fname)
+                elif fname in self.autouse_fixtures:
+                    self.autouse_fixtures.remove(fname)
 
     def load_conftests(self):
         if self.no_conftest:
@@ -1037,11 +1076,11 @@ class _PytestModuleRunner:
             freq = _RequestObj(self, req.node, self.config, cls=req.cls, instance=req.instance, func=req.function, mod=req.module, param=self.current_fixture_params[name], has_param=True)
             freq.fixturename = name
             self.scope_teardowns["function"].append(freq.run_finalizers)
-        call_fn = fn.__get__(req.instance, type(req.instance)) if (finfo.get("_bind_instance") and req.instance is not None) else fn
+        call_fn = fn.__get__(req.instance, req.cls or type(req.instance)) if (finfo.get("_bind_instance") and req.instance is not None) else fn
         sig = inspect.signature(call_fn)
         kwargs = {}
         for pname, p in sig.parameters.items():
-            if pname == "self" and req.instance is not None:
+            if pname == "self" and finfo.get("_bind_instance") and req.instance is not None:
                 continue
             if p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
                 continue
@@ -1336,6 +1375,8 @@ def _collect_class(name, cls, selector, ancestors=()):
         if isinstance(value, type) or not key.startswith("test"):
             continue
         if selector and selector not in (name, f"{name}::{key}"):
+            continue
+        if _extract_cls_fixture(cls, key) is not None:
             continue
         fn = getattr(cls, key)
         if callable(fn) and not hasattr(fn, "_btest_fixture"):
