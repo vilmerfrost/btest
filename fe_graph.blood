@@ -1,0 +1,800 @@
+namespace btest.fe_graph
+
+// Polyglot dependency graph & suite discovery:
+// - Vue SFC (<script> and <script setup>), TypeScript, JavaScript, JSX/TSX, MJS/MTS/CJS/CTS
+// - Relative imports, `import type`, dynamic `import(...)`, barrel `index.ts` re-exports,
+//   `require(...)`, `vi.mock(...)` / `jest.mock(...)`, and `@/` / `~/` aliases from
+//   `tsconfig.json` / `jsconfig.json` / `vite.config.*` / `vitest.config.*`
+// - Polyglot suite detection and transitive impact edges for Blood, Go, Rust, and Shell.
+
+@derive(std.Json)
+pub struct PolyglotSuite {
+    pub kind: str
+    pub root: str
+    pub test_count: u64
+    pub config: str
+}
+
+pub struct FeAlias {
+    pub base_dir: str
+    pub prefix: str
+    pub target: str
+}
+
+pub struct FeFile {
+    pub rel_path: str
+    pub imports: Vec<str>
+    pub resolved_deps: Vec<str>
+}
+
+pub struct FeGraph {
+    pub repo: str
+    pub files: Map<str, FeFile>
+    pub aliases: Vec<FeAlias>
+    pub test_files: Vec<str>
+    pub suites: Vec<PolyglotSuite>
+}
+
+const FE_SKIP_DIRS: [str; 12] = [
+    ".git", ".blood", ".venv", "venv", "__pycache__", "node_modules",
+    "dist", "build", "coverage", "target", ".nuxt", ".next",
+]
+
+fn is_fe_skip_dir(name: str) -> bool {
+    if name.starts_with(".") { return true }
+    for d in FE_SKIP_DIRS { if name == d { return true } }
+    false
+}
+
+pub fn is_fe_source_ext(path: str) -> bool {
+    for ext in [".vue", ".ts", ".tsx", ".js", ".jsx", ".mts", ".mjs", ".cts", ".cjs"] {
+        if path.ends_with(ext) { return true }
+    }
+    false
+}
+
+pub fn is_fe_test_file(rel: str) -> bool {
+    for ext in ["js", "ts", "jsx", "tsx", "mjs", "mts", "cjs", "cts"] {
+        if rel.ends_with(".test.$ext") || rel.ends_with(".spec.$ext") { return true }
+    }
+    false
+}
+
+/// Fast check whether the repository has any JS/TS/Vue project markers.
+pub fn has_fe_project(repo: str) -> bool needs { std.sys.Fs } {
+    for marker in ["package.json", "vite.config.ts", "vite.config.js", "vitest.config.ts", "tsconfig.json", "web/package.json", "frontend/package.json"] {
+        if (std.sys.Fs.exists(std.path.join(repo, marker)) catch { std.sys.IoError { .. } => false }) {
+            return true
+        }
+    }
+    false
+}
+
+/// Extracts all `<script ...>...</script>` block interiors from a Vue SFC (including `<script setup>`).
+pub fn extract_vue_scripts(src: str) -> str {
+    let out = ""
+    let lower = src.lower()
+    let pos: u64 = 0
+    let n = src.len()
+    while pos < n {
+        let start = lower.find_from("<script", pos) catch { std.NotFound { .. } => break }
+        let after_tag = start + 7
+        if after_tag < n {
+            let next_b = lower.byte(after_tag)
+            let ok = next_b == '>' || next_b == ' ' || next_b == '\t' || next_b == '\n' || next_b == '\r' || next_b == '/'
+            if !ok { pos = after_tag; continue }
+        }
+        // Scan to closing `>` of opening tag while respecting quoted attributes.
+        let i = after_tag
+        let quote: u8 = 0
+        while i < n {
+            let b = src.byte(i)
+            if quote != 0 {
+                if b == quote { quote = 0 }
+            } else if b == '"' || b == '\'' {
+                quote = b
+            } else if b == '>' {
+                break
+            }
+            i += 1
+        }
+        if i >= n { break }
+        // Skip self-closing `<script ... />`
+        if i > after_tag && src.byte(i - 1) == '/' {
+            pos = i + 1
+            continue
+        }
+        let body_start = i + 1
+        let close = lower.find_from("</script", body_start) catch { std.NotFound { .. } => n }
+        if !out.is_empty() { out.push("\n") }
+        out.push(src[body_start..close])
+        pos = if close < n { close + 8 } else { n }
+    }
+    out
+}
+
+/// Strips `//` and `/* ... */` comments while preserving string and template literals.
+pub fn strip_js_comments(src: str) -> str {
+    let bytes = std.bytes.of_str(src)
+    let view = bytes.view_of()
+    let n = view.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let b = view[i]
+        if b == '"' || b == '\'' || b == '`' {
+            let q = b
+            out.push_byte(b)
+            i += 1
+            while i < n {
+                let c = view[i]
+                out.push_byte(c)
+                i += 1
+                if c == '\\' && i < n {
+                    out.push_byte(view[i])
+                    i += 1
+                    continue
+                }
+                if c == q { break }
+            }
+            continue
+        }
+        if b == '/' && i + 1 < n && view[i + 1] == '/' {
+            i += 2
+            while i < n && view[i] != '\n' { i += 1 }
+            continue
+        }
+        if b == '/' && i + 1 < n && view[i + 1] == '*' {
+            i += 2
+            while i + 1 < n && !(view[i] == '*' && view[i + 1] == '/') {
+                if view[i] == '\n' { out.push_byte('\n') }
+                i += 1
+            }
+            i = std.num.min(n, i + 2)
+            out.push_byte(' ')
+            continue
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    btest.discover.decode_utf8_ascii_fallback(out.view_of())
+}
+
+fn is_js_ident(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$'
+}
+
+fn skip_ws(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' { i += 1 } else { break }
+    }
+    i
+}
+
+/// Reads a quoted JS string starting at `i` (which must point to `'`, `"`, or `` ` ``).
+/// Returns `(specifier, next_pos)`. Skips template literals with `${...}`.
+fn read_js_string(s: str, start: u64) -> Option<(str, u64)> {
+    if start >= s.len() { return .None }
+    let q = s.byte(start)
+    if q != '\'' && q != '"' && q != '`' { return .None }
+    let i = start + 1
+    let val = ""
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '\\' && i + 1 < s.len() {
+            i += 2
+            continue
+        }
+        if q == '`' && b == '$' && i + 1 < s.len() && s.byte(i + 1) == '{' {
+            return .None
+        }
+        if b == q {
+            return .Some((val, i + 1))
+        }
+        if b == '\n' && q != '`' { return .None }
+        if b < 128u8 { val.push_byte(b) }
+        i += 1
+    }
+    .None
+}
+
+fn push_unique(mut out: Vec<str>, mut seen: Set<str>, spec: str) {
+    let s = spec.trim()
+    if !s.is_empty() && seen.insert(s.clone()) {
+        out.push(s)
+    }
+}
+
+/// Scans `code` (comments already stripped) for `from '...'`, side-effect `import '...'`,
+/// dynamic `import('...')`, `require('...')`, and `vi.mock('...')` / `jest.mock('...')`.
+pub fn extract_js_ts_imports(raw: str) -> Vec<str> {
+    let code = strip_js_comments(raw)
+    let out: Vec<str> = []
+    let seen = Set.new<str>()
+    let n = code.len()
+    let i: u64 = 0
+    while i < n {
+        let b = code.byte(i)
+        // Skip string literal interiors so keywords inside strings do not match.
+        if b == '\'' || b == '"' || b == '`' {
+            let q = b
+            i += 1
+            while i < n {
+                let c = code.byte(i)
+                i += 1
+                if c == '\\' && i < n { i += 1; continue }
+                if c == q { break }
+            }
+            continue
+        }
+        if !is_js_ident(b) { i += 1; continue }
+        let start = i
+        while i < n && is_js_ident(code.byte(i)) { i += 1 }
+        let word = code[start..i].clone()
+        let prev_dot = start > 0 && code.byte(start - 1) == '.'
+        if word == "from" && !prev_dot {
+            let j = skip_ws(code, i)
+            if read_js_string(code, j) is .Some((spec, end)) {
+                push_unique(mut out, mut seen, spec)
+                i = end
+            }
+            continue
+        }
+        if word == "import" && !prev_dot {
+            let j = skip_ws(code, i)
+            // Side-effect `import './styles.css'` or `import './setup'`
+            if read_js_string(code, j) is .Some((spec, end)) {
+                push_unique(mut out, mut seen, spec)
+                i = end
+                continue
+            }
+            // Dynamic `import('./lazy')`
+            if j < n && code.byte(j) == '(' {
+                let k = skip_ws(code, j + 1)
+                if read_js_string(code, k) is .Some((spec, end)) {
+                    push_unique(mut out, mut seen, spec)
+                    i = end
+                }
+            }
+            continue
+        }
+        if (word == "require" && !prev_dot) || ((word == "mock" || word == "doMock") && prev_dot) {
+            let j = skip_ws(code, i)
+            if j < n && code.byte(j) == '(' {
+                let k = skip_ws(code, j + 1)
+                if read_js_string(code, k) is .Some((spec, end)) {
+                    push_unique(mut out, mut seen, spec)
+                    i = end
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Normalizes a repo-relative POSIX path, collapsing `.` and `..`.
+pub fn norm_rel(path: str) -> str {
+    let stack: Vec<str> = []
+    for seg in path.replace("\\", "/").split("/") {
+        if seg.is_empty() || seg == "." { continue }
+        if seg == ".." {
+            if !stack.is_empty() { let _ = stack.pop() ?? "" }
+            continue
+        }
+        stack.push(seg.clone())
+    }
+    std.text.join(stack, "/")
+}
+
+fn join_rel(dir: str, rel: str) -> str {
+    let clean = rel.trim()
+    while clean.starts_with("./") { clean = clean[2..clean.len()].clone() }
+    if dir.is_empty() { norm_rel(clean) } else { norm_rel("$dir/$clean") }
+}
+
+fn ensure_trailing_slash(s: str) -> str {
+    if s.is_empty() || s.ends_with("/") { s.clone() } else { "$s/" }
+}
+
+/// Parses `compilerOptions.baseUrl` and `compilerOptions.paths` from a JSONC `tsconfig.json` / `jsconfig.json`.
+pub fn parse_tsconfig_aliases(base_dir: str, raw: str) -> Vec<FeAlias> {
+    let text = strip_js_comments(raw)
+    let out: Vec<FeAlias> = []
+    let base_url = ""
+    if (try text.find("\"baseUrl\"")) is .Ok(bp) {
+        let colon = text.find_from(":", bp + 9) catch { std.NotFound { .. } => text.len() }
+        let q = skip_ws(text, colon + 1)
+        if read_js_string(text, q) is .Some((val, _)) { base_url = val }
+    }
+    let root_dir = if base_url.is_empty() || base_url == "." { base_dir.clone() } else { join_rel(base_dir, base_url) }
+    let paths_pos = text.find("\"paths\"") catch { std.NotFound { .. } => return out }
+    let brace = text.find_from("{", paths_pos + 7) catch { std.NotFound { .. } => return out }
+    let i = brace + 1
+    let depth: u64 = 1
+    while i < text.len() && depth > 0 {
+        i = skip_ws(text, i)
+        if i >= text.len() { break }
+        let b = text.byte(i)
+        if b == '}' { depth -= 1; i += 1; continue }
+        if b == ',' { i += 1; continue }
+        if b != '"' { i += 1; continue }
+        let .Some((key, after_key)) = read_js_string(text, i) else { i += 1; continue }
+        let colon = text.find_from(":", after_key) catch { std.NotFound { .. } => break }
+        let arr_start = text.find_from("[", colon + 1) catch { std.NotFound { .. } => break }
+        let arr_end = text.find_from("]", arr_start + 1) catch { std.NotFound { .. } => break }
+        let q = skip_ws(text, arr_start + 1)
+        if read_js_string(text, q) is .Some((target_raw, _)) {
+            let prefix = if key.ends_with("*") { key[0..(key.len() - 1)].clone() } else { key.clone() }
+            let clean_t = if target_raw.ends_with("*") { target_raw[0..(target_raw.len() - 1)].clone() } else { target_raw.clone() }
+            let target_rel = join_rel(root_dir, clean_t)
+            if !prefix.is_empty() && !target_rel.is_empty() {
+                out.push(FeAlias {
+                    base_dir: base_dir.clone(),
+                    prefix: ensure_trailing_slash(prefix),
+                    target: ensure_trailing_slash(target_rel),
+                })
+            }
+        }
+        i = arr_end + 1
+    }
+    out
+}
+
+/// Parses `@` and `~` alias targets from `vite.config.*` / `vitest.config.*`.
+pub fn parse_vite_aliases(base_dir: str, raw: str) -> Vec<FeAlias> {
+    let text = strip_js_comments(raw)
+    let out: Vec<FeAlias> = []
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        if !(line.contains("@") || line.contains("~")) { continue }
+        if !line.contains(":") && !line.contains("replacement") { continue }
+        let prefix = ""
+        if line.contains("'@/'") || line.contains("\"@/\"") || line.contains("'@'") || line.contains("\"@\"") || line.contains("/^@\\//") {
+            prefix = "@/"
+        } else if line.contains("'~/'") || line.contains("\"~/\"") || line.contains("'~'") || line.contains("\"~\"") || line.contains("/^~\\//") {
+            prefix = "~/"
+        } else { continue }
+        // Extract the path string in `resolve(__dirname, './src')`, `new URL('./src', ...)`, or `'/src'`.
+        let target_raw = ""
+        let pos: u64 = 0
+        while pos < line.len() {
+            let b = line.byte(pos)
+            if b == '\'' || b == '"' {
+                if read_js_string(line, pos) is .Some((s, end)) {
+                    let t = s.trim()
+                    if t != "@" && t != "@/" && t != "~" && t != "~/" && !t.is_empty() {
+                        target_raw = t
+                    }
+                    pos = end
+                    continue
+                }
+            }
+            pos += 1
+        }
+        if target_raw.is_empty() { continue }
+        if target_raw.starts_with("/") { target_raw = target_raw[1..target_raw.len()].clone() }
+        let target_rel = join_rel(base_dir, target_raw)
+        if !target_rel.is_empty() {
+            out.push(FeAlias {
+                base_dir: base_dir.clone(),
+                prefix,
+                target: ensure_trailing_slash(target_rel),
+            })
+        }
+    }
+    out
+}
+
+fn resolve_fe_candidate(cand: str, files: Set<str>) -> Option<str> {
+    if cand.is_empty() { return .None }
+    if files.contains(cand) { return .Some(cand.clone()) }
+    // TypeScript ESM imports often write `.js` / `.mjs` / `.cjs` for `.ts` / `.mts` / `.cts` sources.
+    if cand.ends_with(".js") {
+        let stem = cand[0..(cand.len() - 3)].clone()
+        for te in [".ts", ".tsx", ".vue", ".jsx"] {
+            let p = "$stem$te"
+            if files.contains(p) { return .Some(p) }
+        }
+    } else if cand.ends_with(".mjs") {
+        let p = "${cand[0..(cand.len() - 4)]}.mts"
+        if files.contains(p) { return .Some(p) }
+    } else if cand.ends_with(".cjs") {
+        let p = "${cand[0..(cand.len() - 4)]}.cts"
+        if files.contains(p) { return .Some(p) }
+    }
+    for ext in [".ts", ".tsx", ".vue", ".js", ".jsx", ".mts", ".mjs", ".cts", ".cjs"] {
+        let p = "$cand$ext"
+        if files.contains(p) { return .Some(p) }
+    }
+    // Barrel `index.*` files
+    for ext in [".ts", ".tsx", ".js", ".jsx", ".vue", ".mts", ".mjs"] {
+        let p = "$cand/index$ext"
+        if files.contains(p) { return .Some(p) }
+    }
+    .None
+}
+
+fn parent_rel(path: str) -> str {
+    let dir: Option<str> = try std.path.parent(path)
+    match dir {
+        .Some(d) if d != "." => d,
+        _ => "",
+    }
+}
+
+/// Resolves a single import specifier from `from_file` against `files` and `aliases`.
+pub fn resolve_fe_specifier(from_file: str, spec: str, files: Set<str>, aliases: Vec<FeAlias>) -> Option<str> {
+    if spec.is_empty() { return .None }
+    // Strip query/hash suffix like `./Foo.vue?raw`
+    let clean = spec.split("?")[0].split("#")[0].clone()
+    if clean.starts_with("./") || clean.starts_with("../") {
+        let dir = parent_rel(from_file)
+        let cand = norm_rel(if dir.is_empty() { clean } else { "$dir/$clean" })
+        return resolve_fe_candidate(cand, files)
+    }
+    // Pick the most specific matching alias (longest base_dir that encloses `from_file`, then longest prefix).
+    let best_idx: Option<u64> = .None
+    let best_base: u64 = 0
+    let best_pref: u64 = 0
+    for idx in 0u64..aliases.len() {
+        let al = aliases[idx]
+        if !clean.starts_with(al.prefix) { continue }
+        let encloses = al.base_dir.is_empty() || from_file.starts_with("${al.base_dir}/")
+        if !encloses { continue }
+        if best_idx.is_none() || al.base_dir.len() > best_base || (al.base_dir.len() == best_base && al.prefix.len() > best_pref) {
+            best_idx = .Some(idx)
+            best_base = al.base_dir.len()
+            best_pref = al.prefix.len()
+        }
+    }
+    if best_idx is .Some(bi) {
+        let al = aliases[bi]
+        let rest = clean[al.prefix.len()..clean.len()].clone()
+        let cand = norm_rel("${al.target}$rest")
+        return resolve_fe_candidate(cand, files)
+    }
+    .None
+}
+
+fn collect_fe_tree(
+    repo: str,
+    rel_dir: str,
+    depth: u64,
+    mut fe_files: Vec<str>,
+    mut aliases: Vec<FeAlias>,
+    mut pkg_dirs: Vec<str>
+) needs { std.sys.Fs } {
+    if depth > 12 { return }
+    let full = if rel_dir.is_empty() { repo.clone() } else { std.path.join(repo, rel_dir) }
+    let entries = std.sys.Fs.list(full) catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        if e.name.starts_with(".") { continue }
+        let rel = if rel_dir.is_empty() { e.name.clone() } else { "$rel_dir/${e.name}" }
+        if e.kind == .Dir {
+            if !is_fe_skip_dir(e.name) {
+                collect_fe_tree(repo, rel, depth + 1, mut fe_files, mut aliases, mut pkg_dirs)
+            }
+            continue
+        }
+        if e.kind != .File { continue }
+        if e.name == "package.json" {
+            pkg_dirs.push(rel_dir.clone())
+        } else if e.name == "tsconfig.json" || e.name == "tsconfig.app.json" || e.name == "jsconfig.json" {
+            let txt: Option<str> = try std.sys.Fs.read_text(std.path.join(repo, rel))
+            if txt is .Some(t) {
+                for a in parse_tsconfig_aliases(rel_dir, t) { aliases.push(a.clone()) }
+            }
+        } else if e.name.starts_with("vite.config.") || e.name.starts_with("vitest.config.") {
+            let txt: Option<str> = try std.sys.Fs.read_text(std.path.join(repo, rel))
+            if txt is .Some(t) {
+                for a in parse_vite_aliases(rel_dir, t) { aliases.push(a.clone()) }
+            }
+        }
+        if is_fe_source_ext(e.name) {
+            fe_files.push(rel)
+        }
+    }
+}
+
+/// Detects all active polyglot test suites in `repo` (Python, Vitest, Jest, Playwright, Blood, Go, Rust, Shell).
+pub fn detect_polyglot_suites(repo: str, py_tests: u64, fe_test_files: Vec<str>) -> Vec<PolyglotSuite> needs { std.sys.Fs } {
+    let suites: Vec<PolyglotSuite> = []
+    if py_tests > 0 {
+        suites.push(PolyglotSuite { kind: "python", root: ".", test_count: py_tests, config: "tests/" })
+    }
+    if !fe_test_files.is_empty() {
+        let vitest_cfg = ""
+        let jest_cfg = ""
+        let pw_cfg = ""
+        for p in ["vitest.config.ts", "vitest.config.js", "vite.config.ts", "vite.config.js", "web/vitest.config.ts", "web/vite.config.ts", "frontend/vitest.config.ts", "frontend/vite.config.ts"] {
+            if (std.sys.Fs.exists(std.path.join(repo, p)) catch { std.sys.IoError { .. } => false }) { vitest_cfg = p.clone(); break }
+        }
+        for p in ["jest.config.ts", "jest.config.js", "jest.config.cjs", "web/jest.config.js"] {
+            if (std.sys.Fs.exists(std.path.join(repo, p)) catch { std.sys.IoError { .. } => false }) { jest_cfg = p.clone(); break }
+        }
+        for p in ["playwright.config.ts", "playwright.config.js", "web/playwright.config.ts"] {
+            if (std.sys.Fs.exists(std.path.join(repo, p)) catch { std.sys.IoError { .. } => false }) { pw_cfg = p.clone(); break }
+        }
+        let kind = if !vitest_cfg.is_empty() { "vitest" } else if !jest_cfg.is_empty() { "jest" } else if !pw_cfg.is_empty() { "playwright" } else { "vitest" }
+        let cfg = if !vitest_cfg.is_empty() { vitest_cfg } else if !jest_cfg.is_empty() { jest_cfg } else if !pw_cfg.is_empty() { pw_cfg } else { "package.json" }
+        suites.push(PolyglotSuite { kind, root: ".", test_count: fe_test_files.len(), config: cfg })
+    }
+    if (std.sys.Fs.exists(std.path.join(repo, "package.blood")) catch { std.sys.IoError { .. } => false }) {
+        suites.push(PolyglotSuite { kind: "blood", root: ".", test_count: 1, config: "package.blood" })
+    }
+    if (std.sys.Fs.exists(std.path.join(repo, "go.mod")) catch { std.sys.IoError { .. } => false }) {
+        let go_n = count_matching_files(repo, "", 0, "_test.go")
+        if go_n > 0 { suites.push(PolyglotSuite { kind: "go", root: ".", test_count: go_n, config: "go.mod" }) }
+    }
+    if (std.sys.Fs.exists(std.path.join(repo, "Cargo.toml")) catch { std.sys.IoError { .. } => false }) {
+        let rs_n = count_matching_files(repo, "tests", 0, ".rs")
+        suites.push(PolyglotSuite { kind: "rust", root: ".", test_count: std.num.max(1u64, rs_n), config: "Cargo.toml" })
+    }
+    let sh_n = count_shell_tests(repo)
+    if sh_n > 0 {
+        suites.push(PolyglotSuite { kind: "shell", root: ".", test_count: sh_n, config: "selftest-*" })
+    }
+    suites
+}
+
+fn count_matching_files(repo: str, rel_dir: str, depth: u64, suffix: str) -> u64 needs { std.sys.Fs } {
+    if depth > 8 { return 0 }
+    let full = if rel_dir.is_empty() { repo.clone() } else { std.path.join(repo, rel_dir) }
+    let entries = std.sys.Fs.list(full) catch { std.sys.IoError { .. } => return 0 }
+    let n: u64 = 0
+    for e in entries {
+        if e.name.starts_with(".") { continue }
+        let rel = if rel_dir.is_empty() { e.name.clone() } else { "$rel_dir/${e.name}" }
+        if e.kind == .Dir {
+            if !is_fe_skip_dir(e.name) { n += count_matching_files(repo, rel, depth + 1, suffix) }
+        } else if e.kind == .File && e.name.ends_with(suffix) {
+            n += 1
+        }
+    }
+    n
+}
+
+fn count_shell_tests(repo: str) -> u64 needs { std.sys.Fs } {
+    let n: u64 = 0
+    for dir in ["config/evals", "tests"] {
+        let entries = std.sys.Fs.list(std.path.join(repo, dir)) catch { std.sys.IoError { .. } => continue }
+        for e in entries {
+            if e.kind == .File && (e.name.starts_with("selftest-") || e.name.ends_with(".bats")) { n += 1 }
+        }
+    }
+    n
+}
+
+/// Builds the Vue SFC + TypeScript/JavaScript dependency graph for `repo`.
+pub fn build_fe_graph(repo: str) -> FeGraph needs { std.sys.Fs } {
+    let raw_files: Vec<str> = []
+    let aliases: Vec<FeAlias> = []
+    let pkg_dirs: Vec<str> = []
+    collect_fe_tree(repo, "", 0, mut raw_files, mut aliases, mut pkg_dirs)
+    raw_files.sort()
+
+    // Fallback `@/` and `~/` -> `<pkg>/src/` when a package has a `src/` dir and no explicit alias.
+    for pd in pkg_dirs {
+        let src_rel = if pd.is_empty() { "src" } else { "$pd/src" }
+        if (std.sys.Fs.exists(std.path.join(repo, src_rel)) catch { std.sys.IoError { .. } => false }) {
+            for pref in ["@/", "~/"] {
+                let exists = for a in aliases { if a.base_dir == pd && a.prefix == pref { break true } } else { false }
+                if !exists {
+                    aliases.push(FeAlias { base_dir: pd.clone(), prefix: pref.clone(), target: "$src_rel/" })
+                }
+            }
+        }
+    }
+
+    let files_set = Set.new<str>()
+    let test_files: Vec<str> = []
+    for f in raw_files {
+        let _ = files_set.insert(f.clone())
+        if is_fe_test_file(f) { test_files.push(f.clone()) }
+    }
+
+    let files = Map.new<str, FeFile>()
+    for rel in raw_files {
+        let txt: Option<str> = try std.sys.Fs.read_text(std.path.join(repo, rel))
+        let body = txt ?? ""
+        let script = if rel.ends_with(".vue") { extract_vue_scripts(body) } else { body }
+        let imports = extract_js_ts_imports(script)
+        let resolved: Vec<str> = []
+        let rseen = Set.new<str>()
+        for spec in imports {
+            if resolve_fe_specifier(rel, spec, files_set, aliases) is .Some(dep) {
+                if dep != rel && rseen.insert(dep.clone()) { resolved.push(dep) }
+            }
+        }
+        files.insert(rel.clone(), FeFile { rel_path: rel.clone(), imports, resolved_deps: resolved })
+    }
+    let suites = detect_polyglot_suites(repo, 0, test_files)
+    FeGraph { repo: repo.clone(), files, aliases, test_files, suites }
+}
+
+/// Shortest transitive import chains from `test_path` to any changed file in `changed_paths`.
+pub fn fe_import_chains(g: FeGraph, changed_paths: Set<str>, test_path: str) -> Vec<(str, Vec<str>)> {
+    let parent = Map.new<str, str>()
+    let queue: Vec<str> = [test_path.clone()]
+    parent.insert(test_path.clone(), "")
+    let qi: u64 = 0
+    while qi < queue.len() {
+        let cur = queue[qi].clone()
+        qi += 1
+        let .Some(file) = g.files.get_view(cur) else { continue }
+        for dep in file.resolved_deps.view_of() {
+            if !parent.contains(dep) {
+                parent.insert(dep.clone(), cur.clone())
+                queue.push(dep.clone())
+            }
+        }
+    }
+    let hits: Vec<str> = []
+    for c in changed_paths.items_view() {
+        if c != test_path && parent.contains(c) { hits.push(c.clone()) }
+    }
+    hits.sort()
+    let out: Vec<(str, Vec<str>)> = []
+    for goal in hits {
+        let chain: Vec<str> = []
+        let cur = goal.clone()
+        while !cur.is_empty() && chain.len() < 64 {
+            chain.push(cur.clone())
+            cur = parent.lookup(cur) ?? ""
+        }
+        chain.reverse()
+        out.push((goal.clone(), chain))
+    }
+    out
+}
+
+/// Returns the subset of `g.test_files` affected by `changed_paths` (direct edit or transitive import).
+pub fn affected_fe_tests(g: FeGraph, changed_paths: Set<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in g.test_files {
+        if changed_paths.contains(t) || !fe_import_chains(g, changed_paths, t).is_empty() {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+/// Collects Go `*_test.go` files affected by changed `.go` files (same package directory or direct edit).
+pub fn affected_go_tests(repo: str, changed_paths: Set<str>) -> Vec<(str, str, Vec<str>)> needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(std.path.join(repo, "go.mod")) catch { std.sys.IoError { .. } => false }) { return [] }
+    let changed_dirs = Map.new<str, str>()
+    for p in changed_paths.items_view() {
+        if !p.ends_with(".go") { continue }
+        let key = parent_rel(p)
+        if !changed_dirs.contains(key) { changed_dirs.insert(key, p.clone()) }
+    }
+    if changed_dirs.is_empty() { return [] }
+    let all_tests: Vec<str> = []
+    collect_suffix_files(repo, "", 0, "_test.go", mut all_tests)
+    all_tests.sort()
+    let out: Vec<(str, str, Vec<str>)> = []
+    for t in all_tests {
+        if changed_paths.contains(t) {
+            out.push((t.clone(), t.clone(), [t.clone()]))
+            continue
+        }
+        let key = parent_rel(t)
+        if changed_dirs.lookup(key) is .Some(src) {
+            out.push((t.clone(), src.clone(), [t.clone(), src]))
+        }
+    }
+    out
+}
+
+/// Collects Rust integration test files affected by changed `.rs` / `Cargo.toml` files.
+pub fn affected_rust_tests(repo: str, changed_paths: Set<str>) -> Vec<(str, str, Vec<str>)> needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(std.path.join(repo, "Cargo.toml")) catch { std.sys.IoError { .. } => false }) { return [] }
+    let changed_rs: Vec<str> = []
+    for p in changed_paths.items_view() {
+        if p.ends_with(".rs") || p == "Cargo.toml" { changed_rs.push(p.clone()) }
+    }
+    if changed_rs.is_empty() { return [] }
+    changed_rs.sort()
+    let all_tests: Vec<str> = []
+    collect_suffix_files(repo, "tests", 0, ".rs", mut all_tests)
+    all_tests.sort()
+    let out: Vec<(str, str, Vec<str>)> = []
+    for t in all_tests {
+        if changed_paths.contains(t) {
+            out.push((t.clone(), t.clone(), [t.clone()]))
+        } else {
+            out.push((t.clone(), changed_rs[0].clone(), [t.clone(), changed_rs[0].clone()]))
+        }
+    }
+    out
+}
+
+fn collect_suffix_files(repo: str, rel_dir: str, depth: u64, suffix: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    if depth > 8 { return }
+    let full = if rel_dir.is_empty() { repo.clone() } else { std.path.join(repo, rel_dir) }
+    let entries = std.sys.Fs.list(full) catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        if e.name.starts_with(".") { continue }
+        let rel = if rel_dir.is_empty() { e.name.clone() } else { "$rel_dir/${e.name}" }
+        if e.kind == .Dir {
+            if !is_fe_skip_dir(e.name) { collect_suffix_files(repo, rel, depth + 1, suffix, mut out) }
+        } else if e.kind == .File && e.name.ends_with(suffix) {
+            out.push(rel)
+        }
+    }
+}
+
+test "Vue SFC script setup, TS import type, dynamic import, barrel index and aliases resolve transitively" {
+    let vue = """
+<template><div>{{ title }}</div></template>
+<script lang="ts">
+export const meta = { name: 'Foo' }
+</script>
+<script setup lang="ts">
+// import { fake } from './commented'
+import type { Level } from '@/api'
+import { fetchUser } from '~/utils/user.js'
+const lazy = () => import('./Bar.vue')
+</script>
+"""
+    let script = extract_vue_scripts(vue)
+    let imps = extract_js_ts_imports(script)
+    assert imps == ["@/api", "~/utils/user.js", "./Bar.vue"]
+
+    let ts_aliases = parse_tsconfig_aliases("web", """
+{
+  // comment
+  "compilerOptions": {
+    "baseUrl": ".",
+    "paths": {
+      "@/*": ["./src/*"],
+      "~/*": ["./src/*"]
+    }
+  }
+}
+""")
+    assert ts_aliases.len() == 2 && ts_aliases[0].prefix == "@/" && ts_aliases[0].target == "web/src/"
+
+    let vite_aliases = parse_vite_aliases("web", """
+export default defineConfig({
+  resolve: {
+    alias: {
+      '@': fileURLToPath(new URL('./src', import.meta.url)),
+      '~': path.resolve(__dirname, './src'),
+    }
+  }
+})
+""")
+    assert vite_aliases.len() == 2 && vite_aliases[0].target == "web/src/"
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("btest-fegraph-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = tmp.path()
+        std.sys.Fs.make_dir_all("$r/web/src/api")?
+        std.sys.Fs.make_dir_all("$r/web/src/components")?
+        std.sys.Fs.make_dir_all("$r/web/src/views")?
+        std.sys.write_text("$r/web/tsconfig.json", "{\"compilerOptions\":{\"baseUrl\":\".\",\"paths\":{\"@/*\":[\"./src/*\"]}}}\n")?
+        std.sys.write_text("$r/web/src/api/accessLevel.ts", "export type AccessLevel = 'admin' | 'viewer'\nexport const canEdit = (l: AccessLevel) => l === 'admin'\n")?
+        std.sys.write_text("$r/web/src/api/index.ts", "export * from './accessLevel'\n")?
+        std.sys.write_text("$r/web/src/components/Foo.vue", "<template><div /></template>\n<script setup lang=\"ts\">\nimport { canEdit } from '@/api'\n</script>\n")?
+        std.sys.write_text("$r/web/src/views/Admin.test.ts", "import Foo from '@/components/Foo.vue'\n")?
+        std.sys.write_text("$r/web/src/views/Unrelated.test.ts", "import { describe } from 'vitest'\n")?
+
+        let g = build_fe_graph(r)
+        let changed = Set.new<str>()
+        let _ = changed.insert("web/src/api/accessLevel.ts")
+        let affected = affected_fe_tests(g, changed)
+        assert affected == ["web/src/views/Admin.test.ts"]
+        let chains = fe_import_chains(g, changed, "web/src/views/Admin.test.ts")
+        assert chains.len() == 1
+        assert chains[0].1 == [
+            "web/src/views/Admin.test.ts",
+            "web/src/components/Foo.vue",
+            "web/src/api/index.ts",
+            "web/src/api/accessLevel.ts",
+        ]
+    }
+}

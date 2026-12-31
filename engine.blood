@@ -133,6 +133,30 @@ const EMBED_CALLS: [str; 16] = [
     "os._exit(", "subprocess.", "__import__", "importlib", "import_module", ".now(", ".today(", ".utcnow(",
 ]
 
+// Vetted closed stdlib-gap roots that `bpy` lacks or traps on, and `bpython` 3.12 runs natively in pure Blood.
+const BPYTHON_GAP_IMPORTS: [str; 22] = [
+    "weakref", "pickle", "array", "gzip", "bz2", "lzma", "zipfile", "tarfile", "xml", "struct",
+    "threading", "concurrent", "queue", "contextvars", "calendar", "email", "quopri", "getopt",
+    "graphlib", "colorsys", "ipaddress", "reprlib",
+]
+
+// Native C-extension wheels, kernel/process APIs, and unsupported plugin stacks that must never pre-route to `bpython`.
+const BPYTHON_BLOCK_IMPORTS: [str; 42] = [
+    "subprocess", "multiprocessing", "pty", "termios", "tty", "signal", "select", "selectors", "sched",
+    "ssl", "socket", "asyncio", "resource", "ctypes", "fcntl", "numpy", "pandas", "scipy", "lxml", "yaml",
+    "sqlalchemy", "grpc", "regex", "psycopg", "psycopg2", "torch", "PIL", "cv2", "pydantic", "ujson",
+    "orjson", "msgpack", "aiohttp", "uvloop", "greenlet", "cffi", "bcrypt", "nacl", "tkinter", "turtle",
+    "requests", "hypothesis",
+]
+
+const BPYTHON_MOCK_ADVANCED: [str; 6] = [
+    "AsyncMock", "create_autospec", "PropertyMock", "mock_open", "MagicMock", "NonCallableMock",
+]
+
+const BPYTHON_PLUGIN_MARKERS: [str; 6] = [
+    "pytest_plugins", "pytest_generate_tests", "pytest_collection_modifyitems", "pytest_runtest_", "sandbox-exec", "sandbox_init",
+]
+
 /// `src` with comments and the text of plain strings blanked. f-strings stay: they run code.
 /// Everything between two blanks is copied as one span.
 fn blank_text(src: str) -> str {
@@ -202,6 +226,59 @@ pub fn auto_prefers_embed(src: str, dep_uses_subprocess: bool) -> bool {
         for w in EMBED_IMPORTS { if m[0..end] == w { return true } }
     }
     false
+}
+
+/// Safe pre-execution `bpython` route for `--engine auto`: routes vetted stdlib-gap modules
+/// (weakref, pickle, array, gzip, bz2, lzma, zipfile, tarfile, xml, struct, threading, concurrent,
+/// queue, contextvars, advanced unittest.mock, etc.) to `bpython` instead of jumping straight to CPython.
+/// Never pre-routes native C-extension wheels, subprocess/kernel tests, or unsupported pytest plugins.
+pub fn auto_prefers_bpython(src: str, dep_uses_subprocess: bool) -> bool {
+    if dep_uses_subprocess { return false }
+    if src.len() >= 4096 && occurs(src, "re.compile(", 4) { return false }
+    for marker in BPYTHON_PLUGIN_MARKERS {
+        if src.contains(marker) { return false }
+    }
+    let maybe_gap = for w in BPYTHON_GAP_IMPORTS { if src.contains(w) { break true } } else {
+        src.contains("mock") || src.contains("zlib")
+    }
+    if !maybe_gap { return false }
+    let code = blank_text(src)
+    for w in EMBED_CALLS { if code.contains(w) { return false } }
+    let imports = btest.discover.extract_python_imports(code)
+    let wants_gap = false
+    let has_mock_import = false
+    for m in imports {
+        let end = m.find(".") catch { std.NotFound { .. } => m.len() }
+        let root = m[0..end].clone()
+        for blk in BPYTHON_BLOCK_IMPORTS { if root == blk { return false } }
+        if root == "mock" || m == "unittest.mock" || m.starts_with("unittest.mock.") {
+            has_mock_import = true
+        }
+        if root == "zlib" && (code.contains("compressobj") || code.contains("decompressobj")) {
+            wants_gap = true
+        }
+        for gap in BPYTHON_GAP_IMPORTS { if root == gap { wants_gap = true; break } }
+    }
+    if !wants_gap && has_mock_import {
+        for adv in BPYTHON_MOCK_ADVANCED {
+            if code.contains(adv) { wants_gap = true; break }
+        }
+    }
+    wants_gap
+}
+
+/// Cache key identity for `bpython` (binary path + stat size/mtime + shim/harness SHA-256).
+/// Avoids spawning `bpython` on warm cache hits while invalidating whenever binary or harness changes.
+pub fn bpython_cache_identity(bpython_bin: Option<str>) -> str needs { btest.shim.Shim } {
+    let .Some(bin) = bpython_bin else { return "none" }
+    let real = btest.shim.get_realpath(bin)
+    let mode: u64 = 0
+    let size: u64 = 0
+    let mtime: i64 = 0
+    let _ = btest.shim.Shim.fs_stat_info(std.bytes.of_str(real).view_of(), 1, mut mode, mut size, mut mtime)
+    let harness = btest.bpython_shims.compute_shims_fingerprint()
+    let ver = btest.graph.sha256_hex_str("$real|$size|$mtime")[0..12].clone()
+    "$ver-$harness"
 }
 
 pub fn resolve_engine_with_bpython(requested: EngineKind, bpython_bin: Option<str>) -> EngineKind {
@@ -304,4 +381,27 @@ test "blanked source keeps code, f-strings and other alphabets byte for byte" {
     assert !auto_prefers_embed(three, false)
     assert auto_prefers_embed("${three}d = re.compile('4')\n", false)
     assert occurs("aaaa", "aa", 2) && !occurs("aaaa", "aa", 3)
+}
+
+test "auto pre-execution bpython routing selects vetted stdlib gaps and excludes native wheels" {
+    for src in [
+        "import weakref\n", "import pickle\n", "import array\n", "import gzip\n", "import bz2\n",
+        "import lzma\n", "import zipfile\n", "import tarfile\n", "import xml.etree.ElementTree as ET\n",
+        "import struct\n", "import threading\n", "from concurrent.futures import ThreadPoolExecutor\n",
+        "import queue\n", "import contextvars\n", "import zlib\nz = zlib.compressobj()\n",
+        "from unittest.mock import MagicMock, create_autospec\n",
+    ] { assert auto_prefers_bpython(src, false) }
+    for src in [
+        "import json, math, unittest\n",
+        "import pickle, numpy\n",
+        "import gzip, psycopg\n",
+        "import weakref, ctypes\n",
+        "import threading, subprocess\n",
+        "import queue, asyncio\n",
+        "import xml.etree.ElementTree\nos.system('true')\n",
+        "import struct\npytest_plugins = ['foo']\n",
+        "# import pickle\nimport json\n",
+        "S = 'import weakref'\nimport json\n",
+    ] { assert !auto_prefers_bpython(src, false) }
+    assert !auto_prefers_bpython("import pickle\n", true)
 }

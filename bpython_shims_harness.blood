@@ -1350,12 +1350,68 @@ def _inject_dsn_env(url):
             os.environ[key] = val
 
 
+def _selection_matches(program, names):
+    if not program:
+        return True
+    lower = [n.lower() for n in names]
+    stack = []
+    for op in program:
+        if op.startswith("="):
+            want = op[1:]
+            stack.append(any(want in n and not n.startswith("\0") for n in lower))
+        elif op.startswith("@"):
+            stack.append(("\0" + op[1:]) in names)
+        elif op == "not":
+            stack.append(not (stack.pop() if stack else False))
+        else:
+            b = stack.pop() if stack else False
+            a = stack.pop() if stack else False
+            stack.append((a and b) if op == "and" else (a or b))
+    return len(stack) == 1 and bool(stack[0])
+
+
+def _item_names(scope, cls_name, test_name, full_pid, marks, obj):
+    names = list(scope)
+    if cls_name:
+        for part in cls_name.split("::"):
+            if part:
+                names.append(part)
+    if full_pid:
+        names.append(f"{test_name}[{full_pid}]")
+    names.append(test_name)
+    for m in marks:
+        if m.name:
+            names.append(m.name)
+    try:
+        for k in vars(obj).keys():
+            if isinstance(k, str) and not k.startswith("_"):
+                names.append(k)
+    except TypeError:
+        pass
+    exact = f"{cls_name.replace('::', '.')}.{test_name}" if cls_name else test_name
+    names.append("\0" + exact)
+    return names
+
+
+def _split_param_selector(selector):
+    if selector and "[" in selector and selector.endswith("]"):
+        idx = selector.index("[")
+        return selector[:idx], selector[idx + 1:-1]
+    return selector, ""
+
+
 def _run_pytest_full(req, mod_name):
     filepath = req["file"]
     repo = req.get("repo") or "."
     pg_url = req.get("pg_url") or ""
     no_conftest = bool(req.get("no_conftest", False))
     tx_rollback = bool(req.get("tx_rollback", False))
+    sel_program = list(req.get("selection_program") or [])
+    sel_scope = list(req.get("selection_scope") or [])
+    if not sel_scope and filepath:
+        sel_scope = [os.path.basename(filepath)]
+    exitfirst = bool(req.get("exitfirst", False))
+    base_sel, param_sel = _split_param_selector(req.get("selector", ""))
 
     if pg_url:
         _inject_dsn_env(pg_url)
@@ -1365,19 +1421,70 @@ def _run_pytest_full(req, mod_name):
     needs_clone_fb = False
     test_seq = 0
     module_ready = False
+    stop_now = False
     try:
         runner.load_conftests()
         mod = _load_py_module(filepath, mod_name)
         runner.register_fixtures_from_mod(mod)
         mod_marks = _get_marks(mod)
 
-        collected = list(_collect_tests(mod, req.get("selector", "")))
-        if collected:
-            _call_hook(mod, "setup_module")
-            module_ready = True
-        for attr_name, obj, methods in collected:
+        raw_collected = list(_collect_tests(mod, base_sel))
+        # Pre-filter classes and functions so unselected classes never invoke setup_class / setup_module.
+        plan = []
+        for attr_name, obj, methods in raw_collected:
             if methods is not None:
                 cls_marks = mod_marks + _get_marks(obj)
+                if issubclass(obj, unittest.TestCase):
+                    kept = []
+                    for mname, raw_m in sorted(methods):
+                        m_marks = cls_marks + _get_marks(raw_m)
+                        if param_sel:
+                            continue
+                        names = _item_names(sel_scope, attr_name, mname, "", m_marks, raw_m)
+                        if _selection_matches(sel_program, names):
+                            kept.append((mname, raw_m))
+                    if kept:
+                        plan.append(("tc", attr_name, obj, cls_marks, kept))
+                else:
+                    saved_fix = dict(runner.fixtures)
+                    saved_auto = list(runner.autouse_fixtures)
+                    runner.register_fixtures_from_cls(obj)
+                    kept_runs = []
+                    for mname, raw_m in methods:
+                        m_marks = cls_marks + _get_marks(raw_m)
+                        for pid, pmap, emarks in _expand_parametrize(raw_m, m_marks):
+                            for fpid, fmap in runner.collect_param_fixture_combos(raw_m, pmap):
+                                full_pid = f"{fpid}-{pid}" if (fpid and pid) else (fpid or pid)
+                                if param_sel and full_pid != param_sel:
+                                    continue
+                                names = _item_names(sel_scope, attr_name, mname, full_pid, m_marks + emarks, raw_m)
+                                if _selection_matches(sel_program, names):
+                                    kept_runs.append((mname, raw_m, m_marks + emarks, full_pid, pmap, fmap))
+                    runner.fixtures = saved_fix
+                    runner.autouse_fixtures = saved_auto
+                    if kept_runs:
+                        plan.append(("cls", attr_name, obj, cls_marks, kept_runs))
+            else:
+                fn_marks = mod_marks + _get_marks(obj)
+                kept_fn = []
+                for pid, pmap, emarks in _expand_parametrize(obj, fn_marks):
+                    for fpid, fmap in runner.collect_param_fixture_combos(obj, pmap):
+                        full_pid = f"{fpid}-{pid}" if (fpid and pid) else (fpid or pid)
+                        if param_sel and full_pid != param_sel:
+                            continue
+                        names = _item_names(sel_scope, "", attr_name, full_pid, fn_marks + emarks, obj)
+                        if _selection_matches(sel_program, names):
+                            kept_fn.append((fn_marks + emarks, full_pid, pmap, fmap))
+                if kept_fn:
+                    plan.append(("fn", attr_name, obj, fn_marks, kept_fn))
+
+        if plan:
+            _call_hook(mod, "setup_module")
+            module_ready = True
+        for kind, attr_name, obj, marks_base, entries in plan:
+            if stop_now:
+                break
+            if kind in ("tc", "cls"):
                 saved_fix = dict(runner.fixtures)
                 saved_auto = list(runner.autouse_fixtures)
                 runner.register_fixtures_from_cls(obj)
@@ -1385,47 +1492,25 @@ def _run_pytest_full(req, mod_name):
                 try:
                     _call_hook(obj, "setup_class")
                     class_ready = True
-                    if issubclass(obj, unittest.TestCase):
-                        cases = [_with_case_fixtures(obj(m), runner, mod, cls_marks + _get_marks(fn), tests_out)
-                                 for m, fn in sorted(methods)]
+                    if kind == "tc":
+                        cases = [_with_case_fixtures(obj(m), runner, mod, marks_base + _get_marks(fn), tests_out)
+                                 for m, fn in entries]
                         ures = _DetailedUnittestResult()
+                        if exitfirst:
+                            ures.failfast = True
                         unittest.TestSuite(cases).run(ures)
                         if ures.fallback_reason:
                             return tests_out, False, ures.fallback_reason
                         tests_out.extend(ures.items)
+                        if exitfirst and any(t["status"] in ("fail", "error") for t in ures.items):
+                            stop_now = True
                         continue
-                    for mname, raw_m in methods:
-                        m_marks = cls_marks + _get_marks(raw_m)
-                        for pid, pmap, emarks in _expand_parametrize(raw_m, m_marks):
-                            for fpid, fmap in runner.collect_param_fixture_combos(raw_m, pmap):
-                                test_seq += 1
-                                inst = obj()
-                                bound = getattr(inst, mname)
-                                full_pid = f"{fpid}-{pid}" if (fpid and pid) else (fpid or pid)
-                                tid = f"{attr_name}.{mname}[{full_pid}]" if full_pid else f"{attr_name}.{mname}"
-                                item = runner.run_test_callable(tid, bound, m_marks + emarks, cls=obj, instance=inst, mod=mod, param_map=pmap, fixture_params=fmap, test_seq=test_seq)
-                                if "_clone_fallback" in item:
-                                    needs_clone_fb = True
-                                    fallback_reason = item["_clone_fallback"]
-                                    return tests_out, needs_clone_fb, fallback_reason
-                                if "_c_ext_fallback" in item:
-                                    fallback_reason = item["_c_ext_fallback"]
-                                    return tests_out, False, fallback_reason
-                                tests_out.append(item)
-                finally:
-                    runner.teardown_scope("class")
-                    if class_ready:
-                        runner.finalize(lambda: _call_hook(obj, "teardown_class"), attr_name)
-                    runner.fixtures = saved_fix
-                    runner.autouse_fixtures = saved_auto
-            else:
-                fn_marks = mod_marks + _get_marks(obj)
-                for pid, pmap, emarks in _expand_parametrize(obj, fn_marks):
-                    for fpid, fmap in runner.collect_param_fixture_combos(obj, pmap):
+                    for mname, raw_m, all_marks, full_pid, pmap, fmap in entries:
                         test_seq += 1
-                        full_pid = f"{fpid}-{pid}" if (fpid and pid) else (fpid or pid)
-                        tid = f"{attr_name}[{full_pid}]" if full_pid else attr_name
-                        item = runner.run_test_callable(tid, obj, fn_marks + emarks, mod=mod, param_map=pmap, fixture_params=fmap, test_seq=test_seq)
+                        inst = obj()
+                        bound = getattr(inst, mname)
+                        tid = f"{attr_name}.{mname}[{full_pid}]" if full_pid else f"{attr_name}.{mname}"
+                        item = runner.run_test_callable(tid, bound, all_marks, cls=obj, instance=inst, mod=mod, param_map=pmap, fixture_params=fmap, test_seq=test_seq)
                         if "_clone_fallback" in item:
                             needs_clone_fb = True
                             fallback_reason = item["_clone_fallback"]
@@ -1434,6 +1519,31 @@ def _run_pytest_full(req, mod_name):
                             fallback_reason = item["_c_ext_fallback"]
                             return tests_out, False, fallback_reason
                         tests_out.append(item)
+                        if exitfirst and item["status"] in ("fail", "error"):
+                            stop_now = True
+                            break
+                finally:
+                    runner.teardown_scope("class")
+                    if class_ready:
+                        runner.finalize(lambda: _call_hook(obj, "teardown_class"), attr_name)
+                    runner.fixtures = saved_fix
+                    runner.autouse_fixtures = saved_auto
+            else:
+                for all_marks, full_pid, pmap, fmap in entries:
+                    test_seq += 1
+                    tid = f"{attr_name}[{full_pid}]" if full_pid else attr_name
+                    item = runner.run_test_callable(tid, obj, all_marks, mod=mod, param_map=pmap, fixture_params=fmap, test_seq=test_seq)
+                    if "_clone_fallback" in item:
+                        needs_clone_fb = True
+                        fallback_reason = item["_clone_fallback"]
+                        return tests_out, needs_clone_fb, fallback_reason
+                    if "_c_ext_fallback" in item:
+                        fallback_reason = item["_c_ext_fallback"]
+                        return tests_out, False, fallback_reason
+                    tests_out.append(item)
+                    if exitfirst and item["status"] in ("fail", "error"):
+                        stop_now = True
+                        break
     except pytest._Skipped as sk:
         tests_out.append({"id": filepath, "status": "skip", "duration_us": 0, "detail": str(sk.msg)})
     except BaseException as exc:
@@ -1659,7 +1769,7 @@ fn parse_pyproject_scripts(repo: str) -> Vec<(str, str)> needs { std.sys.Fs } {
     out
 }
 
-fn compute_shims_fingerprint() -> str {
+pub fn compute_shims_fingerprint() -> str {
     let h = std.crypto.Sha256.new()
     h.update(std.bytes.of_str(SHIM_VERSION).view_of())
     h.update(std.bytes.of_str(SHIM_CTYPES_INIT).view_of())

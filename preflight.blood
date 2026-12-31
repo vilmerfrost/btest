@@ -21,8 +21,17 @@ struct Budget {
     jobs: u64 = 1
 }
 
-fn pool_mb(args: Vec<str>) -> u64 needs { std.sys.Fs } {
-    if find_flag(args, "--max-pool-rss-mb") is .Some(raw) { return parse_u64_default(raw, 500) }
+/// Scales `--max-pool-rss-mb auto` cleanly to host/cgroup RAM (25% of effective RAM, clamped to 500..16384 MiB).
+pub fn auto_pool_mb_for(effective_mem_mb: u64) -> u64 {
+    if effective_mem_mb == 0 { return 2048 }
+    std.num.min(16384u64, std.num.max(500u64, effective_mem_mb / 4))
+}
+
+fn pool_mb(args: Vec<str>) -> u64 needs { btest.shim.Shim, std.sys.Env, std.sys.Fs } {
+    if find_flag(args, "--max-pool-rss-mb") is .Some(raw) {
+        if raw == "auto" { return auto_pool_mb_for(btest.e2b.detect_e2b_resources().effective_mem_mb) }
+        return parse_u64_default(raw, 500)
+    }
     if args[0] != "run" || has_flag(args, "--vitest") { return 500 }
     if has_flag(args, "--blood-pkg") { return 1536 }
     let repo = find_flag(args, "--repo") ?? "."
@@ -76,7 +85,7 @@ fn cap_error(args: Vec<str>, count: u64) -> bool needs { std.sys.Stdio } {
     true
 }
 
-fn preflight(args: Vec<str>, repo: str, pairs: Vec<(str, str)>, engine: str, timings: Map<str, f64>, embed: Set<str>)
+fn preflight(args: Vec<str>, repo: str, pairs: Vec<(str, str)>, engine: str, timings: Map<str, f64>, embed: Set<str>, bpython_routed: Set<str>)
     -> Option<u8> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     if cap_error(args, pairs.len()) { return .Some(2) }
     if !has_flag(args, "--plan") {
@@ -97,7 +106,11 @@ fn preflight(args: Vec<str>, repo: str, pairs: Vec<(str, str)>, engine: str, tim
         let seconds = estimate(repo, name, path, timings)
         if seconds > longest { longest = seconds }
         plan.estimated_seconds += seconds
-        let route = if args[0] == "pytest" && (embed.contains(name) || engine == "embed") { "stock-pytest" } else if embed.contains(name) { "embed" } else if engine == "auto" { "bpy" } else { engine.clone() }
+        let route = if args[0] == "pytest" && (embed.contains(name) || engine == "embed") { "stock-pytest" }
+            else if bpython_routed.contains(name) { "bpython" }
+            else if embed.contains(name) { "embed" }
+            else if engine == "auto" { "bpy" }
+            else { engine.clone() }
         plan.modules.push(Planned { module: name.clone(), file: path.clone(), engine: route, fixtures, estimated_seconds: seconds })
     }
     plan.estimated_seconds /= plan.budget.jobs.to_f64()
@@ -110,11 +123,12 @@ fn preflight(args: Vec<str>, repo: str, pairs: Vec<(str, str)>, engine: str, tim
     .Some(0)
 }
 
-fn plan_run(args: Vec<str>, repo: str, mut units: Vec<WorkUnit>, engine: str, timings: Map<str, f64>)
+fn plan_run(args: Vec<str>, repo: str, mut units: Vec<WorkUnit>, engine: str, timings: Map<str, f64>, has_bpython: bool)
     -> Option<u8> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     if units.is_empty() { return .Some(no_tests()) }
     let pairs: Vec<(str, str)> = []
     let embed = Set.new<str>()
+    let bp = Set.new<str>()
     let lpt = !ordered_targets(args) && !failed_first_wanted(args) && explicit_jobs(args) != 1
     for i in 0u64..units.len() {
         if lpt {
@@ -123,12 +137,14 @@ fn plan_run(args: Vec<str>, repo: str, mut units: Vec<WorkUnit>, engine: str, ti
         }
     }
     if lpt { units.sort_by(|a, b| if a.priority > b.priority { std.Ordering.Less } else if a.priority < b.priority { std.Ordering.Greater } else { std.Ordering.Equal }) }
+    let is_auto = (find_flag(args, "--engine") ?? "auto") == "auto" && !has_flag(args, "--strict-blood") && !has_flag(args, "--no-fallback")
     for u in units {
         pairs.push((u.name.clone(), u.rel_path.clone()))
-        if u.prefers_embed && (find_flag(args, "--engine") ?? "auto") == "auto" && !has_flag(args, "--strict-blood") && !has_flag(args, "--no-fallback") { let _ = embed.insert(u.name.clone()) }
+        if is_auto && has_bpython && u.prefers_bpython { let _ = bp.insert(u.name.clone()) }
+        else if is_auto && u.prefers_embed { let _ = embed.insert(u.name.clone()) }
         if has_flag(args, "--explain-cache") { explain_cache(u.name, u.cache_hit, u.invalidated_by) }
     }
-    preflight(args, repo, pairs, engine, timings, embed)?
+    preflight(args, repo, pairs, engine, timings, embed, bp)?
 }
 
 fn explain_cache(label: str, hit: bool, why: Vec<str>) needs { std.sys.Stdio } {
@@ -147,4 +163,21 @@ test "only automatic jobs take the database worker limit" {
 test "deadlines reject overflow and accept milliseconds seconds and minutes" {
     assert duration_ns("500ms") == 500000000 && duration_ns("1m") == duration_ns("60s")
     assert duration_ns("18446744073709551615m") == 0 && duration_ns("0s") == 0
+}
+
+test "max-pool-rss-mb auto scales cleanly to host RAM while default stays 500 MiB" {
+    assert auto_pool_mb_for(0) == 2048
+    assert auto_pool_mb_for(1024) == 500
+    assert auto_pool_mb_for(8192) == 2048
+    assert auto_pool_mb_for(16384) == 4096
+    assert auto_pool_mb_for(65536) == 16384
+    assert auto_pool_mb_for(131072) == 16384
+    assert check_args(["run", "--max-pool-rss-mb", "auto"]).is_ok()
+    assert check_args(["pytest", "--max-pool-rss-mb=auto"]).is_ok()
+    provide { std.sys.Host, btest.shim.Shim } {
+        assert pool_mb(["run", "--module", "test_a"]) == 500
+        assert pool_mb(["run", "--vitest"]) == 500
+        assert pool_mb(["pytest", "tests"]) == 500
+        assert pool_mb(["run", "--max-pool-rss-mb", "auto"]) >= 500
+    }
 }

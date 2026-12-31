@@ -122,12 +122,152 @@ fn is_chain_marker(line: str) -> bool {
     line.starts_with("During handling of the above exception") || line.starts_with("The above exception was the direct cause")
 }
 
+/// Strips ANSI SGR color escape codes (e.g. from Vitest/Jest/Cargo colored diffs).
+pub fn strip_ansi(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let view = bytes.view_of()
+    let n = view.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        if view[i] == 27u8 && i + 1 < n && view[i + 1] == '[' {
+            i += 2
+            while i < n && !(view[i] >= '@' && view[i] <= '~') { i += 1 }
+            if i < n { i += 1 }
+            continue
+        }
+        out.push_byte(view[i])
+        i += 1
+    }
+    btest.discover.decode_utf8_ascii_fallback(out.view_of())
+}
+
+fn is_polyglot_library_frame(line: str) -> bool {
+    line.contains("/node_modules/") || line.contains("\\node_modules\\")
+        || line.contains("node:internal/") || line.contains("vitest/dist/")
+}
+
+/// Extracts `file:line` from JS/TS/Vue/Go/Rust/Blood stack frames (e.g. `at /app/web/Foo.test.ts:42:17`).
+fn polyglot_frame_location(line: str) -> str {
+    let t = line.trim()
+    for ext in [".test.ts:", ".spec.ts:", ".test.tsx:", ".spec.tsx:", ".test.js:", ".spec.js:", ".vue:", ".ts:", ".tsx:", ".mts:", ".js:", ".jsx:", ".mjs:", ".go:", ".rs:", ".blood:"] {
+        let .Ok(p) = try t.find(ext) else { continue }
+        let ext_len = ext.len()
+        let num = leading_number(t[(p + ext_len)..t.len()])
+        if num.is_empty() { continue }
+        let start = p
+        while start > 0 {
+            let b = t.byte(start - 1)
+            if b == ' ' || b == '(' || b == '\'' || b == '"' || b == '\t' { break }
+            start -= 1
+        }
+        let path_part = t[start..(p + ext_len - 1)].clone()
+        return "${file_name(path_part)}:$num"
+    }
+    ""
+}
+
+fn is_html_dump_line(line: str) -> bool {
+    let t = line.trim()
+    if t.is_empty() { return false }
+    if t.starts_with("<") && (t.contains(">") || t.starts_with("</") || t.starts_with("<div")
+        || t.starts_with("<span") || t.starts_with("<body") || t.starts_with("<ul")
+        || t.starts_with("<li") || t.starts_with("<button") || t.starts_with("<section")
+        || t.starts_with("<header") || t.starts_with("<main") || t.starts_with("<form")
+        || t.starts_with("<input") || t.starts_with("<p") || t.starts_with("<table")
+        || t.starts_with("<tr") || t.starts_with("<td") || t.starts_with("<!--"))
+    {
+        return true
+    }
+    t.starts_with("Ignored nodes:") || t.starts_with("class=\"") || t.starts_with("data-")
+}
+
+/// Extracts short `Expected` / `Received` assertion lines from Vitest/Jest output.
+fn extract_expected_received(lines: Vec<str>) -> (str, str) {
+    let exp = ""
+    let rec = ""
+    let in_diff = false
+    for raw in lines {
+        let t = raw.trim()
+        if t.starts_with("Expected:") && exp.is_empty() {
+            exp = clip(t[9..t.len()].trim(), 80)
+            continue
+        }
+        if t.starts_with("Received:") && rec.is_empty() {
+            rec = clip(t[9..t.len()].trim(), 80)
+            continue
+        }
+        if t == "- Expected" || t.starts_with("- Expected ") { in_diff = true; continue }
+        if t == "+ Received" || t.starts_with("+ Received ") { in_diff = true; continue }
+        if in_diff {
+            if t.starts_with("- ") && exp.is_empty() && !is_html_dump_line(t[2..t.len()].trim()) {
+                exp = clip(t[2..t.len()].trim(), 80)
+            } else if t.starts_with("+ ") && rec.is_empty() && !is_html_dump_line(t[2..t.len()].trim()) {
+                rec = clip(t[2..t.len()].trim(), 80)
+            }
+        }
+    }
+    (exp, rec)
+}
+
+/// When a Vue/Vitest failure includes a large HTML DOM dump, puts the headline, Expected/Received
+/// diff, and user stack frames FIRST and bounds the HTML dump cleanly.
+fn compact_dom_traceback(raw_detail: str) -> str {
+    let detail = strip_ansi(raw_detail).trim_end()
+    let lines = detail.split("\n")
+    let html_count: u64 = 0
+    for l in lines { if is_html_dump_line(l) { html_count += 1 } }
+    if html_count < 10 { return "" }
+    let head_lines: Vec<str> = []
+    let diff_lines: Vec<str> = []
+    let user_frames: Vec<str> = []
+    let html_preview: Vec<str> = []
+    let html_omitted: u64 = 0
+    let seen_dom = false
+    for l in lines {
+        let t = l.trim()
+        if is_html_dump_line(l) {
+            seen_dom = true
+            if html_preview.len() < 6 { html_preview.push(clip(l, 160)) } else { html_omitted += 1 }
+            continue
+        }
+        if t.starts_with("at ") || t.starts_with("❯ ") {
+            if !is_polyglot_library_frame(l) && user_frames.len() < 6 {
+                user_frames.push(l.clone())
+            }
+            continue
+        }
+        if t.starts_with("Expected:") || t.starts_with("Received:") || t.starts_with("- Expected")
+            || t.starts_with("+ Received") || (seen_dom && (t.starts_with("- ") || t.starts_with("+ ")))
+        {
+            if diff_lines.len() < 12 { diff_lines.push(clip(l, 200)) }
+            continue
+        }
+        if !seen_dom && !t.is_empty() && head_lines.len() < 6 {
+            head_lines.push(clip(l, 240))
+        }
+    }
+    let out: Vec<str> = []
+    for l in head_lines { out.push(l.clone()) }
+    for l in diff_lines { out.push(l.clone()) }
+    for l in user_frames { out.push(l.clone()) }
+    if !html_preview.is_empty() {
+        out.push("DOM preview:")
+        for l in html_preview { out.push(l.clone()) }
+        if html_omitted > 0 {
+            out.push("... (omitted $html_omitted lines of HTML DOM dump; pass --verbose for full output)")
+        }
+    }
+    std.text.join(out, "\n")
+}
+
 /// The exception line and the deepest frame of the user's own code.
 ///
 /// The exception line is found by position: it is the first unindented line after the frames. The text
 /// below it is the message, and can hold anything, such as `Try: tool --help` or another traceback.
 fn root_cause(detail: str) -> (str, str) {
-    let lines = detail.split("\n")
+    let clean_detail = if detail.contains("\x1b[") { strip_ansi(detail) } else { detail.clone() }
+    let lines = clean_detail.split("\n")
     let headline = ""
     let location = ""
     let any_location = ""
@@ -172,14 +312,24 @@ fn root_cause(detail: str) -> (str, str) {
         if is_chain_marker(line) { chained = true }
     }
     if headline.is_empty() {
-        // No traceback: pytest's `--tb=short`, or a plain message.
+        // No Python traceback: pytest's `--tb=short`, Vitest/Vue/Jest/Go/Rust, or a plain message.
+        let poly_user_loc = ""
+        let poly_any_loc = ""
         for raw in lines {
             let t = raw.trim()
-            if location.is_empty() || !frame_location(t).is_empty() {
-                let loc = frame_location(t)
-                if !loc.is_empty() { location = loc }
+            let loc = frame_location(t)
+            if !loc.is_empty() { location = loc }
+            else {
+                let ploc = polyglot_frame_location(t)
+                if !ploc.is_empty() {
+                    if poly_any_loc.is_empty() { poly_any_loc = ploc.clone() }
+                    if poly_user_loc.is_empty() && !is_polyglot_library_frame(t) { poly_user_loc = ploc }
+                }
             }
             if headline.is_empty() && raw.starts_with("E  ") { headline = raw[1..raw.len()].trim() }
+        }
+        if location.is_empty() {
+            location = if !poly_user_loc.is_empty() { poly_user_loc } else { poly_any_loc }
         }
         if headline.is_empty() {
             for raw in lines {
@@ -188,8 +338,14 @@ fn root_cause(detail: str) -> (str, str) {
         }
         if headline.is_empty() {
             for raw in lines {
-                if !raw.trim().is_empty() { headline = raw.trim(); break }
+                let t = raw.trim()
+                if !t.is_empty() && !is_html_dump_line(t) { headline = t; break }
             }
+        }
+        let (exp, rec) = extract_expected_received(lines)
+        if !exp.is_empty() && !rec.is_empty() && !headline.contains("Expected:") {
+            let diff = "Expected: $exp | Received: $rec"
+            headline = if headline.is_empty() { diff } else { "${clip(headline, 110)} ($diff)" }
         }
     }
     (if location.is_empty() { any_location } else { location }, clip(headline, 200))
@@ -197,6 +353,8 @@ fn root_cause(detail: str) -> (str, str) {
 
 /// The traceback without the test runner's frames. A traceback with only such frames stays complete.
 fn clean_traceback(detail: str) -> str {
+    let dom = compact_dom_traceback(detail)
+    if !dom.is_empty() { return dom }
     let out: Vec<str> = []
     let hiding = false
     let kept_frame = false
@@ -355,6 +513,41 @@ pub fn format_compact_failures(results: Vec<btest.py_embed.ModuleRunResult>, cou
     std.text.join(out, "\n")
 }
 
+pub struct NextStepsCtx {
+    pub sub: str
+    pub vitest: bool = false
+    pub failed: bool = false
+    pub multi_module: bool = false
+    pub slow: bool = false
+    pub already_lf: bool = false
+    pub already_slowest: bool = false
+    pub rerun: str = ""
+}
+
+/// Progressive drill-down `Next:` / `Explore deeper:` commands for stderr (never changes stdout contract).
+pub fn format_next_steps(ctx: NextStepsCtx) -> str {
+    let lines: Vec<str> = []
+    if ctx.failed {
+        if ctx.vitest {
+            lines.push("Next: btest run --vitest --compact")
+            lines.push("Explore deeper: btest run --vitest --verbose | btest affected --changed-from main --explain")
+        } else {
+            let next_cmd = if !ctx.already_lf { "btest ${ctx.sub} --lf --compact" } else if !ctx.rerun.is_empty() { ctx.rerun.clone() } else { "btest ${ctx.sub} --verbose" }
+            lines.push("Next: $next_cmd")
+            let deeper: Vec<str> = []
+            if ctx.multi_module { deeper.push("btest ${ctx.sub} --bisect-order") }
+            if ctx.slow && !ctx.already_slowest { deeper.push("btest ${ctx.sub} --slowest 10 --compact") }
+            deeper.push("btest ${ctx.sub} --verbose")
+            if !ctx.rerun.is_empty() { deeper.push("bprove --base main -- ${ctx.rerun}") }
+            lines.push("Explore deeper: ${std.text.join(deeper, " | ")}")
+        }
+    } else if ctx.slow && !ctx.already_slowest && ctx.multi_module {
+        let base = if ctx.vitest { "btest run --vitest" } else { "btest ${ctx.sub}" }
+        lines.push("Explore deeper: $base --slowest 10 --compact")
+    }
+    std.text.join(lines, "\n")
+}
+
 priv fn sample_result(module: str, tests: Vec<btest.py_embed.TestCaseOutcome>) -> btest.py_embed.ModuleRunResult {
     btest.py_embed.ModuleRunResult {
         module: module.clone(), ok: false, passed: 1, failed: tests.len(), errors: 0, skipped: 0, duration_us: 100,
@@ -432,4 +625,35 @@ test "huge tracebacks and failure details are bounded while keeping head and tai
     assert list[0].tests[0].detail.starts_with("HEAD_MARKER")
     assert list[0].tests[0].detail.ends_with("END_MARKER")
     assert list[0].tests[0].detail.contains("truncated ")
+}
+
+test "Vue and Vitest 500-line HTML DOM dumps prioritize test name, file:line, and Expected/Received first" {
+    let dom = "AssertionError: expected 'viewer' to be 'admin'\n\nExpected: \"admin\"\nReceived: \"viewer\"\n\nIgnored nodes: comments, script, style\n<body>\n  <div id=\"app\">\n"
+    for i in 0u64..500 { dom.push("    <div class=\"row-$i\"><span>Item $i</span></div>\n") }
+    dom.push("  </div>\n</body>\n    at Object.getElementError (/repo/node_modules/@testing-library/dom/dist/config.js:37:19)\n    at /repo/web/src/components/Foo.test.ts:42:17\n")
+    let r = sample_result("web/src/components/Foo.test.ts", [
+        failing("web/src/components/Foo.test.ts::renders admin badge", dom),
+        failing("web/src/components/Foo.test.ts::enables edit button", dom),
+    ])
+    let compact = format_compact_failures([r.clone()], "pass=1 fail=2", "btest run --vitest --compact")
+    assert compact.contains("x2 Foo.test.ts:42")
+    assert compact.contains("Expected: \"admin\" | Received: \"viewer\"")
+    assert compact.contains("renders admin badge")
+    assert compact.contains("enables edit button")
+    assert !compact.contains("row-499")
+
+    let full = format_failures([r], "pass=1 fail=2", "btest run --vitest")
+    assert full.contains("Foo.test.ts:42")
+    assert full.contains("Expected: \"admin\"")
+    assert full.contains("omitted ")
+    assert !full.contains("row-499")
+
+    let hint = format_next_steps(NextStepsCtx {
+        sub: "pytest", vitest: false, failed: true, multi_module: true, slow: true,
+        already_lf: false, already_slowest: false, rerun: "btest pytest tests/test_a.py",
+    })
+    assert hint.contains("Next: btest pytest --lf --compact")
+    assert hint.contains("--bisect-order")
+    assert hint.contains("--slowest 10")
+    assert hint.contains("bprove --base main --")
 }

@@ -1,0 +1,243 @@
+namespace btest.torture
+
+// Torture #48: SOTA Polyglot + Pure-Blood Routing + Strict-Blood + bpython Selection + Vue/TS Graph + RSS Guidance.
+
+fn strict_zero_cpython48(base: T45) -> Result<(), str> needs { btest.shim.Shim, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let c = t45_case(base, "strict48")?
+    let sentinel = "${c.repo}/cpython_trap.hit"
+    let trap_bin = "${c.repo}/fake_python.sh"
+    t45_write(c, [
+        ("fake_python.sh", "#!/bin/sh\ntouch \"$sentinel\"\necho 'TRAP_CPYTHON_INVOKED' >&2\nexit 99\n"),
+        ("tests/test_need_c.py", "import ctypes\ndef test_c_call():\n    assert ctypes.CDLL(None) is not None\ndef test_ok():\n    assert 1 + 1 == 2\n"),
+        ("tests/conftest.py", "def pytest_generate_tests(metafunc):\n    pass\n"),
+    ])?
+    if btest.shim.Shim.fs_chmod(std.bytes.of_str(trap_bin).view_of(), 0o755u32) != 0 { return .Err("trap chmod") }
+    let env_vars: Vec<str> = ["BTEST_PYTHON=$trap_bin", "BTEST_PYTEST_BIN=$trap_bin"]
+    // 1. --engine embed --strict-blood must refuse up front with exit 2
+    if t45(c, e45(env_vars, ["pytest", "tests/test_need_c.py", "--engine", "embed", "--strict-blood"], 2, ["--strict-blood"]))? is .Err(m) {
+        return .Err("embed+strict: $m")
+    }
+    // 2. Non-ordered pytest --engine auto --strict-blood / --no-fallback without bpython AND with -k / -x must refuse fallback with 0 CPython spawns
+    let strict_cases: Vec<Vec<str>> = [
+        ["pytest", "tests/test_need_c.py", "--engine", "auto", "--strict-blood", "--bpython-bin", "/nonexistent/bpython", "--no-cache"],
+        ["pytest", "tests/test_need_c.py", "--engine", "auto", "--no-fallback", "--bpython-bin", "/nonexistent/bpython", "-k", "test_c_call", "-x", "--no-cache"],
+    ]
+    for extra_args in strict_cases {
+        if t45(c, e45(env_vars, extra_args, 1, ["refused fallback", "!TRAP_CPYTHON_INVOKED"]))? is .Err(m) {
+            return .Err("strict worker refusal: $m")
+        }
+        if std.sys.Fs.exists(sentinel)? {
+            return .Err("CRITICAL: stock pytest / CPython process was spawned under --strict-blood!")
+        }
+    }
+    .Ok(())
+}
+
+fn bpython_auto_and_selection48(base: T45) -> Result<(), str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if btest.engine.discover_bpython_bin("").is_none() {
+        return .Ok(())
+    }
+    let c = t45_case(base, "bp48")?
+    t45_write(c, [
+        ("tests/test_fast.py", "import json, unittest\nclass Fast(unittest.TestCase):\n    def test_j(self): self.assertEqual(json.loads('[1,2]'), [1, 2])\n"),
+        ("tests/test_gaps.py", """
+import array, bz2, contextvars, gzip, lzma, pickle, queue, struct, tarfile, threading, unittest, weakref, xml.etree.ElementTree as ET, zipfile, io
+
+class GapSuite(unittest.TestCase):
+    def test_stdlib_gaps(self):
+        obj = type('Box', (), {'v': 9})()
+        ref = weakref.ref(obj)
+        self.assertEqual(ref().v, 9)
+        self.assertEqual(pickle.loads(pickle.dumps({'k': [1, 2]})), {'k': [1, 2]})
+        self.assertEqual(array.array('H', [3, 4]).tolist(), [3, 4])
+        self.assertEqual(gzip.decompress(gzip.compress(b'hi', mtime=0)), b'hi')
+        self.assertEqual(bz2.decompress(bz2.compress(b'hi')), b'hi')
+        self.assertEqual(lzma.decompress(lzma.compress(b'hi')), b'hi')
+        self.assertEqual(struct.unpack('>HH', struct.pack('>HH', 7, 8)), (7, 8))
+        self.assertEqual(ET.fromstring('<a><b>ok</b></a>').findtext('b'), 'ok')
+        q = queue.Queue()
+        t = threading.Thread(target=lambda: q.put(42))
+        t.start(); t.join()
+        self.assertEqual(q.get(), 42)
+        cv = contextvars.ContextVar('c', default=5)
+        self.assertEqual(cv.get(), 5)
+        b = io.BytesIO()
+        with zipfile.ZipFile(b, 'w') as zf: zf.writestr('x', b'z')
+        self.assertEqual(zipfile.ZipFile(b).read('x'), b'z')
+        tb = io.BytesIO()
+        with tarfile.open(fileobj=tb, mode='w') as tf: tf.addfile(tarfile.TarInfo('m'))
+        tb.seek(0)
+        self.assertEqual(tarfile.open(fileobj=tb).getnames(), ['m'])
+"""),
+        ("tests/test_gap_red.py", "import pickle, unittest\nclass RedGap(unittest.TestCase):\n    def test_red(self): self.assertEqual(pickle.loads(pickle.dumps(1)), 2)\n"),
+        ("tests/test_lf_bp.py", """
+def test_lf_green():
+    assert True
+
+def test_lf_red():
+    assert 1 == 2
+"""),
+        ("tests/test_sel.py", """
+import pytest
+
+@pytest.mark.slow
+def test_login_slow():
+    assert False
+
+def test_login():
+    assert True
+
+@pytest.mark.parametrize('color', [pytest.param('violet', id='violet'), pytest.param('gold', id='gold')])
+def test_color(color):
+    assert color == 'gold'
+
+class TestUnselected:
+    def setup_class(self):
+        raise RuntimeError('unselected class must not run setup_class')
+    def test_boom(self):
+        assert False
+
+def test_fail_first():
+    assert 1 == 2
+
+def test_fail_second():
+    assert 3 == 4
+"""),
+    ])?
+    // 1. Pre-execution bpython routing in --engine auto: fast -> bpy, stdlib-gaps -> bpython, ZERO libpython!
+    if t45_all(c, [
+        s45(["run", "test_fast", "test_gaps", "--engine", "auto", "--plan", "--json"], 0, [r#""engine":"bpy""#, r#""engine":"bpython""#]),
+        s45(["run", "test_fast", "test_gaps", "--engine", "auto", "--json"], 0,
+            [r#""bpy_executed":1"#, r#""bpython_executed":1"#, r#""libpython_loaded":false"#, r#""tests_passed":2"#]),
+        // Warm cache hit on run 2
+        s45(["run", "test_fast", "test_gaps", "--engine", "auto"], 0, ["(from cache)", "pass=2"]),
+        // Red stdlib-gap test stays red in auto (0 false greens)
+        s45(["run", "test_gap_red", "--engine", "auto", "--no-cache"], 1, ["fail=1"]),
+        // Pytest auto pre-execution route to bpython (0 stock pytest)
+        s45(["pytest", "tests/test_gaps.py", "--engine", "auto", "--no-cache", "--json"], 0,
+            [r#""bpython_executed":1"#, r#""libpython_loaded":false"#, r#""tests_passed":1"#]),
+    ])? is .Err(m) { return .Err("auto bpython routing: $m") }
+
+    // 2. Full -k, -x, --lf, and parametrized node IDs in bpython worker harness
+    if t45_all(c, [
+        s45(["pytest", "tests/test_sel.py", "--engine", "bpython", "-k", "login and not slow"], 0, ["pass=1  fail=0"]),
+        s45(["pytest", "tests/test_sel.py", "--engine", "bpython", "-k", "no_such_test_name"], 5, ["no tests collected"]),
+        s45(["pytest", "tests/test_sel.py", "--engine", "bpython", "-k", "fail_first or fail_second", "-x"], 1, ["pass=0  fail=1  error=0"]),
+        s45(["pytest", "tests/test_sel.py::test_color[gold]", "--engine", "bpython"], 0, ["pass=1  fail=0"]),
+        s45(["pytest", "tests/test_sel.py::test_color[violet]", "--engine", "bpython"], 1, ["pass=0  fail=1"]),
+        // Record failure on test_lf_red (alongside passing test_lf_green), then --lf runs ONLY test_lf_red
+        s45(["pytest", "tests/test_lf_bp.py", "--engine", "bpython"], 1, ["pass=1  fail=1"]),
+        s45(["pytest", "tests/test_lf_bp.py", "--engine", "bpython", "--lf"], 1, ["pass=0  fail=1"]),
+    ])? is .Err(m) { return .Err("bpython selection: $m") }
+    .Ok(())
+}
+
+fn polyglot_vue_and_compact48(base: T45) -> Result<(), str> needs { btest.shim.Shim, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let c = t45_case(base, "vue48")?
+    let vitest_args_log = "${c.root}/vitest.args"
+    let vitest_bin = "node_modules/.bin/vitest"
+    let dom = "AssertionError: expected 'viewer' to be 'admin'\\n\\nExpected: \\\"admin\\\"\\nReceived: \\\"viewer\\\"\\n\\nIgnored nodes: comments, script, style\\n<body>\\n  <div id=\\\"app\\\">\\n"
+    for i in 0u64..500 { dom.push("    <div class=\\\"row-$i\\\"><span>Item $i</span></div>\\n") }
+    dom.push("  </div>\\n</body>\\n    at Object.getElementError (/repo/node_modules/@testing-library/dom/dist/config.js:37:19)\\n    at /repo/web/src/views/Admin.test.ts:42:17")
+    let fail_report = "{\"success\":false,\"testResults\":[{\"name\":\"web/src/views/Admin.test.ts\",\"status\":\"failed\",\"assertionResults\":[{\"fullName\":\"loads page\",\"status\":\"passed\",\"duration\":4},{\"fullName\":\"renders admin badge\",\"status\":\"failed\",\"duration\":9,\"failureMessages\":[\"$dom\"]},{\"fullName\":\"enables edit button\",\"status\":\"failed\",\"duration\":7,\"failureMessages\":[\"$dom\"]}]}]}"
+    t45_write(c, [
+        ("tests/test_backend.py", GREEN_CASE.clone()),
+        ("go.mod", "module example.com/poly\ngo 1.22\n"),
+        ("pkg/auth.go", "package pkg\nfunc Allow() bool { return true }\n"),
+        ("pkg/auth_test.go", "package pkg\nimport \"testing\"\nfunc TestAllow(t *testing.T) {}\n"),
+        ("web/package.json", "{\"name\":\"web\",\"devDependencies\":{\"vitest\":\"^2.0.0\"}}\n"),
+        ("web/tsconfig.json", "{\n  // alias config\n  \"compilerOptions\": { \"baseUrl\": \".\", \"paths\": { \"@/*\": [\"./src/*\"] } }\n}\n"),
+        ("web/vite.config.ts", "export default { resolve: { alias: { '~': path.resolve(__dirname, './src') } } }\n"),
+        ("web/src/api/accessLevel.ts", "export const canEdit = (role: string) => role === 'admin'\n"),
+        ("web/src/api/index.ts", "export * from './accessLevel'\n"),
+        ("web/src/components/Foo.vue", "<template><button>Edit</button></template>\n<script setup lang=\"ts\">\nimport { canEdit } from '@/api'\nexport const ok = canEdit('admin')\n</script>\n"),
+        ("web/src/views/Admin.test.ts", "import Foo from '~/components/Foo.vue'\nexport const t = Foo\n"),
+        ("web/src/views/Unrelated.test.ts", "import { describe } from 'vitest'\n"),
+        ("report.json", fail_report),
+        (vitest_bin.clone(), "#!/bin/sh\necho \"$$@\" > \"$vitest_args_log\"\nfor arg do\n    case \"$$arg\" in --outputFile=*) file=$${arg#*=} ;; esac\ndone\ncp report.json \"$$file\"\nexit 1\n"),
+    ])?
+    if btest.shim.Shim.fs_chmod(std.bytes.of_str("${c.repo}/$vitest_bin").view_of(), 0o755u32) != 0 { return .Err("vitest chmod") }
+    if !t45_git(c, ["."])? { return .Err("polyglot git commit") }
+
+    // 1. Polyglot discovery sees python, vitest, and go suites
+    if t45(c, s45(["discover", "--polyglot", "--json"], 0, [r#""kind":"python""#, r#""kind":"vitest""#, r#""kind":"go""#]))? is .Err(m) {
+        return .Err("polyglot discover: $m")
+    }
+
+    // 2. Modify web/src/api/accessLevel.ts -> traces Vue SFC + barrel + alias to Admin.test.ts ONLY
+    t45_write(c, [("web/src/api/accessLevel.ts", "export const canEdit = (role: string) => role === 'superadmin'\n")])?
+    if t45_all(c, [
+        s45(["affected", "--changed-from", "HEAD", "--explain"], 0, [
+            "web/src/views/Admin.test.ts",
+            "web/src/views/Admin.test.ts -> web/src/components/Foo.vue -> web/src/api/index.ts -> web/src/api/accessLevel.ts",
+            "Next: btest run --vitest --changed-from HEAD --compact",
+            "Explore deeper:",
+            "!Unrelated.test.ts",
+            "!test_backend.py",
+        ]),
+    ])? is .Err(m) { return .Err("vue affected: $m") }
+
+    // 3. Vitest --changed-from passes ONLY Admin.test.ts, and --compact bounds 500-line HTML dump + groups duplicate causes!
+    let v_cmd = s45(["run", "--vitest", "--changed-from", "HEAD", "--compact"], 1, [
+        "ran 1 of 1 requested modules",
+        "tests: pass=1  fail=2  error=0  skip=0",
+        "engine=vitest",
+        "x2 Admin.test.ts:42",
+        "Expected: \"admin\" | Received: \"viewer\"",
+        "renders admin badge",
+        "enables edit button",
+        "Next: btest run --vitest --compact",
+        "Explore deeper:",
+        "!row-499",
+    ])
+    match t45(c, v_cmd)? {
+        .Err(m) => return .Err("vitest compact: $m"),
+        .Ok(stdout) => if stdout.lines().len() != 3 { return .Err("vitest --compact stdout contract changed: $stdout") },
+    }
+    let vargs_opt: Option<str> = try std.sys.Fs.read_text(vitest_args_log)
+    let .Some(vargs) = vargs_opt else { return .Err("vitest.args missing") }
+    if !vargs.contains("web/src/views/Admin.test.ts") || vargs.contains("Unrelated.test.ts") {
+        return .Err("vitest --changed-from passed wrong targets: $vargs")
+    }
+
+    // 4. Modify pkg/auth.go -> Go affected test detected
+    t45_write(c, [("pkg/auth.go", "package pkg\nfunc Allow() bool { return false }\n")])?
+    if t45(c, s45(["affected", "--changed-from", "HEAD", "--files-only"], 0, ["pkg/auth_test.go", "web/src/views/Admin.test.ts", "!test_backend.py"]))? is .Err(m) {
+        return .Err("go affected: $m")
+    }
+    .Ok(())
+}
+
+fn pool_rss_auto_and_hint48(base: T45) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let c = t45_case(base, "rss48")?
+    t45_write(c, [
+        ("tests/test_ok.py", GREEN_CASE.clone()),
+        ("tests/test_hold.py", "import time, unittest\nclass Hold(unittest.TestCase):\n    def test_hold(self):\n        buf = bytearray(8 * 1024 * 1024)\n        time.sleep(0.8)\n        self.assertEqual(len(buf), 8 * 1024 * 1024)\n"),
+    ])?
+    if t45_all(c, [
+        s45(["run", "test_ok", "--plan", "--json"], 0, [r#""max_pool_rss_mb":500"#]),
+        s45(["run", "test_ok", "--plan", "--max-pool-rss-mb", "auto", "--json"], 0, [r#""max_pool_rss_mb":"#]),
+        s45(["pytest", "tests/test_ok.py", "--plan", "--max-pool-rss-mb=auto", "--json"], 0, [r#""max_pool_rss_mb":"#]),
+        s45(["run", "--max-pool-rss-mb", "bogus"], 2, ["or auto"]),
+        // Actionable 1-line RSS hint on real pool cap hit (exit 3)
+        s45(["run", "test_hold", "--engine", "embed", "--max-pool-rss-mb", "1", "--no-cache"], 3,
+            ["worker pool RSS", "exceeds --max-pool-rss-mb 1", "stopped workers", "rerun: btest run", "--max-pool-rss-mb 2048"]),
+    ])? is .Err(m) { return .Err("rss auto/hint: $m") }
+    match t45(c, e45(["BTEST_OFF=1", "BTEST_PYTEST_BIN=/bin/echo"], ["pytest", "tests", "--max-pool-rss-mb", "auto", "-x"], 0, []))? {
+        .Err(m) => return .Err(m),
+        .Ok(s) => if s.trim() != "tests -x" { return .Err("BTEST_OFF leaked --max-pool-rss-mb auto: $s") },
+    }
+    .Ok(())
+}
+
+fn run_torture_48(exe: str) -> Result<str, str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("btest-t48-")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let root = std.path.resolve(tmp.path())?
+    let base = T45 { exe: exe.clone(), root: root.clone(), repo: root.clone(), cache: "$root/cache" }
+    if strict_zero_cpython48(base)? is .Err(m) { return .Err(m) }
+    if bpython_auto_and_selection48(base)? is .Err(m) { return .Err(m) }
+    if polyglot_vue_and_compact48(base)? is .Err(m) { return .Err(m) }
+    if pool_rss_auto_and_hint48(base)? is .Err(m) { return .Err(m) }
+    .Ok("strict-blood 0-CPython, auto bpython routing, bpython -k/-x/--lf/node-ID, Vue/TS/Go polyglot affected, compact 500L HTML triage & --max-pool-rss-mb auto")
+}

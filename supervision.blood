@@ -180,6 +180,50 @@ test "fleet sample throttles auto and preserves hard RSS and clock failures" {
     assert fleet_sample(mut s, 501, 500, 1) == 3 && s.peak_kb == 501
 }
 
+/// Picks a clean retry ceiling (at least 2x observed peak or 2048 MiB when hitting the 500 MiB default).
+pub fn suggested_pool_rss_mb(observed_mb: u64, limit_mb: u64) -> u64 {
+    let want = std.num.max(observed_mb * 2, if limit_mb <= 500 { 2048u64 } else { limit_mb * 2 })
+    for step in [1024u64, 2048u64, 4096u64, 8192u64, 16384u64, 32768u64] {
+        if step >= want { return step }
+    }
+    want
+}
+
+/// Builds a copy-pasteable retry command with `--max-pool-rss-mb <suggested>`, redacting DB secrets.
+pub fn rss_rerun_command(args: Vec<str>, suggested_mb: u64) -> str {
+    let words: Vec<str> = ["btest"]
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--max-pool-rss-mb" {
+            i += 2
+            continue
+        }
+        if a.starts_with("--max-pool-rss-mb=") {
+            i += 1
+            continue
+        }
+        if (a == "--pg-dsn" || a == "--pg-url") && i + 1 < args.len() {
+            words.push(shell_word(a))
+            words.push("'<DSN>'")
+            i += 2
+            continue
+        }
+        words.push(shell_word(a))
+        i += 1
+    }
+    words.push("--max-pool-rss-mb")
+    words.push("$suggested_mb")
+    std.text.join(words, " ")
+}
+
+fn format_rss_refusal(args: Vec<str>, pool_rss_kb: u64, limit_mb: u64) -> str {
+    let observed_mb = (pool_rss_kb + 1023) / 1024
+    let suggested = suggested_pool_rss_mb(observed_mb, limit_mb)
+    let retry = rss_rerun_command(args, suggested)
+    "btest: worker pool RSS ${observed_mb} MiB (${pool_rss_kb} KiB) exceeds --max-pool-rss-mb ${limit_mb}; stopped workers to protect host RAM — rerun: $retry"
+}
+
 fn monitor_run(args: Vec<str>, state: std.sync.Mutex<btest.progress.State>, done: std.sync.WaitFlag)
     -> u8 needs { std.sys.Env, std.sys.Clock, btest.shim.Shim, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
     let start = std.sys.Clock.now()
@@ -209,7 +253,7 @@ fn monitor_run(args: Vec<str>, state: std.sync.Mutex<btest.progress.State>, done
         let code = state.with { mut s => fleet_sample(mut s, pool_rss_kb, limit, remaining) }
         if refusal == 0 && code == 3 {
             refusal = 3
-            std.sys.Stdio.eprintln("btest: worker pool RSS $pool_rss_kb KiB exceeds --max-pool-rss-mb ${pool_mb(args)}")
+            std.sys.Stdio.eprintln(format_rss_refusal(args, pool_rss_kb, limit / 1024))
         }
         if refusal == 0 { refusal = code }
         if refusal != 0 { stop_pool(pool) }
@@ -236,4 +280,13 @@ fn wait_for_load(args: Vec<str>) needs { btest.shim.Shim, std.sys.Env, std.sys.F
         if now >= end { break }
         std.sys.Clock.sleep(std.time.millis(std.num.min(100u64, (end - now) / 1000000 + 1).to_i64()))
     }
+}
+
+test "RSS refusal diagnostic names peak RSS, reason, and copy-paste retry command" {
+    assert suggested_pool_rss_mb(520, 500) == 2048
+    assert suggested_pool_rss_mb(1500, 500) == 4096
+    let msg = format_rss_refusal(["pytest", "tests", "--max-pool-rss-mb", "500", "--compact"], 614400, 500)
+    assert msg.contains("worker pool RSS 600 MiB (614400 KiB) exceeds --max-pool-rss-mb 500")
+    assert msg.contains("stopped workers")
+    assert msg.contains("rerun: btest pytest tests --compact --max-pool-rss-mb 2048")
 }
