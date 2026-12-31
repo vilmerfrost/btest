@@ -12,11 +12,18 @@ struct GoModInfo {
     module_path: str
 }
 
+struct RustWsDep {
+    alias: str
+    package: str
+    path: str
+}
+
 struct RustCrateInfo {
     dir: str
     name: str
     dep_names: Vec<str>
     dep_paths: Vec<str>
+    ws_deps: Vec<RustWsDep> = []
     is_workspace: bool
 }
 
@@ -262,10 +269,31 @@ fn extract_toml_inline_field(rhs: str, field: str) -> Option<str> {
     if read_js_string(rhs, q) is .Some((val, _)) { .Some(val.trim()) } else { .None }
 }
 
+fn cargo_ws_dep_table_name(section: str) -> Option<str> {
+    let prefix = "workspace.dependencies."
+    if !section.starts_with(prefix) { return .None }
+    let rest = section[prefix.len()..section.len()].trim()
+    let dep = rest.split(".")[0].trim().replace("\"", "").replace("'", "")
+    if dep.is_empty() { .None } else { .Some(dep) }
+}
+
+fn upsert_ws_dep(mut ws_deps: Vec<RustWsDep>, alias: str, pkg: str, path: str) {
+    if alias.is_empty() { return }
+    for i in 0u64..ws_deps.len() {
+        if ws_deps[i].alias == alias {
+            if !pkg.is_empty() { ws_deps[i].package = pkg.clone() }
+            if !path.is_empty() { ws_deps[i].path = path.clone() }
+            return
+        }
+    }
+    ws_deps.push(RustWsDep { alias: alias.clone(), package: pkg.clone(), path: path.clone() })
+}
+
 fn parse_cargo_toml(dir: str, raw: str) -> RustCrateInfo {
     let name = ""
     let dep_names: Vec<str> = []
     let dep_paths: Vec<str> = []
+    let ws_deps: Vec<RustWsDep> = []
     let is_workspace = false
     let section = ""
     for raw_line in raw.lines() {
@@ -278,12 +306,60 @@ fn parse_cargo_toml(dir: str, raw: str) -> RustCrateInfo {
             if cargo_dep_table_name(section) is .Some(tdep) {
                 if !dep_names.contains(tdep) { dep_names.push(tdep) }
             }
+            if cargo_ws_dep_table_name(section) is .Some(wdep) {
+                upsert_ws_dep(mut ws_deps, wdep, "", "")
+            }
             continue
         }
         if section == "package" && name.is_empty() && line.starts_with("name") {
             if (try line.find("=")) is .Ok(eq) {
                 let v = line[(eq + 1)..line.len()].trim().replace("\"", "").replace("'", "")
                 if !v.is_empty() { name = v }
+            }
+            continue
+        }
+        if cargo_ws_dep_table_name(section) is .Some(wdep) {
+            if (try line.find("=")) is .Ok(eq) {
+                let k = line[0..eq].trim().replace("\"", "").replace("'", "")
+                let rhs = line[(eq + 1)..line.len()].trim()
+                if k == "path" {
+                    if read_js_string(rhs, 0) is .Some((rel_p, _)) {
+                        upsert_ws_dep(mut ws_deps, wdep, "", join_rel(dir, rel_p))
+                    }
+                } else if k == "package" {
+                    if read_js_string(rhs, 0) is .Some((pkg_n, _)) {
+                        upsert_ws_dep(mut ws_deps, wdep, pkg_n.trim(), "")
+                    }
+                }
+            }
+            continue
+        }
+        if section == "workspace.dependencies" {
+            if (try line.find("=")) is .Ok(eq) {
+                let raw_key = line[0..eq].trim()
+                let rhs = line[(eq + 1)..line.len()].trim()
+                let (dep_key, sub_key) = if (try raw_key.find(".")) is .Ok(dp) {
+                    (raw_key[0..dp].trim().replace("\"", "").replace("'", ""),
+                     raw_key[(dp + 1)..raw_key.len()].trim().replace("\"", "").replace("'", ""))
+                } else {
+                    (raw_key.replace("\"", "").replace("'", ""), "")
+                }
+                if sub_key == "path" {
+                    if read_js_string(rhs, 0) is .Some((rel_p, _)) {
+                        upsert_ws_dep(mut ws_deps, dep_key, "", join_rel(dir, rel_p))
+                    }
+                } else if sub_key == "package" {
+                    if read_js_string(rhs, 0) is .Some((pkg_n, _)) {
+                        upsert_ws_dep(mut ws_deps, dep_key, pkg_n.trim(), "")
+                    }
+                } else {
+                    let wp = match extract_toml_inline_field(rhs, "path") {
+                        .Some(rel_p) => join_rel(dir, rel_p),
+                        .None => "",
+                    }
+                    let wpkg = extract_toml_inline_field(rhs, "package") ?? ""
+                    upsert_ws_dep(mut ws_deps, dep_key, wpkg, wp)
+                }
             }
             continue
         }
@@ -342,7 +418,7 @@ fn parse_cargo_toml(dir: str, raw: str) -> RustCrateInfo {
             }
         }
     }
-    RustCrateInfo { dir: dir.clone(), name, dep_names, dep_paths, is_workspace }
+    RustCrateInfo { dir: dir.clone(), name, dep_names, dep_paths, ws_deps, is_workspace }
 }
 
 fn find_enclosing_crate(path: str, crates: Vec<RustCrateInfo>) -> Option<u64> {
@@ -379,6 +455,28 @@ pub fn affected_rust_tests(repo: str, changed_paths: Set<str>) -> Vec<(str, str,
     for mf in manifests {
         let txt: Option<str> = try std.sys.Fs.read_text(std.path.join(repo, mf))
         crates.push(parse_cargo_toml(parent_rel(mf), txt ?? ""))
+    }
+
+    // Resolve renamed `[workspace.dependencies]` aliases (e.g. `kore = { path = "...", package = "my-core" }`)
+    // into every member crate that references them via `kore.workspace = true` or `[dependencies.kore]`.
+    for i in 0u64..crates.len() {
+        let extra_names: Vec<str> = []
+        let extra_paths: Vec<str> = []
+        for ws in crates {
+            if !ws.is_workspace || ws.ws_deps.is_empty() || !dir_encloses(ws.dir, crates[i].dir) { continue }
+            for wd in ws.ws_deps {
+                if crates[i].dep_names.contains(wd.alias) {
+                    if !wd.package.is_empty() && !crates[i].dep_names.contains(wd.package) && !extra_names.contains(wd.package) {
+                        extra_names.push(wd.package.clone())
+                    }
+                    if !wd.path.is_empty() && !crates[i].dep_paths.contains(wd.path) && !extra_paths.contains(wd.path) {
+                        extra_paths.push(wd.path.clone())
+                    }
+                }
+            }
+        }
+        for en in extra_names { crates[i].dep_names.push(en.clone()) }
+        for ep in extra_paths { crates[i].dep_paths.push(ep.clone()) }
     }
 
     let changed_crates = Map.new<u64, str>()
@@ -523,15 +621,18 @@ test "Go cross-package + nested go.mod and Rust inline cfg(test) + workspace cra
         std.sys.Fs.make_dir_all("$r/crates/app/src")?
         std.sys.Fs.make_dir_all("$r/crates/app/tests")?
         std.sys.Fs.make_dir_all("$r/crates/wsdep/tests")?
+        std.sys.Fs.make_dir_all("$r/crates/wsrename/tests")?
         std.sys.Fs.make_dir_all("$r/crates/tbl/tests")?
         std.sys.Fs.make_dir_all("$r/crates/other/src")?
-        std.sys.write_text("$r/Cargo.toml", "[workspace]\nmembers = [\"crates/core\", \"crates/app\", \"crates/wsdep\", \"crates/tbl\", \"crates/other\"]\n[workspace.dependencies]\nmy-core = { path = \"crates/core\" }\n")?
+        std.sys.write_text("$r/Cargo.toml", "[workspace]\nmembers = [\"crates/core\", \"crates/app\", \"crates/wsdep\", \"crates/wsrename\", \"crates/tbl\", \"crates/other\"]\n[workspace.dependencies]\nmy-core = { path = \"crates/core\" }\nkore = { path = \"crates/core\", package = \"my-core\" }\n")?
         std.sys.write_text("$r/crates/core/Cargo.toml", "[package]\nname = \"my-core\"\nversion = \"0.1.0\"\n")?
         std.sys.write_text("$r/crates/core/src/lib.rs", "pub fn val() -> i32 { 1 }\n#[cfg(test)]\nmod tests { #[test] fn ok() { assert_eq!(super::val(), 1); } }\n")?
         std.sys.write_text("$r/crates/app/Cargo.toml", "[package]\nname = \"my-app\"\nversion = \"0.1.0\"\n[dependencies]\nmy-core = { path = \"../core\" }\n")?
         std.sys.write_text("$r/crates/app/tests/integ.rs", "#[test] fn integ() {}\n")?
         std.sys.write_text("$r/crates/wsdep/Cargo.toml", "[package]\nname = \"my-wsdep\"\nversion = \"0.1.0\"\n[dependencies]\nmy-core.workspace = true\n")?
         std.sys.write_text("$r/crates/wsdep/tests/ws.rs", "#[test] fn ws() {}\n")?
+        std.sys.write_text("$r/crates/wsrename/Cargo.toml", "[package]\nname = \"my-wsrename\"\nversion = \"0.1.0\"\n[dependencies]\nkore.workspace = true\n")?
+        std.sys.write_text("$r/crates/wsrename/tests/renamed.rs", "#[test] fn renamed() {}\n")?
         std.sys.write_text("$r/crates/tbl/Cargo.toml", "[package]\nname = \"my-tbl\"\nversion = \"0.1.0\"\n[dependencies.my-core]\nworkspace = true\n")?
         std.sys.write_text("$r/crates/tbl/tests/tbl.rs", "#[test] fn tbl() {}\n")?
         std.sys.write_text("$r/crates/other/Cargo.toml", "[package]\nname = \"my-other\"\nversion = \"0.1.0\"\n")?
@@ -545,6 +646,7 @@ test "Go cross-package + nested go.mod and Rust inline cfg(test) + workspace cra
         assert rs_paths.contains("crates/core/src/lib.rs")
         assert rs_paths.contains("crates/app/tests/integ.rs")
         assert rs_paths.contains("crates/wsdep/tests/ws.rs")
+        assert rs_paths.contains("crates/wsrename/tests/renamed.rs")
         assert rs_paths.contains("crates/tbl/tests/tbl.rs")
         assert !rs_paths.contains("crates/other/src/lib.rs")
     }

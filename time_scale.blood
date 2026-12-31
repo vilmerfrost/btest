@@ -359,13 +359,11 @@ fn confirm_note(cmd: str, what: str, total: u64, green: u64, as_json: bool) need
     if !as_json { std.sys.Stdio.eprintln("$cmd: $total $what confirmed at 1x real time: $green pass, ${total - green} fail") }
 }
 
-/// Executes `cmd_run`'s phases (chaos / bpython / aot+bpy / embed / isolated) for `indices`.
-/// `site_dir` is empty in real time. Only processes of CPython and bpython are dilated.
-priv fn cmd_run_execute_phases(
+priv fn cmd_run_execute_one_pass(
     repo: str,
     cache_dir: str,
     units: Vec<WorkUnit>,
-    indices: Vec<u64>,
+    pending: Vec<u64>,
     requested_engine: btest.engine.EngineKind,
     active_engine: btest.engine.EngineKind,
     bpython_bin_opt: Option<str>,
@@ -374,8 +372,8 @@ priv fn cmd_run_execute_phases(
     strict_blood: bool,
     requested_jobs: u64,
     worker_opts: WorkerOpts,
-    scale: u64,
     site_dir: str,
+    env: std.sys.EnvMap,
     mut host_opt: Option<btest.py_embed.PythonHostInfo>,
     mut py_ver: str,
     mut worker_rss_sum: u64,
@@ -387,7 +385,7 @@ priv fn cmd_run_execute_phases(
     acc.embed_indices = []
     acc.isolated_indices = []
     acc.fallbacks = []
-    for idx in indices {
+    for idx in pending {
         let auto_mode = requested_engine == btest.engine.EngineKind.Auto && !strict_blood
             && active_engine != btest.engine.EngineKind.Bpython
         let auto_to_bpython = auto_mode && bpython_auto_ok
@@ -398,10 +396,6 @@ priv fn cmd_run_execute_phases(
         } else if !chaos.on && (active_engine == btest.engine.EngineKind.Embed || units[idx].filter.parts > 1 || auto_to_embed) {
             acc.embed_indices.push(idx)
         } else { remaining.push(idx) }
-    }
-    let real = std.sys.Env.snapshot()
-    let env = if site_dir.is_empty() { real } else {
-        try { make_time_scale_env(scale, site_dir)? } catch { std.Malformed { .. } => real }
     }
     if !remaining.is_empty() && chaos.on {
         cmd_run_chaos_phase(repo, units, remaining, chaos.runs, chaos.base_seed, chaos.replay, worker_opts.as_json, mut acc)?
@@ -448,7 +442,7 @@ priv fn cmd_run_execute_phases(
                 if acc.executed_map.get_view(idx) is .Some(r) && !r.ok { break true }
             } else { false }
             if !confirmed_red && !other_embed.is_empty() {
-                let ok_rest = provide { std.sys.Env.Fixed(move env) } {
+                let ok_rest = provide { std.sys.Env.Fixed(env.clone()) } {
                     cmd_run_embed_phase(
                         repo, acc.progress, units, other_embed, requested_jobs, worker_opts,
                         acc.bpy_executed + acc.bpython_executed, mut host_opt, mut py_ver, mut worker_rss_sum, mut acc.executed_map
@@ -466,12 +460,12 @@ priv fn cmd_run_execute_phases(
             }
             if !ok_embed { return false }
             if acc.out.slowest > 0 { for idx in acc.embed_indices { acc.engines.insert(idx, "embed") } }
-            provide { std.sys.Env.Fixed(move env) } {
+            provide { std.sys.Env.Fixed(env.clone()) } {
                 reconcile_bpython_red_confirmations(repo, cache_dir, units, acc.embed_indices, mut acc)?
             }
         }
     }
-    // A dilated run leaves these to the 1x pass.
+    // A dilated run leaves these and any `-x` overturns to the 1x pass.
     if !site_dir.is_empty() { return true }
     for uidx in acc.isolated_indices {
         used_embed_stage1 = true
@@ -483,6 +477,56 @@ priv fn cmd_run_execute_phases(
         btest.progress.module(acc.progress, res)
         if acc.out.slowest > 0 { acc.engines.insert(uidx, "embed") }
         acc.executed_map.insert(uidx, move res)
+    }
+    true
+}
+
+/// Executes `cmd_run`'s phases (chaos / bpython / aot+bpy / embed / isolated) for `indices`.
+/// `site_dir` is empty in real time. Only processes of CPython and bpython are dilated.
+priv fn cmd_run_execute_phases(
+    repo: str,
+    cache_dir: str,
+    units: Vec<WorkUnit>,
+    indices: Vec<u64>,
+    requested_engine: btest.engine.EngineKind,
+    active_engine: btest.engine.EngineKind,
+    bpython_bin_opt: Option<str>,
+    bpython_auto_ok: bool,
+    chaos: ChaosFlags,
+    strict_blood: bool,
+    requested_jobs: u64,
+    worker_opts: WorkerOpts,
+    scale: u64,
+    site_dir: str,
+    mut host_opt: Option<btest.py_embed.PythonHostInfo>,
+    mut py_ver: str,
+    mut worker_rss_sum: u64,
+    mut used_embed_stage1: bool,
+    mut acc: CmdRunExecAcc
+) -> bool needs { btest.progress.Live, btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let real = std.sys.Env.snapshot()
+    let env = if site_dir.is_empty() { real } else {
+        try { make_time_scale_env(scale, site_dir)? } catch { std.Malformed { .. } => real }
+    }
+    let pending = indices.clone()
+    while !pending.is_empty() {
+        let ok = cmd_run_execute_one_pass(
+            repo, cache_dir, units, pending, requested_engine, active_engine, bpython_bin_opt, bpython_auto_ok,
+            chaos, strict_blood, requested_jobs, worker_opts, site_dir, env,
+            mut host_opt, mut py_ver, mut worker_rss_sum, mut used_embed_stage1, mut acc
+        )?
+        if !ok { return false }
+        if strict_blood || !site_dir.is_empty() { break }
+        let confirmed_stop = for idx in pending {
+            if units[idx].filter.selection.exitfirst && acc.executed_map.get_view(idx) is .Some(r) && !r.ok { break true }
+        } else { false }
+        if confirmed_stop { break }
+        let next_pending: Vec<u64> = []
+        for idx in pending {
+            if !acc.executed_map.contains(idx) { next_pending.push(idx) }
+        }
+        if next_pending.is_empty() || next_pending.len() >= pending.len() { break }
+        pending = next_pending
     }
     true
 }

@@ -483,6 +483,170 @@ fn fe_recheck_and_rust_ws48(base: T45) -> Result<(), str> needs { std.sys.Fs, st
     .Ok(())
 }
 
+fn make_venv_stub48_no_pytest(root: str, name: str, py_ver: str) -> Result<str, str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let found_py = std.sys.Env.var("BTEST_PYTHON") ?? (std.sys.which("python3", .BinaryOnly) ?? "")
+    if found_py.is_empty() { return .Err("python3 not found on PATH") }
+    let real_py = found_py.clone()
+    let probe = std.sys.argv_command([found_py.clone(), "-c", "import sys; print(sys.executable)"])
+    probe.stdout = .Capture
+    probe.stderr = .Null
+    if (try std.sys.Process.run_status(probe)) is .Ok(out) {
+        let exe = out.stdout.trim()
+        if !exe.is_empty() && (std.sys.Fs.exists(exe) catch { std.sys.IoError { .. } => false }) {
+            real_py = exe
+        }
+    }
+    let py_home = std.path.parent(real_py) ?? "/usr/bin"
+    let vdir = "$root/$name"
+    std.sys.Fs.make_dir_all("$vdir/bin")?
+    std.sys.write_text("$vdir/pyvenv.cfg", "home = $py_home\nversion = $py_ver\n")?
+    let dst = "$vdir/bin/python"
+    std.sys.write_text(
+        dst,
+        "#!/bin/sh\nif [ \"$$1\" = \"-m\" ] && [ \"$$2\" = \"pytest\" ]; then echo 'No module named pytest' >&2; exit 1; fi\ncase \"$$2\" in *find_spec*'pytest'*) exit 1 ;; esac\nexec \"$real_py\" \"$$@\"\n"
+    )?
+    if btest.shim.Shim.fs_chmod(std.bytes.of_str(dst).view_of(), 0o755u32) != 0 {
+        return .Err("failed chmod $dst")
+    }
+    .Ok(dst)
+}
+
+fn b1_embed_confirmation48(base: T45) -> Result<(), str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if btest.engine.discover_bpython_bin("").is_none() {
+        return .Ok(())
+    }
+    let c = t45_case(base, "b1_48")?
+    let py312 = match make_venv_stub48(c.root, "v312_sp", "3.12.12")? { .Ok(p) => p, .Err(m) => return .Err(m) }
+    let py312_nosp = match make_venv_stub48_no_pytest(c.root, "v312_nosp", "3.12.12")? { .Ok(p) => p, .Err(m) => return .Err(m) }
+    let stop_hit = "${c.root}/b1_stop.hit"
+    t45_write(c, [
+        // B1.1: CPython-passing TestCase that fails in bpython (sys.getsizeof([]) == 56 vs 64)
+        ("tests/test_b1_size.py", "import pickle, sys, unittest\nclass Real(unittest.TestCase):\n    def test_size(self):\n        self.assertEqual(pickle.loads(pickle.dumps(1)), 1)\n        self.assertEqual(sys.getsizeof([]), 56)\n"),
+        // B1.2: setUpClass, setUpModule, module-level setup, and subTest bpython-only reds that pass in CPython embed
+        ("tests/test_b1_setup_cls.py", "import pickle, sys, unittest\nclass ClsSetup(unittest.TestCase):\n    @classmethod\n    def setUpClass(cls):\n        assert pickle.loads(pickle.dumps(1)) == 1\n        assert sys.getsizeof([]) == 56\n    def test_ok(self):\n        self.assertTrue(True)\n"),
+        ("tests/test_b1_setup_mod.py", "import pickle, sys, unittest\ndef setUpModule():\n    assert pickle.loads(pickle.dumps(1)) == 1\n    assert sys.getsizeof([]) == 56\nclass ModSetup(unittest.TestCase):\n    def test_ok(self):\n        self.assertTrue(True)\n"),
+        ("tests/test_b1_mod_import.py", "import pickle, sys, unittest\nassert pickle.loads(pickle.dumps(1)) == 1\nassert sys.getsizeof([]) == 56\nclass ImpOk(unittest.TestCase):\n    def test_ok(self):\n        self.assertTrue(True)\n"),
+        ("tests/test_b1_subtest.py", "import pickle, sys, unittest\nclass SubOk(unittest.TestCase):\n    def test_subs(self):\n        assert pickle.loads(pickle.dumps(1)) == 1\n        for i in range(3):\n            with self.subTest(i=i):\n                self.assertEqual(sys.getsizeof([]), 56)\n"),
+        // B1.3: Second bpython-preferring module that MUST run when test_b1_size is overturned under -x --jobs 1
+        ("tests/test_b1_second.py", "import pickle, unittest\nclass Second(unittest.TestCase):\n    def test_two(self):\n        self.assertEqual(pickle.loads(pickle.dumps(2)), 2)\n"),
+        // Genuine plain def red must STILL fail even without pytest!
+        ("tests/test_b1_plain_red.py", "import pickle\ndef test_plain_fail():\n    assert pickle.loads(pickle.dumps(1)) == 2\n"),
+        // Genuine TestCase red under -x --jobs 1 must still stop before canary
+        ("tests/test_b1_real_red.py", "import pickle, unittest\nclass Red(unittest.TestCase):\n    def test_fail(self):\n        self.assertEqual(pickle.loads(pickle.dumps(1)), 2)\n"),
+        ("tests/test_b1_canary.py", "import pickle, unittest\nclass Can(unittest.TestCase):\n    def test_c(self):\n        with open('$stop_hit', 'w') as f: f.write('HIT')\n        self.assertEqual(pickle.loads(pickle.dumps(1)), 1)\n"),
+    ])?
+
+    for py in [py312, py312_nosp.clone()] {
+        if t45_all(c, [
+            s45(["run", "--python", py.clone(), "test_b1_size", "--engine", "auto", "--no-cache"], 0, ["pass=1  fail=0"]),
+            s45(["run", "--python", py.clone(), "test_b1_setup_cls", "test_b1_setup_mod", "test_b1_mod_import", "test_b1_subtest", "--engine", "auto", "--no-cache"], 0, ["pass=4  fail=0  error=0"]),
+            s45(["run", "--python", py.clone(), "test_b1_plain_red", "--engine", "auto", "--no-cache"], 1, ["fail=1"]),
+            s45(["run", "--python", py.clone(), "test_b1_size", "test_b1_second", "--engine", "auto", "-x", "--jobs", "1", "--no-cache"], 0,
+                ["ran 2 of 2", "pass=2  fail=0  error=0", "!--strict-blood forbids the fallback"]),
+        ])? is .Err(m) { return .Err("B1 auto confirm ($py): $m") }
+    }
+    if t45(c, s45(["run", "--python", py312_nosp, "test_b1_real_red", "test_b1_canary", "--engine", "auto", "-x", "--jobs", "1", "--no-cache"], 1, ["fail=1"]))? is .Err(m) {
+        return .Err("B1 -x real red stop: $m")
+    }
+    if std.sys.Fs.exists(stop_hit)? {
+        return .Err("B1 -x --jobs 1 ran second module after confirmed red failure!")
+    }
+    .Ok(())
+}
+
+fn recheck2_b2_b3_p1_p2_48(base: T45) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    // B2 + B3 + P2: multi-package shared config/setup, 14 Vitest fallback patterns, renamed Rust workspace dep
+    let c = t45_case(base, "r2_fe_rs")?
+    t45_write(c, [
+        ("shared.setup.ts", "export const s = 1\n"),
+        ("vitest.shared.ts", "export default { test: { setupFiles: ['./shared.setup.ts'] } }\n"),
+        ("packages/a/package.json", "{\"name\":\"pkg-a\",\"imports\":{\"#env\":{\"browser\":\"./src/env.browser.ts\",\"node\":\"./src/env.node.ts\"}}}\n"),
+        ("packages/a/vitest.config.ts", "import shared from '../../vitest.shared'\nexport default { ...shared, test: { ...shared.test, environment: './env.ts', projects: ['./vitest.unit.config.ts'] } }\n"),
+        ("packages/a/vitest.unit.config.ts", "export default { test: { globals: true } }\n"),
+        ("packages/a/env.ts", "export default {}\n"),
+        ("packages/a/src/env.browser.ts", "export const env = 'browser'\n"),
+        ("packages/a/src/env.node.ts", "export const env = 'node'\n"),
+        ("packages/a/src/l/item.ts", "export const it = 1\n"),
+        ("packages/a/src/l/view.vue", "<template></template>\n<script setup>export const v = 1</script>\n"),
+        ("packages/a/src/k.ts", "export const k = 1\n"),
+        ("packages/a/src/__mocks__/k.ts", "export const k = 2\n"),
+        ("packages/a/src/q.sql", "SELECT 1;\n"),
+        ("packages/a/src/a.test.ts", "import { env } from '#env'\nimport { k } from './k'\nconst g = import.meta.glob<any>('./l/*.{ts,vue}')\nconst d = (n: string) => import('./l/' + n + '.ts')\nvi.mock('./k')\nexport const all = [env, k, g, d]\n"),
+        ("packages/b/package.json", "{\"name\":\"pkg-b\"}\n"),
+        ("packages/b/vitest.config.ts", "import shared from '../../vitest.shared'\nexport default shared\n"),
+        ("packages/b/src/b.test.ts", "import { k } from '../../a/src/k'\nexport const bk = k\n"),
+        ("packages/c/package.json", "{\"name\":\"pkg-c\"}\n"),
+        ("packages/c/vitest.config.ts", "const setupFiles = ['./src/s.ts']\nconst alias = { '@': './src' }\nexport default { resolve: { alias }, test: { setupFiles } }\n"),
+        ("packages/c/src/util.ts", "export const u = 1\n"),
+        ("packages/c/src/c.test.ts", "export const ct = 1\n"),
+        ("Cargo.toml", "[workspace]\nmembers = [\"crates/core\", \"crates/renamed\"]\n[workspace.dependencies]\nkore = { path = \"crates/core\", package = \"my-core\" }\n"),
+        ("crates/core/Cargo.toml", "[package]\nname = \"my-core\"\nversion = \"0.1.0\"\n"),
+        ("crates/core/src/lib.rs", "pub fn v() -> i32 { 1 }\n"),
+        ("crates/renamed/Cargo.toml", "[package]\nname = \"my-renamed\"\nversion = \"0.1.0\"\n[dependencies]\nkore.workspace = true\n"),
+        ("crates/renamed/tests/kore.rs", "#[test] fn k() {}\n"),
+    ])?
+    if !t45_git(c, ["."])? { return .Err("r2_fe_rs git commit") }
+
+    let checks: Vec<(str, Vec<str>)> = [
+        ("vitest.shared.ts", ["packages/a/src/a.test.ts", "packages/b/src/b.test.ts"]),
+        ("shared.setup.ts", ["packages/a/src/a.test.ts", "packages/b/src/b.test.ts"]),
+        ("packages/a/src/env.node.ts", ["packages/a/src/a.test.ts"]),
+        ("packages/a/src/l/item.ts", ["packages/a/src/a.test.ts"]),
+        ("packages/a/src/l/view.vue", ["packages/a/src/a.test.ts"]),
+        ("packages/a/src/__mocks__/k.ts", ["packages/a/src/a.test.ts"]),
+        ("packages/a/vitest.unit.config.ts", ["packages/a/src/a.test.ts"]),
+        ("packages/a/env.ts", ["packages/a/src/a.test.ts"]),
+        ("packages/a/src/q.sql", ["packages/a/src/a.test.ts"]),
+        ("packages/c/src/util.ts", ["packages/c/src/c.test.ts"]),
+        ("crates/core/src/lib.rs", ["crates/renamed/tests/kore.rs"]),
+    ]
+    for (path, want) in checks {
+        let _ = std.sys.Process.run_status(std.sys.argv_command(["git", "-C", c.repo.clone(), "checkout", "--", "."]))?
+        t45_write(c, [(path.clone(), "// edited\n")])?
+        if t45(c, s45(["affected", "--changed-from", "HEAD", "--files-only"], 0, want))? is .Err(m) {
+            return .Err("recheck2 $path: $m")
+        }
+    }
+    // B3: adding new k.js next to k.ts selects BOTH pkg-a and cross-pkg importer pkg-b
+    let _ = std.sys.Process.run_status(std.sys.argv_command(["git", "-C", c.repo.clone(), "checkout", "--", "."]))?
+    t45_write(c, [("packages/a/src/k.js", "export const k = 99\n")])?
+    if t45(c, s45(["affected", "--changed-from", "HEAD", "--files-only"], 0, ["packages/a/src/a.test.ts", "packages/b/src/b.test.ts"]))? is .Err(m) {
+        return .Err("recheck2 B3 sibling shadow k.js: $m")
+    }
+
+    // P1: Inverted Python external-file check — shutil.copytree, filecmp.dircmp, os.stat, getattr(os, 'list'+'dir') MUST fail while pure math test is skipped!
+    let cp1 = t45_case(base, "p1_py")?
+    t45_write(cp1, [
+        ("go.mod", "module example.com/p1\ngo 1.22\n"),
+        ("package.json", "{\"name\":\"p1\"}\n"),
+        ("lib/a.go", "package lib\n"),
+        ("lib/b.mjs", "export const b = 1\n"),
+        ("tests/test_pure_math.py", "import math, unittest\nclass Pure(unittest.TestCase):\n    def test_m(self): self.assertEqual(math.sqrt(16), 4.0)\n"),
+        ("tests/test_p1_copytree.py", "import shutil, tempfile, unittest\nclass C(unittest.TestCase):\n    def test_ct(self):\n        seen = []\n        with tempfile.TemporaryDirectory() as td:\n            shutil.copytree('lib', td + '/out', ignore=lambda d, names: seen.extend(names) or [])\n        self.assertEqual(len(seen), 2)\n"),
+        ("tests/test_p1_dircmp.py", "import filecmp, unittest\nclass D(unittest.TestCase):\n    def test_dc(self):\n        dc = filecmp.dircmp('lib', 'lib')\n        self.assertEqual(len(dc.common_files), 2)\n"),
+        ("tests/test_p1_stat.py", "import os, unittest\nclass S(unittest.TestCase):\n    def test_st(self):\n        self.assertFalse(os.path.exists('lib/new.go') or os.path.exists('lib/new.mjs'))\n        self.assertTrue(os.stat('lib').st_mode > 0)\n"),
+        ("tests/test_p1_getattr.py", "import os, unittest\nclass G(unittest.TestCase):\n    def test_ga(self):\n        fn = getattr(os, 'list' + 'dir')\n        self.assertEqual(len(fn('lib')), 2)\n"),
+    ])?
+    if !t45_git(cp1, ["."])? { return .Err("p1_py git commit") }
+    for added in ["lib/new.go", "lib/new.mjs"] {
+        t45_write(cp1, [(added.clone(), "// added\n")])?
+        if t45(cp1, s45(["affected", "--changed-from", "HEAD", "--files-only"], 0, [
+            "tests/test_p1_copytree.py",
+            "tests/test_p1_dircmp.py",
+            "tests/test_p1_stat.py",
+            "tests/test_p1_getattr.py",
+            "!tests/test_pure_math.py",
+        ]))? is .Err(m) {
+            return .Err("P1 affected ($added): $m")
+        }
+        if t45(cp1, s45(["run", "--changed-from", "HEAD", "--no-cache"], 1, ["pass=0  fail=4"]))? is .Err(m) {
+            return .Err("P1 run ($added): $m")
+        }
+        std.sys.Fs.remove("${cp1.repo}/$added")?
+    }
+    .Ok(())
+}
+
 fn run_torture_48(exe: str) -> Result<str, str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let tmp = std.r#test.TempDir.with_prefix("btest-t48-")?
     defer std.r#test.TempDir.close_quiet(move tmp)
@@ -490,9 +654,11 @@ fn run_torture_48(exe: str) -> Result<str, str> needs { btest.shim.Shim, std.sys
     let base = T45 { exe: exe.clone(), root: root.clone(), repo: root.clone(), cache: "$root/cache" }
     if strict_zero_cpython48(base)? is .Err(m) { return .Err(m) }
     if bpython_auto_and_selection48(base)? is .Err(m) { return .Err(m) }
+    if b1_embed_confirmation48(base)? is .Err(m) { return .Err(m) }
     if polyglot_vue_and_compact48(base)? is .Err(m) { return .Err(m) }
     if blockers_1_to_4_and_polyglot48(base)? is .Err(m) { return .Err(m) }
     if fe_recheck_and_rust_ws48(base)? is .Err(m) { return .Err(m) }
+    if recheck2_b2_b3_p1_p2_48(base)? is .Err(m) { return .Err(m) }
     if pool_rss_auto_and_hint48(base)? is .Err(m) { return .Err(m) }
-    .Ok("strict-blood 0-CPython, 3.12 parity bpython auto, >=16 parallel discover, -x confirm/stop, Blocker 1-9 & polyglot/DOM/DSN regressions")
+    .Ok("strict-blood 0-CPython, 3.12 parity bpython auto, B1-B3 & P1-P3 regressions, >=16 parallel discover, -x confirm/stop, polyglot/DOM/DSN")
 }

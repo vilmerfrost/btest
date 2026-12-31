@@ -2976,7 +2976,7 @@ fn cmd_run(args: Vec<str>) -> u8 needs { btest.progress.Live, std.sys.Clock, bte
         )?
     }
     if !phases_ok { return 1 }
-    let first_reason = if acc.fallbacks.is_empty() { "no engine returned a result" } else { "--strict-blood forbids the fallback (${acc.fallbacks[0].1})" }
+    let first_reason = if !strict_blood || acc.fallbacks.is_empty() { "no engine returned a result" } else { "--strict-blood forbids the fallback (${acc.fallbacks[0].1})" }
     let aborted = false
     if select.exitfirst {
         for idx in uncached_indices {
@@ -3939,30 +3939,91 @@ priv fn run_stock_pytest_one(
     btest.bpython_worker.run_cpython_pytest_one(repo, cache_dir, item, pg_url, no_conftest)
 }
 
-priv fn norm_test_id_for_reconcile(id: str) -> str {
-    let s = id.replace("::", ".")
-    if s.starts_with("tests.") { s = s[6..s.len()].clone() }
-    else if s.starts_with("tests/") { s = s[6..s.len()].clone() }
-    s
+priv fn strip_btest_mod_seg(seg: str) -> str {
+    if !seg.starts_with("_btest_mod_") { return seg.clone() }
+    let rest = seg[11..seg.len()].clone()
+    if (try rest.find("_")) is .Ok(p) && p + 1 < rest.len() {
+        return rest[(p + 1)..rest.len()].clone()
+    }
+    seg.clone()
 }
 
-/// True when `em` (`unittest` / `embed`) returned green while running fewer total tests than
-/// `bp_red` (`bpython`) OR failing to execute any test ID that failed/errored in `bp_red`.
+priv fn norm_test_id_for_reconcile(id: str, module_label: str) -> str {
+    let base = if (try id.find(" (")) is .Ok(p) { id[0..p].clone() } else { id.clone() }
+    let (head, bracket) = match try base.find("[") {
+        .Ok(bp) => (base[0..bp].clone(), base[bp..base.len()].clone()),
+        .Err(_) => (base, ""),
+    }
+    let s = head.replace("::", ".").replace("/", ".")
+    if s.starts_with("tests.") { s = s[6..s.len()].clone() }
+    let mod_parts = module_label.split("::")[0].replace("/", ".").split(".")
+    let mod_stem = if mod_parts.is_empty() { "" } else { mod_parts[mod_parts.len() - 1].clone() }
+    if mod_stem.ends_with(".py") { mod_stem = mod_stem[0..(mod_stem.len() - 3)].clone() }
+    let segs: Vec<str> = []
+    for raw_seg in s.split(".") {
+        if raw_seg.is_empty() { continue }
+        let seg = strip_btest_mod_seg(raw_seg)
+        if !segs.is_empty() && segs[segs.len() - 1] == seg && !mod_stem.is_empty() && seg == mod_stem {
+            continue
+        }
+        segs.push(seg)
+    }
+    if !mod_stem.is_empty() && segs.len() >= 2 {
+        let found_stem: Option<u64> = .None
+        for i in 0u64..segs.len() {
+            if segs[i] == mod_stem { found_stem = .Some(i); break }
+        }
+        if found_stem is .Some(si) && si > 0 {
+            let trimmed: Vec<str> = []
+            for i in si..segs.len() { trimmed.push(segs[i].clone()) }
+            segs = trimmed
+        }
+    }
+    "${std.text.join(segs, ".")}$bracket"
+}
+
+priv fn is_unittest_lifecycle_or_module_id(id: str, module_label: str) -> bool {
+    if id.is_empty() || id == module_label || id.ends_with(".py") { return true }
+    id.contains("setUpClass") || id.contains("tearDownClass")
+        || id.contains("setUpModule") || id.contains("tearDownModule")
+        || id.contains("setup_class") || id.contains("teardown_class")
+        || id.contains("setup_module") || id.contains("teardown_module")
+        || id.ends_with(" teardown") || id.ends_with("::teardown")
+        || id.contains("::pytest_")
+}
+
+priv fn file_has_uncollected_plain_tests(src: str) -> bool {
+    for line in src.lines() {
+        if line.starts_with("def test") || line.starts_with("async def test") {
+            return true
+        }
+        if line.starts_with("class Test") && !line.contains("TestCase") {
+            return true
+        }
+    }
+    false
+}
+
+/// True when `em` (`unittest` / `embed`) returned green while running 0 tests OR failing to execute
+/// a plain test (outside `unittest.TestCase`) that failed/errored in `bp_red` (`bpython`).
+/// Unittest-only failures (`TestCase`, `setUpClass`, `setUpModule`, `subTest`, or module import/setup)
+/// are cleared when CPython `embed` passes cleanly with `tests_run > 0`.
 pub fn embed_missed_bpython_failure(
     em: btest.py_embed.ModuleRunResult,
     bp_red: btest.py_embed.ModuleRunResult
 ) -> bool {
     if !em.ok { return false }
     let em_total = em.passed + em.failed + em.errors + em.skipped
-    let bp_total = bp_red.passed + bp_red.failed + bp_red.errors + bp_red.skipped
-    if em_total == 0 || em_total < bp_total { return true }
+    if em_total == 0 { return true }
+    let mod_lbl = if !bp_red.module.is_empty() { bp_red.module.clone() } else { em.module.clone() }
     let em_ids = Set.new<str>()
     for tc in em.tests {
-        let _ = em_ids.insert(norm_test_id_for_reconcile(tc.id))
+        let _ = em_ids.insert(norm_test_id_for_reconcile(tc.id, mod_lbl))
     }
     for tc in bp_red.tests {
         if tc.status == "fail" || tc.status == "error" {
-            if !em_ids.contains(norm_test_id_for_reconcile(tc.id)) { return true }
+            if is_unittest_lifecycle_or_module_id(tc.id, mod_lbl) { continue }
+            if !em_ids.contains(norm_test_id_for_reconcile(tc.id, mod_lbl)) { return true }
         }
     }
     false
@@ -3982,11 +4043,27 @@ priv fn reconcile_bpython_red_confirmations(
     let has_sp = stock_pytest_works()
     for uidx in indices {
         let .Some(bp_red) = acc.prior_red.remove(uidx) else { continue }
-        let missed = if acc.executed_map.get_view(uidx) is .Some(em) {
-            embed_missed_bpython_failure(em, bp_red)
-        } else { false }
-        if !missed { continue }
         let u = units[uidx]
+        let needs_confirm = if acc.executed_map.get_view(uidx) is .Some(em) {
+            if !em.ok {
+                false
+            } else if embed_missed_bpython_failure(em, bp_red) {
+                true
+            } else {
+                let mod_lvl_fail = for tc in bp_red.tests {
+                    if (tc.status == "fail" || tc.status == "error") && is_unittest_lifecycle_or_module_id(tc.id, bp_red.module) {
+                        break true
+                    }
+                } else { false }
+                if mod_lvl_fail {
+                    let src: Option<str> = try std.sys.Fs.read_text(u.full_path)
+                    file_has_uncollected_plain_tests(src ?? "")
+                } else {
+                    false
+                }
+            }
+        } else { false }
+        if !needs_confirm { continue }
         let pt_item = btest.stock_pytest.Item {
             selection: u.filter.selection.clone(),
             orig_idx: uidx,
@@ -3997,7 +4074,8 @@ priv fn reconcile_bpython_red_confirmations(
             deps: u.deps.clone(),
         }
         let confirmed = run_stock_pytest_one(repo, cache_dir, pt_item, "", false, has_sp)?
-        let final_res = if !confirmed.ok || !embed_missed_bpython_failure(confirmed, bp_red) {
+        let conf_total = confirmed.passed + confirmed.failed + confirmed.errors + confirmed.skipped
+        let final_res = if !confirmed.ok || conf_total > 0 {
             confirmed
         } else {
             bp_red
@@ -5586,6 +5664,33 @@ test "embed_missed_bpython_failure catches 0-test, mixed TestCase+def, and -x mi
     let bp_quirk = bp_x.clone()
     bp_quirk.tests = [btest.py_embed.TestCaseOutcome { id: "test_mixed::OkSuite::test_ok", status: "fail", duration_us: 5, detail: "quirk" }]
     assert !embed_missed_bpython_failure(em_only_tc, bp_quirk)
+
+    // B1: Duplicated module prefix, subTest, setUpClass, setUpModule, and module import errors are cleared by green embed
+    let bp_dup = bp_x.clone()
+    bp_dup.tests = [btest.py_embed.TestCaseOutcome { id: "test_mixed::test_mixed::OkSuite::test_ok", status: "fail", duration_us: 5, detail: "56 != 64" }]
+    assert !embed_missed_bpython_failure(em_only_tc, bp_dup)
+
+    let bp_sub = bp_x.clone()
+    bp_sub.failed = 2
+    bp_sub.tests = [
+        btest.py_embed.TestCaseOutcome { id: "test_mixed::OkSuite::test_ok (i=0)", status: "fail", duration_us: 5, detail: "sub0" },
+        btest.py_embed.TestCaseOutcome { id: "test_mixed::OkSuite::test_ok (i=1)", status: "fail", duration_us: 5, detail: "sub1" },
+    ]
+    assert !embed_missed_bpython_failure(em_only_tc, bp_sub)
+
+    for lifecycle_id in ["setUpClass (test_mixed.OkSuite)", "test_mixed::setUpClass (test_mixed.OkSuite)", "setUpModule (test_mixed)", "/tmp/r/tests/test_mixed.py"] {
+        let bp_lc = bp_x.clone()
+        bp_lc.failed = 0
+        bp_lc.errors = 1
+        bp_lc.tests = [btest.py_embed.TestCaseOutcome { id: lifecycle_id.clone(), status: "error", duration_us: 5, detail: "bpython quirk" }]
+        assert !embed_missed_bpython_failure(em_only_tc, bp_lc)
+    }
+
+    // 0-test embed must NEVER clear a bpython red
+    let em_zero = em_only_tc.clone()
+    em_zero.passed = 0
+    em_zero.tests = []
+    assert embed_missed_bpython_failure(em_zero, bp_quirk)
 }
 
 test "telemetry uses only known command labels" {

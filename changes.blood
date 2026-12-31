@@ -81,17 +81,55 @@ fn has_enclosing_marker(repo: str, rel: str, markers: Vec<str>) -> bool needs { 
 pub fn is_polyglot_code_input(path: str) -> bool {
     path.ends_with(".mjs") || path.ends_with(".cjs") || path.ends_with(".js")
         || path.ends_with(".jsx") || path.ends_with(".mts") || path.ends_with(".cts")
+        || path.ends_with(".ts") || path.ends_with(".tsx") || path.ends_with(".vue")
         || path.ends_with(".go") || path.ends_with(".rs")
 }
 
-pub fn may_run_or_read_external_code(f: LocalPyFile) -> bool {
-    if f.uses_subprocess { return true }
-    for ident in ["subprocess", "popen", "system", "Popen", "glob", "rglob", "iglob",
-                  "iterdir", "scandir", "listdir", "walk", "fwalk", "open", "read_text", "read_bytes",
-                  "execv", "execve", "spawn", "spawnv"] {
-        if f.symbols.all_idents.contains(ident) { return true }
+fn is_pure_in_memory_py_module(root: str) -> bool {
+    for m in [
+        "unittest", "pytest", "math", "cmath", "decimal", "fractions", "numbers",
+        "random", "statistics", "collections", "itertools", "functools", "operator",
+        "heapq", "bisect", "array", "copy", "types", "typing", "typing_extensions",
+        "dataclasses", "enum", "abc", "contextlib", "re", "string", "textwrap",
+        "difflib", "unicodedata", "struct", "json", "csv", "base64", "binascii",
+        "hashlib", "hmac", "secrets", "uuid", "html", "urllib", "datetime",
+        "calendar", "time", "zoneinfo", "pprint", "reprlib", "graphlib", "weakref",
+        "queue", "__future__", "warnings", "traceback", "keyword", "token", "ast",
+        "dis", "codecs", "zlib", "gzip", "bz2", "lzma",
+    ] {
+        if root == m { return true }
     }
     false
+}
+
+/// Inverted external-file/OS/process/reflection check: only returns `true` when `f` is statically
+/// proven pure in-memory Python (no filesystem/OS/process/dynamic-reflection imports or references).
+pub fn is_provably_pure_py_file(f: LocalPyFile, graph: DepGraph) -> bool {
+    if f.uses_subprocess || f.symbols.has_dynamic_access { return false }
+    for imp in f.imports {
+        let root = imp.split(".")[0].clone()
+        if is_pure_in_memory_py_module(root) { continue }
+        if graph.by_module.contains(imp) || graph.by_module.contains(root) { continue }
+        return false
+    }
+    for bad in [
+        "os", "posix", "nt", "sys", "pathlib", "Path", "shutil", "subprocess",
+        "filecmp", "glob", "fnmatch", "io", "open", "tempfile", "stat",
+        "importlib", "runpy", "pkgutil", "ctypes", "cffi", "socket", "sqlite3",
+        "getattr", "setattr", "delattr", "__import__", "exec", "eval", "compile",
+        "globals", "locals", "vars", "builtins", "__builtins__", "__file__",
+        "tmp_path", "tmpdir", "tmp_path_factory", "pytester", "testdir",
+        "popen", "system", "Popen", "rglob", "iglob", "iterdir", "scandir",
+        "listdir", "walk", "fwalk", "read_text", "read_bytes", "execv", "execve",
+        "spawn", "spawnv",
+    ] {
+        if f.symbols.all_idents.contains(bad) { return false }
+    }
+    true
+}
+
+pub fn may_run_or_read_external_code(f: LocalPyFile, graph: DepGraph) -> bool {
+    !is_provably_pure_py_file(f, graph)
 }
 
 /// `complete` goes on after `fallback_full`, so that `btest affected` can still explain the Python files.
@@ -190,7 +228,7 @@ pub fn impacted(change: Changes, graph: DepGraph, path: str, selftest: bool) -> 
             for d in deps {
                 if graph.files.get_view(d.path) is .Some(f) {
                     if f.symbols.all_idents.contains(name.split(".")[0]) { return true }
-                    if poly_code && may_run_or_read_external_code(f) { return true }
+                    if poly_code && may_run_or_read_external_code(f, graph) { return true }
                 }
             }
         }
@@ -216,4 +254,32 @@ pub fn impacted(change: Changes, graph: DepGraph, path: str, selftest: bool) -> 
         return false
     }
     false
+}
+
+test "inverted external-file check skips pure Python tests and catches shutil/filecmp/os.stat/getattr" {
+    let empty_graph = DepGraph {
+        repo: ".",
+        files: Map.new<str, LocalPyFile>(),
+        by_module: Map.new<str, Vec<str>>(),
+        runtime_files: [],
+        runtime_file_sha256: Map.new<str, str>(),
+        runtime_inputs_hash: 0,
+        runtime_inputs_sha256: "",
+        sources_sha256: "",
+    }
+    let pure_src = "import unittest, math\nclass T(unittest.TestCase):\n    def test_m(self):\n        self.assertEqual(math.sqrt(9), 3.0)\n"
+    let pure_f = parse_source("tests/test_pure.py", std.bytes.of_str(pure_src).view_of())
+    assert is_provably_pure_py_file(pure_f, empty_graph)
+    assert !may_run_or_read_external_code(pure_f, empty_graph)
+
+    for impure_src in [
+        "import shutil, unittest\nclass T(unittest.TestCase):\n    def test_s(self): shutil.copytree('a', 'b')\n",
+        "import filecmp, unittest\nclass T(unittest.TestCase):\n    def test_f(self): filecmp.dircmp('a', 'b')\n",
+        "import os, unittest\nclass T(unittest.TestCase):\n    def test_o(self): os.stat('lib')\n",
+        "import os, unittest\nclass T(unittest.TestCase):\n    def test_g(self): getattr(os, 'list' + 'dir')('lib')\n",
+    ] {
+        let f = parse_source("tests/test_impure.py", std.bytes.of_str(impure_src).view_of())
+        assert !is_provably_pure_py_file(f, empty_graph)
+        assert may_run_or_read_external_code(f, empty_graph)
+    }
 }
