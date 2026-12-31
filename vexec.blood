@@ -53,29 +53,87 @@ def _load_suite(name):
 pub fn select_source() -> str {
     let out = loader_source()
     out.push(r##"
-def _marks(owner):
+def _own_dict(obj):
+    if isinstance(obj, type):
+        return type.__dict__["__dict__"].__get__(obj)
     try:
-        marks = vars(owner).get("pytestmark", ())
-    except TypeError:
+        return object.__getattribute__(obj, "__dict__")
+    except AttributeError:
+        return None
+
+def _static_attr(obj, attr):
+    import inspect
+    try:
+        return inspect.getattr_static(obj, attr, None)
+    except Exception:
+        return None
+
+def _marks(owner):
+    d = _own_dict(owner)
+    if d is None or not hasattr(d, "get"):
         return []
+    marks = d.get("pytestmark", ())
     marks = marks if isinstance(marks, (list, tuple)) else (marks,)
-    return [getattr(getattr(m, "mark", m), "name", "") for m in marks]
+    out = []
+    for m in marks:
+        try:
+            inner = getattr(m, "mark", m)
+            nm = getattr(inner, "name", "")
+            if isinstance(nm, str):
+                out.append(nm)
+        except Exception:
+            pass
+    return out
 
 def _is_pytest_fixture_obj(val):
-    if (getattr(val, "_pytestfixturefunction", None) is not None
-            or getattr(val, "_fixture_function_marker", None) is not None
-            or getattr(val, "_btest_fixture", None) is not None):
+    if (_static_attr(val, "_pytestfixturefunction") is not None
+            or _static_attr(val, "_fixture_function_marker") is not None
+            or _static_attr(val, "_btest_fixture") is not None):
         return True
-    if isinstance(val, (classmethod, staticmethod)):
-        fn = getattr(val, "__func__", None)
-        if fn is not None and (getattr(fn, "_pytestfixturefunction", None) is not None
-                or getattr(fn, "_fixture_function_marker", None) is not None
-                or getattr(fn, "_btest_fixture", None) is not None):
-            return True
+    if isinstance(val, classmethod):
+        fn = classmethod.__func__.__get__(val)
+    elif isinstance(val, staticmethod):
+        fn = staticmethod.__func__.__get__(val)
+    else:
+        fn = None
+    if fn is not None and (_static_attr(fn, "_pytestfixturefunction") is not None
+            or _static_attr(fn, "_fixture_function_marker") is not None
+            or _static_attr(fn, "_btest_fixture") is not None):
+        return True
     return False
 
 def _is_missing_pytest_exc(exc):
-    return isinstance(exc, ModuleNotFoundError) and (getattr(exc, "name", "") or "").split(".")[0] == "pytest"
+    seen = set()
+    todo = [exc]
+    while todo:
+        cur = todo.pop()
+        if not isinstance(cur, BaseException) or id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        if isinstance(cur, ImportError):
+            try:
+                name = ImportError.name.__get__(cur)
+            except Exception:
+                name = None
+            if isinstance(name, str) and name.split(".")[0] == "pytest":
+                return True
+            try:
+                msg = str(cur)
+            except Exception:
+                msg = ""
+            if ("No module named 'pytest'" in msg
+                    or "No module named 'pytest." in msg
+                    or 'No module named "pytest"' in msg
+                    or 'No module named "pytest.' in msg):
+                return True
+        for attr in ("__cause__", "__context__"):
+            try:
+                nxt = getattr(BaseException, attr).__get__(cur)
+            except Exception:
+                nxt = None
+            if isinstance(nxt, BaseException) and id(nxt) not in seen:
+                todo.append(nxt)
+    return False
 
 def _suite_uses_pytest_fixtures(suite, mod_name):
     import sys
@@ -87,9 +145,11 @@ def _suite_uses_pytest_fixtures(suite, mod_name):
         seen_mods.add(id(m))
         if "usefixtures" in _marks(m):
             return True
-        for val in list(vars(m).values()):
-            if _is_pytest_fixture_obj(val):
-                return True
+        md = _own_dict(m)
+        if md is not None:
+            for val in list(md.values()):
+                if _is_pytest_fixture_obj(val):
+                    return True
         return False
     def _check_cls(cls):
         if cls in seen_cls:
@@ -102,10 +162,18 @@ def _suite_uses_pytest_fixtures(suite, mod_name):
                 continue
             if "usefixtures" in _marks(base):
                 return True
-            for val in list(vars(base).values()):
+            bd = _own_dict(base)
+            if bd is None:
+                continue
+            for val in list(bd.values()):
                 if _is_pytest_fixture_obj(val):
                     return True
-                fn = getattr(val, "__func__", val)
+                if isinstance(val, classmethod):
+                    fn = classmethod.__func__.__get__(val)
+                elif isinstance(val, staticmethod):
+                    fn = staticmethod.__func__.__get__(val)
+                else:
+                    fn = val
                 if "usefixtures" in _marks(fn):
                     return True
         return False
@@ -115,7 +183,7 @@ def _suite_uses_pytest_fixtures(suite, mod_name):
                 if _walk(t):
                     return True
             elif type(t).__module__ == "unittest.loader":
-                if _is_missing_pytest_exc(getattr(t, "_exception", None)):
+                if _is_missing_pytest_exc(_static_attr(t, "_exception")):
                     return True
             elif _check_cls(type(t)):
                 return True
@@ -241,11 +309,13 @@ def _has_class_fixture(cls):
     return False
 
 def _module_shares_state(mod):
-    stores = {k for k, v in vars(mod).items() if not k.startswith("__") and _is_store(v)}
-    for val in list(vars(mod).values()):
-        if getattr(val, "__module__", None) != mod.__name__:
+    md = _own_dict(mod) or {}
+    stores = {k for k, v in md.items() if not k.startswith("__") and _is_store(v)}
+    for val in list(md.values()):
+        if _static_attr(val, "__module__") != mod.__name__:
             continue
-        for part in list(vars(val).values()) if isinstance(val, type) else [val]:
+        vd = _own_dict(val) if isinstance(val, type) else None
+        for part in list(vd.values()) if vd is not None else [val]:
             if any(_changes(code, stores, frozenset()) for code in _codes(part) if set(code.co_names) & stores or _sets_global(code)):
                 return True
     return False
