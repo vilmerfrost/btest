@@ -2562,27 +2562,269 @@ fn check_pytest_plugins_unsupported(src: str) -> Result<(), VmErr> {
     .Ok(())
 }
 
-fn strip_toml_line_comment(line: str) -> str {
-    let bytes = std.bytes.of_str(line)
-    let v = bytes.view_of()
-    let in_dq = false
-    let in_sq = false
-    let i: u64 = 0
-    while i < v.len() {
-        let b = v[i]
-        if in_dq {
-            if b == '\\' { i += 2; continue }
-            if b == '"' { in_dq = false }
-        } else if in_sq {
-            if b == '\'' { in_sq = false }
-        } else {
-            if b == '"' { in_dq = true }
-            else if b == '\'' { in_sq = true }
-            else if b == '#' { return line[0..i].clone() }
-        }
-        i += 1
+fn uf_toml_is_bare_key_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+fn uf_toml_hex_digit(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' { return .Some((b - '0').to_u32()) }
+    if b >= 'a' && b <= 'f' { return .Some((b - 'a' + 10).to_u32()) }
+    if b >= 'A' && b <= 'F' { return .Some((b - 'A' + 10).to_u32()) }
+    .None
+}
+
+fn uf_toml_skip_ws(v: [u8], mut pos: u64) {
+    while pos < v.len() && (v[pos] == ' ' || v[pos] == '\t') {
+        pos += 1
     }
-    line.clone()
+}
+
+fn uf_toml_skip_ws_nl_comments(v: [u8], mut pos: u64) {
+    while pos < v.len() {
+        let b = v[pos]
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            pos += 1
+        } else if b == '#' {
+            while pos < v.len() && v[pos] != '\n' { pos += 1 }
+        } else {
+            break
+        }
+    }
+}
+
+fn uf_toml_push_codepoint(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7Fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push_byte((0xC0u32 | (cp >> 6)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        out.push_byte((0xE0u32 | (cp >> 12)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0x10FFFFu32 {
+        out.push_byte((0xF0u32 | (cp >> 18)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+fn uf_toml_parse_basic_escape(v: [u8], mut pos: u64, mut out: std.bytes.Bytes, multiline: bool) {
+    if pos >= v.len() { return () }
+    let e = v[pos]
+    pos += 1
+    if e == '"' || e == '\\' { out.push_byte(e) }
+    else if e == 'n' { out.push_byte('\n') }
+    else if e == 'r' { out.push_byte('\r') }
+    else if e == 't' { out.push_byte('\t') }
+    else if e == 'b' { out.push_byte(8u8) }
+    else if e == 'f' { out.push_byte(12u8) }
+    else if e == 'u' || e == 'U' {
+        let digits: u64 = if e == 'u' { 4 } else { 8 }
+        if pos + digits <= v.len() {
+            let cp: u32 = 0
+            let ok = for k in 0u64..digits {
+                if uf_toml_hex_digit(v[pos + k]) is .Some(d) {
+                    cp = (cp << 4) | d
+                } else {
+                    break false
+                }
+            } else { true }
+            if ok {
+                pos += digits
+                uf_toml_push_codepoint(mut out, cp)
+            }
+        }
+    } else if multiline && (e == ' ' || e == '\t' || e == '\r' || e == '\n') {
+        while pos < v.len() && (v[pos] == ' ' || v[pos] == '\t' || v[pos] == '\r' || v[pos] == '\n') {
+            pos += 1
+        }
+    } else {
+        out.push_byte(e)
+    }
+}
+
+fn uf_toml_parse_string(v: [u8], mut pos: u64, allow_multiline: bool) -> Option<str> {
+    if pos >= v.len() { return .None }
+    let q = v[pos]
+    if q != '"' && q != '\'' { return .None }
+    let is_ml = allow_multiline && pos + 2 < v.len() && v[pos + 1] == q && v[pos + 2] == q
+    let out = std.bytes.Bytes.new()
+    if is_ml {
+        pos += 3
+        if pos < v.len() && v[pos] == '\r' { pos += 1 }
+        if pos < v.len() && v[pos] == '\n' { pos += 1 }
+        while pos < v.len() {
+            if v[pos] == q && pos + 2 < v.len() && v[pos + 1] == q && v[pos + 2] == q {
+                pos += 3
+                let extra: u64 = 0
+                while extra < 2 && pos < v.len() && v[pos] == q {
+                    out.push_byte(q)
+                    pos += 1
+                    extra += 1
+                }
+                let s: Option<str> = try out.to_str()
+                return .Some(s ?? "")
+            }
+            if q == '"' && v[pos] == '\\' {
+                pos += 1
+                uf_toml_parse_basic_escape(v, mut pos, mut out, true)
+                continue
+            }
+            out.push_byte(v[pos])
+            pos += 1
+        }
+        let s: Option<str> = try out.to_str()
+        return .Some(s ?? "")
+    }
+    pos += 1
+    while pos < v.len() {
+        let b = v[pos]
+        if b == q {
+            pos += 1
+            let s: Option<str> = try out.to_str()
+            return .Some(s ?? "")
+        }
+        if b == '\n' || b == '\r' { break }
+        if q == '"' && b == '\\' {
+            pos += 1
+            uf_toml_parse_basic_escape(v, mut pos, mut out, false)
+            continue
+        }
+        out.push_byte(b)
+        pos += 1
+    }
+    .None
+}
+
+fn uf_toml_parse_key_segment(v: [u8], mut pos: u64) -> Option<str> {
+    uf_toml_skip_ws(v, mut pos)
+    if pos >= v.len() { return .None }
+    if v[pos] == '"' || v[pos] == '\'' {
+        return uf_toml_parse_string(v, mut pos, false)
+    }
+    let start = pos
+    while pos < v.len() && uf_toml_is_bare_key_byte(v[pos]) {
+        pos += 1
+    }
+    if pos == start { return .None }
+    let s: Option<str> = try std.text.from_utf8_slice(v[start..pos])
+    s
+}
+
+fn uf_toml_parse_key_path(v: [u8], mut pos: u64) -> Vec<str> {
+    let parts: Vec<str> = []
+    let .Some(first) = uf_toml_parse_key_segment(v, mut pos) else { return parts }
+    parts.push(first)
+    while pos < v.len() {
+        uf_toml_skip_ws(v, mut pos)
+        if pos < v.len() && v[pos] == '.' {
+            pos += 1
+            let .Some(next_seg) = uf_toml_parse_key_segment(v, mut pos) else { break }
+            parts.push(next_seg)
+        } else {
+            break
+        }
+    }
+    parts
+}
+
+fn uf_toml_is_pytest_usefixtures_path(parts: [str]) -> bool {
+    if parts.len() == 4 {
+        return parts[0] == "tool" && parts[1] == "pytest" && parts[2] == "ini_options" && parts[3] == "usefixtures"
+    }
+    if parts.len() == 3 {
+        return parts[0] == "tool" && parts[1] == "pytest" && parts[2] == "usefixtures"
+    }
+    false
+}
+
+fn uf_toml_join_paths(prefix: [str], key: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in prefix { out.push(p.clone()) }
+    for k in key { out.push(k.clone()) }
+    out
+}
+
+fn uf_toml_scan_value(v: [u8], mut pos: u64, full_path: [str], depth: u64) -> bool {
+    uf_toml_skip_ws(v, mut pos)
+    if pos >= v.len() || depth > 16 { return false }
+    let b = v[pos]
+    if b == '{' {
+        pos += 1
+        while pos < v.len() {
+            uf_toml_skip_ws_nl_comments(v, mut pos)
+            if pos >= v.len() { break }
+            if v[pos] == '}' { pos += 1; break }
+            let key = uf_toml_parse_key_path(v, mut pos)
+            if key.is_empty() {
+                while pos < v.len() && v[pos] != ',' && v[pos] != '}' && v[pos] != '\n' { pos += 1 }
+            } else {
+                uf_toml_skip_ws(v, mut pos)
+                if pos < v.len() && v[pos] == '=' {
+                    pos += 1
+                    let child = uf_toml_join_paths(full_path, key.view_of())
+                    if uf_toml_scan_value(v, mut pos, child.view_of(), depth + 1) { return true }
+                }
+            }
+            uf_toml_skip_ws_nl_comments(v, mut pos)
+            if pos < v.len() && v[pos] == ',' { pos += 1 }
+            else if pos < v.len() && v[pos] == '}' { pos += 1; break }
+            else { break }
+        }
+        return false
+    }
+    if b == '[' {
+        pos += 1
+        let target = uf_toml_is_pytest_usefixtures_path(full_path)
+        let found = false
+        while pos < v.len() {
+            uf_toml_skip_ws_nl_comments(v, mut pos)
+            if pos >= v.len() { break }
+            if v[pos] == ']' { pos += 1; break }
+            if target {
+                if v[pos] == '"' || v[pos] == '\'' {
+                    if uf_toml_parse_string(v, mut pos, true) is .Some(s) && !s.trim().is_empty() {
+                        found = true
+                    }
+                } else {
+                    let elem_start = pos
+                    let _ = uf_toml_scan_value(v, mut pos, [], depth + 1)
+                    if pos > elem_start { found = true }
+                }
+            } else {
+                let elem_start = pos
+                let _ = uf_toml_scan_value(v, mut pos, [], depth + 1)
+                if pos == elem_start { pos += 1 }
+            }
+            uf_toml_skip_ws_nl_comments(v, mut pos)
+            if pos < v.len() && v[pos] == ',' { pos += 1 }
+            else if pos < v.len() && v[pos] == ']' { pos += 1; break }
+            else { break }
+        }
+        return found
+    }
+    if b == '"' || b == '\'' {
+        if uf_toml_parse_string(v, mut pos, true) is .Some(s) {
+            return uf_toml_is_pytest_usefixtures_path(full_path) && !s.trim().is_empty()
+        }
+        return false
+    }
+    let start = pos
+    while pos < v.len() {
+        let c = v[pos]
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '#' || c == ',' || c == ']' || c == '}' {
+            break
+        }
+        pos += 1
+    }
+    if uf_toml_is_pytest_usefixtures_path(full_path) && pos > start {
+        let raw: Option<str> = try std.text.from_utf8_slice(v[start..pos])
+        let tok = raw ?? ""
+        return !tok.is_empty() && tok != "false"
+    }
+    false
 }
 
 pub fn ini_section_has_usefixtures(text: str, want_section: str) -> bool {
@@ -2630,51 +2872,39 @@ pub fn ini_section_has_usefixtures(text: str, want_section: str) -> bool {
     false
 }
 
-fn toml_array_has_item(chunk: str) -> bool {
-    for b in std.bytes.of_str(chunk).view_of() {
-        if b != ' ' && b != '\t' && b != '\r' && b != '[' && b != ']' && b != ',' {
-            return true
-        }
-    }
-    false
-}
-
 pub fn toml_pytest_has_usefixtures(text: str) -> bool {
-    let in_section = false
-    let in_array = false
-    for line in text.lines() {
-        let t = strip_toml_line_comment(line).trim()
-        if t.is_empty() { continue }
-        if in_array {
-            if toml_array_has_item(t) { return true }
-            if t.contains("]") { in_array = false }
+    let bytes = std.bytes.of_str(text)
+    let v = bytes.view_of()
+    let pos: u64 = 0
+    let cur_table: Vec<str> = []
+    while pos < v.len() {
+        uf_toml_skip_ws_nl_comments(v, mut pos)
+        if pos >= v.len() { break }
+        if v[pos] == '[' {
+            let is_aot = pos + 1 < v.len() && v[pos + 1] == '['
+            pos += if is_aot { 2 } else { 1 }
+            let hdr = uf_toml_parse_key_path(v, mut pos)
+            uf_toml_skip_ws(v, mut pos)
+            if pos < v.len() && v[pos] == ']' { pos += 1 }
+            if is_aot && pos < v.len() && v[pos] == ']' { pos += 1 }
+            cur_table = if is_aot { ["__aot__"] } else { hdr }
+            while pos < v.len() && v[pos] != '\n' { pos += 1 }
             continue
         }
-        if t.starts_with("[[") {
-            in_section = false
+        let key = uf_toml_parse_key_path(v, mut pos)
+        if key.is_empty() {
+            while pos < v.len() && v[pos] != '\n' { pos += 1 }
             continue
         }
-        if t.starts_with("[") {
-            let close_opt: Option<u64> = try t.find("]")
-            if close_opt is .Some(close) {
-                let hdr = t[1..close].trim().lower()
-                in_section = hdr == "tool.pytest.ini_options" || hdr == "tool.pytest"
-                continue
-            }
-        }
-        if !in_section { continue }
-        let eq_opt: Option<u64> = try t.find("=")
-        let .Some(eq) = eq_opt else { continue }
-        let key = t[0..eq].trim()
-        if key == "usefixtures" {
-            let val = t[(eq + 1)..t.len()].trim()
-            if val.starts_with("[") {
-                let body = if (try val.find("]")) is .Ok(end) { val[1..end].clone() } else { val[1..val.len()].clone() }
-                if toml_array_has_item(body) { return true }
-                if !val.contains("]") { in_array = true }
-            } else if !val.is_empty() && val != "\"\"" && val != "''" {
+        uf_toml_skip_ws(v, mut pos)
+        if pos < v.len() && v[pos] == '=' {
+            pos += 1
+            let full_path = uf_toml_join_paths(cur_table.view_of(), key.view_of())
+            if uf_toml_scan_value(v, mut pos, full_path.view_of(), 0) {
                 return true
             }
+        } else {
+            while pos < v.len() && v[pos] != '\n' { pos += 1 }
         }
     }
     false
@@ -3499,9 +3729,25 @@ test "bpy_pytest rejects usefixtures decorators, pytestmark, and project config 
     assert toml_pytest_has_usefixtures("[tool.pytest.ini_options]\nusefixtures = [\"guard\"]\n")
     assert toml_pytest_has_usefixtures("[tool.pytest.ini_options] # cfg\nusefixtures = [\n  'guard',\n]\n")
     assert toml_pytest_has_usefixtures("[tool.pytest]\nusefixtures = [\"guard\"]\n")
+    assert toml_pytest_has_usefixtures("[tool.pytest.ini_options]\n\"usefixtures\" = [\"guard\"]\n")
+    assert toml_pytest_has_usefixtures("[tool.pytest.ini_options]\n'usefixtures' = [\"guard\"]\n")
+    assert toml_pytest_has_usefixtures("[tool.pytest.ini_options]\n\"\\u0075sefixtures\" = [\"guard\"]\n")
+    assert toml_pytest_has_usefixtures("[ tool . pytest . ini_options ]\nusefixtures = [\"guard\"]\n")
+    assert toml_pytest_has_usefixtures("[ \"tool\" . 'pytest' . \"ini_options\" ]\n\"usefixtures\" = [\"guard\"]\n")
+    assert toml_pytest_has_usefixtures("tool.pytest.ini_options.usefixtures = [\"guard\"]\n")
+    assert toml_pytest_has_usefixtures("tool . pytest . ini_options . 'usefixtures' = [\"guard\"]\n")
+    assert toml_pytest_has_usefixtures("[tool]\npytest.ini_options.usefixtures = [\"guard\"]\n")
+    assert toml_pytest_has_usefixtures("[tool.pytest]\nini_options = { usefixtures = [\"guard\"] }\n")
+    assert toml_pytest_has_usefixtures("[tool.pytest]\nini_options = { addopts = \"-q\", \"usefixtures\" = [\"guard\"] }\n")
+    assert toml_pytest_has_usefixtures("[tool]\npytest = { ini_options = { 'usefixtures' = [\"guard\"] } }\n")
+    assert toml_pytest_has_usefixtures("[tool]\npytest = { ini_options.usefixtures = [\"guard\"] }\n")
     assert !toml_pytest_has_usefixtures("[tool.pytest.ini_options]\nusefixtures = []\n")
+    assert !toml_pytest_has_usefixtures("[tool.pytest.ini_options]\n\"usefixtures\" = []\n")
+    assert !toml_pytest_has_usefixtures("[tool.pytest]\nini_options = { usefixtures = [] }\n")
     assert !toml_pytest_has_usefixtures("[tool.pytest.ini_options]\n# usefixtures = [\"guard\"]\n")
     assert !toml_pytest_has_usefixtures("[tool.ruff]\nusefixtures = [\"guard\"]\n")
+    assert !toml_pytest_has_usefixtures("[project]\ndescription = \"\"\"\n[tool.pytest.ini_options]\nusefixtures = [\"guard\"]\n\"\"\"\n")
+    assert !toml_pytest_has_usefixtures("[[tool.pytest.ini_options]]\nusefixtures = [\"guard\"]\n")
 
     provide { std.sys.Host, btest.shim.Shim } {
         let tmp = std.r#test.TempDir.with_prefix("btest-usefix-")?
@@ -3578,6 +3824,49 @@ test "bpy_pytest rejects usefixtures decorators, pytestmark, and project config 
             match out_ok {
                 BpyModuleOutcome.Executed(res) => assert res.ok && res.passed == 1,
                 BpyModuleOutcome.Fallback(_) => assert false,
+            }
+        }
+    }
+}
+
+test "bpy_pytest rejects config.addinivalue_line usefixtures with positional or keyword args" {
+    provide { std.sys.Host, btest.shim.Shim } {
+        let tmp = std.r#test.TempDir.with_prefix("btest-addini-kw-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let cases: Vec<(str, str, bool)> = [
+            ("kw", "def pytest_configure(config):\n    config.addinivalue_line(name='usefixtures', line='guard')\n", true),
+            ("pos", "def pytest_configure(config):\n    config.addinivalue_line('usefixtures', 'guard')\n", true),
+            ("markers_kw", "def pytest_configure(config):\n    config.addinivalue_line(name='markers', line='slow: slow tests')\n", false),
+        ]
+        for (tag, cf_src, expect_fb) in cases {
+            let sub = std.path.join(root, tag)
+            let sub_tests = std.path.join(sub, "tests")
+            std.sys.Fs.make_dir_all(sub_tests)?
+            std.sys.write_text(
+                std.path.join(sub, "conftest.py"),
+                "import pytest\n@pytest.fixture\ndef guard():\n    raise RuntimeError('guard ran')\n$cf_src"
+            )?
+            std.sys.write_text(std.path.join(sub_tests, "test_plain.py"), "def test_ok():\n    assert True\n")?
+            let out = run_pytest_file_bpy(PytestFileRequest {
+                repo: sub.clone(),
+                module_name: "tests/test_plain",
+                rel_path: "tests/test_plain.py",
+                cache_key: "addini-$tag",
+                invalidated_by: [],
+                pg_url: "",
+                no_conftest: false,
+            })
+            if expect_fb {
+                match out {
+                    BpyModuleOutcome.Fallback(why) => assert why.contains("usefixtures"),
+                    BpyModuleOutcome.Executed(_) => assert false,
+                }
+            } else {
+                match out {
+                    BpyModuleOutcome.Executed(res) => assert res.ok && res.passed == 1,
+                    BpyModuleOutcome.Fallback(_) => assert false,
+                }
             }
         }
     }
