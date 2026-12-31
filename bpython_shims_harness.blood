@@ -828,22 +828,38 @@ def _expand_parametrize(fn, marks):
 
 
 class _PytestModuleRunner:
-    def __init__(self, repo, filepath, mod_name, pg_url, no_conftest, tx_rollback):
+    def __init__(self, repo, filepath, mod_name, pg_url, no_conftest, tx_rollback, session_state=None):
         self.repo = repo
         self.filepath = filepath
         self.mod_name = mod_name
         self.pg_url = pg_url
         self.no_conftest = no_conftest
         self.tx_rollback = tx_rollback
-        self.config = pytest.Config(repo)
-        self.session = _SessionObj(self.config)
-        self.tmp_factory = _TempPathFactory()
+        self.session_state = session_state
+        if session_state is not None:
+            self.config = session_state["config"]
+            self.session = session_state["session"]
+            self.tmp_factory = session_state["tmp_factory"]
+        else:
+            self.config = pytest.Config(repo)
+            self.session = _SessionObj(self.config)
+            self.tmp_factory = _TempPathFactory()
         self.fixtures = {}
         self.autouse_fixtures = []
         self.teardown_errors = []
         self.conftest_mods = []
-        self.scope_cache = {"session": {}, "module": {}, "class": {}, "function": {}}
-        self.scope_teardowns = {"session": [], "module": [], "class": [], "function": []}
+        self.scope_cache = {
+            "session": session_state["cache"] if session_state is not None else {},
+            "module": {},
+            "class": {},
+            "function": {},
+        }
+        self.scope_teardowns = {
+            "session": session_state["teardowns"] if session_state is not None else [],
+            "module": [],
+            "class": [],
+            "function": [],
+        }
         self.current_param_values = {}
         self.current_fixture_params = {}
         self.cur_capsys = None
@@ -866,9 +882,13 @@ class _PytestModuleRunner:
             obj = getattr(cls, name, None)
             finfo = getattr(obj, "_btest_fixture", None)
             if finfo is not None:
-                fname = finfo["name"]
-                self.fixtures[fname] = (obj, finfo)
-                if finfo["autouse"] and fname not in self.autouse_fixtures:
+                raw = inspect.getattr_static(cls, name, None)
+                bind_inst = not isinstance(raw, (staticmethod, classmethod)) and hasattr(obj, "__get__") and not inspect.ismethod(obj)
+                eff_info = dict(finfo)
+                eff_info["_bind_instance"] = bind_inst
+                fname = eff_info["name"]
+                self.fixtures[fname] = (obj, eff_info)
+                if eff_info["autouse"] and fname not in self.autouse_fixtures:
                     self.autouse_fixtures.append(fname)
 
     def load_conftests(self):
@@ -883,21 +903,33 @@ class _PytestModuleRunner:
                 break
             cur = cur.parent
         dirs.reverse()
+        new_mods = []
         for d in dirs:
             cf = d / "conftest.py"
             if cf.is_file():
-                mod_key = "conftest" if d == Path(self.filepath).resolve().parent else f"_btest_conftest_{abs(hash(str(cf)))}"
-                mod = _load_py_module(str(cf), mod_key)
-                if mod_key != "conftest" and "conftest" not in sys.modules:
-                    sys.modules["conftest"] = mod
+                cf_key = str(cf.resolve())
+                if self.session_state is not None and cf_key in self.session_state["conftests"]:
+                    mod = self.session_state["conftests"][cf_key]
+                else:
+                    mod_key = "conftest" if (self.session_state is None and d == Path(self.filepath).resolve().parent) else f"_btest_conftest_{abs(hash(cf_key))}"
+                    mod = _load_py_module(str(cf), mod_key)
+                    if mod_key != "conftest" and "conftest" not in sys.modules:
+                        sys.modules["conftest"] = mod
+                    if self.session_state is not None:
+                        self.session_state["conftests"][cf_key] = mod
+                        self.session_state["conftest_mods"].append(mod)
+                    new_mods.append(mod)
                 self.conftest_mods.append(mod)
                 self.register_fixtures_from_mod(mod)
-        self.run_hook("pytest_configure", config=self.config)
-        self.run_hook("pytest_sessionstart", session=self.session)
+        if self.session_state is None:
+            self.run_hook("pytest_configure", config=self.config)
+            self.run_hook("pytest_sessionstart", session=self.session)
+        elif new_mods:
+            self.run_hook_mods(new_mods, "pytest_configure", config=self.config)
+            self.run_hook_mods(new_mods, "pytest_sessionstart", session=self.session)
 
-    def run_hook(self, name, **have):
-        """Runs one conftest hook. Its failure is this file's error, not a silent skip."""
-        for mod in self.conftest_mods:
+    def run_hook_mods(self, mods, name, **have):
+        for mod in mods:
             hook = getattr(mod, name, None)
             if callable(hook):
                 try:
@@ -905,6 +937,10 @@ class _PytestModuleRunner:
                 except BaseException:
                     self.teardown_errors.append({"id": f"{self.filepath}::{name}", "status": "error",
                                                  "duration_us": 0, "detail": traceback.format_exc()})
+
+    def run_hook(self, name, **have):
+        """Runs one conftest hook. Its failure is this file's error, not a silent skip."""
+        self.run_hook_mods(self.conftest_mods, name, **have)
 
     def finalize(self, item, scope):
         try:
@@ -1001,7 +1037,8 @@ class _PytestModuleRunner:
             freq = _RequestObj(self, req.node, self.config, cls=req.cls, instance=req.instance, func=req.function, mod=req.module, param=self.current_fixture_params[name], has_param=True)
             freq.fixturename = name
             self.scope_teardowns["function"].append(freq.run_finalizers)
-        sig = inspect.signature(fn)
+        call_fn = fn.__get__(req.instance, type(req.instance)) if (finfo.get("_bind_instance") and req.instance is not None) else fn
+        sig = inspect.signature(call_fn)
         kwargs = {}
         for pname, p in sig.parameters.items():
             if pname == "self" and req.instance is not None:
@@ -1010,7 +1047,7 @@ class _PytestModuleRunner:
                 continue
             kwargs[pname] = self.resolve_fixture(pname, freq, resolving)
         resolving.discard(name)
-        res = fn(**kwargs)
+        res = call_fn(**kwargs)
         eff_scope = "function" if is_param_fix else scope
         if inspect.isgenerator(res):
             val = next(res)
@@ -1400,7 +1437,7 @@ def _split_param_selector(selector):
     return selector, ""
 
 
-def _run_pytest_full(req, mod_name):
+def _run_pytest_full(req, mod_name, session_state=None):
     filepath = req["file"]
     repo = req.get("repo") or "."
     pg_url = req.get("pg_url") or ""
@@ -1415,7 +1452,7 @@ def _run_pytest_full(req, mod_name):
 
     if pg_url:
         _inject_dsn_env(pg_url)
-    runner = _PytestModuleRunner(repo, filepath, mod_name, pg_url, no_conftest, tx_rollback)
+    runner = _PytestModuleRunner(repo, filepath, mod_name, pg_url, no_conftest, tx_rollback, session_state=session_state)
     tests_out = []
     fallback_reason = ""
     needs_clone_fb = False
@@ -1424,7 +1461,13 @@ def _run_pytest_full(req, mod_name):
     stop_now = False
     try:
         runner.load_conftests()
-        mod = _load_py_module(filepath, mod_name)
+        abs_fp = os.path.abspath(filepath) if filepath else filepath
+        if session_state is not None and abs_fp in session_state["mods"]:
+            mod = session_state["mods"][abs_fp]
+        else:
+            mod = _load_py_module(filepath, mod_name)
+            if session_state is not None:
+                session_state["mods"][abs_fp] = mod
         runner.register_fixtures_from_mod(mod)
         mod_marks = _get_marks(mod)
 
@@ -1561,16 +1604,121 @@ def _run_pytest_full(req, mod_name):
         runner.teardown_scope("module")
         if module_ready:
             runner.finalize(lambda: _call_hook(mod, "teardown_module"), "module")
-        runner.teardown_scope("session")
-        # `pytest_unconfigure` cleans up what `pytest_configure` made, so it runs after every file.
-        failed = any(t["status"] in ("fail", "error") for t in tests_out) or bool(runner.teardown_errors)
-        runner.run_hook("pytest_sessionfinish", session=runner.session, exitstatus=int(failed))
-        runner.run_hook("pytest_unconfigure", config=runner.config)
+        if session_state is None:
+            runner.teardown_scope("session")
+            # `pytest_unconfigure` cleans up what `pytest_configure` made, so it runs after every file.
+            failed = any(t["status"] in ("fail", "error") for t in tests_out) or bool(runner.teardown_errors)
+            runner.run_hook("pytest_sessionfinish", session=runner.session, exitstatus=int(failed))
+            runner.run_hook("pytest_unconfigure", config=runner.config)
+            runner.tmp_factory.cleanup()
         tests_out.extend(runner.teardown_errors)
-        runner.tmp_factory.cleanup()
         if tx_rollback and pg_url:
             _pg_bridge_op("tx_reset_module")
     return tests_out, needs_clone_fb, fallback_reason
+
+
+def _finalize_ordered_session(session_state, repo, any_failed):
+    runner = _PytestModuleRunner(repo, repo, "_btest_session", "", True, False, session_state=session_state)
+    runner.conftest_mods = list(session_state["conftest_mods"])
+    runner.teardown_scope("session")
+    failed = any_failed or bool(runner.teardown_errors)
+    runner.run_hook("pytest_sessionfinish", session=runner.session, exitstatus=int(failed))
+    runner.run_hook("pytest_unconfigure", config=runner.config)
+    runner.tmp_factory.cleanup()
+    return runner.teardown_errors
+
+
+def handle_ordered_session(reqs, out_stream=None):
+    """Runs all ordered requests in ONE shared Python interpreter (shared builtins & sys.modules)."""
+    if not reqs:
+        return
+    stream = out_stream if out_stream is not None else sys.stdout
+    first = reqs[0]
+    repo = first.get("repo") or "."
+    extra_paths = first.get("sys_path") or []
+    new_paths = []
+    if _shim_dir and _shim_dir not in new_paths:
+        new_paths.append(_shim_dir)
+    for p in extra_paths:
+        if isinstance(p, str) and p and p not in new_paths:
+            new_paths.append(p)
+    if repo and repo not in new_paths:
+        new_paths.append(repo)
+    for p in sys.path:
+        if p not in new_paths:
+            new_paths.append(p)
+    sys.path[:] = new_paths
+    if repo and os.path.isdir(repo):
+        os.chdir(repo)
+
+    cfg = pytest.Config(repo)
+    session_state = {
+        "config": cfg,
+        "session": _SessionObj(cfg),
+        "tmp_factory": _TempPathFactory(),
+        "cache": {},
+        "teardowns": [],
+        "conftests": {},
+        "conftest_mods": [],
+        "mods": {},
+    }
+    any_failed = False
+    orig_out = sys.stdout
+    orig_err = sys.stderr
+    for idx, req in enumerate(reqs):
+        filepath = req.get("file", "")
+        if filepath:
+            fdir = os.path.dirname(os.path.abspath(filepath))
+            if fdir and fdir not in sys.path:
+                sys.path.insert(1 if _shim_dir and sys.path and sys.path[0] == _shim_dir else 0, fdir)
+        stem = os.path.splitext(os.path.basename(filepath))[0] if filepath else "test"
+        mod_name = _public_mod_name(stem, idx + 1)
+        cap_out = _CaptureIO()
+        cap_err = _CaptureIO()
+        sys.argv[:] = [filepath] if filepath else [""]
+        t0 = time.perf_counter()
+        sys.stdout = cap_out
+        sys.stderr = cap_err
+        try:
+            tests_out, needs_clone_fb, fallback_reason = _run_pytest_full(req, mod_name, session_state=session_state)
+        finally:
+            sys.stdout = orig_out
+            sys.stderr = orig_err
+        failed_here = any(x["status"] in ("fail", "error") for x in tests_out) or bool(needs_clone_fb) or bool(fallback_reason)
+        if failed_here:
+            any_failed = True
+        stop_after = (idx == len(reqs) - 1) or (bool(req.get("exitfirst", False)) and failed_here)
+        if stop_after:
+            sys.stdout = cap_out
+            sys.stderr = cap_err
+            try:
+                td_errs = _finalize_ordered_session(session_state, repo, any_failed)
+            finally:
+                sys.stdout = orig_out
+                sys.stderr = orig_err
+            tests_out.extend(td_errs)
+        duration_us = int((time.perf_counter() - t0) * 1_000_000)
+        passed = sum(1 for x in tests_out if x["status"] == "pass")
+        failed = sum(1 for x in tests_out if x["status"] == "fail")
+        errors = sum(1 for x in tests_out if x["status"] == "error")
+        skipped = sum(1 for x in tests_out if x["status"] == "skip")
+        ok = (failed == 0 and errors == 0 and not needs_clone_fb and not fallback_reason)
+        resp = {
+            "id": req.get("id", idx + 1),
+            "ok": ok,
+            "passed": passed,
+            "failed": failed,
+            "errors": errors,
+            "skipped": skipped,
+            "duration_us": duration_us,
+            "needs_clone_fallback": needs_clone_fb,
+            "fallback_reason": fallback_reason,
+            "tests": tests_out,
+        }
+        stream.write(json.dumps(resp) + "\n")
+        stream.flush()
+        if stop_after:
+            break
 
 
 def _run_unittest_full(filepath, mod_name):

@@ -797,6 +797,138 @@ pub fn run_cpython_pytest_one(
     resp_to_module_result(bp_item, decoded)
 }
 
+/// Runs an ordered sequence of pytest targets inside ONE shared CPython process using `_btest_harness.py`
+/// + the pure-Python `pytest` shim when `.venv` has no `pytest` installed, preserving exact CLI order,
+/// shared `builtins`, and shared imported module state across all items.
+pub fn run_cpython_pytest_session(
+    repo: str,
+    cache_dir: str,
+    items: Vec<btest.stock_pytest.Item>,
+    pg_url: str,
+    no_conftest: bool
+) -> Vec<btest.py_embed.ModuleRunResult> needs { btest.progress.Live, btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if items.is_empty() { return [] }
+    let abs_repo = btest.shim.get_realpath(repo)
+    let eff_cache = if !cache_dir.is_empty() { cache_dir.clone() } else { std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "btest-cache") }
+    let bp_items: Vec<BpythonWorkItem> = []
+    for it in items {
+        let full = if it.rel_path.starts_with("/") { it.rel_path.clone() } else { std.path.join(abs_repo, it.rel_path) }
+        bp_items.push(BpythonWorkItem {
+            orig_idx: it.orig_idx,
+            label: it.label.clone(),
+            rel_path: it.rel_path.clone(),
+            full_path: full,
+            mode: "pytest",
+            cache_key: it.cache_key.clone(),
+            invalidated_by: it.invalidated_by.clone(),
+            selection: it.selection.clone(),
+            scope: it.selection.scope(it.rel_path),
+        })
+    }
+    let harness_dir = match btest.bpython_shims.materialize_cpython_pytest_harness(eff_cache) {
+        .Ok(d) => d,
+        .Err(msg) => {
+            let errs: Vec<btest.py_embed.ModuleRunResult> = []
+            for bi in bp_items { errs.push(make_crash_result(bi, msg)) }
+            return errs
+        }
+    }
+    let extra_paths = discover_repo_pythonpaths(repo)
+    let reqs: Vec<WorkerJsonReq> = []
+    for i in 0u64..bp_items.len() {
+        let bi = bp_items[i]
+        reqs.push(WorkerJsonReq {
+            id: i + 1,
+            runner: "_btest_harness",
+            runner_path: harness_dir.clone(),
+            mode: "pytest",
+            selector: btest.bpy.node_selector(bi.label),
+            selection_program: bi.selection.program.clone(),
+            selection_scope: bi.scope.clone(),
+            exitfirst: bi.selection.exitfirst,
+            file: bi.full_path.clone(),
+            repo: abs_repo.clone(),
+            sys_path: extra_paths.clone(),
+            pg_url: pg_url.clone(),
+            no_conftest,
+            tx_rollback: false,
+            sys_executable: "",
+            can_fall_back: false,
+        })
+    }
+    let python = std.sys.Env.var("BTEST_PYTHON") ?? "python3"
+    let driver = "import json,os,sys; fd=os.dup(1); dn=os.open(os.devnull,os.O_WRONLY); os.dup2(dn,1); os.dup2(dn,2); os.close(dn); out=os.fdopen(fd,'w',encoding='utf-8'); sys.path.insert(0,sys.argv[1]); import _btest_harness as h; h.handle_ordered_session(json.loads(sys.stdin.read()), out); out.close()"
+    let cmd = std.sys.argv_command([python, "-B", "-c", driver, harness_dir])
+    cmd.cwd = abs_repo
+    let env = btest.child_vars()
+    env.push("PYTHONDONTWRITEBYTECODE=1")
+    if !pg_url.is_empty() {
+        for (k, v) in btest.pg.worker_env_pairs(pg_url) { env.push("$k=$v") }
+    }
+    if btest.is_dilated() { env.push("BTEST_TIME_SCALE_UNIT=any") }
+    cmd.env = .Some(env)
+    let opts = std.sys.SpawnOptions.piped()
+    opts.own_group = true
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        e => {
+            let errs: Vec<btest.py_embed.ModuleRunResult> = []
+            let msg = "CPython ordered session spawn failed: ${e.kind.message()}"
+            for bi in bp_items { errs.push(make_crash_result(bi, msg)) }
+            return errs
+        }
+    }
+    let pgid = child.pid().to_i32()
+    let payload = "${std.json.encode(reqs)}\n"
+    let wr = try child.write_all(std.bytes.of_str(payload).view_of())
+    child.close_stdin()
+    if wr is .Err(e) {
+        if pgid > 1 { let _ = btest.shim.Shim.proc_kill(-pgid, 9) }
+        child.abort()
+        let errs: Vec<btest.py_embed.ModuleRunResult> = []
+        let msg = "CPython ordered session stdin error: ${e.kind.message()}"
+        for bi in bp_items { errs.push(make_crash_result(bi, msg)) }
+        return errs
+    }
+    let out_buf = std.bytes.Bytes.new()
+    let results: Vec<btest.py_embed.ModuleRunResult> = []
+    for i in 0u64..bp_items.len() {
+        if i > 0 {
+            btest.progress.Live.leave(items[i - 1].label)
+            btest.progress.Live.start(items[i].label)
+        }
+        let deadline = btest.shim.Shim.now_ns() + btest.module_budget().to_i64()
+        let rl = try btest.worker_line(mut child, mut out_buf, deadline)
+        if rl is .Err(e) && e.kind == .TimedOut {
+            for j in i..bp_items.len() {
+                let failure = btest.timeout_result(items[j].label, items[j].cache_key, items[j].invalidated_by)
+                if j != i {
+                    failure.tests[0].detail = "ordered session interrupted by timeout in ${items[i].label}"
+                }
+                results.push(failure)
+            }
+            break
+        }
+        let .Ok(.Some(line)) = rl else {
+            results.push(make_crash_result(bp_items[i], "CPython ordered session exited early without output"))
+            break
+        }
+        let decoded = std.json.decode<WorkerJsonResp>(line.trim()) catch {
+            std.json.Bad { .. } => {
+                results.push(make_crash_result(bp_items[i], "CPython ordered session returned malformed JSON"))
+                break
+            }
+        }
+        let res = resp_to_module_result(bp_items[i], decoded)
+        let stop = items[i].selection.exitfirst && !res.ok
+        results.push(res)
+        if stop { break }
+    }
+    let _ = child.wait_within(1000000000) catch { std.sys.IoError { .. } => .None }
+    if pgid > 1 { let _ = btest.shim.Shim.proc_kill(-pgid, 9) }
+    child.abort()
+    results
+}
+
 test "resp_to_module_result preserves label prefix for param IDs containing dots or double colons" {
     let item = BpythonWorkItem {
         orig_idx: 0, label: "tests/test_p", rel_path: "tests/test_p.py", full_path: "/r/tests/test_p.py",
