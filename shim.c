@@ -15,6 +15,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <netdb.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -337,13 +338,29 @@ BTEST_EXPORT void btest_env_drop_time_scale(void) {
     unsetenv("BTEST_TIME_SCALE_UNIT");
 }
 
-// Scratch directories that a signal must not leave behind. `defer` covers every other exit.
+// Scratch directories and active child process groups that a signal must not leave behind.
+// `defer` covers every normal/error exit; this async-signal-safe handler covers SIGINT/SIGTERM/SIGHUP.
 #define BTEST_GUARD_SLOTS 4
+#define BTEST_PGID_SLOTS 64
+static pthread_mutex_t g_guard_mu = PTHREAD_MUTEX_INITIALIZER;
 static char g_scratch[BTEST_GUARD_SLOTS][1024];
 static volatile sig_atomic_t g_scratch_used[BTEST_GUARD_SLOTS];
+static volatile int32_t g_pgids[BTEST_PGID_SLOTS];
 
-static void btest_scratch_signal(int sig) {
-    // Only async-signal-safe calls.
+static void btest_cleanup_signal(int sig) {
+    // Only async-signal-safe calls (never acquire g_guard_mu here).
+    for (int i = 0; i < BTEST_PGID_SLOTS; i++) {
+        int32_t pg = __atomic_load_n(&g_pgids[i], __ATOMIC_ACQUIRE);
+        if (pg > 1) {
+            (void)kill(-(pid_t)pg, SIGTERM);
+        }
+    }
+    for (int i = 0; i < BTEST_PGID_SLOTS; i++) {
+        int32_t pg = __atomic_load_n(&g_pgids[i], __ATOMIC_ACQUIRE);
+        if (pg > 1) {
+            (void)kill(-(pid_t)pg, SIGKILL);
+        }
+    }
     for (int i = 0; i < BTEST_GUARD_SLOTS; i++) {
         if (!g_scratch_used[i]) continue;
         pid_t pid = fork();
@@ -355,13 +372,45 @@ static void btest_scratch_signal(int sig) {
         while (pid > 0 && waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
     }
     signal(sig, SIG_DFL);
+    sigset_t unblock;
+    sigemptyset(&unblock);
+    sigaddset(&unblock, sig);
+    (void)sigprocmask(SIG_UNBLOCK, &unblock, NULL);
     raise(sig);
+    _exit(128 + sig);
+}
+
+static void btest_sync_cleanup_signals_locked(void) {
+    static const int sigs[3] = {SIGINT, SIGTERM, SIGHUP};
+    int used = 0;
+    for (int i = 0; i < BTEST_GUARD_SLOTS; i++) {
+        if (g_scratch_used[i]) { used = 1; break; }
+    }
+    if (!used) {
+        for (int i = 0; i < BTEST_PGID_SLOTS; i++) {
+            if (__atomic_load_n(&g_pgids[i], __ATOMIC_ACQUIRE) > 1) { used = 1; break; }
+        }
+    }
+    for (int k = 0; k < 3; k++) {
+        struct sigaction sa;
+        if (sigaction(sigs[k], NULL, &sa) != 0) continue;
+        // A caller that ignores the signal (`nohup`) keeps it ignored.
+        if (used && sa.sa_handler == SIG_DFL) {
+            struct sigaction nsa;
+            memset(&nsa, 0, sizeof(nsa));
+            nsa.sa_handler = btest_cleanup_signal;
+            sigemptyset(&nsa.sa_mask);
+            nsa.sa_flags = 0;
+            (void)sigaction(sigs[k], &nsa, NULL);
+        } else if (!used && sa.sa_handler == btest_cleanup_signal) {
+            (void)signal(sigs[k], SIG_DFL);
+        }
+    }
 }
 
 BTEST_EXPORT void btest_scratch_guard(const unsigned char *p_ptr, size_t p_len, int32_t on) {
-    static const int sigs[3] = {SIGINT, SIGTERM, SIGHUP};
     if (p_len == 0 || p_len >= sizeof(g_scratch[0])) return;
-    int used = 0;
+    pthread_mutex_lock(&g_guard_mu);
     for (int i = 0; i < BTEST_GUARD_SLOTS; i++) {
         if (g_scratch_used[i] && !on && strlen(g_scratch[i]) == p_len && memcmp(g_scratch[i], p_ptr, p_len) == 0) {
             g_scratch_used[i] = 0;
@@ -370,17 +419,37 @@ BTEST_EXPORT void btest_scratch_guard(const unsigned char *p_ptr, size_t p_len, 
             g_scratch[i][p_len] = '\0';
             g_scratch_used[i] = 1;
             on = 0;
-            used = 1;
         }
-        used |= g_scratch_used[i];
     }
-    for (int k = 0; k < 3; k++) {
-        struct sigaction sa;
-        if (sigaction(sigs[k], NULL, &sa) != 0) continue;
-        // A caller that ignores the signal (`nohup`) keeps it ignored.
-        if (used && sa.sa_handler == SIG_DFL) signal(sigs[k], btest_scratch_signal);
-        if (!used && sa.sa_handler == btest_scratch_signal) signal(sigs[k], SIG_DFL);
+    btest_sync_cleanup_signals_locked();
+    pthread_mutex_unlock(&g_guard_mu);
+}
+
+BTEST_EXPORT void btest_pgid_guard(int32_t pgid, int32_t on) {
+    if (pgid <= 1) return;
+    pthread_mutex_lock(&g_guard_mu);
+    if (on) {
+        int already = 0;
+        for (int i = 0; i < BTEST_PGID_SLOTS; i++) {
+            if (__atomic_load_n(&g_pgids[i], __ATOMIC_ACQUIRE) == pgid) { already = 1; break; }
+        }
+        if (!already) {
+            for (int i = 0; i < BTEST_PGID_SLOTS; i++) {
+                if (__atomic_load_n(&g_pgids[i], __ATOMIC_ACQUIRE) == 0) {
+                    __atomic_store_n(&g_pgids[i], pgid, __ATOMIC_RELEASE);
+                    break;
+                }
+            }
+        }
+    } else {
+        for (int i = 0; i < BTEST_PGID_SLOTS; i++) {
+            if (__atomic_load_n(&g_pgids[i], __ATOMIC_ACQUIRE) == pgid) {
+                __atomic_store_n(&g_pgids[i], 0, __ATOMIC_RELEASE);
+            }
+        }
     }
+    btest_sync_cleanup_signals_locked();
+    pthread_mutex_unlock(&g_guard_mu);
 }
 
 BTEST_EXPORT uint64_t btest_sigaction_hash(void) {

@@ -244,11 +244,7 @@ pub fn run_session(repo: str, items: Vec<Item>, pg_url: str, no_conftest: bool) 
         cmd.args[1] = ORDERED_DRIVER
         run_monitored(cmd, items, mut current)?
     } else {
-        cmd.timeout_ns = btest.module_budget()
-        std.sys.Process.run_status(cmd) catch {
-            std.sys.IoError { kind: .TimedOut, .. } => std.sys.Output { status: .Unknown, stdout: "", stderr: "", timed_out: true },
-            _ => ?
-        }
+        run_single_guarded(cmd, btest.module_budget())?
     }
     let clean = out.status == (std.sys.Exit.Code { code: 0 }) || out.status == (std.sys.Exit.Code { code: 5 })
     let xml: Option<str> = try std.sys.Fs.read_text(report)
@@ -299,9 +295,41 @@ class Boundaries:
 sys.exit(pytest.main(sys.argv[1:], plugins=[Boundaries()]))
 "#
 
+fn run_single_guarded(cmd: std.sys.Command, timeout_ns: u64) -> std.sys.Output
+    needs { btest.shim.Shim, std.sys.Process } fails { std.sys.IoError } {
+    let opts = std.sys.SpawnOptions.piped()
+    opts.own_group = true
+    let child = std.sys.spawn_io(cmd, opts)?
+    let pgid = child.pid().to_i32()
+    btest.shim.Shim.pgid_guard(pgid, 1)
+    defer btest.shim.Shim.pgid_guard(pgid, 0)
+    child.close_stdin()
+    let exit = child.wait_within(timeout_ns) catch {
+        std.sys.IoError { kind: .TimedOut, .. } => .None,
+        e => {
+            if pgid > 1 { let _ = btest.shim.Shim.proc_kill(-pgid, std.sys.SIGKILL) }
+            child.abort()
+            fail e
+        }
+    }
+    if exit.is_some() {
+        let out = child.close()?
+        if pgid > 1 { let _ = btest.shim.Shim.proc_kill(-pgid, std.sys.SIGKILL) }
+        return out
+    }
+    if pgid > 1 { let _ = btest.shim.Shim.proc_kill(-pgid, std.sys.SIGKILL) }
+    child.abort()
+    std.sys.Output { status: .Unknown, stdout: "", stderr: "", timed_out: true }
+}
+
 fn run_monitored(cmd: std.sys.Command, items: Vec<Item>, mut current: u64) -> std.sys.Output
     needs { btest.progress.Live, btest.shim.Shim, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
-    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    let opts = std.sys.SpawnOptions.piped()
+    opts.own_group = true
+    let child = std.sys.spawn_io(cmd, opts)?
+    let pgid = child.pid().to_i32()
+    btest.shim.Shim.pgid_guard(pgid, 1)
+    defer btest.shim.Shim.pgid_guard(pgid, 0)
     child.close_stdin()
     let buf = std.bytes.Bytes.new()
     let deadline = btest.shim.Shim.now_ns() + btest.module_budget().to_i64()
@@ -309,7 +337,11 @@ fn run_monitored(cmd: std.sys.Command, items: Vec<Item>, mut current: u64) -> st
     loop {
         let reply = btest.worker_line(mut child, mut buf, deadline) catch {
             std.sys.IoError { kind: .TimedOut, .. } => { expired = true; break }
-            e => { child.abort(); fail e }
+            e => {
+                if pgid > 1 { let _ = btest.shim.Shim.proc_kill(-pgid, std.sys.SIGKILL) }
+                child.abort()
+                fail e
+            }
         }
         let .Some(raw) = reply else { break }
         let path = std.json.decode<str>(raw) catch { std.json.Bad { .. } => continue }
@@ -326,9 +358,20 @@ fn run_monitored(cmd: std.sys.Command, items: Vec<Item>, mut current: u64) -> st
     }
     if !expired {
         let left = std.num.max(0i64, deadline - btest.shim.Shim.now_ns())
-        let exit = child.wait_within(left.to_u64()) catch { e => { child.abort(); fail e } }
-        if exit.is_some() { return child.close()? }
+        let exit = child.wait_within(left.to_u64()) catch {
+            e => {
+                if pgid > 1 { let _ = btest.shim.Shim.proc_kill(-pgid, std.sys.SIGKILL) }
+                child.abort()
+                fail e
+            }
+        }
+        if exit.is_some() {
+            let out = child.close()?
+            if pgid > 1 { let _ = btest.shim.Shim.proc_kill(-pgid, std.sys.SIGKILL) }
+            return out
+        }
     }
+    if pgid > 1 { let _ = btest.shim.Shim.proc_kill(-pgid, std.sys.SIGKILL) }
     child.abort()
     std.sys.Output { status: .Unknown, stdout: "", stderr: "", timed_out: true }
 }

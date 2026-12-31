@@ -763,7 +763,23 @@ fn apply_mark(mut vm: Vm, mark: PyVal, outer: PyVal) {
         }
     } else if kind == "xfail" && mark_on(vm, mark) {
         set_func_or_obj_attr(mut vm, target, "_pytest_xfail", PyVal.Bool(true))
-        set_func_or_obj_attr(mut vm, target, "_pytest_xfail_strict", get_func_or_obj_attr(vm, mark, "strict") ?? PyVal.Bool(false))
+        if get_func_or_obj_attr(vm, mark, "strict") is .Some(sv) && sv is PyVal.Bool(_) {
+            if !(get_func_or_obj_attr(vm, target, "_pytest_xfail_strict") is .Some(PyVal.Bool(_))) {
+                set_func_or_obj_attr(mut vm, target, "_pytest_xfail_strict", sv)
+            }
+        }
+        if get_func_or_obj_attr(vm, mark, "raises") is .Some(rv) && !(rv is PyVal.NoneVal) {
+            let has_existing = match get_func_or_obj_attr(vm, target, "_pytest_xfail_raises") {
+                .Some(ev) => !(ev is PyVal.NoneVal),
+                .None => false,
+            }
+            if !has_existing {
+                set_func_or_obj_attr(mut vm, target, "_pytest_xfail_raises", rv)
+            }
+        }
+        if get_func_or_obj_attr(vm, mark, "run") is .Some(PyVal.Bool(false)) {
+            set_func_or_obj_attr(mut vm, target, "_pytest_xfail_run", PyVal.Bool(false))
+        }
     } else if kind == "parametrize" {
         let an = get_func_or_obj_attr(vm, mark, "argnames") ?? PyVal.Str("")
         let av = get_func_or_obj_attr(vm, mark, "argvalues") ?? vm_make_list(mut vm, [])
@@ -1373,8 +1389,13 @@ fn call_stage4a_builtin_part_7(mut vm: Vm,
         } else {
             let cond = if !bare && !pos_args.is_empty() { py_truthy(vm, pos_args[0]) }
                 else if attrs_get(kw_args.view_of(), "condition") is .Some(cv) { py_truthy(vm, cv) } else { true }
-            let strict = if attrs_get(kw_args.view_of(), "strict") is .Some(sv) { py_truthy(vm, sv) } else { false }
-            [("cond", PyVal.Bool(cond)), ("strict", PyVal.Bool(strict))]
+            let strict_val = match attrs_get(kw_args.view_of(), "strict") {
+                .Some(sv) => PyVal.Bool(py_truthy(vm, sv)),
+                .None => PyVal.NoneVal,
+            }
+            let raises_val = attrs_get(kw_args.view_of(), "raises") ?? PyVal.NoneVal
+            let run_val = PyVal.Bool(if attrs_get(kw_args.view_of(), "run") is .Some(rv) { py_truthy(vm, rv) } else { true })
+            [("cond", PyVal.Bool(cond)), ("strict", strict_val), ("raises", raises_val), ("run", run_val)]
         }
         let mark = make_mark(mut vm, name, name, attrs)
         if !bare { return .Ok(.Some(mark)) }
@@ -2229,6 +2250,8 @@ fn dir_has_python_root_marker(dir: str) -> bool needs { std.sys.Fs } {
     if (std.sys.Fs.exists(std.path.join(dir, "pyproject.toml")) catch { std.sys.IoError { .. } => false }) { return true }
     if (std.sys.Fs.exists(std.path.join(dir, "pytest.ini")) catch { std.sys.IoError { .. } => false }) { return true }
     if (std.sys.Fs.exists(std.path.join(dir, ".pytest.ini")) catch { std.sys.IoError { .. } => false }) { return true }
+    if (std.sys.Fs.exists(std.path.join(dir, "pytest.toml")) catch { std.sys.IoError { .. } => false }) { return true }
+    if (std.sys.Fs.exists(std.path.join(dir, ".pytest.toml")) catch { std.sys.IoError { .. } => false }) { return true }
     if (std.sys.Fs.exists(std.path.join(dir, "tox.ini")) catch { std.sys.IoError { .. } => false }) { return true }
     if (std.sys.Fs.exists(std.path.join(dir, "setup.py")) catch { std.sys.IoError { .. } => false }) { return true }
     if (std.sys.Fs.exists(std.path.join(dir, "setup.cfg")) catch { std.sys.IoError { .. } => false }) { return true }
@@ -2360,17 +2383,98 @@ pub fn vm_populate_sys_path(
     vm.sys_path = new_sp
 }
 
+struct XfailSpec {
+    active: bool = false
+    strict: Option<bool> = .None
+    raises: PyVal = PyVal.NoneVal
+    run: bool = true
+}
+
+fn xfail_raises_valid(vm: Vm, matcher: PyVal) -> bool {
+    match matcher {
+        PyVal.NoneVal => true,
+        PyVal.Obj(mid) if mid < vm.heap.len() => match vm.heap[mid] {
+            HeapObj.Class(_) => true,
+            HeapObj.Tuple(xs) => {
+                if xs.is_empty() { return false }
+                for x in xs {
+                    if !xfail_raises_valid(vm, x) || x is PyVal.NoneVal { return false }
+                }
+                true
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn xfail_spec_from_target(vm: Vm, target: PyVal) -> XfailSpec {
+    let active = py_truthy(vm, get_func_or_obj_attr(vm, target, "_pytest_xfail") ?? PyVal.Bool(false))
+    if !active { return XfailSpec {} }
+    let strict: Option<bool> = match get_func_or_obj_attr(vm, target, "_pytest_xfail_strict") {
+        .Some(PyVal.Bool(b)) => .Some(b),
+        _ => .None,
+    }
+    let raises = get_func_or_obj_attr(vm, target, "_pytest_xfail_raises") ?? PyVal.NoneVal
+    let run = py_truthy(vm, get_func_or_obj_attr(vm, target, "_pytest_xfail_run") ?? PyVal.Bool(true))
+    XfailSpec { active: true, strict, raises, run }
+}
+
+fn merge_xfail_specs(primary: XfailSpec, fallback: XfailSpec) -> XfailSpec {
+    if !primary.active { return fallback.clone() }
+    if !fallback.active { return primary.clone() }
+    let strict = if primary.strict.is_some() { primary.strict } else { fallback.strict }
+    let raises = if !(primary.raises is PyVal.NoneVal) { primary.raises.clone() } else { fallback.raises.clone() }
+    XfailSpec { active: true, strict, raises, run: primary.run && fallback.run }
+}
+
+fn apply_xfail_outcome(
+    vm: Vm,
+    spec: XfailSpec,
+    default_strict: bool,
+    caught_exc: Option<PyVal>,
+    mut status: str,
+    mut detail: str
+) -> Option<str> {
+    if !spec.active { return .None }
+    if !xfail_raises_valid(vm, spec.raises) {
+        return .Some("pytest.mark.xfail(raises=...)")
+    }
+    let eff_strict = spec.strict ?? default_strict
+    if status == "fail" || status == "error" {
+        if spec.raises is PyVal.NoneVal {
+            status = "xfail"
+            detail = ""
+        } else if caught_exc is .Some(ex) && py_exc_matches(vm, ex, spec.raises) {
+            status = "xfail"
+            detail = ""
+        }
+    } else if status == "pass" && eff_strict {
+        status = "fail"
+        detail = "XPASS(strict)"
+    }
+    .None
+}
+
 /// The skip reason and the xfail state that `pytest.param(..., marks=...)` gives one case.
-fn case_marks(vm: Vm, pc: ParamCase) -> (Option<str>, bool) {
+fn case_marks(vm: Vm, pc: ParamCase) -> (Option<str>, XfailSpec) {
     let skip: Option<str> = .None
-    let xfail = false
+    let xf = XfailSpec {}
     for m in pc.marks {
         if !mark_on(vm, m) { continue }
         let kind = mark_str(vm, m, "kind")
         if kind == "skip" { skip = .Some(mark_str(vm, m, "reason")) }
-        if kind == "xfail" { xfail = true }
+        if kind == "xfail" {
+            let strict: Option<bool> = match get_func_or_obj_attr(vm, m, "strict") {
+                .Some(PyVal.Bool(b)) => .Some(b),
+                _ => .None,
+            }
+            let raises = get_func_or_obj_attr(vm, m, "raises") ?? PyVal.NoneVal
+            let run = py_truthy(vm, get_func_or_obj_attr(vm, m, "run") ?? PyVal.Bool(true))
+            xf = merge_xfail_specs(XfailSpec { active: true, strict, raises, run }, xf)
+        }
     }
-    (skip, xfail)
+    (skip, xf)
 }
 
 // Collect keyword-selected cases before setup hooks. Save expanded rows so
@@ -2730,12 +2834,15 @@ fn uf_toml_parse_key_path(v: [u8], mut pos: u64) -> Vec<str> {
     parts
 }
 
-fn uf_toml_is_pytest_usefixtures_path(parts: [str]) -> bool {
+fn uf_toml_is_pytest_key_path(parts: [str], target_key: str, native_pytest_toml: bool) -> bool {
+    if native_pytest_toml {
+        return parts.len() == 2 && parts[0] == "pytest" && parts[1] == target_key
+    }
     if parts.len() == 4 {
-        return parts[0] == "tool" && parts[1] == "pytest" && parts[2] == "ini_options" && parts[3] == "usefixtures"
+        return parts[0] == "tool" && parts[1] == "pytest" && parts[2] == "ini_options" && parts[3] == target_key
     }
     if parts.len() == 3 {
-        return parts[0] == "tool" && parts[1] == "pytest" && parts[2] == "usefixtures"
+        return parts[0] == "tool" && parts[1] == "pytest" && parts[2] == target_key
     }
     false
 }
@@ -2747,7 +2854,7 @@ fn uf_toml_join_paths(prefix: [str], key: [str]) -> Vec<str> {
     out
 }
 
-fn uf_toml_scan_value(v: [u8], mut pos: u64, full_path: [str], depth: u64) -> bool {
+fn uf_toml_scan_value(v: [u8], mut pos: u64, full_path: [str], depth: u64, native_pytest_toml: bool) -> bool {
     uf_toml_skip_ws(v, mut pos)
     if pos >= v.len() || depth > 16 { return false }
     let b = v[pos]
@@ -2765,7 +2872,7 @@ fn uf_toml_scan_value(v: [u8], mut pos: u64, full_path: [str], depth: u64) -> bo
                 if pos < v.len() && v[pos] == '=' {
                     pos += 1
                     let child = uf_toml_join_paths(full_path, key.view_of())
-                    if uf_toml_scan_value(v, mut pos, child.view_of(), depth + 1) { return true }
+                    if uf_toml_scan_value(v, mut pos, child.view_of(), depth + 1, native_pytest_toml) { return true }
                 }
             }
             uf_toml_skip_ws_nl_comments(v, mut pos)
@@ -2777,7 +2884,7 @@ fn uf_toml_scan_value(v: [u8], mut pos: u64, full_path: [str], depth: u64) -> bo
     }
     if b == '[' {
         pos += 1
-        let target = uf_toml_is_pytest_usefixtures_path(full_path)
+        let target = uf_toml_is_pytest_key_path(full_path, "usefixtures", native_pytest_toml)
         let found = false
         while pos < v.len() {
             uf_toml_skip_ws_nl_comments(v, mut pos)
@@ -2790,12 +2897,12 @@ fn uf_toml_scan_value(v: [u8], mut pos: u64, full_path: [str], depth: u64) -> bo
                     }
                 } else {
                     let elem_start = pos
-                    let _ = uf_toml_scan_value(v, mut pos, [], depth + 1)
+                    let _ = uf_toml_scan_value(v, mut pos, [], depth + 1, native_pytest_toml)
                     if pos > elem_start { found = true }
                 }
             } else {
                 let elem_start = pos
-                let _ = uf_toml_scan_value(v, mut pos, [], depth + 1)
+                let _ = uf_toml_scan_value(v, mut pos, [], depth + 1, native_pytest_toml)
                 if pos == elem_start { pos += 1 }
             }
             uf_toml_skip_ws_nl_comments(v, mut pos)
@@ -2807,7 +2914,7 @@ fn uf_toml_scan_value(v: [u8], mut pos: u64, full_path: [str], depth: u64) -> bo
     }
     if b == '"' || b == '\'' {
         if uf_toml_parse_string(v, mut pos, true) is .Some(s) {
-            return uf_toml_is_pytest_usefixtures_path(full_path) && !s.trim().is_empty()
+            return uf_toml_is_pytest_key_path(full_path, "usefixtures", native_pytest_toml) && !s.trim().is_empty()
         }
         return false
     }
@@ -2819,12 +2926,160 @@ fn uf_toml_scan_value(v: [u8], mut pos: u64, full_path: [str], depth: u64) -> bo
         }
         pos += 1
     }
-    if uf_toml_is_pytest_usefixtures_path(full_path) && pos > start {
+    if uf_toml_is_pytest_key_path(full_path, "usefixtures", native_pytest_toml) && pos > start {
         let raw: Option<str> = try std.text.from_utf8_slice(v[start..pos])
         let tok = raw ?? ""
         return !tok.is_empty() && tok != "false"
     }
     false
+}
+
+fn parse_pytest_ini_bool(raw: str) -> Option<bool> {
+    let val = raw.trim()
+    let cut = val.len()
+    for ch in ["#", ";"] {
+        if (try val.find(ch)) is .Ok(idx) && idx < cut { cut = idx }
+    }
+    let clean = val[0..cut].trim().lower()
+    if clean == "true" || clean == "1" || clean == "yes" || clean == "on" { return .Some(true) }
+    if clean == "false" || clean == "0" || clean == "no" || clean == "off" { return .Some(false) }
+    .None
+}
+
+fn uf_toml_scan_xfail_strict(v: [u8], mut pos: u64, full_path: [str], depth: u64, native_pytest_toml: bool, mut found: Option<bool>) {
+    uf_toml_skip_ws(v, mut pos)
+    if pos >= v.len() || depth > 16 { return () }
+    let b = v[pos]
+    if b == '{' {
+        pos += 1
+        while pos < v.len() {
+            uf_toml_skip_ws_nl_comments(v, mut pos)
+            if pos >= v.len() { break }
+            if v[pos] == '}' { pos += 1; break }
+            let key = uf_toml_parse_key_path(v, mut pos)
+            if key.is_empty() {
+                while pos < v.len() && v[pos] != ',' && v[pos] != '}' && v[pos] != '\n' { pos += 1 }
+            } else {
+                uf_toml_skip_ws(v, mut pos)
+                if pos < v.len() && v[pos] == '=' {
+                    pos += 1
+                    let child = uf_toml_join_paths(full_path, key.view_of())
+                    uf_toml_scan_xfail_strict(v, mut pos, child.view_of(), depth + 1, native_pytest_toml, mut found)
+                }
+            }
+            uf_toml_skip_ws_nl_comments(v, mut pos)
+            if pos < v.len() && v[pos] == ',' { pos += 1 }
+            else if pos < v.len() && v[pos] == '}' { pos += 1; break }
+            else { break }
+        }
+        return ()
+    }
+    if b == '[' {
+        pos += 1
+        while pos < v.len() {
+            uf_toml_skip_ws_nl_comments(v, mut pos)
+            if pos >= v.len() { break }
+            if v[pos] == ']' { pos += 1; break }
+            let elem_start = pos
+            let dummy: Option<bool> = .None
+            uf_toml_scan_xfail_strict(v, mut pos, [], depth + 1, native_pytest_toml, mut dummy)
+            if pos == elem_start { pos += 1 }
+            uf_toml_skip_ws_nl_comments(v, mut pos)
+            if pos < v.len() && v[pos] == ',' { pos += 1 }
+            else if pos < v.len() && v[pos] == ']' { pos += 1; break }
+            else { break }
+        }
+        return ()
+    }
+    if b == '"' || b == '\'' {
+        if uf_toml_parse_string(v, mut pos, true) is .Some(s) {
+            if uf_toml_is_pytest_key_path(full_path, "xfail_strict", native_pytest_toml) {
+                if parse_pytest_ini_bool(s) is .Some(val) { found = .Some(val) }
+            }
+        }
+        return ()
+    }
+    let start = pos
+    while pos < v.len() {
+        let c = v[pos]
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '#' || c == ',' || c == ']' || c == '}' {
+            break
+        }
+        pos += 1
+    }
+    if uf_toml_is_pytest_key_path(full_path, "xfail_strict", native_pytest_toml) && pos > start {
+        let raw: Option<str> = try std.text.from_utf8_slice(v[start..pos])
+        if parse_pytest_ini_bool(raw ?? "") is .Some(val) { found = .Some(val) }
+    }
+}
+
+pub fn ini_section_xfail_strict(text: str, want_section: str) -> Option<bool> {
+    let in_section = false
+    let res: Option<bool> = .None
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") || trimmed.starts_with(";") { continue }
+        if trimmed.starts_with("[") {
+            let close_opt: Option<u64> = try trimmed.find("]")
+            if close_opt is .Some(close) {
+                in_section = trimmed[1..close].trim().lower() == want_section
+                continue
+            }
+        }
+        if !in_section { continue }
+        let b0 = line.byte(0)
+        if b0 == ' ' || b0 == '\t' { continue }
+        let eq_opt: Option<u64> = try trimmed.find("=")
+        let col_opt: Option<u64> = try trimmed.find(":")
+        let sep_opt: Option<u64> = match (eq_opt, col_opt) {
+            (.Some(a), .Some(b)) => .Some(if a < b { a } else { b }),
+            (.Some(a), .None) => .Some(a),
+            (.None, .Some(b)) => .Some(b),
+            (.None, .None) => .None,
+        }
+        let .Some(sep) = sep_opt else { continue }
+        if trimmed[0..sep].trim().lower() == "xfail_strict" {
+            if parse_pytest_ini_bool(trimmed[(sep + 1)..trimmed.len()]) is .Some(val) { res = .Some(val) }
+        }
+    }
+    res
+}
+
+pub fn toml_pytest_xfail_strict(text: str, native_pytest_toml: bool) -> Option<bool> {
+    let bytes = std.bytes.of_str(text)
+    let v = bytes.view_of()
+    let pos: u64 = 0
+    let cur_table: Vec<str> = []
+    let found: Option<bool> = .None
+    while pos < v.len() {
+        uf_toml_skip_ws_nl_comments(v, mut pos)
+        if pos >= v.len() { break }
+        if v[pos] == '[' {
+            let is_aot = pos + 1 < v.len() && v[pos + 1] == '['
+            pos += if is_aot { 2 } else { 1 }
+            let hdr = uf_toml_parse_key_path(v, mut pos)
+            uf_toml_skip_ws(v, mut pos)
+            if pos < v.len() && v[pos] == ']' { pos += 1 }
+            if is_aot && pos < v.len() && v[pos] == ']' { pos += 1 }
+            cur_table = if is_aot { ["__aot__"] } else { hdr }
+            while pos < v.len() && v[pos] != '\n' { pos += 1 }
+            continue
+        }
+        let key = uf_toml_parse_key_path(v, mut pos)
+        if key.is_empty() {
+            while pos < v.len() && v[pos] != '\n' { pos += 1 }
+            continue
+        }
+        uf_toml_skip_ws(v, mut pos)
+        if pos < v.len() && v[pos] == '=' {
+            pos += 1
+            let full_path = uf_toml_join_paths(cur_table.view_of(), key.view_of())
+            uf_toml_scan_xfail_strict(v, mut pos, full_path.view_of(), 0, native_pytest_toml, mut found)
+        } else {
+            while pos < v.len() && v[pos] != '\n' { pos += 1 }
+        }
+    }
+    found
 }
 
 pub fn ini_section_has_usefixtures(text: str, want_section: str) -> bool {
@@ -2872,7 +3127,7 @@ pub fn ini_section_has_usefixtures(text: str, want_section: str) -> bool {
     false
 }
 
-pub fn toml_pytest_has_usefixtures(text: str) -> bool {
+fn toml_pytest_has_usefixtures_in(text: str, native_pytest_toml: bool) -> bool {
     let bytes = std.bytes.of_str(text)
     let v = bytes.view_of()
     let pos: u64 = 0
@@ -2900,7 +3155,7 @@ pub fn toml_pytest_has_usefixtures(text: str) -> bool {
         if pos < v.len() && v[pos] == '=' {
             pos += 1
             let full_path = uf_toml_join_paths(cur_table.view_of(), key.view_of())
-            if uf_toml_scan_value(v, mut pos, full_path.view_of(), 0) {
+            if uf_toml_scan_value(v, mut pos, full_path.view_of(), 0, native_pytest_toml) {
                 return true
             }
         } else {
@@ -2910,10 +3165,24 @@ pub fn toml_pytest_has_usefixtures(text: str) -> bool {
     false
 }
 
+pub fn toml_pytest_has_usefixtures(text: str) -> bool {
+    toml_pytest_has_usefixtures_in(text, false)
+}
+
+pub fn toml_native_pytest_has_usefixtures(text: str) -> bool {
+    toml_pytest_has_usefixtures_in(text, true)
+}
+
 fn dir_has_pytest_config_usefixtures(dir: str) -> bool needs { std.sys.Fs } {
     for (fname, sec) in [("pytest.ini", "pytest"), (".pytest.ini", "pytest"), ("tox.ini", "pytest"), ("setup.cfg", "tool:pytest")] {
         let txt_opt: Option<str> = try std.sys.Fs.read_text(std.path.join(dir, fname))
         if txt_opt is .Some(txt) && ini_section_has_usefixtures(txt, sec) {
+            return true
+        }
+    }
+    for fname in ["pytest.toml", ".pytest.toml"] {
+        let toml_opt: Option<str> = try std.sys.Fs.read_text(std.path.join(dir, fname))
+        if toml_opt is .Some(txt) && toml_native_pytest_has_usefixtures(txt) {
             return true
         }
     }
@@ -2922,6 +3191,95 @@ fn dir_has_pytest_config_usefixtures(dir: str) -> bool needs { std.sys.Fs } {
         return true
     }
     false
+}
+
+fn dir_pytest_config_xfail_strict(dir: str) -> Option<bool> needs { std.sys.Fs } {
+    for (fname, sec) in [("pytest.ini", "pytest"), (".pytest.ini", "pytest")] {
+        let txt_opt: Option<str> = try std.sys.Fs.read_text(std.path.join(dir, fname))
+        if txt_opt is .Some(txt) {
+            if ini_section_xfail_strict(txt, sec) is .Some(val) { return .Some(val) }
+        }
+    }
+    for fname in ["pytest.toml", ".pytest.toml"] {
+        let toml_opt: Option<str> = try std.sys.Fs.read_text(std.path.join(dir, fname))
+        if toml_opt is .Some(txt) {
+            if toml_pytest_xfail_strict(txt, true) is .Some(val) { return .Some(val) }
+        }
+    }
+    let pp_opt: Option<str> = try std.sys.Fs.read_text(std.path.join(dir, "pyproject.toml"))
+    if pp_opt is .Some(txt) {
+        if toml_pytest_xfail_strict(txt, false) is .Some(val) { return .Some(val) }
+    }
+    for (fname, sec) in [("tox.ini", "pytest"), ("setup.cfg", "tool:pytest")] {
+        let txt_opt: Option<str> = try std.sys.Fs.read_text(std.path.join(dir, fname))
+        if txt_opt is .Some(txt) {
+            if ini_section_xfail_strict(txt, sec) is .Some(val) { return .Some(val) }
+        }
+    }
+    .None
+}
+
+fn walk_ancestors_pytest_config_xfail_strict(start_dir: str, stop_a: str, stop_b: str) -> Option<bool> needs { std.sys.Fs } {
+    let cur = start_dir.clone()
+    let steps: u64 = 0
+    while steps < 16 && !cur.is_empty() && cur != "/" {
+        if dir_pytest_config_xfail_strict(cur) is .Some(val) { return .Some(val) }
+        if cur == stop_a || cur == stop_b { break }
+        if (std.sys.Fs.exists(std.path.join(cur, ".git")) catch { std.sys.IoError { .. } => false }) { break }
+        let up = path_parent_str(cur)
+        if up.is_empty() || up == cur || up == "/" || up == "/tmp" || up == "/private/tmp" { break }
+        cur = up
+        steps += 1
+    }
+    .None
+}
+
+pub fn has_pytest_config_xfail_strict(repo: str, file_path: str) -> bool needs { btest.shim.Shim, std.sys.Fs } {
+    let repo_abs = btest.shim.get_realpath(repo)
+    let file_abs = btest.shim.get_realpath(file_path)
+    let proj_root = detect_python_project_root(file_abs) ?? repo_abs.clone()
+    let start_dir = if file_abs.ends_with(".py") { path_parent_str(file_abs) } else { file_abs.clone() }
+    if walk_ancestors_pytest_config_xfail_strict(start_dir, repo_abs, proj_root) is .Some(v) { return v }
+    let logical_dir = if file_path.ends_with(".py") { path_parent_str(file_path) } else { file_path.clone() }
+    if !logical_dir.is_empty() && logical_dir != start_dir {
+        if walk_ancestors_pytest_config_xfail_strict(logical_dir, repo_abs, proj_root) is .Some(v) { return v }
+    }
+    if !repo_abs.is_empty() {
+        if dir_pytest_config_xfail_strict(repo_abs) is .Some(v) { return v }
+    }
+    false
+}
+
+/// Fingerprints pytest configuration files at `repo` and its project-root ancestors so adding,
+/// editing, or removing `pytest.toml`, `.pytest.toml`, `pytest.ini`, `pyproject.toml`, `tox.ini`,
+/// or `setup.cfg` (e.g. toggling `xfail_strict` or `usefixtures`) invalidates cached passes.
+pub fn pytest_config_fingerprint(repo: str) -> str needs { btest.shim.Shim, std.sys.Fs } {
+    let repo_abs = btest.shim.get_realpath(repo)
+    let proj_root = detect_python_project_root(repo_abs) ?? repo_abs.clone()
+    let hasher = std.crypto.Sha256.new()
+    let any = false
+    let cur = repo_abs.clone()
+    let steps: u64 = 0
+    while steps < 16 && !cur.is_empty() && cur != "/" {
+        for fname in ["pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml", "pyproject.toml", "tox.ini", "setup.cfg"] {
+            let p = std.path.join(cur, fname)
+            let data: Option<Vec<u8>> = try std.sys.Fs.read(p)
+            if data is .Some(bs) {
+                any = true
+                hasher.update(std.bytes.of_str("$steps:$fname\0").view_of())
+                hasher.update(bs.view_of())
+                hasher.update(std.bytes.of_str("\0").view_of())
+            }
+        }
+        if cur == proj_root { break }
+        if (std.sys.Fs.exists(std.path.join(cur, ".git")) catch { std.sys.IoError { .. } => false }) { break }
+        let up = path_parent_str(cur)
+        if up.is_empty() || up == cur || up == "/" || up == "/tmp" || up == "/private/tmp" { break }
+        cur = up
+        steps += 1
+    }
+    if !any { return "none" }
+    std.enc.hex_32(hasher.finish())[0..16].clone()
 }
 
 fn walk_ancestors_pytest_config_usefixtures(start_dir: str, stop_a: str, stop_b: str) -> bool needs { std.sys.Fs } {
@@ -3057,8 +3415,7 @@ fn pytest_run_top_funcs(
         }
         let is_skip = py_truthy(vm, get_func_or_obj_attr(vm, fval, "_pytest_skip") ?? PyVal.Bool(false))
         let skip_reason = py_str(vm, get_func_or_obj_attr(vm, fval, "_pytest_skip_reason") ?? PyVal.Str("skipped"))
-        let is_xfail = py_truthy(vm, get_func_or_obj_attr(vm, fval, "_pytest_xfail") ?? PyVal.Bool(false))
-        let xfail_strict = py_truthy(vm, get_func_or_obj_attr(vm, fval, "_pytest_xfail_strict") ?? PyVal.Bool(false))
+        let fn_xfail = xfail_spec_from_target(vm, fval)
         let pnames = func_param_names(vm, fval, false)
 
         for pc in cases {
@@ -3067,6 +3424,11 @@ fn pytest_run_top_funcs(
             let (case_skip, case_xfail) = case_marks(vm, pc)
             if is_skip || case_skip.is_some() {
                 pytest_record_outcome(mut cnt, tid, "skip", 0, case_skip ?? skip_reason)
+                continue
+            }
+            let xf_spec = merge_xfail_specs(case_xfail, fn_xfail)
+            if xf_spec.active && !xf_spec.run {
+                pytest_record_outcome(mut cnt, tid, "xfail", 0, "")
                 continue
             }
             let mt0 = btest.shim.Shim.now_ns()
@@ -3081,11 +3443,12 @@ fn pytest_run_top_funcs(
             vm.caplog_records.clear()
             let status = "pass"
             let detail = ""
+            let caught_exc: Option<PyVal> = .None
 
             if resolve_autouse(mut vm, fixtures, mut fn_scope, mut mod_scope, mut ses_scope, req.pg_url) is .Err(e) {
                 match e {
                     VmErr.Unsupported(u) => { teardown_scope(mut vm, mut fn_scope, mut cnt, tid); return .Some(u) }
-                    VmErr.PyExc(ex) => { status = "error"; detail = format_py_exception(vm, ex) }
+                    VmErr.PyExc(ex) => { status = "error"; detail = format_py_exception(vm, ex); caught_exc = .Some(ex) }
                 }
             }
             let call_args: Vec<PyVal> = []
@@ -3099,7 +3462,7 @@ fn pytest_run_top_funcs(
                             .Err(VmErr.Unsupported(u)) => { teardown_scope(mut vm, mut fn_scope, mut cnt, tid); return .Some(u) }
                             .Err(VmErr.PyExc(ex)) => {
                                 if vm.unsupported_reason.clone() is .Some(ur) { teardown_scope(mut vm, mut fn_scope, mut cnt, tid); return .Some(ur) }
-                                status = "error"; detail = format_py_exception(vm, ex); break
+                                status = "error"; detail = format_py_exception(vm, ex); caught_exc = .Some(ex); break
                             }
                         }
                     }
@@ -3115,15 +3478,14 @@ fn pytest_run_top_funcs(
                     .Err(VmErr.PyExc(ex)) => {
                         if vm.unsupported_reason.clone() is .Some(ur) { teardown_scope(mut vm, mut fn_scope, mut cnt, tid); return .Some(ur) }
                         let (st, dt) = pytest_classify_exc(vm, ex)
-                        status = st; detail = dt
+                        status = st; detail = dt; caught_exc = .Some(ex)
                     }
                 }
             }
             teardown_scope(mut vm, mut fn_scope, mut cnt, tid)
             pytest_tx_test_exit(mut vm, tx_sp)
-            if is_xfail || case_xfail {
-                if status == "fail" || status == "error" { status = "xfail"; detail = "" }
-                else if status == "pass" && xfail_strict { status = "fail"; detail = "XPASS(strict)" }
+            if apply_xfail_outcome(vm, xf_spec, vm.pytest.xfail_strict, caught_exc, mut status, mut detail) is .Some(u) {
+                return .Some(u)
             }
             let mdur_us: u64 = if btest.shim.Shim.now_ns() > mt0 { ((btest.shim.Shim.now_ns() - mt0) / 1000).to_u64() } else { 0 }
             pytest_record_outcome(mut cnt, tid, status, mdur_us, detail)
@@ -3278,7 +3640,7 @@ fn pytest_run_test_classes(
             }
             let m_skip = cls_skip || py_truthy(vm, get_func_or_obj_attr(vm, mval, "_pytest_skip") ?? PyVal.Bool(false))
             let m_skip_reason = if cls_skip { cls_skip_reason } else { py_str(vm, get_func_or_obj_attr(vm, mval, "_pytest_skip_reason") ?? PyVal.Str("skipped")) }
-            let m_xfail = py_truthy(vm, get_func_or_obj_attr(vm, PyVal.Obj(cid), "_pytest_xfail") ?? PyVal.Bool(false)) || py_truthy(vm, get_func_or_obj_attr(vm, mval, "_pytest_xfail") ?? PyVal.Bool(false))
+            let m_xfail = merge_xfail_specs(xfail_spec_from_target(vm, mval), xfail_spec_from_target(vm, PyVal.Obj(cid)))
             let pnames = func_param_names(vm, mval, !is_static)
 
             for pc in cases {
@@ -3287,6 +3649,11 @@ fn pytest_run_test_classes(
                 let (case_skip, case_xfail) = case_marks(vm, pc)
                 if m_skip || case_skip.is_some() {
                     pytest_record_outcome(mut cnt, tid, "skip", 0, case_skip ?? m_skip_reason)
+                    continue
+                }
+                let xf_spec = merge_xfail_specs(case_xfail, m_xfail)
+                if xf_spec.active && !xf_spec.run {
+                    pytest_record_outcome(mut cnt, tid, "xfail", 0, "")
                     continue
                 }
                 let mt0 = btest.shim.Shim.now_ns()
@@ -3300,13 +3667,13 @@ fn pytest_run_test_classes(
                 vm.pytest.function = .Some(mval.clone())
                 vm.pytest.cls = .Some(PyVal.Obj(cid))
                 vm.pytest.instance = if is_static || is_class { .None } else { .Some(inst_val.clone()) }
-                let status = "pass"; let detail = ""
+                let status = "pass"; let detail = ""; let caught_exc: Option<PyVal> = .None
                 if py_class_lookup_attr(vm, cid, "setup_method") is .Some(su) {
                     let args = method_hook_args(vm, su, inst_val, mval)
                     if vm_call(mut vm, su, args, []) is .Err(e) {
                         match e {
                             VmErr.Unsupported(u) => { teardown_scope(mut vm, mut fn_scope, mut cnt, tid); return .Some(u) }
-                            VmErr.PyExc(ex) => { status = "error"; detail = format_py_exception(vm, ex) }
+                            VmErr.PyExc(ex) => { status = "error"; detail = format_py_exception(vm, ex); caught_exc = .Some(ex) }
                         }
                     }
                 }
@@ -3314,7 +3681,7 @@ fn pytest_run_test_classes(
                 if did_setup && resolve_autouse(mut vm, fixtures, mut fn_scope, mut mod_scope, mut ses_scope, req.pg_url) is .Err(e) {
                     match e {
                         VmErr.Unsupported(u) => { teardown_scope(mut vm, mut fn_scope, mut cnt, tid); return .Some(u) }
-                        VmErr.PyExc(ex) => { status = "error"; detail = format_py_exception(vm, ex) }
+                        VmErr.PyExc(ex) => { status = "error"; detail = format_py_exception(vm, ex); caught_exc = .Some(ex) }
                     }
                 }
                 let call_args: Vec<PyVal> = []
@@ -3325,7 +3692,7 @@ fn pytest_run_test_classes(
                             match resolve_fixture(mut vm, pn, fixtures, mut fn_scope, mut mod_scope, mut ses_scope, req.pg_url, 0) {
                                 .Ok(fv) => call_args.push(fv),
                                 .Err(VmErr.Unsupported(u)) => { teardown_scope(mut vm, mut fn_scope, mut cnt, tid); return .Some(u) }
-                                .Err(VmErr.PyExc(ex)) => { status = "error"; detail = format_py_exception(vm, ex); break }
+                                .Err(VmErr.PyExc(ex)) => { status = "error"; detail = format_py_exception(vm, ex); caught_exc = .Some(ex); break }
                             }
                         }
                     }
@@ -3340,7 +3707,7 @@ fn pytest_run_test_classes(
                         .Err(VmErr.PyExc(ex)) => {
                             if vm.unsupported_reason.clone() is .Some(ur) { teardown_scope(mut vm, mut fn_scope, mut cnt, tid); return .Some(ur) }
                             let (st, dt) = pytest_classify_exc(vm, ex)
-                            status = st; detail = dt
+                            status = st; detail = dt; caught_exc = .Some(ex)
                         }
                     }
                 }
@@ -3353,7 +3720,9 @@ fn pytest_run_test_classes(
                 }
                 teardown_scope(mut vm, mut fn_scope, mut cnt, tid)
                 pytest_tx_test_exit(mut vm, tx_sp)
-                if (m_xfail || case_xfail) && (status == "fail" || status == "error") { status = "xfail"; detail = "" }
+                if apply_xfail_outcome(vm, xf_spec, vm.pytest.xfail_strict, caught_exc, mut status, mut detail) is .Some(u) {
+                    return .Some(u)
+                }
                 let mdur_us: u64 = if btest.shim.Shim.now_ns() > mt0 { ((btest.shim.Shim.now_ns() - mt0) / 1000).to_u64() } else { 0 }
                 pytest_record_outcome(mut cnt, tid, status, mdur_us, detail)
             }
@@ -3465,6 +3834,7 @@ priv fn pytest_run_module(
     if check_pytest_plugins_unsupported(src) is .Err(VmErr.Unsupported(u)) {
         return BpyModuleOutcome.Fallback(u)
     }
+    vm.pytest.xfail_strict = has_pytest_config_xfail_strict(req.repo, full_path)
     // Selectors label results. They must never create a second instance of the same file.
     let name = req.module_name.split("::")[0].clone()
     let mod_id = if vm.modules.get_view(name) is .Some(mid) && vm.heap[mid] is HeapObj.Module(m) && m.file == full_path {
@@ -3867,6 +4237,133 @@ test "bpy_pytest rejects config.addinivalue_line usefixtures with positional or 
                     BpyModuleOutcome.Executed(res) => assert res.ok && res.passed == 1,
                     BpyModuleOutcome.Fallback(_) => assert false,
                 }
+            }
+        }
+    }
+}
+
+test "bpy_pytest enforces xfail raises, xfail_strict, and native pytest.toml/.pytest.toml" {
+    assert ini_section_xfail_strict("[pytest]\nxfail_strict = true\n", "pytest") == .Some(true)
+    assert ini_section_xfail_strict("[pytest]\nxfail_strict = YES\n", "pytest") == .Some(true)
+    assert ini_section_xfail_strict("[pytest]\nxfail_strict = 1\n", "pytest") == .Some(true)
+    assert ini_section_xfail_strict("[pytest]\nxfail_strict = on\n", "pytest") == .Some(true)
+    assert ini_section_xfail_strict("[pytest]\nxfail_strict = false\n", "pytest") == .Some(false)
+    assert ini_section_xfail_strict("[pytest]\n# xfail_strict = true\n", "pytest").is_none()
+    assert ini_section_xfail_strict("[tool:pytest]\nxfail_strict = true\n", "tool:pytest") == .Some(true)
+    assert ini_section_xfail_strict("[metadata]\nxfail_strict = true\n", "tool:pytest").is_none()
+
+    assert toml_pytest_xfail_strict("[tool.pytest.ini_options]\nxfail_strict = true\n", false) == .Some(true)
+    assert toml_pytest_xfail_strict("[tool.pytest]\nxfail_strict = true\n", false) == .Some(true)
+    assert toml_pytest_xfail_strict("[tool.pytest.ini_options]\nxfail_strict = false\n", false) == .Some(false)
+    assert toml_pytest_xfail_strict("[pytest]\nxfail_strict = true\n", true) == .Some(true)
+    assert toml_pytest_xfail_strict("pytest.xfail_strict = true\n", true) == .Some(true)
+    assert toml_pytest_xfail_strict("pytest = { xfail_strict = true }\n", true) == .Some(true)
+    assert toml_pytest_xfail_strict("[pytest]\n# xfail_strict = true\n", true).is_none()
+    assert toml_pytest_xfail_strict("[tool.pytest]\nxfail_strict = true\n", true).is_none()
+
+    assert toml_native_pytest_has_usefixtures("[pytest]\nusefixtures = [\"verify_cart\"]\n")
+    assert toml_native_pytest_has_usefixtures("pytest.usefixtures = [\"verify_cart\"]\n")
+    assert toml_native_pytest_has_usefixtures("pytest = { \"usefixtures\" = [\"verify_cart\"] }\n")
+    assert !toml_native_pytest_has_usefixtures("[pytest]\nusefixtures = []\n")
+    assert !toml_native_pytest_has_usefixtures("[tool.pytest]\nusefixtures = [\"verify_cart\"]\n")
+
+    provide { std.sys.Host, btest.shim.Shim } {
+        let tmp = std.r#test.TempDir.with_prefix("btest-cs3-unit-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let tests_dir = std.path.join(root, "tests")
+        std.sys.Fs.make_dir_all(tests_dir)?
+
+        // 1. xfail(raises=ValueError) raising TypeError must FAIL; raising ValueError must XFAIL (pass)
+        std.sys.write_text(
+            std.path.join(tests_dir, "test_raises_bad.py"),
+            "import pytest\n@pytest.mark.xfail(raises=ValueError)\ndef test_wrong():\n    raise TypeError('PRICE_DRIFT')\n"
+        )?
+        match run_pytest_file_bpy(PytestFileRequest {
+            repo: root.clone(), module_name: "tests/test_raises_bad", rel_path: "tests/test_raises_bad.py",
+            cache_key: "r-bad", invalidated_by: [], pg_url: "", no_conftest: true,
+        }) {
+            BpyModuleOutcome.Executed(res) => assert !res.ok && res.errors == 1 && res.passed == 0,
+            BpyModuleOutcome.Fallback(_) => assert false,
+        }
+
+        std.sys.write_text(
+            std.path.join(tests_dir, "test_raises_ok.py"),
+            "import pytest\n@pytest.mark.xfail(raises=(ValueError, KeyError))\ndef test_right():\n    raise KeyError('expected')\n"
+        )?
+        match run_pytest_file_bpy(PytestFileRequest {
+            repo: root.clone(), module_name: "tests/test_raises_ok", rel_path: "tests/test_raises_ok.py",
+            cache_key: "r-ok", invalidated_by: [], pg_url: "", no_conftest: true,
+        }) {
+            BpyModuleOutcome.Executed(res) => assert res.ok && res.passed == 1 && res.failed == 0 && res.errors == 0,
+            BpyModuleOutcome.Fallback(_) => assert false,
+        }
+
+        // Unresolvable raises= falls back cleanly (never false green)
+        std.sys.write_text(
+            std.path.join(tests_dir, "test_raises_weird.py"),
+            "import pytest\n@pytest.mark.xfail(raises=123)\ndef test_weird():\n    raise TypeError('x')\n"
+        )?
+        match run_pytest_file_bpy(PytestFileRequest {
+            repo: root.clone(), module_name: "tests/test_raises_weird", rel_path: "tests/test_raises_weird.py",
+            cache_key: "r-w", invalidated_by: [], pg_url: "", no_conftest: true,
+        }) {
+            BpyModuleOutcome.Fallback(why) => assert why.contains("xfail(raises"),
+            BpyModuleOutcome.Executed(_) => assert false,
+        }
+
+        // 2. Project-wide xfail_strict = true in pytest.ini, pytest.toml, .pytest.toml
+        let fp_none = pytest_config_fingerprint(root)
+        assert fp_none == "none"
+        for (fname, cfg_on) in [
+            ("pytest.ini", "[pytest]\nxfail_strict = true\n"),
+            ("pytest.toml", "[pytest]\nxfail_strict = true\n"),
+            (".pytest.toml", "[pytest]\nxfail_strict = true\n"),
+        ] {
+            let sub = std.path.join(root, "xs_${fname.replace(".", "_")}")
+            let sub_tests = std.path.join(sub, "tests")
+            std.sys.Fs.make_dir_all(sub_tests)?
+            let fp0 = pytest_config_fingerprint(sub)
+            std.sys.write_text(std.path.join(sub, fname), cfg_on)?
+            let fp1 = pytest_config_fingerprint(sub)
+            assert fp0 != fp1
+            std.sys.write_text(
+                std.path.join(sub_tests, "test_xpass.py"),
+                "import pytest\n@pytest.mark.xfail\ndef test_p():\n    assert 12 * 3 == 36\n"
+            )?
+            match run_pytest_file_bpy(PytestFileRequest {
+                repo: sub.clone(), module_name: "tests/test_xpass", rel_path: "tests/test_xpass.py",
+                cache_key: "xs", invalidated_by: [], pg_url: "", no_conftest: true,
+            }) {
+                BpyModuleOutcome.Executed(res) => assert !res.ok && res.failed == 1,
+                BpyModuleOutcome.Fallback(_) => assert false,
+            }
+            std.sys.write_text(
+                std.path.join(sub_tests, "test_xpass_non_strict.py"),
+                "import pytest\n@pytest.mark.xfail(strict=False)\ndef test_p():\n    assert 12 * 3 == 36\n"
+            )?
+            match run_pytest_file_bpy(PytestFileRequest {
+                repo: sub.clone(), module_name: "tests/test_xpass_non_strict", rel_path: "tests/test_xpass_non_strict.py",
+                cache_key: "xs-off", invalidated_by: [], pg_url: "", no_conftest: true,
+            }) {
+                BpyModuleOutcome.Executed(res) => assert res.ok && res.passed == 1,
+                BpyModuleOutcome.Fallback(_) => assert false,
+            }
+        }
+
+        // 3. Native pytest.toml and .pytest.toml usefixtures refuse in bpy
+        for fname in ["pytest.toml", ".pytest.toml"] {
+            let sub = std.path.join(root, "uf_${fname.replace(".", "_")}")
+            let sub_tests = std.path.join(sub, "tests")
+            std.sys.Fs.make_dir_all(sub_tests)?
+            std.sys.write_text(std.path.join(sub, fname), "[pytest]\nusefixtures = [\"verify_cart\"]\n")?
+            std.sys.write_text(std.path.join(sub_tests, "test_ok.py"), "def test_ok():\n    assert True\n")?
+            match run_pytest_file_bpy(PytestFileRequest {
+                repo: sub.clone(), module_name: "tests/test_ok", rel_path: "tests/test_ok.py",
+                cache_key: "uf-nt", invalidated_by: [], pg_url: "", no_conftest: false,
+            }) {
+                BpyModuleOutcome.Fallback(why) => assert why.contains("usefixtures"),
+                BpyModuleOutcome.Executed(_) => assert false,
             }
         }
     }
