@@ -61,6 +61,70 @@ def _marks(owner):
     marks = marks if isinstance(marks, (list, tuple)) else (marks,)
     return [getattr(getattr(m, "mark", m), "name", "") for m in marks]
 
+def _is_pytest_fixture_obj(val):
+    if (getattr(val, "_pytestfixturefunction", None) is not None
+            or getattr(val, "_fixture_function_marker", None) is not None
+            or getattr(val, "_btest_fixture", None) is not None):
+        return True
+    if isinstance(val, (classmethod, staticmethod)):
+        fn = getattr(val, "__func__", None)
+        if fn is not None and (getattr(fn, "_pytestfixturefunction", None) is not None
+                or getattr(fn, "_fixture_function_marker", None) is not None
+                or getattr(fn, "_btest_fixture", None) is not None):
+            return True
+    return False
+
+def _is_missing_pytest_exc(exc):
+    return isinstance(exc, ModuleNotFoundError) and (getattr(exc, "name", "") or "").split(".")[0] == "pytest"
+
+def _suite_uses_pytest_fixtures(suite, mod_name):
+    import sys
+    seen_mods = set()
+    seen_cls = set()
+    def _check_mod(m):
+        if m is None or id(m) in seen_mods:
+            return False
+        seen_mods.add(id(m))
+        if "usefixtures" in _marks(m):
+            return True
+        for val in list(vars(m).values()):
+            if _is_pytest_fixture_obj(val):
+                return True
+        return False
+    def _check_cls(cls):
+        if cls in seen_cls:
+            return False
+        seen_cls.add(cls)
+        if _check_mod(sys.modules.get(cls.__module__)):
+            return True
+        for base in cls.__mro__:
+            if base is object or base.__module__.partition(".")[0] == "unittest":
+                continue
+            if "usefixtures" in _marks(base):
+                return True
+            for val in list(vars(base).values()):
+                if _is_pytest_fixture_obj(val):
+                    return True
+                fn = getattr(val, "__func__", val)
+                if "usefixtures" in _marks(fn):
+                    return True
+        return False
+    def _walk(s):
+        for t in s:
+            if isinstance(t, unittest.BaseTestSuite):
+                if _walk(t):
+                    return True
+            elif type(t).__module__ == "unittest.loader":
+                if _is_missing_pytest_exc(getattr(t, "_exception", None)):
+                    return True
+            elif _check_cls(type(t)):
+                return True
+        return False
+    key = _file_key(mod_name) if _file_target(mod_name) else mod_name
+    if _check_mod(sys.modules.get(key)):
+        return True
+    return _walk(suite)
+
 def _keyword_names(test, plan, shared):
     # pytest compares each name on its own: directories, file, class, method, marks, attributes.
     import sys
@@ -2159,21 +2223,29 @@ sys.stderr = io.TextIOWrapper(io.BytesIO(), encoding="utf-8", errors="replace", 
 p = f = er = sk = 0
 outcomes = []
 res = None
+needs_pytest = False
 try:
     suite = _load_suite(m)
-    res = R()
-    _apply_plan(suite, res, json.loads(plan))
-    suite.run(res)
-    outcomes = _suite_outcomes(res, m)
-    for o in outcomes:
-        st = o["status"]
-        if st in ("pass", "xfail"): p += 1
-        elif st == "fail": f += 1
-        elif st == "error": er += 1
-        elif st == "skip": sk += 1
-    if not res.wasSuccessful() and f == 0 and er == 0:
+    if _suite_uses_pytest_fixtures(suite, m):
+        needs_pytest = True
         er += 1
-except Exception:
+        outcomes.append({"id": m, "status": "error", "duration_us": 0, "detail": "pytest fixtures require pytest runner"})
+    else:
+        res = R()
+        _apply_plan(suite, res, json.loads(plan))
+        suite.run(res)
+        outcomes = _suite_outcomes(res, m)
+        for o in outcomes:
+            st = o["status"]
+            if st in ("pass", "xfail"): p += 1
+            elif st == "fail": f += 1
+            elif st == "error": er += 1
+            elif st == "skip": sk += 1
+        if not res.wasSuccessful() and f == 0 and er == 0:
+            er += 1
+except BaseException as exc:
+    if _is_missing_pytest_exc(exc):
+        needs_pytest = True
     er += 1
     outcomes.append({"id": m, "status": "error", "duration_us": 0, "detail": traceback.format_exc()})
 finally:
@@ -2181,7 +2253,7 @@ finally:
 dur_us = max(0, (time.monotonic_ns() - t0) // 1000)
 print("__BTEST_ISO_MOD__ " + json.dumps({
     "module": m,
-    "ok": (f == 0 and er == 0),
+    "ok": (f == 0 and er == 0 and not needs_pytest),
     "passed": p,
     "failed": f,
     "errors": er,
@@ -2190,6 +2262,7 @@ print("__BTEST_ISO_MOD__ " + json.dumps({
     "path_mutated": False,
     "sig_leaked": False,
     "plan_sig": getattr(res, "plan_sig", ""),
+    "needs_pytest": needs_pytest,
     "tests": outcomes,
 }))
 '''
@@ -2304,6 +2377,7 @@ def _handle_run_module(req):
 
     path_mutated = False
     sig_leaked = False
+    needs_pytest = False
     outcomes = []
     plan_sig = ""
     passed = 0
@@ -2332,37 +2406,44 @@ def _handle_run_module(req):
         importlib.invalidate_caches()
 
         suite = _load_suite(mod_name)
-        res = _BTestResult()
-        _apply_plan(suite, res, req["filter"])
-        plan_sig = res.plan_sig
-        suite.run(res)
+        if _suite_uses_pytest_fixtures(suite, mod_name):
+            needs_pytest = True
+            errors += 1
+            outcomes.append({"id": mod_name, "status": "error", "duration_us": 0, "detail": "pytest fixtures require pytest runner"})
+        else:
+            res = _BTestResult()
+            _apply_plan(suite, res, req["filter"])
+            plan_sig = res.plan_sig
+            suite.run(res)
 
-        if os.environ.get("PATH", "") != saved_path_env:
-            path_mutated = True
-        if signal.getsignal(signal.SIGTERM) != saved_sigterm or signal.getsignal(signal.SIGHUP) != saved_sighup:
-            sig_leaked = True
+            if os.environ.get("PATH", "") != saved_path_env:
+                path_mutated = True
+            if signal.getsignal(signal.SIGTERM) != saved_sigterm or signal.getsignal(signal.SIGHUP) != saved_sighup:
+                sig_leaked = True
 
-        outcomes = _suite_outcomes(res, mod_name)
-        for o in outcomes:
-            st = o["status"]
-            if st in ("pass", "xfail"):
-                passed += 1
-            elif st == "fail":
-                failed += 1
-            elif st == "error":
-                errors += 1
-            elif st == "skip":
-                skipped += 1
-        if not res.wasSuccessful() and failed == 0 and errors == 0:
-            errors += len(res.errors) or 0
-            failed += len(res.failures) or 0
-            if failed == 0 and errors == 0:
-                errors += 1
-            for t_obj, tb_str in res.failures:
-                outcomes.append({"id": str(t_obj), "status": "fail", "duration_us": 0, "detail": tb_str})
-            for t_obj, tb_str in res.errors:
-                outcomes.append({"id": str(t_obj), "status": "error", "duration_us": 0, "detail": tb_str})
-    except BaseException:  # also `sys.exit(0)` in the module: without this it ends btest with exit 0
+            outcomes = _suite_outcomes(res, mod_name)
+            for o in outcomes:
+                st = o["status"]
+                if st in ("pass", "xfail"):
+                    passed += 1
+                elif st == "fail":
+                    failed += 1
+                elif st == "error":
+                    errors += 1
+                elif st == "skip":
+                    skipped += 1
+            if not res.wasSuccessful() and failed == 0 and errors == 0:
+                errors += len(res.errors) or 0
+                failed += len(res.failures) or 0
+                if failed == 0 and errors == 0:
+                    errors += 1
+                for t_obj, tb_str in res.failures:
+                    outcomes.append({"id": str(t_obj), "status": "fail", "duration_us": 0, "detail": tb_str})
+                for t_obj, tb_str in res.errors:
+                    outcomes.append({"id": str(t_obj), "status": "error", "duration_us": 0, "detail": tb_str})
+    except BaseException as exc:  # also `sys.exit(0)` in the module: without this it ends btest with exit 0
+        if _is_missing_pytest_exc(exc):
+            needs_pytest = True
         tb = traceback.format_exc()
         errors += 1
         outcomes.append({"id": mod_name, "status": "error", "duration_us": 0, "detail": tb})
@@ -2450,7 +2531,7 @@ def _handle_run_module(req):
     dur_us = max(0, (time.monotonic_ns() - t0) // 1000)
     return {
         "module": mod_name,
-        "ok": (failed == 0 and errors == 0 and not path_mutated and not sig_leaked),
+        "ok": (failed == 0 and errors == 0 and not path_mutated and not sig_leaked and not needs_pytest),
         "passed": passed,
         "failed": failed,
         "errors": errors,
@@ -2463,6 +2544,7 @@ def _handle_run_module(req):
         "vexec_python_real": _BTEST_STATS["python_real_spawns"] - stats_before["python_real_spawns"],
         "vexec_sandbox_pool_hits": _BTEST_STATS["sandbox_pool_hits"] - stats_before["sandbox_pool_hits"],
         "plan_sig": plan_sig,
+        "needs_pytest": needs_pytest,
         "tests": outcomes,
     }
 

@@ -16,6 +16,42 @@ fn ordered_indices(disc: btest.discover.DiscoverReport, names: Vec<str>) -> Vec<
     order
 }
 
+priv fn run_ordered_pytest_session(
+    repo: str, cache_dir: str, units: Vec<WorkUnit>, indices: Vec<u64>, mut acc: CmdRunExecAcc
+) needs { btest.progress.Live, btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let items: Vec<btest.stock_pytest.Item> = []
+    for idx in indices {
+        let u = units[idx]
+        items.push(btest.stock_pytest.Item {
+            selection: u.filter.selection.clone(),
+            orig_idx: idx,
+            label: u.name.clone(),
+            rel_path: u.rel_path.clone(),
+            cache_key: u.cache_key.clone(),
+            invalidated_by: u.invalidated_by.clone(),
+            deps: u.deps.clone(),
+        })
+    }
+    let has_sp = stock_pytest_works()
+    let eng_name = if has_sp { "stock-pytest" } else { "embed" }
+    btest.progress.Live.start(items[0].label)
+    let results = if has_sp {
+        btest.stock_pytest.run_session(repo, items, "", false)?
+    } else {
+        btest.bpython_worker.run_cpython_pytest_session(repo, cache_dir, items, "", false)
+    }
+    for i in 0u64..results.len() {
+        let idx = items[i].orig_idx
+        let r = results[i]
+        emit_live_failure(r, acc.out)
+        emit_unit_done(r, acc.out)
+        btest.progress.module(acc.progress, r)
+        if acc.out.slowest > 0 { acc.engines.insert(idx, eng_name.clone()) }
+        acc.executed_map.insert(idx, r.clone())
+        if units[idx].filter.selection.exitfirst && !r.ok { break }
+    }
+}
+
 priv fn ordered_run(
     repo: str, cache_dir: str, units: Vec<WorkUnit>, indices: Vec<u64>, engine: btest.engine.EngineKind,
     strict: bool, opts: WorkerOpts, mut host: Option<btest.py_embed.PythonHostInfo>, mut version: str,
@@ -35,37 +71,7 @@ priv fn ordered_run(
     }
     if any_pytest_fixtures {
         used_embed = true
-        let items: Vec<btest.stock_pytest.Item> = []
-        for idx in indices {
-            let u = units[idx]
-            items.push(btest.stock_pytest.Item {
-                selection: u.filter.selection.clone(),
-                orig_idx: idx,
-                label: u.name.clone(),
-                rel_path: u.rel_path.clone(),
-                cache_key: u.cache_key.clone(),
-                invalidated_by: u.invalidated_by.clone(),
-                deps: u.deps.clone(),
-            })
-        }
-        let has_sp = stock_pytest_works()
-        let eng_name = if has_sp { "stock-pytest" } else { "embed" }
-        btest.progress.Live.start(items[0].label)
-        let results = if has_sp {
-            btest.stock_pytest.run_session(repo, items, "", false)?
-        } else {
-            btest.bpython_worker.run_cpython_pytest_session(repo, cache_dir, items, "", false)
-        }
-        for i in 0u64..results.len() {
-            let idx = items[i].orig_idx
-            let r = results[i]
-            emit_live_failure(r, acc.out)
-            emit_unit_done(r, acc.out)
-            btest.progress.module(acc.progress, r)
-            if acc.out.slowest > 0 { acc.engines.insert(idx, eng_name.clone()) }
-            acc.executed_map.insert(idx, r.clone())
-            if units[idx].filter.selection.exitfirst && !r.ok { break }
-        }
+        run_ordered_pytest_session(repo, cache_dir, units, indices, mut acc)?
         return true
     }
     if !embed {
@@ -101,7 +107,26 @@ priv fn ordered_run(
     }
     used_embed = true
     if acc.out.slowest > 0 { for idx in indices { acc.engines.insert(idx, "embed") } }
-    embed_batch(repo, acc.progress, units, indices, false, 1, opts, 0, mut host, mut version, mut rss, mut acc.executed_map)?
+    let ok = embed_batch(repo, acc.progress, units, indices, false, 1, opts, 0, mut host, mut version, mut rss, mut acc.executed_map)?
+    if !ok { return false }
+    let any_needs_pt = for idx in indices {
+        if acc.executed_map.get_view(idx) is .Some(r) && r.needs_pytest { break true }
+    } else { false }
+    if any_needs_pt {
+        if engine == .Auto && !strict {
+            for idx in indices { let _ = acc.executed_map.remove(idx) }
+            run_ordered_pytest_session(repo, cache_dir, units, indices, mut acc)?
+        } else {
+            for idx in indices {
+                if acc.executed_map.get_view(idx) is .Some(r) && r.needs_pytest {
+                    emit_live_failure(r, acc.out)
+                    emit_unit_done(r, acc.out)
+                    btest.progress.module(acc.progress, r)
+                }
+            }
+        }
+    }
+    true
 }
 
 /// Publish only the final attempt. Confirming a red file alone can turn

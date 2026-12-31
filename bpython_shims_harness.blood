@@ -917,18 +917,26 @@ class _PytestModuleRunner:
                     self.autouse_fixtures.append(fname)
 
     def register_fixtures_from_cls(self, cls):
-        for name in dir(cls):
-            extracted = _extract_cls_fixture(cls, name)
-            if extracted is not None:
-                obj, eff_info, bind_inst = extracted
-                eff_info["_bind_instance"] = bind_inst
-                fname = eff_info["name"]
-                self.fixtures[fname] = (obj, eff_info)
-                if eff_info["autouse"]:
-                    if fname not in self.autouse_fixtures:
+        owners = {}
+        for base in cls.__mro__:
+            if base is object or base is unittest.TestCase:
+                continue
+            for name in vars(base):
+                owners.setdefault(name, base)
+        for base in reversed(cls.__mro__):
+            if base is object or base is unittest.TestCase:
+                continue
+            for name in vars(base):
+                if owners.get(name) is not base:
+                    continue
+                extracted = _extract_cls_fixture(cls, name)
+                if extracted is not None:
+                    obj, eff_info, bind_inst = extracted
+                    eff_info["_bind_instance"] = bind_inst
+                    fname = eff_info["name"]
+                    self.fixtures[fname] = (obj, eff_info)
+                    if eff_info["autouse"] and fname not in self.autouse_fixtures:
                         self.autouse_fixtures.append(fname)
-                elif fname in self.autouse_fixtures:
-                    self.autouse_fixtures.remove(fname)
 
     def load_conftests(self):
         if self.no_conftest:
@@ -1066,8 +1074,9 @@ class _PytestModuleRunner:
         if scope not in self.scope_cache:
             scope = "function"
         is_param_fix = name in self.current_fixture_params
-        if not is_param_fix and name in self.scope_cache[scope]:
-            return self.scope_cache[scope][name]
+        cache_key = (name, id(fn))
+        if not is_param_fix and cache_key in self.scope_cache[scope]:
+            return self.scope_cache[scope][cache_key]
         if name in resolving:
             raise RuntimeError(f"recursive fixture '{name}'")
         resolving.add(name)
@@ -1091,7 +1100,7 @@ class _PytestModuleRunner:
         if inspect.isgenerator(res):
             val = next(res)
             self.scope_teardowns[eff_scope].append(res)
-            self.scope_cache[eff_scope][name] = val
+            self.scope_cache[eff_scope][cache_key] = val
             return val
         if inspect.isasyncgen(res):
             val = asyncio.run(res.__anext__())
@@ -1102,13 +1111,13 @@ class _PytestModuleRunner:
                     return
                 raise RuntimeError("async fixture yielded more than once")
             self.scope_teardowns[eff_scope].append(lambda: asyncio.run(finish()))
-            self.scope_cache[eff_scope][name] = val
+            self.scope_cache[eff_scope][cache_key] = val
             return val
         if inspect.iscoroutine(res):
             val = asyncio.run(res)
-            self.scope_cache[eff_scope][name] = val
+            self.scope_cache[eff_scope][cache_key] = val
             return val
-        self.scope_cache[eff_scope][name] = res
+        self.scope_cache[eff_scope][cache_key] = res
         return res
 
     def collect_param_fixture_combos(self, fn, param_map):
@@ -1193,6 +1202,7 @@ class _PytestModuleRunner:
         clone_fb = None
         c_ext_fb = None
         method_ready = False
+        in_body = False
         try:
             if instance is not None:
                 _call_method_hook(instance, "setup_method", fn)
@@ -1219,9 +1229,11 @@ class _PytestModuleRunner:
                 else:
                     kwargs[pname] = self.resolve_fixture(pname, req)
 
+            in_body = True
             ret = fn(**kwargs)
             if inspect.iscoroutine(ret):
                 asyncio.run(ret)
+            in_body = False
             if xfail_mark is not None and xfail_mark.kwargs.get("strict", False):
                 status = "fail"
                 detail = "XPASS(strict)"
@@ -1244,7 +1256,7 @@ class _PytestModuleRunner:
                 elif xfail_mark is not None:
                     status = "skip"
                     detail = f"xfail: {exc}"
-                elif isinstance(exc, AssertionError):
+                elif isinstance(exc, AssertionError) or in_body:
                     status = "fail"
                     detail = traceback.format_exc()
                 else:
@@ -1285,8 +1297,9 @@ def _load_py_module(filepath, mod_name):
 
 
 class _DetailedUnittestResult(unittest.TestResult):
-    def __init__(self):
+    def __init__(self, pytest_mode=False):
         super().__init__()
+        self.pytest_mode = pytest_mode
         self.items = []
         self._starts = {}
         self.fallback_reason = ""
@@ -1314,7 +1327,17 @@ class _DetailedUnittestResult(unittest.TestResult):
             self.stop()
             return
         super().addError(test, err)
-        self.items.append({"id": test.id(), "status": "error", "duration_us": self._dur(test), "detail": self._exc_info_to_string(err, test)})
+        is_body_fail = (
+            self.pytest_mode
+            and isinstance(test, unittest.TestCase)
+            and type(test).__module__ != "unittest.loader"
+        )
+        self.items.append({
+            "id": test.id(),
+            "status": "fail" if is_body_fail else "error",
+            "duration_us": self._dur(test),
+            "detail": self._exc_info_to_string(err, test),
+        })
 
     def addSkip(self, test, reason):
         super().addSkip(test, reason)
@@ -1337,7 +1360,7 @@ class _DetailedUnittestResult(unittest.TestResult):
                 return
         super().addSubTest(test, subtest, err)
         if err is not None:
-            is_fail = issubclass(err[0], test.failureException)
+            is_fail = self.pytest_mode or issubclass(err[0], test.failureException)
             self.items.append({"id": subtest.id(), "status": "fail" if is_fail else "error", "duration_us": 0, "detail": self._exc_info_to_string(err, subtest)})
 
 
@@ -1579,7 +1602,7 @@ def _run_pytest_full(req, mod_name, session_state=None):
                     if kind == "tc":
                         cases = [_with_case_fixtures(obj(m), runner, mod, marks_base + _get_marks(fn), tests_out)
                                  for m, fn in entries]
-                        ures = _DetailedUnittestResult()
+                        ures = _DetailedUnittestResult(pytest_mode=True)
                         if exitfirst:
                             ures.failfast = True
                         unittest.TestSuite(cases).run(ures)

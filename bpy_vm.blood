@@ -4313,6 +4313,13 @@ fn run_unittest_in_vm(mut vm: Vm, req: BpyRunRequest) -> BpyModuleOutcome
     vm_run_loaded_module_tests(mut vm, mod_id, module_name, cache_key, invalidated_by, t0, req.selection, rel_path)
 }
 
+fn has_usefixtures_mark(vm: Vm, val: Option<PyVal>) -> bool {
+    for m in mark_list(vm, val) {
+        if mark_str(vm, m, "name") == "usefixtures" { return true }
+    }
+    false
+}
+
 fn vm_run_loaded_module_tests(
     mut vm: Vm,
     mod_id: u64,
@@ -4332,12 +4339,43 @@ fn vm_run_loaded_module_tests(
     let tc_cls_id = vm.builtin_classes.lookup("TestCase") ?? 0
     let mod_attrs: Vec<(str, PyVal)> = if vm.heap[mod_id] is HeapObj.Module(m) { m.attrs.clone() } else { [] }
 
+    // Runtime guard: if the loaded module (even via re-exported or dynamic imports) defines
+    // pytest fixtures or `pytestmark` containing `usefixtures`, plain unittest VM execution must
+    // fall back rather than silently skipping fixture setup/teardown.
+    for (aname, aval) in mod_attrs {
+        if (aname == "pytestmark" && has_usefixtures_mark(vm, .Some(aval.clone())))
+            || get_func_or_obj_attr(vm, aval, "_pytest_fixture_scope").is_some()
+        {
+            return BpyModuleOutcome.Fallback("pytest fixtures require pytest runner")
+        }
+        if aval is PyVal.Obj(oid) && oid < vm.heap.len() {
+            match vm.heap[oid] {
+                HeapObj.ClassMethod(f) | HeapObj.StaticMethod(f) => {
+                    if get_func_or_obj_attr(vm, f, "_pytest_fixture_scope").is_some() {
+                        return BpyModuleOutcome.Fallback("pytest fixtures require pytest runner")
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+
     // Collect TestCase subclasses defined in this module
     let test_classes: Vec<(str, u64)> = []
     for (aname, aval) in mod_attrs {
         if aval is PyVal.Obj(cid) && cid < vm.heap.len() {
             if vm.heap[cid] is HeapObj.Class(cls) {
                 if cls.id != tc_cls_id && cls.mro.contains(tc_cls_id) {
+                    if class_has_pytest_fixture(vm, cid) || has_usefixtures_mark(vm, py_class_lookup_attr(vm, cid, "pytestmark")) {
+                        return BpyModuleOutcome.Fallback("pytest fixtures require pytest runner")
+                    }
+                    for m in collect_test_methods(vm, cid) {
+                        if py_class_lookup_attr(vm, cid, m) is .Some(mv)
+                            && has_usefixtures_mark(vm, get_func_or_obj_attr(vm, mv, "pytestmark"))
+                        {
+                            return BpyModuleOutcome.Fallback("pytest fixtures require pytest runner")
+                        }
+                    }
                     test_classes.push((aname.clone(), cid))
                 }
             }

@@ -978,12 +978,12 @@ priv fn run_parallel_worker_task(
                         max_rss = dec.peak_rss_kb
                     }
                     let res = dec.result
-                    if !res.ok && u.filter.selection.exitfirst { next_slot.store(total, .Release) }
-                    if u.filter.parts == 1 {
+                    if !res.ok && !res.needs_pytest && u.filter.selection.exitfirst { next_slot.store(total, .Release) }
+                    if u.filter.parts == 1 && !res.needs_pytest {
                         emit_live_failure(res, opts.out)
                         emit_unit_done(res, opts.out)
                     }
-                    if !opts.as_json && opts.verbose && u.filter.parts == 1 {
+                    if !opts.as_json && opts.verbose && u.filter.parts == 1 && !res.needs_pytest {
                         let st_label = if res.ok { "PASS" } else { "FAIL" }
                         std.sys.Stdio.write_out(
                             "  [${slot + 1}/$total] $st_label ${res.module} (${res.passed}p/${res.failed}f/${res.errors}e, ${res.duration_us / 1000}ms, vexec=${res.vexec_inproc}/${res.vexec_real}, sb_pool=${res.vexec_sandbox_pool_hits})\n"
@@ -991,7 +991,7 @@ priv fn run_parallel_worker_task(
                             std.sys.IoError { .. } => std.sys.Stdio.eprintln("btest: verbose output write failed")
                         }
                     }
-                    if u.filter.parts == 1 { btest.progress.module(progress, res) }
+                    if u.filter.parts == 1 && !res.needs_pytest { btest.progress.module(progress, res) }
                     collected.push((uidx, res))
                 }
                 .None => {
@@ -2257,6 +2257,7 @@ priv fn cmd_run_select_units(
     mut cache_db: Vec<btest.graph.CacheDb>
 ) -> Vec<WorkUnit> needs { btest.shim.Shim, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let units: Vec<WorkUnit> = []
+    let fix_memo = Map.new<str, bool>()
     let matched_idx: u64 = 0
     let order = ordered_indices(disc, if opts.ordered { opts.modules } else { [] })
     for index in order {
@@ -2288,7 +2289,9 @@ priv fn cmd_run_select_units(
             false
         }
         let full_path = if external { m.path.clone() } else { std.path.join(opts.repo, m.path) }
-        let uses_pytest_fixtures = unit_may_use_pytest_fixtures(opts.repo, m.path, full_path)
+        let uses_pytest_fixtures = unit_may_use_pytest_fixtures_with_deps(
+            opts.repo, m.path, full_path, proof.deps.view_of(), mut fix_memo
+        )
         units.push(WorkUnit {
             kind: "module", name: m.name.clone(), rel_path: m.path.clone(), external,
             full_path,
@@ -4059,14 +4062,53 @@ priv fn contains_py_ident_word(src: str, word: str) -> bool {
     false
 }
 
+priv fn has_decorator_autouse(code: str) -> bool {
+    let bs = std.bytes.of_str(code)
+    let v = bs.view_of()
+    let n = v.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (v[i] == ' ' || v[i] == '\t') { i += 1 }
+        if i < n && v[i] == '@' {
+            let j = i + 1
+            while j < n && (v[j] == ' ' || v[j] == '\t') { j += 1 }
+            let name_start = j
+            while j < n && (is_py_ident_byte(v[j]) || v[j] == '.') { j += 1 }
+            if j > name_start {
+                while j < n && (v[j] == ' ' || v[j] == '\t') { j += 1 }
+                if j < n && v[j] == '(' {
+                    let arg_start = j + 1
+                    let depth: u64 = 1
+                    j += 1
+                    while j < n && depth > 0 {
+                        if v[j] == '(' { depth += 1 }
+                        else if v[j] == ')' { depth -= 1 }
+                        j += 1
+                    }
+                    let arg_end = if depth == 0 && j > 0 { j - 1 } else { j }
+                    if arg_end > arg_start && contains_py_ident_word(code[arg_start..arg_end], "autouse") {
+                        return true
+                    }
+                    i = j
+                    continue
+                }
+            }
+        }
+        while i < n && v[i] != '\n' { i += 1 }
+        if i < n { i += 1 }
+    }
+    false
+}
+
 priv fn src_uses_pytest_testcase_fixtures(src: str) -> bool {
-    if !src.contains("pytest") && !src.contains("fixture") && !src.contains("usefixtures") {
+    if !src.contains("pytest") && !src.contains("fixture") && !src.contains("usefixtures") && !src.contains("autouse") {
         return false
     }
     let code = btest.engine.blank_text(src)
     if contains_py_ident_word(code, "fixture")
         || contains_py_ident_word(code, "usefixtures")
         || contains_py_ident_word(code, "pytest_plugins")
+        || has_decorator_autouse(code)
     {
         return true
     }
@@ -4084,12 +4126,94 @@ priv fn src_uses_pytest_testcase_fixtures(src: str) -> bool {
     false
 }
 
-priv fn has_ancestor_conftest_fixtures(start_dir: str, repo_abs: str) -> bool needs { std.sys.Fs } {
+priv fn file_src_uses_pytest_fixtures_memo(path: str, mut memo: Map<str, bool>) -> (bool, Option<str>) needs { std.sys.Fs } {
+    if memo.get_view(path) is .Some(v) {
+        return (v, .None)
+    }
+    let src_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let hit = if src_opt is .Some(s) { src_uses_pytest_testcase_fixtures(s) } else { false }
+    memo.insert(path.clone(), hit)
+    (hit, src_opt)
+}
+
+priv fn collect_local_py_candidates(base_roots: [str], cur_dir: str, repo_abs: str, imp: str) -> Vec<str> {
+    let rel_base = imp.replace(".", "/")
+    let roots: Vec<str> = []
+    if !cur_dir.is_empty() { roots.push(cur_dir.clone()) }
+    let up = std.path.parent(cur_dir) ?? ""
+    if !up.is_empty() && up.starts_with(repo_abs) && !roots.contains(up) { roots.push(up) }
+    for d in base_roots {
+        if !d.is_empty() && !roots.contains(d) { roots.push(d.clone()) }
+    }
+    let out: Vec<str> = []
+    for root in roots {
+        out.push(std.path.join(root, "$rel_base.py"))
+        out.push(std.path.join(root, "$rel_base/__init__.py"))
+    }
+    out
+}
+
+priv fn local_imports_use_pytest_fixtures(
+    start_abs: str,
+    start_src: str,
+    repo_abs: str,
+    deps: [btest.graph.DepEntry],
+    mut memo: Map<str, bool>
+) -> bool needs { btest.shim.Shim, std.sys.Fs } {
+    let visited = Set.new<str>()
+    let _ = visited.insert(start_abs.clone())
+    for d in deps {
+        if !d.path.ends_with(".py") { continue }
+        let dep_full = if d.path.starts_with("/") { d.path.clone() } else { std.path.join(repo_abs, d.path) }
+        let dep_abs = btest.shim.get_realpath(dep_full)
+        if !visited.insert(dep_abs.clone()) { continue }
+        let (hit, _) = file_src_uses_pytest_fixtures_memo(dep_abs, mut memo)
+        if hit { return true }
+    }
+    let start_dir = std.path.parent(start_abs) ?? ""
+    let base_roots: Vec<str> = [start_dir, repo_abs.clone(), "$repo_abs/tests", "$repo_abs/src", "$repo_abs/lib"]
+    let base_view = base_roots.view_of()
+    let queue: Vec<(str, str)> = [(start_abs.clone(), start_src.clone())]
+    let q_idx: u64 = 0
+    let scanned: u64 = 0
+    while q_idx < queue.len() && scanned < 64 {
+        let (cur_abs, cur_src) = queue[q_idx].clone()
+        q_idx += 1
+        let cur_dir = std.path.parent(cur_abs) ?? ""
+        let code = btest.engine.blank_text(cur_src)
+        for imp in btest.discover.extract_python_imports(code) {
+            if imp == "pytest" || imp.starts_with("pytest.") || imp == "_pytest" || imp.starts_with("_pytest.") {
+                return true
+            }
+            let cands = collect_local_py_candidates(base_view, cur_dir, repo_abs, imp)
+            for cand in cands {
+                if !(std.sys.Fs.exists(cand) catch { std.sys.IoError { .. } => false }) { continue }
+                let real = btest.shim.get_realpath(cand)
+                if !visited.insert(real.clone()) { continue }
+                scanned += 1
+                let (hit, src_opt) = file_src_uses_pytest_fixtures_memo(real, mut memo)
+                if hit { return true }
+                let next_src: Option<str> = if src_opt is .Some(s) { .Some(s) } else { try std.sys.Fs.read_text(real) }
+                if next_src is .Some(ns) {
+                    queue.push((real, ns))
+                }
+                break
+            }
+        }
+    }
+    false
+}
+
+priv fn has_ancestor_conftest_fixtures(start_dir: str, repo_abs: str, mut memo: Map<str, bool>) -> bool needs { btest.shim.Shim, std.sys.Fs } {
     let cur = start_dir.clone()
     while !cur.is_empty() {
         let cf = std.path.join(cur, "conftest.py")
         let cf_opt: Option<str> = try std.sys.Fs.read_text(cf)
-        if cf_opt is .Some(cf_src) && (src_uses_pytest_testcase_fixtures(cf_src) || cf_src.contains("pytest_plugins")) { return true }
+        if cf_opt is .Some(cf_src) {
+            if src_uses_pytest_testcase_fixtures(cf_src) || cf_src.contains("pytest_plugins") { return true }
+            let cf_abs = btest.shim.get_realpath(cf)
+            if local_imports_use_pytest_fixtures(cf_abs, cf_src, repo_abs, [], mut memo) { return true }
+        }
         if cur == repo_abs { break }
         let up = std.path.parent(cur) ?? ""
         if up.is_empty() || up == cur { break }
@@ -4098,10 +4222,12 @@ priv fn has_ancestor_conftest_fixtures(start_dir: str, repo_abs: str) -> bool ne
     false
 }
 
-priv fn unit_may_use_pytest_fixtures(
+priv fn unit_may_use_pytest_fixtures_with_deps(
     repo: str,
     rel_path: str,
-    full_path: str
+    full_path: str,
+    deps: [btest.graph.DepEntry],
+    mut memo: Map<str, bool>
 ) -> bool needs { btest.shim.Shim, std.sys.Fs } {
     let repo_abs = btest.shim.get_realpath(repo)
     let target = if !full_path.is_empty() {
@@ -4113,16 +4239,28 @@ priv fn unit_may_use_pytest_fixtures(
     }
     let file_abs = btest.shim.get_realpath(target)
     let src_opt: Option<str> = try std.sys.Fs.read_text(file_abs)
-    if src_opt is .Some(src) && src_uses_pytest_testcase_fixtures(src) { return true }
+    if src_opt is .Some(src) {
+        if src_uses_pytest_testcase_fixtures(src) { return true }
+        if local_imports_use_pytest_fixtures(file_abs, src, repo_abs, deps, mut memo) { return true }
+    }
     let real_dir = std.path.parent(file_abs) ?? ""
-    if has_ancestor_conftest_fixtures(real_dir, repo_abs) { return true }
+    if has_ancestor_conftest_fixtures(real_dir, repo_abs, mut memo) { return true }
     if !rel_path.is_empty() && !rel_path.starts_with("/") {
         let logical_dir = std.path.parent(std.path.join(repo_abs, rel_path)) ?? ""
-        if !logical_dir.is_empty() && logical_dir != real_dir && has_ancestor_conftest_fixtures(logical_dir, repo_abs) {
+        if !logical_dir.is_empty() && logical_dir != real_dir && has_ancestor_conftest_fixtures(logical_dir, repo_abs, mut memo) {
             return true
         }
     }
     false
+}
+
+priv fn unit_may_use_pytest_fixtures(
+    repo: str,
+    rel_path: str,
+    full_path: str
+) -> bool needs { btest.shim.Shim, std.sys.Fs } {
+    let memo = Map.new<str, bool>()
+    unit_may_use_pytest_fixtures_with_deps(repo, rel_path, full_path, [], mut memo)
 }
 
 /// True when `em` (`unittest` / `embed`) returned green but CANNOT prove the module passed in CPython
@@ -4206,6 +4344,35 @@ priv fn run_cpython_pytest_indices(
     }
 }
 
+/// Runtime safety net for plain `embed` (`unittest`): if any module discovered pytest fixtures
+/// (or missing `pytest` import) at runtime after loading, rerun it via `run_cpython_pytest_indices`
+/// in `auto` mode instead of silently skipping fixtures.
+priv fn rerun_embed_needs_pytest(
+    repo: str,
+    cache_dir: str,
+    units: Vec<WorkUnit>,
+    indices: Vec<u64>,
+    auto_pytest_ok: bool,
+    mut acc: CmdRunExecAcc
+) needs { btest.progress.Live, btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let rerun_pt: Vec<u64> = []
+    for uidx in indices {
+        if acc.executed_map.get_view(uidx) is .Some(res) && res.needs_pytest {
+            if auto_pytest_ok && units[uidx].kind == "module" {
+                rerun_pt.push(uidx)
+            } else {
+                emit_live_failure(res, acc.out)
+                emit_unit_done(res, acc.out)
+                btest.progress.module(acc.progress, res)
+            }
+        }
+    }
+    if !rerun_pt.is_empty() {
+        for uidx in rerun_pt { let _ = acc.executed_map.remove(uidx) }
+        run_cpython_pytest_indices(repo, cache_dir, units, rerun_pt, mut acc)?
+    }
+}
+
 /// Blocker 5 / B1 guard: whenever `embed` (`unittest`) returned green on a module that failed in `bpython`,
 /// confirm using the real CPython function/pytest runner (`stock_pytest` when available, else
 /// `run_cpython_pytest_one`) unless `embed` demonstrably ran every collected & failed `TestCase` method
@@ -4219,6 +4386,7 @@ priv fn reconcile_bpython_red_confirmations(
 ) needs { btest.progress.Live, btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
     if acc.prior_red.is_empty() { return () }
     let has_sp = stock_pytest_works()
+    let fix_memo = Map.new<str, bool>()
     for uidx in indices {
         let .Some(bp_red) = acc.prior_red.remove(uidx) else { continue }
         let u = units[uidx]
@@ -4226,7 +4394,7 @@ priv fn reconcile_bpython_red_confirmations(
             em.ok && (
                 u.filter.selection.exitfirst
                 || embed_missed_bpython_failure(em, bp_red)
-                || unit_may_use_pytest_fixtures(repo, u.rel_path, u.full_path)
+                || unit_may_use_pytest_fixtures_with_deps(repo, u.rel_path, u.full_path, u.deps.view_of(), mut fix_memo)
             )
         } else { false }
         if !needs_confirm { continue }
@@ -5909,7 +6077,9 @@ test "embed_missed_bpython_failure enforces strict lifecycle matching and real C
     assert src_uses_pytest_testcase_fixtures("fx = pytest.fixture\n@fx(**{\"autouse\": True})\ndef bad(): pass\n")
     assert src_uses_pytest_testcase_fixtures("k = 'autouse'\n@pytest.fixture(**{k: True})\ndef bad(): pass\n")
     assert src_uses_pytest_testcase_fixtures("class T(unittest.TestCase):\n    @pytest.fixture(autouse=True)\n    @classmethod\n    def bad(cls): pass\n")
-    assert !src_uses_pytest_testcase_fixtures("# import pytest and @pytest.fixture(autouse=True)\nimport unittest\nclass T(unittest.TestCase):\n    msg = 'pytest fixture'\n    def test_ok(self): pass\n")
+    assert src_uses_pytest_testcase_fixtures("from helper import fx\n@fx(autouse=False or True)\ndef setup_data(): pass\n")
+    assert src_uses_pytest_testcase_fixtures("from helper import fx\n@pkg.fx(\n    autouse=True\n)\ndef setup_data(): pass\n")
+    assert !src_uses_pytest_testcase_fixtures("# import pytest and @pytest.fixture(autouse=True) and @fx(autouse=True)\nimport unittest\nclass T(unittest.TestCase):\n    msg = 'pytest fixture @fx(autouse=True)'\n    def test_ok(self): pass\n")
     assert !src_uses_pytest_testcase_fixtures("if autouse == True:\n    pass\n")
     assert !src_uses_pytest_testcase_fixtures("import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): pass\n")
 
@@ -5919,10 +6089,15 @@ test "embed_missed_bpython_failure enforces strict lifecycle matching and real C
         let repo = tmp.path().clone()
         std.sys.Fs.make_dir_all("$repo/tests/cf/nested")?
         std.sys.Fs.make_dir_all("$repo/tests/plain")?
+        std.sys.Fs.make_dir_all("$repo/tests/reexp")?
         std.sys.write_text("$repo/tests/cf/conftest.py", "import pytest\n@pytest.fixture(autouse = True)\ndef bad(): raise RuntimeError('x')\n")?
         std.sys.write_text("$repo/tests/cf/nested/test_a.py", "import unittest\nclass A(unittest.TestCase):\n    def test_ok(self): pass\n")?
         std.sys.write_text("$repo/tests/plain/test_b.py", "import unittest\nclass B(unittest.TestCase):\n    def test_ok(self): pass\n")?
+        std.sys.write_text("$repo/tests/reexp/h2.py", "from pytest import fixture as fx\n")?
+        std.sys.write_text("$repo/tests/reexp/h1.py", "from h2 import fx\ndef auto(fn): return fx(autouse=True)(fn)\n")?
+        std.sys.write_text("$repo/tests/reexp/test_reexp.py", "import unittest\nfrom h1 import auto\n@auto\ndef bad(): raise RuntimeError('x')\nclass R(unittest.TestCase):\n    def test_ok(self): pass\n")?
         assert unit_may_use_pytest_fixtures(repo, "tests/cf/nested/test_a.py", "$repo/tests/cf/nested/test_a.py")
+        assert unit_may_use_pytest_fixtures(repo, "tests/reexp/test_reexp.py", "$repo/tests/reexp/test_reexp.py")
         assert !unit_may_use_pytest_fixtures(repo, "tests/plain/test_b.py", "$repo/tests/plain/test_b.py")
     }
 

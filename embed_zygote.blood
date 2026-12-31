@@ -318,6 +318,7 @@ def _run_child_task(repo, task, wfd):
     passed = failed = errors = skipped = 0
     path_mutated = False
     sig_leaked = False
+    needs_pytest = False
     outcomes = []
     plan_sig = ""
 
@@ -357,38 +358,45 @@ def _run_child_task(repo, task, wfd):
         else:
             sys.argv = ["unittest", mod_name]
             suite = _load_suite(mod_name)
-            res = _ZygoteResult()
-            _apply_plan(suite, res, task["filter"])
-            plan_sig = res.plan_sig
-            suite.run(res)
-            if os.environ.get("PATH", "") != saved_path_env:
-                path_mutated = True
-            if signal.getsignal(signal.SIGTERM) != saved_sigterm or signal.getsignal(signal.SIGHUP) != saved_sighup:
-                sig_leaked = True
-            outcomes = _suite_outcomes(res, mod_name)
-            for o in outcomes:
-                st = o["status"]
-                if st in ("pass", "xfail"):
-                    passed += 1
-                elif st == "fail":
-                    failed += 1
-                elif st == "error":
-                    errors += 1
-                elif st == "skip":
-                    skipped += 1
-            if not res.wasSuccessful() and failed == 0 and errors == 0:
-                errors += len(res.errors) or 0
-                failed += len(res.failures) or 0
-                if failed == 0 and errors == 0:
-                    errors += 1
-                for t_obj, tb_str in res.failures:
-                    outcomes.append({"id": str(t_obj), "status": "fail", "duration_us": 0, "detail": tb_str})
-                for t_obj, tb_str in res.errors:
-                    outcomes.append({"id": str(t_obj), "status": "error", "duration_us": 0, "detail": tb_str})
+            if _suite_uses_pytest_fixtures(suite, mod_name):
+                needs_pytest = True
+                errors += 1
+                outcomes.append({"id": mod_name, "status": "error", "duration_us": 0, "detail": "pytest fixtures require pytest runner"})
+            else:
+                res = _ZygoteResult()
+                _apply_plan(suite, res, task["filter"])
+                plan_sig = res.plan_sig
+                suite.run(res)
+                if os.environ.get("PATH", "") != saved_path_env:
+                    path_mutated = True
+                if signal.getsignal(signal.SIGTERM) != saved_sigterm or signal.getsignal(signal.SIGHUP) != saved_sighup:
+                    sig_leaked = True
+                outcomes = _suite_outcomes(res, mod_name)
+                for o in outcomes:
+                    st = o["status"]
+                    if st in ("pass", "xfail"):
+                        passed += 1
+                    elif st == "fail":
+                        failed += 1
+                    elif st == "error":
+                        errors += 1
+                    elif st == "skip":
+                        skipped += 1
+                if not res.wasSuccessful() and failed == 0 and errors == 0:
+                    errors += len(res.errors) or 0
+                    failed += len(res.failures) or 0
+                    if failed == 0 and errors == 0:
+                        errors += 1
+                    for t_obj, tb_str in res.failures:
+                        outcomes.append({"id": str(t_obj), "status": "fail", "duration_us": 0, "detail": tb_str})
+                    for t_obj, tb_str in res.errors:
+                        outcomes.append({"id": str(t_obj), "status": "error", "duration_us": 0, "detail": tb_str})
     except SystemExit as se:
         errors += 1
         outcomes.append({"id": mod_name, "status": "error", "duration_us": 0, "detail": f"SystemExit: {se.code}"})
-    except BaseException:
+    except BaseException as exc:
+        if _is_missing_pytest_exc(exc):
+            needs_pytest = True
         errors += 1
         outcomes.append({"id": mod_name, "status": "error", "duration_us": 0, "detail": traceback.format_exc()})
     if os.getpid() != _CHILD_PID:
@@ -400,7 +408,7 @@ def _run_child_task(repo, task, wfd):
         "uidx": task["uidx"],
         "result": {
             "module": mod_name,
-            "ok": (failed == 0 and errors == 0 and not path_mutated and not sig_leaked),
+            "ok": (failed == 0 and errors == 0 and not path_mutated and not sig_leaked and not needs_pytest),
             "passed": passed,
             "failed": failed,
             "errors": errors,
@@ -416,6 +424,7 @@ def _run_child_task(repo, task, wfd):
             "cache_key": task["cache_key"],
             "invalidated_by": task["invalidated_by"],
             "plan_sig": plan_sig,
+            "needs_pytest": needs_pytest,
             "tests": outcomes,
         },
     }
@@ -1354,8 +1363,8 @@ fn zygote_record_resp(
     let uidx = resp.uidx
     let res = resp.result
     let u = units[uidx]
-    let stop = !res.ok && u.filter.selection.exitfirst
-    if u.filter.parts == 1 {
+    let stop = !res.ok && !res.needs_pytest && u.filter.selection.exitfirst
+    if u.filter.parts == 1 && !res.needs_pytest {
         emit_live_failure(res, worker_opts.out)
         emit_unit_done(res, worker_opts.out)
         if !worker_opts.as_json && worker_opts.verbose {
