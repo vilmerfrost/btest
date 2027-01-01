@@ -783,3 +783,311 @@ CREATE TABLE runtime_witness_v1 (
         assert rows[0][3] == "1"
     }
 }
+
+fn find_pytest_py312_plus() -> Option<str> needs { std.sys.Process } {
+    for cand in ["python3", "python3.14", "python3.13", "python3.12"] {
+        let cmd = std.sys.argv_command([cand.clone(), "-c", "import sys, pytest; assert sys.version_info >= (3, 12) and hasattr(pytest, 'main')"])
+        cmd.stdout = .Capture
+        cmd.stderr = .Capture
+        let out_opt: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+        let ok = match out_opt {
+            .Some(out) => out.status == (std.sys.Exit.Code { code: 0 }),
+            .None => false,
+        }
+        if ok { return .Some(cand.clone()) }
+    }
+    .None
+}
+
+test "P0-1: stale pytest .pyc and stale unittest .pyc write zero witness rows" {
+    provide { std.sys.Host, btest.shim.Shim, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("btest-wit-p01-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        // 1. Stale pytest assertion-rewritten `.pyc` (`test_x.cpython-*-pytest-*.pyc`)
+        if find_pytest_py312_plus() is .Some(py_pt) {
+            let repo = std.path.join(tmp.path(), "repo-pt")
+            let cache = std.path.join(tmp.path(), "cache-pt")
+            std.sys.Fs.make_dir_all(std.path.join(repo, "tests"))?
+            std.sys.Fs.make_dir_all(cache)?
+            assert witness_init_git_repo(repo)?
+
+            std.sys.write_text(std.path.join(repo, "pkg.py"), "def target():\n    return 42\n")?
+            std.sys.write_text(std.path.join(repo, "conftest.py"), "import sys\nsys.dont_write_bytecode = False\n")?
+            let test_x = std.path.join(repo, "tests/test_x.py")
+            std.sys.write_text(test_x, "from pkg import target\n\ndef test_ok():\n    assert target()==42\n")?
+
+            let prime_script = """
+import glob, importlib.util, os, subprocess, sys
+repo, test_x = sys.argv[1], sys.argv[2]
+os.utime(test_x, (1700000000, 1700000000))
+st = os.stat(test_x)
+env = dict(os.environ)
+env.pop("PYTHONDONTWRITEBYTECODE", None)
+env["PYTHONPATH"] = repo
+p = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", test_x], cwd=repo, env=env, capture_output=True, text=True)
+assert p.returncode == 0, p.stdout + p.stderr
+pycs = glob.glob(os.path.join(os.path.dirname(test_x), "__pycache__", "test_x.*pytest*.pyc"))
+assert pycs, "expected pytest assertion-rewritten .pyc"
+new_src = b"from pkg import target\\n\\ndef test_ok():\\n    assert False       \\n"
+assert len(new_src) == st.st_size
+with open(test_x, "wb") as fh:
+    fh.write(new_src)
+os.utime(test_x, ns=(st.st_atime_ns, st.st_mtime_ns))
+st2 = os.stat(test_x)
+assert st2.st_size == st.st_size and int(st2.st_mtime) == int(st.st_mtime)
+for pyc_path in pycs:
+    with open(pyc_path, "rb") as pfh:
+        raw = pfh.read()
+    # pytest >= 9.2 uses hash-based pyc headers (flags == 3); keep the stale bytecode body
+    # while matching the new source hash so pytest still loads the stale .pyc on 9.2+ too.
+    if len(raw) >= 16 and raw[4:8] == b"\\x03\\x00\\x00\\x00":
+        sh = importlib.util.source_hash(new_src)[:8]
+        with open(pyc_path, "wb") as pfh:
+            pfh.write(raw[:8] + sh + raw[16:])
+"""
+            let prime_cmd = std.sys.argv_command([py_pt.clone(), "-c", prime_script, repo.clone(), test_x.clone()])
+            prime_cmd.stdout = .Capture
+            prime_cmd.stderr = .Capture
+            let prime_out = std.sys.Process.run(prime_cmd)?
+            assert prime_out.status == (std.sys.Exit.Code { code: 0 })
+
+            let env_snap = std.sys.EnvMap.set(std.sys.Env.snapshot(), "BTEST_PYTHON", py_pt)?
+            let rc = provide { std.sys.Env.Fixed(move env_snap) } {
+                run_witness_cmd(["pytest", "--repo", repo.clone(), "--cache-dir", cache.clone(), "--engine", "embed", "tests/test_x.py", "--compact"], true)?
+            }
+            assert rc == 0
+
+            let db_path = btest.witness.witness_db_path(repo, cache)
+            if std.sys.Fs.exists(db_path)? {
+                let rows = query_witness_rows(db_path)?
+                assert rows.is_empty()
+            }
+        }
+
+        // 2. Stale unittest `.pyc` (`test_u.cpython-*.pyc`) under `btest run --engine embed`
+        let repo_u = std.path.join(tmp.path(), "repo-ut")
+        let cache_u = std.path.join(tmp.path(), "cache-ut")
+        std.sys.Fs.make_dir_all(std.path.join(repo_u, "tests"))?
+        std.sys.Fs.make_dir_all(cache_u)?
+        assert witness_init_git_repo(repo_u)?
+        std.sys.write_text(std.path.join(repo_u, "pkg.py"), "def target():\n    return 42\n")?
+        let test_u = std.path.join(repo_u, "tests/test_u.py")
+        std.sys.write_text(test_u, "import unittest\nfrom pkg import target\n\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertEqual(target(), 42)\n")?
+
+        let py_exe = match btest.python_env.resolve_python(.None, repo_u) {
+            .Ok(p) => p.path,
+            .Err(_) => "python3",
+        }
+        let prep_ut = """
+import os, py_compile, sys
+p = sys.argv[1]
+py_compile.compile(p, doraise=True)
+st = os.stat(p)
+new_src = b"import unittest\\nfrom pkg import target\\n\\nclass T(unittest.TestCase):\\n    def test_ok(self):\\n        self.assertEqual(target(), 99)\\n"
+assert len(new_src) == st.st_size
+with open(p, "wb") as fh:
+    fh.write(new_src)
+os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
+st2 = os.stat(p)
+assert st2.st_size == st.st_size and int(st2.st_mtime) == int(st.st_mtime)
+"""
+        let prep_cmd = std.sys.argv_command([py_exe, "-c", prep_ut, test_u.clone()])
+        prep_cmd.stdout = .Capture
+        prep_cmd.stderr = .Capture
+        let prep_out = std.sys.Process.run(prep_cmd)?
+        assert prep_out.status == (std.sys.Exit.Code { code: 0 })
+
+        let rc_u = run_witness_cmd(["run", "--repo", repo_u.clone(), "--cache-dir", cache_u.clone(), "--engine", "embed", "--jobs", "2", "--compact"], false)?
+        assert rc_u == 0
+        let db_u = btest.witness.witness_db_path(repo_u, cache_u)
+        if std.sys.Fs.exists(db_u)? {
+            let rows_u = query_witness_rows(db_u)?
+            assert rows_u.is_empty()
+        }
+    }
+}
+
+test "P0-2: unlinking stale pkg.__cached__ after import writes zero witness rows for stale module" {
+    provide { std.sys.Host, btest.shim.Shim, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("btest-wit-p02-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        let cache = std.path.join(tmp.path(), "cache")
+        std.sys.Fs.make_dir_all(std.path.join(repo, "tests"))?
+        std.sys.Fs.make_dir_all(cache)?
+        assert witness_init_git_repo(repo)?
+
+        let pkg_path = std.path.join(repo, "pkg.py")
+        std.sys.write_text(pkg_path, "VAL = 42\ndef target(): return VAL\n")?
+        std.sys.write_text(std.path.join(repo, "good.py"), "def ok_fn(): return 7\n")?
+
+        let py_exe = match btest.python_env.resolve_python(.None, repo) {
+            .Ok(p) => p.path,
+            .Err(_) => "python3",
+        }
+        let prep_script = """
+import os, py_compile, sys
+p = sys.argv[1]
+py_compile.compile(p, doraise=True)
+st = os.stat(p)
+new_src = b"VAL = 43\\ndef target(): return VAL\\n"
+assert len(new_src) == st.st_size
+with open(p, "wb") as fh:
+    fh.write(new_src)
+os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
+st2 = os.stat(p)
+assert st2.st_size == st.st_size and int(st2.st_mtime) == int(st.st_mtime)
+"""
+        let prep_cmd = std.sys.argv_command([py_exe, "-c", prep_script.clone(), pkg_path.clone()])
+        prep_cmd.stdout = .Capture
+        prep_cmd.stderr = .Capture
+        let prep_out = std.sys.Process.run(prep_cmd)?
+        assert prep_out.status == (std.sys.Exit.Code { code: 0 })
+
+        std.sys.write_text(std.path.join(repo, "tests/test_unlink_pyc.py"), """
+import importlib.util
+from pathlib import Path
+import unittest
+import pkg
+import good
+
+class TestUnlinkPyc(unittest.TestCase):
+    def test_unlink_after_import(self):
+        pyc = getattr(pkg, "__cached__", None) or getattr(getattr(pkg, "__spec__", None), "cached", None) or importlib.util.cache_from_source(pkg.__file__)
+        self.assertTrue(Path(pyc).exists())
+        Path(pyc).unlink(missing_ok=True)
+        self.assertFalse(Path(pyc).exists())
+        self.assertEqual(pkg.target(), 42)
+        self.assertEqual(good.ok_fn(), 7)
+""")?
+
+        let rc = run_witness_cmd(["run", "--repo", repo.clone(), "--cache-dir", cache.clone(), "--engine", "embed", "--jobs", "2", "--compact"], false)?
+        assert rc == 0
+
+        let db_path = btest.witness.witness_db_path(repo, cache)
+        assert std.sys.Fs.exists(db_path)?
+        let rows = query_witness_rows(db_path)?
+        // Only `good.py` is witnessed; stale `pkg.py` has 0 rows even though `pkg.__cached__` was unlinked!
+        assert rows.len() == 1
+        assert rows[0][1] == "good.py"
+        assert rows[0][2] == "ok_fn"
+
+        // Also test P0-2 under `stock_pytest` when a pytest-capable Python 3.12+ is available.
+        if find_pytest_py312_plus() is .Some(py_pt) {
+            let repo2 = std.path.join(tmp.path(), "repo-pt")
+            let cache2 = std.path.join(tmp.path(), "cache-pt")
+            std.sys.Fs.make_dir_all(std.path.join(repo2, "tests"))?
+            std.sys.Fs.make_dir_all(cache2)?
+            assert witness_init_git_repo(repo2)?
+
+            let pkg2 = std.path.join(repo2, "pkg.py")
+            std.sys.write_text(pkg2, "VAL = 42\ndef target(): return VAL\n")?
+            let prep2 = std.sys.argv_command([py_pt.clone(), "-c", prep_script, pkg2.clone()])
+            prep2.stdout = .Capture
+            prep2.stderr = .Capture
+            let prep2_out = std.sys.Process.run(prep2)?
+            assert prep2_out.status == (std.sys.Exit.Code { code: 0 })
+
+            std.sys.write_text(std.path.join(repo2, "tests/test_unlink_pt.py"), """
+import importlib.util
+from pathlib import Path
+import pkg
+
+def test_unlink_after_import():
+    pyc = getattr(pkg, "__cached__", None) or getattr(getattr(pkg, "__spec__", None), "cached", None) or importlib.util.cache_from_source(pkg.__file__)
+    assert Path(pyc).exists()
+    Path(pyc).unlink(missing_ok=True)
+    assert not Path(pyc).exists()
+    assert pkg.target() == 42
+""")?
+            let env_snap = std.sys.EnvMap.set(std.sys.Env.snapshot(), "BTEST_PYTHON", py_pt)?
+            let rc2 = provide { std.sys.Env.Fixed(move env_snap) } {
+                run_witness_cmd(["pytest", "--repo", repo2.clone(), "--cache-dir", cache2.clone(), "--engine", "embed", "tests/test_unlink_pt.py", "--compact"], true)?
+            }
+            assert rc2 == 0
+            let db2 = btest.witness.witness_db_path(repo2, cache2)
+            if std.sys.Fs.exists(db2)? {
+                let rows2 = query_witness_rows(db2)?
+                assert rows2.is_empty()
+            }
+        }
+    }
+}
+
+test "P1-3: reasonless @pytest.mark.xfail XPASS writes zero witness rows under --engine embed" {
+    provide { std.sys.Host, btest.shim.Shim, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("btest-wit-p13-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        let cache = std.path.join(tmp.path(), "cache")
+        std.sys.Fs.make_dir_all(std.path.join(repo, "src"))?
+        std.sys.Fs.make_dir_all(std.path.join(repo, "tests"))?
+        std.sys.Fs.make_dir_all(cache)?
+        assert witness_init_git_repo(repo)?
+
+        std.sys.write_text(std.path.join(repo, "src/real.py"), "def real_fn():\n    return 42\n")?
+        std.sys.write_text(std.path.join(repo, "tests/test_xpass.py"), """
+import pytest
+from src.real import real_fn
+
+@pytest.mark.xfail
+def test_reasonless_xpass():
+    assert real_fn() == 42
+""")?
+
+        let db_path = btest.witness.witness_db_path(repo, cache)
+
+        // 1. Verify default `--engine embed` path (harness or stock pytest)
+        let rc = run_witness_cmd(["pytest", "--repo", repo.clone(), "--cache-dir", cache.clone(), "--engine", "embed", "tests/test_xpass.py", "--compact"], true)?
+        assert rc == 0
+        if std.sys.Fs.exists(db_path)? {
+            let rows = query_witness_rows(db_path)?
+            assert rows.is_empty()
+        }
+
+        // 2. Verify real `stock_pytest` path directly when pytest-capable Python 3.12+ is available
+        if find_pytest_py312_plus() is .Some(py_pt) {
+            let cache2 = std.path.join(tmp.path(), "cache-pt")
+            std.sys.Fs.make_dir_all(cache2)?
+            let env_snap = std.sys.EnvMap.set(std.sys.Env.snapshot(), "BTEST_PYTHON", py_pt)?
+            let rc2 = provide { std.sys.Env.Fixed(move env_snap) } {
+                run_witness_cmd(["pytest", "--repo", repo.clone(), "--cache-dir", cache2.clone(), "--engine", "embed", "tests/test_xpass.py", "--compact"], true)?
+            }
+            assert rc2 == 0
+            if std.sys.Fs.exists(db_path)? {
+                let rows2 = query_witness_rows(db_path)?
+                assert rows2.is_empty()
+            }
+
+            // Also confirm a normal passing test in the same pytest run DOES publish a verified witness row.
+            std.sys.write_text(std.path.join(repo, "src/real.py"), "def real_fn():\n    return 42\n\ndef good_fn():\n    return 99\n")?
+            let test_mix = std.path.join(repo, "tests/test_xpass_and_pass.py")
+            std.sys.write_text(test_mix, """
+import pytest
+from src.real import real_fn, good_fn
+
+@pytest.mark.xfail
+def test_reasonless_xpass():
+    assert real_fn() == 42
+
+def test_normal_pass():
+    assert good_fn() == 99
+""")?
+            let cache3 = std.path.join(tmp.path(), "cache-pt-mix")
+            std.sys.Fs.make_dir_all(cache3)?
+            let env_snap2 = std.sys.EnvMap.set(std.sys.Env.snapshot(), "BTEST_PYTHON", py_pt)?
+            let rc3 = provide { std.sys.Env.Fixed(move env_snap2) } {
+                run_witness_cmd(["pytest", "--repo", repo.clone(), "--cache-dir", cache3, "--engine", "embed", "tests/test_xpass_and_pass.py", "--compact"], true)?
+            }
+            assert rc3 == 0
+            assert std.sys.Fs.exists(db_path)?
+            let rows3 = query_witness_rows(db_path)?
+            assert rows3.len() == 1
+            assert rows3[0][1] == "src/real.py"
+            assert rows3[0][2] == "good_fn"
+            assert rows3[0][7] == (btest.witness.content_hash_32(test_mix) ?? "")
+            assert rows3[0][8] == "pytest"
+        }
+    }
+}

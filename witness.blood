@@ -29,6 +29,7 @@ const CREATE_WITNESS_INDEX: str = "CREATE INDEX IF NOT EXISTS idx_witness_lookup
 pub struct TestWitness {
     pub id: str
     pub calls: Vec<Vec<str>>
+    pub test_sha256: str = ""
 }
 
 @derive(std.Json)
@@ -61,19 +62,27 @@ struct WitnessRow {
 /// Gracefully becomes a no-op on Python < 3.12 (no `sys.monitoring`) or if no tool ID is free.
 pub const PY_WITNESS_HELPER: str = r##"
 class _BTestWitness:
+    _GLOBAL_MOD_CODES = {}
+
     def __init__(self, repo, out_path, engine):
+        import ast as _w_ast
         import hashlib as _w_hashlib
+        import inspect as _w_inspect
         import json as _w_json
         import os as _w_os
         import sys as _w_sys
         import types as _w_types
+        self._ast_parse = _w_ast.parse
+        self._unwrap = _w_inspect.unwrap
         self._realpath = _w_os.path.realpath
+        self._isabs = _w_os.path.isabs
         self._stat = _w_os.stat
         self._open = open
         self._dumps = _w_json.dumps
         self._compile = compile
         self._sha256 = _w_hashlib.sha256
         self._code_type = _w_types.CodeType
+        self._sys_modules = _w_sys.modules
         self._optimize = getattr(getattr(_w_sys, "flags", None), "optimize", 0)
         try:
             import importlib.util as _w_iu
@@ -102,6 +111,7 @@ class _BTestWitness:
         self.tests = []
         self._path_cache = {}
         self._file_cache = {}
+        self._mod_codes = {}
         if self.mon is not None and self.out_path and self.repo:
             for cand in (4, 3, 2, 1, 0):
                 try:
@@ -114,6 +124,7 @@ class _BTestWitness:
             if self.tid is not None:
                 try:
                     self.mon.register_callback(self.tid, self.mon.events.PY_START, self._on_start)
+                    self.mon.set_events(self.tid, self.mon.events.PY_START)
                 except Exception:
                     self._free()
 
@@ -134,26 +145,58 @@ class _BTestWitness:
             except Exception:
                 pass
 
+    def _resolve_repo_path(self, fn):
+        if not fn or fn[0] == "<":
+            return ""
+        is_abs = self._isabs(fn)
+        if is_abs:
+            cached = self._path_cache.get(fn)
+            if cached is not None:
+                return cached
+        try:
+            rp = self._realpath(fn)
+        except Exception:
+            rp = fn
+        if (
+            rp.startswith(self.repo_prefix)
+            and "/site-packages/" not in rp
+            and "/.venv/" not in rp
+            and "/__pycache__/" not in rp
+        ):
+            ok_path = rp
+        else:
+            ok_path = ""
+        if is_abs:
+            self._path_cache[fn] = ok_path
+        return ok_path
+
     def _on_start(self, code, offset):
-        if not self.active:
-            return None
         fn = code.co_filename
         if not fn or fn[0] == "<":
             return self.mon.DISABLE
+        ok_path = self._resolve_repo_path(fn)
+        if not ok_path:
+            return self.mon.DISABLE
         name = code.co_name
+        if name == "<module>":
+            lst = self._mod_codes.get(ok_path)
+            if lst is None:
+                self._mod_codes[ok_path] = [code]
+            elif len(lst) < 16 and code not in lst:
+                lst.append(code)
+            if len(self._GLOBAL_MOD_CODES) > 2048:
+                self._GLOBAL_MOD_CODES.clear()
+            glst = self._GLOBAL_MOD_CODES.get(ok_path)
+            if glst is None:
+                self._GLOBAL_MOD_CODES[ok_path] = [code]
+            elif len(glst) < 16 and code not in glst:
+                glst.append(code)
+            return self.mon.DISABLE
+        if not self.active:
+            return None
         if not name or name[0] == "<":
             return self.mon.DISABLE
         if not (code.co_flags & 3) and "__qualname__" in code.co_names:
-            return self.mon.DISABLE
-        ok_path = self._path_cache.get(fn)
-        if ok_path is None:
-            try:
-                rp = self._realpath(fn)
-            except Exception:
-                rp = fn
-            ok_path = rp if rp.startswith(self.repo_prefix) else ""
-            self._path_cache[fn] = ok_path
-        if not ok_path:
             return self.mon.DISABLE
         cid = id(code)
         if cid not in self.cur_seen:
@@ -193,8 +236,17 @@ class _BTestWitness:
             getattr(co, "co_kwonlyargcount", 0),
         )
 
+    def _iter_subcodes(self, co):
+        for k in co.co_consts:
+            if isinstance(k, self._code_type):
+                yield k
+            elif isinstance(k, tuple):
+                for item in k:
+                    if isinstance(item, self._code_type):
+                        yield item
+
     def _tree_sig(self, co):
-        subs = tuple(self._tree_sig(k) for k in co.co_consts if isinstance(k, self._code_type))
+        subs = tuple(self._tree_sig(k) for k in self._iter_subcodes(co))
         q = getattr(co, "co_qualname", co.co_name) or co.co_name
         return (q, getattr(co, "co_firstlineno", 0) or 0, self._code_sig(co), subs)
 
@@ -220,7 +272,35 @@ class _BTestWitness:
         except Exception:
             return False
 
-    def _load_file_index(self, ok_path):
+    def _compile_rewritten(self, src, filename, pytest_config):
+        try:
+            from _pytest.assertion.rewrite import rewrite_asserts as _w_rw
+        except Exception:
+            return None
+        try:
+            tree = self._ast_parse(src, filename=filename)
+            _w_rw(tree, src, filename, pytest_config)
+            return self._compile(tree, filename, "exec", dont_inherit=True, optimize=self._optimize)
+        except Exception:
+            return None
+
+    def _build_code_index(self, root):
+        idx = {}
+        stack = [root]
+        while stack:
+            c = stack.pop()
+            q = getattr(c, "co_qualname", c.co_name) or c.co_name
+            ln = getattr(c, "co_firstlineno", 0) or 0
+            if ln > 0:
+                idx.setdefault((q, ln), set()).add(self._code_sig(c))
+            for sub in self._iter_subcodes(c):
+                stack.append(sub)
+        return idx
+
+    def _load_file_index(self, ok_path, pytest_config=None):
+        mod_codes = self._mod_codes.get(ok_path) or self._GLOBAL_MOD_CODES.get(ok_path)
+        if not mod_codes:
+            return None
         try:
             with self._open(ok_path, "rb") as fh:
                 src = fh.read()
@@ -238,42 +318,126 @@ class _BTestWitness:
             except Exception:
                 pyc_bytes = None
                 pyc_key = None
-        ckey = (ok_path, sha, pyc_key)
+        mod_key = tuple(id(mc) for mc in mod_codes)
+        want_rw = (pytest_config is not None) or any(
+            ("@pytest_ar" in mc.co_names or "@py_builtins" in mc.co_names) for mc in mod_codes
+        )
+        ckey = (ok_path, sha, pyc_key, mod_key, want_rw)
         cached = self._file_cache.get(ckey)
         if cached is not None:
             return cached
         try:
-            root = self._compile(src, ok_path, "exec", dont_inherit=True, optimize=self._optimize)
+            co_fn = mod_codes[0].co_filename or ok_path
+            plain_root = self._compile(src, co_fn, "exec", dont_inherit=True, optimize=self._optimize)
         except Exception:
             return None
-        if self._pyc_is_stale(ok_path, pyc_bytes, root):
+        if self._pyc_is_stale(ok_path, pyc_bytes, plain_root):
             res = (sha, None)
             if len(self._file_cache) > 512:
                 self._file_cache.clear()
             self._file_cache[ckey] = res
             return res
+        roots = [plain_root]
+        valid_trees = {self._tree_sig(plain_root)}
+        if want_rw:
+            rw_root = self._compile_rewritten(src, co_fn, pytest_config)
+            if rw_root is not None:
+                roots.append(rw_root)
+                valid_trees.add(self._tree_sig(rw_root))
+        for mc in mod_codes:
+            if self._tree_sig(mc) not in valid_trees:
+                res = (sha, None)
+                if len(self._file_cache) > 512:
+                    self._file_cache.clear()
+                self._file_cache[ckey] = res
+                return res
         idx = {}
-        stack = [root]
-        while stack:
-            c = stack.pop()
-            q = getattr(c, "co_qualname", c.co_name) or c.co_name
-            ln = getattr(c, "co_firstlineno", 0) or 0
-            if ln > 0:
-                idx.setdefault((q, ln), set()).add(self._code_sig(c))
-            for k in c.co_consts:
-                if isinstance(k, self._code_type):
-                    stack.append(k)
-                elif isinstance(k, tuple):
-                    for item in k:
-                        if isinstance(item, self._code_type):
-                            stack.append(item)
+        for r in roots:
+            ridx = self._build_code_index(r)
+            for k, sigs in ridx.items():
+                idx.setdefault(k, set()).update(sigs)
         res = (sha, idx)
         if len(self._file_cache) > 512:
             self._file_cache.clear()
         self._file_cache[ckey] = res
         return res
 
-    def verify_calls(self, raw_calls):
+    def _extract_test_fn_and_path(self, test_path, test_fn, test_obj):
+        if test_fn is None and test_obj is not None:
+            mname = getattr(test_obj, "_testMethodName", None)
+            if mname:
+                test_fn = getattr(test_obj, mname, None)
+            if test_fn is None:
+                test_fn = getattr(test_obj, "_testFunc", None)
+            if test_fn is None and callable(test_obj):
+                test_fn = test_obj
+        co = None
+        if test_fn is not None:
+            fn = test_fn
+            try:
+                fn = self._unwrap(fn)
+            except Exception:
+                pass
+            if hasattr(fn, "__func__"):
+                fn = fn.__func__
+            if hasattr(fn, "func") and not hasattr(fn, "__code__"):
+                try:
+                    fn = self._unwrap(fn.func)
+                except Exception:
+                    fn = fn.func
+            co = getattr(fn, "__code__", None)
+            if co is None and callable(fn):
+                call_attr = getattr(fn, "__call__", None)
+                if call_attr is not None:
+                    try:
+                        call_attr = self._unwrap(call_attr)
+                    except Exception:
+                        pass
+                    if hasattr(call_attr, "__func__"):
+                        call_attr = call_attr.__func__
+                    co = getattr(call_attr, "__code__", None)
+        if not test_path and test_obj is not None:
+            mod_name = getattr(type(test_obj), "__module__", None)
+            mod = self._sys_modules.get(mod_name) if mod_name else None
+            mf = getattr(mod, "__file__", None) if mod is not None else None
+            if mf and self._resolve_repo_path(mf):
+                test_path = mf
+        if not test_path and co is not None:
+            test_path = getattr(co, "co_filename", "") or ""
+        return test_path, co
+
+    def verify_test_obj(self, test_path="", test_fn=None, test_obj=None, pytest_config=None):
+        tpath, co = self._extract_test_fn_and_path(test_path, test_fn, test_obj)
+        if not tpath or co is None:
+            return None
+        test_ok_path = self._resolve_repo_path(tpath)
+        if not test_ok_path:
+            return None
+        loaded = self._load_file_index(test_ok_path, pytest_config=pytest_config)
+        if loaded is None:
+            return None
+        test_sha, test_idx = loaded
+        if test_idx is None:
+            return None
+        fn_ok_path = self._resolve_repo_path(getattr(co, "co_filename", "") or "")
+        if fn_ok_path == test_ok_path:
+            qname = getattr(co, "co_qualname", co.co_name) or co.co_name
+            lineno = getattr(co, "co_firstlineno", 0) or 0
+            sigs = test_idx.get((qname, lineno)) if lineno > 0 else None
+            if sigs is None or self._code_sig(co) not in sigs:
+                return None
+        elif fn_ok_path:
+            fn_loaded = self._load_file_index(fn_ok_path, pytest_config=pytest_config)
+            if fn_loaded is None or fn_loaded[1] is None:
+                return None
+            qname = getattr(co, "co_qualname", co.co_name) or co.co_name
+            lineno = getattr(co, "co_firstlineno", 0) or 0
+            sigs = fn_loaded[1].get((qname, lineno)) if lineno > 0 else None
+            if sigs is None or self._code_sig(co) not in sigs:
+                return None
+        return test_sha
+
+    def verify_calls(self, raw_calls, pytest_config=None):
         if not raw_calls:
             return []
         by_path = {}
@@ -287,7 +451,7 @@ class _BTestWitness:
         for ok_path, codes in by_path.items():
             if "/site-packages/" in ok_path or "/.venv/" in ok_path or "/__pycache__/" in ok_path:
                 continue
-            loaded = self._load_file_index(ok_path)
+            loaded = self._load_file_index(ok_path, pytest_config=pytest_config)
             if loaded is None:
                 continue
             sha, idx = loaded
@@ -327,22 +491,22 @@ class _BTestWitness:
     def take_calls(self):
         was_active = self.active
         self.active = False
-        if self.tid is not None:
-            try:
-                self.mon.set_events(self.tid, 0)
-            except Exception:
-                pass
         calls = self.cur if was_active else []
         self.cur = []
         self.cur_seen = set()
         return calls
 
-    def end_test(self, test_id, passed):
+    def end_test(self, test_id, passed, test_path="", test_fn=None, test_obj=None, pytest_config=None):
         raw = self.take_calls()
         if passed and raw:
-            calls = self.verify_calls(raw)
+            test_sha = self.verify_test_obj(
+                test_path=test_path, test_fn=test_fn, test_obj=test_obj, pytest_config=pytest_config
+            )
+            if not test_sha:
+                return
+            calls = self.verify_calls(raw, pytest_config=pytest_config)
             if calls:
-                self.tests.append({"id": test_id, "calls": calls})
+                self.tests.append({"id": test_id, "calls": calls, "test_sha256": test_sha})
 
     def flush(self):
         self.active = False
@@ -353,10 +517,13 @@ class _BTestWitness:
             final_tests = []
             for t in self.tests:
                 cs = t.get("calls", [])
+                tsha = t.get("test_sha256", "")
+                if not tsha:
+                    continue
                 if cs and not isinstance(cs[0], list):
                     cs = self.verify_calls(cs)
                 if cs:
-                    final_tests.append({"id": t["id"], "calls": cs})
+                    final_tests.append({"id": t["id"], "calls": cs, "test_sha256": tsha})
             data = self._dumps({"engine": self.engine, "tests": final_tests})
             with self._open(self.out_path, "w", encoding="utf-8") as fh:
                 fh.write(data)
@@ -820,11 +987,18 @@ pub fn publish_batch(repo: str, cache_dir: str, units: Vec<PublishUnit>) needs {
         let .Some(txt) = raw_txt else { continue }
         let stage = std.json.decode<StageFile>(txt) catch { std.json.Bad { .. } => continue }
         let eng = if !stage.engine.is_empty() { stage.engine.clone() } else { u.fallback_engine.clone() }
-        let .Some(test_sha) = cached_hash(repo_id, tp, mut hash_memo) else { continue }
+        let fallback_test_sha: Option<str> = if eng == "bpy" { cached_hash(repo_id, tp, mut hash_memo) } else { .None }
 
         for tw in stage.tests {
             let nid = normalize_test_id(tp, tw.id)
             if !passed_ids.contains(nid) { continue }
+            let test_sha = if is_valid_hex_32(tw.test_sha256) {
+                tw.test_sha256.clone()
+            } else if fallback_test_sha is .Some(h) {
+                h.clone()
+            } else {
+                continue
+            }
             for entry in tw.calls {
                 if entry.len() < 3u64 { continue }
                 let sym = entry[1u64].trim()
