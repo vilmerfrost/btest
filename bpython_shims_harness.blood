@@ -742,6 +742,7 @@ class _FakeNode:
 class _SessionObj:
     def __init__(self, config):
         self.config = config
+        self.exitstatus = None
 
 
 class _RequestObj:
@@ -954,6 +955,38 @@ def _parse_bool_ini(raw):
     return None
 
 
+_BUILTIN_MARKERS = frozenset((
+    "filterwarnings",
+    "skip",
+    "skipif",
+    "xfail",
+    "usefixtures",
+    "tryfirst",
+    "trylast",
+    "parametrize",
+))
+
+
+def _parse_marker_name(line):
+    s = str(line or "").strip()
+    if not s or s.startswith('#') or s.startswith(';'):
+        return ""
+    m = re.match(r"([A-Za-z_][A-Za-z0-9_]*)", s)
+    return m.group(1) if m else ""
+
+
+def _addopts_has_strict_markers(raw):
+    import shlex
+    if isinstance(raw, (list, tuple)):
+        toks = [str(x).strip() for x in raw]
+    else:
+        try:
+            toks = shlex.split(str(raw or ""))
+        except ValueError:
+            toks = str(raw or "").split()
+    return ("--strict-markers" in toks) or ("--strict" in toks)
+
+
 def _extract_ini_xfail_strict(cp, section):
     if cp is None:
         return False
@@ -963,6 +996,25 @@ def _extract_ini_xfail_strict(cp, section):
             if val is not None:
                 return val
     return False
+
+
+def _extract_ini_strict_markers(cp, section):
+    if cp is None:
+        return False, set()
+    reg = set()
+    if cp.has_option(section, "markers"):
+        for line in (cp.get(section, "markers") or "").splitlines():
+            nm = _parse_marker_name(line)
+            if nm:
+                reg.add(nm)
+    if cp.has_option(section, "addopts") and _addopts_has_strict_markers(cp.get(section, "addopts") or ""):
+        return True, reg
+    for key in ("strict_markers", "strict"):
+        if cp.has_option(section, key):
+            val = _parse_bool_ini(cp.get(section, key) or "")
+            if val is not None:
+                return val, reg
+    return False, reg
 
 
 def _parse_toml_pytest_table(path, native_root=False):
@@ -1014,6 +1066,31 @@ def _extract_toml_xfail_strict(pt):
     return False
 
 
+def _extract_toml_strict_markers(pt):
+    if not pt:
+        return False, set()
+    reg = set()
+    raw_m = pt.get("markers")
+    if isinstance(raw_m, str):
+        for line in raw_m.splitlines():
+            nm = _parse_marker_name(line)
+            if nm:
+                reg.add(nm)
+    elif isinstance(raw_m, (list, tuple)):
+        for entry in raw_m:
+            nm = _parse_marker_name(entry)
+            if nm:
+                reg.add(nm)
+    if "addopts" in pt and _addopts_has_strict_markers(pt["addopts"]):
+        return True, reg
+    for key in ("strict_markers", "strict"):
+        if key in pt:
+            val = _parse_bool_ini(pt[key])
+            if val is not None:
+                return val, reg
+    return False, reg
+
+
 def _load_pytest_config(repo, filepath):
     start = Path(filepath).resolve().parent if filepath else Path(repo or ".").resolve()
     repo_abs = Path(repo or ".").resolve()
@@ -1023,35 +1100,40 @@ def _load_pytest_config(repo, filepath):
             p = cur / fname
             if p.is_file():
                 pt = _parse_toml_pytest_table(str(p), native_root=True)
-                return _extract_toml_usefixtures(pt), _extract_toml_xfail_strict(pt)
+                sm, reg = _extract_toml_strict_markers(pt)
+                return _extract_toml_usefixtures(pt), _extract_toml_xfail_strict(pt), sm, reg
         for fname in ("pytest.ini", ".pytest.ini"):
             p = cur / fname
             if p.is_file():
                 cp = _parse_ini_section(str(p), "pytest")
-                return _extract_ini_usefixtures(cp, "pytest"), _extract_ini_xfail_strict(cp, "pytest")
+                sm, reg = _extract_ini_strict_markers(cp, "pytest")
+                return _extract_ini_usefixtures(cp, "pytest"), _extract_ini_xfail_strict(cp, "pytest"), sm, reg
         pp = cur / "pyproject.toml"
         if pp.is_file():
             pt = _parse_toml_pytest_table(str(pp), native_root=False)
             if pt is not None:
-                return _extract_toml_usefixtures(pt), _extract_toml_xfail_strict(pt)
+                sm, reg = _extract_toml_strict_markers(pt)
+                return _extract_toml_usefixtures(pt), _extract_toml_xfail_strict(pt), sm, reg
         tx = cur / "tox.ini"
         if tx.is_file():
             cp = _parse_ini_section(str(tx), "pytest")
             if cp is not None:
-                return _extract_ini_usefixtures(cp, "pytest"), _extract_ini_xfail_strict(cp, "pytest")
+                sm, reg = _extract_ini_strict_markers(cp, "pytest")
+                return _extract_ini_usefixtures(cp, "pytest"), _extract_ini_xfail_strict(cp, "pytest"), sm, reg
         sc = cur / "setup.cfg"
         if sc.is_file():
             cp = _parse_ini_section(str(sc), "tool:pytest")
             if cp is not None:
-                return _extract_ini_usefixtures(cp, "tool:pytest"), _extract_ini_xfail_strict(cp, "tool:pytest")
+                sm, reg = _extract_ini_strict_markers(cp, "tool:pytest")
+                return _extract_ini_usefixtures(cp, "tool:pytest"), _extract_ini_xfail_strict(cp, "tool:pytest"), sm, reg
         if cur == repo_abs or (cur / ".git").exists() or cur.parent == cur:
             break
         cur = cur.parent
-    return [], False
+    return [], False, False, set()
 
 
 class _PytestModuleRunner:
-    def __init__(self, repo, filepath, mod_name, pg_url, no_conftest, tx_rollback, session_state=None):
+    def __init__(self, repo, filepath, mod_name, pg_url, no_conftest, tx_rollback, session_state=None, strict_markers_cli=False):
         self.repo = repo
         self.filepath = filepath
         self.mod_name = mod_name
@@ -1069,7 +1151,11 @@ class _PytestModuleRunner:
             self.tmp_factory = _TempPathFactory()
         self.fixtures = {}
         self.autouse_fixtures = []
-        self.config_usefixtures, self.config_xfail_strict = _load_pytest_config(repo, filepath)
+        uf, xs, sm, reg = _load_pytest_config(repo, filepath)
+        self.config_usefixtures = uf
+        self.config_xfail_strict = xs
+        self.config_strict_markers = bool(sm or strict_markers_cli)
+        self.config_markers = set(reg)
         self.teardown_errors = []
         self.conftest_mods = []
         self._loaded_plugins = set()
@@ -1215,9 +1301,38 @@ class _PytestModuleRunner:
         if self.session_state is None:
             self.run_hook("pytest_configure", config=self.config)
             self.run_hook("pytest_sessionstart", session=self.session)
+            self.check_session_exitstatus("pytest_sessionstart")
         elif new_mods:
             self.run_hook_mods(new_mods, "pytest_configure", config=self.config)
             self.run_hook_mods(new_mods, "pytest_sessionstart", session=self.session)
+            self.check_session_exitstatus("pytest_sessionstart")
+
+    def check_session_exitstatus(self, hook_name):
+        es = getattr(self.session, "exitstatus", None)
+        if es is not None and es != 0:
+            if _can_fall_back:
+                raise _HarnessFallbackNeeded(f"conftest {hook_name} set session.exitstatus={es}")
+            self.teardown_errors.append({
+                "id": f"{self.filepath}::{hook_name}",
+                "status": "error",
+                "duration_us": 0,
+                "detail": f"conftest {hook_name} set session.exitstatus={es}",
+            })
+
+    def check_strict_markers(self, marks):
+        if not self.config_strict_markers:
+            return
+        allowed = set(_BUILTIN_MARKERS) | self.config_markers
+        for raw_m in getattr(self.config, "_markers", ()):
+            nm = _parse_marker_name(raw_m)
+            if nm:
+                allowed.add(nm)
+        for m in marks:
+            mname = getattr(m, "name", "")
+            if mname and mname not in allowed:
+                if _can_fall_back:
+                    raise _HarnessFallbackNeeded("strict_markers")
+                raise RuntimeError(f"strict_markers: '{mname}' not found in markers configuration option")
 
     def run_hook_mods(self, mods, name, **have):
         for mod in mods:
@@ -1418,18 +1533,30 @@ class _PytestModuleRunner:
         # Evaluate skip / skipif / xfail / filterwarnings / usefixtures
         xfail_mark = None
         for m in marks:
+            if m.name in ("skipif", "xfail"):
+                conds = list(m.args)
+                if "condition" in m.kwargs:
+                    conds.append(m.kwargs["condition"])
+                if any(isinstance(c, str) for c in conds):
+                    if _can_fall_back:
+                        return {"_c_ext_fallback": "string mark condition"}
+                    return {"id": full_id, "status": "error", "duration_us": 0, "detail": "btest: unsupported string mark condition (requires pytest)"}
+        for m in marks:
             if m.name == "skip":
                 reason = m.kwargs.get("reason") or (m.args[0] if m.args else "skipped")
                 return {"id": full_id, "status": "skip", "duration_us": 0, "detail": str(reason)}
             if m.name == "skipif":
-                cond = m.args[0] if m.args else False
-                if isinstance(cond, str):
-                    cond = bool(eval(cond, {"sys": sys, "os": os}))
-                if cond:
+                conds = list(m.args)
+                if "condition" in m.kwargs:
+                    conds.append(m.kwargs["condition"])
+                if any(bool(c) for c in conds):
                     reason = m.kwargs.get("reason", "skipif")
                     return {"id": full_id, "status": "skip", "duration_us": 0, "detail": str(reason)}
             if m.name == "xfail" and xfail_mark is None:
-                cond = m.args[0] if m.args else m.kwargs.get("condition", True)
+                conds = list(m.args)
+                if "condition" in m.kwargs:
+                    conds.append(m.kwargs["condition"])
+                cond = any(bool(c) for c in conds) if conds else True
                 if cond:
                     xfail_mark = m
             if m.name == "darwin_only" and sys.platform != "darwin":
@@ -1800,7 +1927,8 @@ def _run_pytest_full(req, mod_name, session_state=None):
 
     if pg_url:
         _inject_dsn_env(pg_url)
-    runner = _PytestModuleRunner(repo, filepath, mod_name, pg_url, no_conftest, tx_rollback, session_state=session_state)
+    strict_markers_cli = bool(req.get("strict_markers", False))
+    runner = _PytestModuleRunner(repo, filepath, mod_name, pg_url, no_conftest, tx_rollback, session_state=session_state, strict_markers_cli=strict_markers_cli)
     tests_out = []
     fallback_reason = ""
     needs_clone_fb = False
@@ -1821,8 +1949,10 @@ def _run_pytest_full(req, mod_name, session_state=None):
         if new_plug_mods:
             runner.run_hook_mods(new_plug_mods, "pytest_configure", config=runner.config)
             runner.run_hook_mods(new_plug_mods, "pytest_sessionstart", session=runner.session)
+            runner.check_session_exitstatus("pytest_sessionstart")
         runner.register_fixtures_from_mod(mod)
         mod_marks = _get_marks(mod)
+        runner.check_strict_markers(mod_marks)
 
         raw_collected = list(_collect_tests(mod, base_sel))
         # Pre-filter classes and functions so unselected classes never invoke setup_class / setup_module.
@@ -1830,10 +1960,12 @@ def _run_pytest_full(req, mod_name, session_state=None):
         for attr_name, obj, methods in raw_collected:
             if methods is not None:
                 cls_marks = _get_class_marks(obj) + mod_marks
+                runner.check_strict_markers(cls_marks)
                 if issubclass(obj, unittest.TestCase):
                     kept = []
                     for mname, raw_m in sorted(methods):
                         m_marks = _get_marks(raw_m) + cls_marks
+                        runner.check_strict_markers(m_marks)
                         if param_sel:
                             continue
                         names = _item_names(sel_scope, attr_name, mname, "", m_marks, raw_m)
@@ -1849,8 +1981,10 @@ def _run_pytest_full(req, mod_name, session_state=None):
                     for mname, raw_m in methods:
                         own_m = _get_marks(raw_m)
                         m_marks = own_m + cls_marks
+                        runner.check_strict_markers(m_marks)
                         for pid, pmap, emarks in _expand_parametrize(raw_m, m_marks):
                             ordered_marks = own_m + emarks + cls_marks
+                            runner.check_strict_markers(ordered_marks)
                             for fpid, fmap in runner.collect_param_fixture_combos(raw_m, pmap, ordered_marks):
                                 full_pid = f"{fpid}-{pid}" if (fpid and pid) else (fpid or pid)
                                 if param_sel and full_pid != param_sel:
@@ -1865,9 +1999,11 @@ def _run_pytest_full(req, mod_name, session_state=None):
             else:
                 own_fn = _get_marks(obj)
                 fn_marks = own_fn + mod_marks
+                runner.check_strict_markers(fn_marks)
                 kept_fn = []
                 for pid, pmap, emarks in _expand_parametrize(obj, fn_marks):
                     ordered_marks = own_fn + emarks + mod_marks
+                    runner.check_strict_markers(ordered_marks)
                     for fpid, fmap in runner.collect_param_fixture_combos(obj, pmap, ordered_marks):
                         full_pid = f"{fpid}-{pid}" if (fpid and pid) else (fpid or pid)
                         if param_sel and full_pid != param_sel:
@@ -1968,6 +2104,17 @@ def _run_pytest_full(req, mod_name, session_state=None):
             # `pytest_unconfigure` cleans up what `pytest_configure` made, so it runs after every file.
             failed = any(t["status"] in ("fail", "error") for t in tests_out) or bool(runner.teardown_errors)
             runner.run_hook("pytest_sessionfinish", session=runner.session, exitstatus=int(failed))
+            es = getattr(runner.session, "exitstatus", None)
+            if es is not None and es != 0:
+                if _can_fall_back and not fallback_reason:
+                    fallback_reason = f"conftest pytest_sessionfinish set session.exitstatus={es}"
+                elif not _can_fall_back:
+                    runner.teardown_errors.append({
+                        "id": f"{filepath}::pytest_sessionfinish",
+                        "status": "error",
+                        "duration_us": 0,
+                        "detail": f"conftest pytest_sessionfinish set session.exitstatus={es}",
+                    })
             runner.run_hook("pytest_unconfigure", config=runner.config)
             runner.tmp_factory.cleanup()
         tests_out.extend(runner.teardown_errors)
@@ -1982,6 +2129,14 @@ def _finalize_ordered_session(session_state, repo, any_failed):
     runner.teardown_scope("session")
     failed = any_failed or bool(runner.teardown_errors)
     runner.run_hook("pytest_sessionfinish", session=runner.session, exitstatus=int(failed))
+    es = getattr(runner.session, "exitstatus", None)
+    if es is not None and es != 0:
+        runner.teardown_errors.append({
+            "id": f"{repo}::pytest_sessionfinish",
+            "status": "error",
+            "duration_us": 0,
+            "detail": f"conftest pytest_sessionfinish set session.exitstatus={es}",
+        })
     runner.run_hook("pytest_unconfigure", config=runner.config)
     runner.tmp_factory.cleanup()
     return runner.teardown_errors

@@ -48,6 +48,10 @@ pub struct PytestVmState {
     injected_env: Vec<str> = []
     /// Project-wide `xfail_strict` from pytest config (`pytest.ini`, `pyproject.toml`, `pytest.toml`, etc.).
     xfail_strict: bool = false
+    /// Project-wide or CLI `strict_markers` (`strict = true`, `strict_markers = true`, `--strict-markers`, `--strict`).
+    strict_markers: bool = false
+    /// Custom marker names registered in pytest config `markers` or `config.addinivalue_line("markers", ...)`.
+    registered_markers: Vec<str> = []
 }
 
 fn scope_state_new() -> PytestScopeState { scope_state_new_at(0) }
@@ -226,7 +230,8 @@ fn pytest_getoption(mut vm: Vm, pos: Vec<PyVal>, kw: Vec<(str, PyVal)>) -> Resul
     if found is .Some(v) { return .Ok(v) }
     if one_of_strs(dest, ["v", "verbose", "q", "quiet", "maxfail"]) { return .Ok(PyVal.Int(0)) }
     if one_of_strs(dest, ["k", "keyword", "m", "markexpr"]) { return .Ok(PyVal.Str("")) }
-    if one_of_strs(dest, ["collectonly", "collect_only", "x", "exitfirst", "lf", "ff", "strict_markers"]) { return .Ok(PyVal.Bool(false)) }
+    if one_of_strs(dest, ["strict_markers", "strict"]) { return .Ok(PyVal.Bool(vm.pytest.strict_markers)) }
+    if one_of_strs(dest, ["collectonly", "collect_only", "x", "exitfirst", "lf", "ff"]) { return .Ok(PyVal.Bool(false)) }
     if pos.len() > 1 { return .Ok(pos[1].clone()) }
     if attrs_get(kw.view_of(), "default") is .Some(d) { return .Ok(d) }
     .Err(vm_exc_err(mut vm, "ValueError", "no option named '$name'"))
@@ -275,8 +280,18 @@ pub fn call_pytest_obj_builtin(mut vm: Vm, id: str, bound_self: Option<PyVal>, p
     if op == "getoption" { return pytest_getoption(mut vm, pos, kw) }
     if op == "addinivalue_line" {
         let name_val: Option<PyVal> = if !pos.is_empty() { .Some(pos[0].clone()) } else { attrs_get(kw.view_of(), "name") }
-        if name_val is .Some(nv) && py_str(vm, nv) == "usefixtures" {
-            return .Err(vm_unsupported(mut vm, "pytest config.addinivalue_line('usefixtures')"))
+        let line_val: Option<PyVal> = if pos.len() > 1 { .Some(pos[1].clone()) } else { attrs_get(kw.view_of(), "line") }
+        if name_val is .Some(nv) {
+            let key = py_str(vm, nv)
+            if key == "usefixtures" {
+                return .Err(vm_unsupported(mut vm, "pytest config.addinivalue_line('usefixtures')"))
+            }
+            if key == "markers" && line_val is .Some(lv) {
+                let mname = parse_marker_spec_name(py_str(vm, lv))
+                if !mname.is_empty() && !vm.pytest.registered_markers.contains(mname) {
+                    vm.pytest.registered_markers.push(mname)
+                }
+            }
         }
         return .Ok(PyVal.NoneVal)
     }
@@ -342,6 +357,17 @@ fn pytest_run_hook(mut vm: Vm, hook: str, args: Vec<(str, PyVal)>) -> Option<str
     .None
 }
 
+fn pytest_session_exitstatus_nonzero(vm: Vm) -> Option<str> {
+    let .Some(sid) = vm.pytest.session else { return .None }
+    if sid >= vm.heap.len() { return .None }
+    let HeapObj.Instance(inst) = vm.heap[sid] else { return .None }
+    let .Some(val) = attrs_get(inst.attrs.view_of(), "exitstatus") else { return .None }
+    match val {
+        PyVal.NoneVal | PyVal.Int(0) | PyVal.Bool(false) => .None,
+        _ => .Some("conftest set session.exitstatus=${py_str(vm, val)}"),
+    }
+}
+
 /// pytest calls these before it imports the test module.
 fn pytest_start_hooks(mut vm: Vm) -> Option<str>
     needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
@@ -353,7 +379,8 @@ fn pytest_start_hooks(mut vm: Vm) -> Option<str>
     let config = pytest_config(mut vm)
     if pytest_run_hook(mut vm, "pytest_configure", [("config", config)]) is .Some(why) { return .Some(why) }
     let session = pytest_session(mut vm)
-    pytest_run_hook(mut vm, "pytest_sessionstart", [("session", session)])
+    if pytest_run_hook(mut vm, "pytest_sessionstart", [("session", session)]) is .Some(why) { return .Some(why) }
+    pytest_session_exitstatus_nonzero(vm)
 }
 
 /// Gives the hook one opaque item per collected test. The run stops if the hook reads or changes them.
@@ -380,8 +407,9 @@ fn pytest_end_hooks(mut vm: Vm, exitstatus: i64) -> Option<str>
     let session = pytest_session(mut vm)
     let config = pytest_config(mut vm)
     let a = pytest_run_hook(mut vm, "pytest_sessionfinish", [("session", session), ("exitstatus", PyVal.Int(exitstatus))])
+    let s = if a.is_some() { a } else { pytest_session_exitstatus_nonzero(vm) }
     let b = pytest_run_hook(mut vm, "pytest_unconfigure", [("config", config)])
-    if a.is_some() { a } else { b }
+    if s.is_some() { s } else { b }
 }
 
 /// Puts the active DSN where `libpq`, `psycopg.connect("")` and most suites look for it.

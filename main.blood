@@ -707,12 +707,31 @@ with open(out_path, "w", encoding="utf-8") as fh:
     cmd.env = .Some(child_vars())
     cmd.stdout = .Null
     cmd.stderr = .Capture
-    cmd.timeout_ns = std.num.max(1u64, std.num.min(run_remaining(), module_budget() * ((items.len() + 3) / 4)))
-    let _ = std.sys.Process.run(cmd) catch {
-        std.sys.IoError { kind: .TimedOut, .. } => return .Err(timeout_detail())
-        std.sys.Nonzero { output, .. } if output.timed_out => return .Err(timeout_detail())
-        std.sys.Nonzero { .. } => return .Err("stock python3 runner exited nonzero")
-        _ => ?
+    let timeout_ns = std.num.max(1u64, std.num.min(run_remaining(), module_budget() * ((items.len() + 3) / 4)))
+    let s_opts = std.sys.SpawnOptions.piped()
+    s_opts.own_group = true
+    let s_child = std.sys.spawn_io(cmd, s_opts)?
+    let s_pgid = s_child.pid().to_i32()
+    btest.shim.Shim.pgid_guard(s_pgid, 1)
+    defer btest.shim.Shim.pgid_guard(s_pgid, 0)
+    s_child.close_stdin()
+    let s_exit = s_child.wait_within(timeout_ns) catch {
+        std.sys.IoError { kind: .TimedOut, .. } => .None,
+        e => {
+            if s_pgid > 1 { let _ = btest.shim.Shim.proc_kill(-s_pgid, std.sys.SIGKILL) }
+            s_child.abort()
+            fail e
+        }
+    }
+    let .Some(st) = s_exit else {
+        if s_pgid > 1 { let _ = btest.shim.Shim.proc_kill(-s_pgid, std.sys.SIGKILL) }
+        s_child.abort()
+        return .Err(timeout_detail())
+    }
+    let _ = s_child.close()?
+    if s_pgid > 1 { let _ = btest.shim.Shim.proc_kill(-s_pgid, std.sys.SIGKILL) }
+    if st != (std.sys.Exit.Code { code: 0 }) {
+        return .Err("stock python3 runner exited nonzero")
     }
     let raw = std.sys.Fs.read_text(out_file) catch {
         std.Malformed { .. } => return .Err("non-utf8 stock python3 parity json")
@@ -868,7 +887,9 @@ priv fn spawn_worker_child(
     if opts.isolate_home { w_args.push("--isolate-home") }
     let cmd = std.sys.argv_command(w_args)
     cmd.env = .Some(child_vars())
-    std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    let spawn_opts = std.sys.SpawnOptions.piped()
+    spawn_opts.own_group = true
+    std.sys.spawn_io(cmd, spawn_opts)?
 }
 
 priv fn run_parallel_worker_task(
@@ -888,6 +909,8 @@ priv fn run_parallel_worker_task(
 
     loop {
         let child = spawn_worker_child(self_exe, host, repo, opts)?
+        let w_pgid = child.pid().to_i32()
+        btest.shim.Shim.pgid_guard(w_pgid, 1)
         let out_buf = std.bytes.Bytes.new()
         let crashed_slot: Option<u64> = .None
         let expired = false
@@ -1003,11 +1026,16 @@ priv fn run_parallel_worker_task(
             }
         }
 
-        if expired || invalid { child.abort() } else {
+        if expired || invalid {
+            if w_pgid > 1 { let _ = btest.shim.Shim.proc_kill(-w_pgid, std.sys.SIGKILL) }
+            child.abort()
+        } else {
             child.close_stdin()
             let _ = child.wait_within(1000000000) catch { std.sys.IoError { .. } => .None }
+            if w_pgid > 1 { let _ = btest.shim.Shim.proc_kill(-w_pgid, std.sys.SIGKILL) }
             child.abort()
         }
+        btest.shim.Shim.pgid_guard(w_pgid, 0)
 
         if crashed_slot is .Some(slot) {
             let idx = order[slot].index
@@ -1379,7 +1407,7 @@ priv fn resolve_stock_pytest_prefix(repo: str, explicit_python: bool) -> Option<
     .None
 }
 
-const STOCK_PYTEST_FLAGS: str = "--lf --last-failed --ff --failed-first -k -x --exitfirst --noconftest --no-conftest --verbose -v --quiet -q"
+const STOCK_PYTEST_FLAGS: str = "--lf --last-failed --ff --failed-first -k -x --exitfirst --noconftest --no-conftest --strict-markers --strict --verbose -v --quiet -q"
 
 priv fn stock_pytest_argv(prefix: Vec<str>, args: Vec<str>) -> Vec<str> {
     let argv: Vec<str> = []
@@ -3965,6 +3993,7 @@ struct PytestWorkerCfg {
     repo: str
     requested_engine: btest.engine.EngineKind
     no_conftest: bool
+    strict_markers: bool = false
     pg_pool_flag: bool
     tx_rollback: bool
     pg_dsn: str
@@ -4555,6 +4584,7 @@ priv fn pytest_run_unit_isolated(
             invalidated_by: item.invalidated_by.clone(),
             pg_url: active_pg_url.clone(),
             no_conftest: cfg.no_conftest,
+            strict_markers: cfg.strict_markers,
             worker_tag: "gw_$suffix",
         }) })
         match outcome {
@@ -4631,6 +4661,7 @@ priv fn pytest_worker_loop(
                     invalidated_by: item.invalidated_by.clone(),
                     pg_url: worker_dsn.clone(),
                     no_conftest: cfg.no_conftest,
+                    strict_markers: cfg.strict_markers,
                     worker_tag: "gw$worker_idx",
                 }
             ) })
@@ -4786,6 +4817,7 @@ priv fn execute_pytest_bpython_pool(
             cache_dir: job.cache_dir.clone(),
             jobs: job.n_workers,
             no_conftest: job.no_conftest,
+            strict_markers: job.strict_markers,
             pg_pool_flag: job.pg.pool_flag,
             tx_rollback: job.pg.tx_rollback,
             pg_dsn: job.pg_dsn.clone(),
@@ -4887,6 +4919,7 @@ struct PytestJob {
     bpython_bin: str
     strict_blood: bool
     no_conftest: bool
+    strict_markers: bool = false
     n_workers: u64
     progress: str
     confirm_red: bool
@@ -4942,6 +4975,7 @@ fn execute_pytest_items(
             repo: job.repo.clone(),
             requested_engine: job.requested_engine,
             no_conftest: job.no_conftest,
+            strict_markers: job.strict_markers,
             pg_pool_flag: job.pg.pool_flag,
             tx_rollback: job.pg.tx_rollback,
             pg_dsn: job.pg_dsn.clone(),
@@ -5082,7 +5116,8 @@ priv fn execute_pytest_units(
     if requested_engine == btest.engine.EngineKind.Bpython || requested_engine == btest.engine.EngineKind.Auto {
         env_contract.push("|bpython=${btest.engine.bpython_cache_identity(bpython_bin_opt)}")
     }
-    env_contract.push("|noconf=$no_conftest|pg=$dsn_hash|pool=${pg.pool_flag}|tx=${pg.tx_rollback}|strict=${extra.strict_blood}")
+    let strict_markers = has_flag(extra.args, "--strict-markers") || has_flag(extra.args, "--strict")
+    env_contract.push("|noconf=$no_conftest|smark=$strict_markers|pg=$dsn_hash|pool=${pg.pool_flag}|tx=${pg.tx_rollback}|strict=${extra.strict_blood}")
 
     let use_cache = !has_flag(extra.args, "--plan") && !ordered && !select.active() && !no_cache && !verify_parity && !change.fallback_full && time_scale <= 1
     if (use_cache || use_bpython) && !prepare_cache_dir(cache_dir) { return 1 }
@@ -5150,6 +5185,7 @@ priv fn execute_pytest_units(
             if has_flag(extra.args, "--explain-cache") && stock_hint(capability) { std.sys.Stdio.eprintln("btest capability: $label -> stock pytest (fixture cache)") }
             uncached_items.push(btest.stock_pytest.Item {
                 capability, stock_only: label.contains("::") && label.contains("[") && !extra.strict_blood && requested_engine == .Auto && !use_bpython,
+                strict_markers,
                 selection: if label.contains("::") { select.clone() } else { file_selection(select, known_red, repo, rel_path) }, orig_idx: uidx, label: label.clone(), rel_path: rel_path.clone(),
                 cache_key: proof.cache_key, invalidated_by: proof.invalidated_by, deps: proof.deps,
             })
@@ -5209,7 +5245,7 @@ priv fn execute_pytest_units(
         let confirm_bpython_red = requested_engine == btest.engine.EngineKind.Auto && !extra.strict_blood && (extra.confirm_red || has_cpython())
         let job = PytestJob {
             repo: repo.clone(), cache_dir: cache_dir.clone(), pg: pg.clone(), pg_dsn: pg_dsn.clone(), worker_dsns: worker_dsns.clone(),
-            requested_engine, use_bpython, bpython_auto_ok, has_stock_pytest, bpython_bin: bpython_bin_opt ?? "", strict_blood: extra.strict_blood, no_conftest, n_workers,
+            requested_engine, use_bpython, bpython_auto_ok, has_stock_pytest, bpython_bin: bpython_bin_opt ?? "", strict_blood: extra.strict_blood, no_conftest, strict_markers, n_workers,
             progress: extra.progress.clone(), confirm_red: extra.confirm_red, confirm_bpython_red, exitfirst: select.exitfirst, as_json,
         }
         let pool_err = if ordered {

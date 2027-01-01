@@ -1606,6 +1606,202 @@ fn qa11_xfail_config_precedence_and_bare_pytestmark48(base: T45) -> Result<(), s
     .Ok(())
 }
 
+fn cs4_embed_run_sigign_check48(base: T45, tag: str, sig_name: str, sig_num: i32, in_order: bool) -> Result<(), str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let cs = t45_case(base, "cs4_sig_${tag}_$sig_name")?
+    let ready = "${cs.repo}/ready"
+    let late = "${cs.repo}/late"
+    let pids_file = "${cs.repo}/pids.txt"
+    t45_write(cs, [
+        ("sigign_child.py", "import os, signal, sys, time\nfrom pathlib import Path\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\npids_f, ready_f, late_f = sys.argv[1], sys.argv[2], sys.argv[3]\nwith open(pids_f, 'a') as fh: fh.write(f'{os.getpid()}\\n')\nPath(ready_f).write_text('ready')\ntime.sleep(1.5)\nPath(late_f).write_text('late')\n"),
+        ("tests/test_sig.py", "import os, subprocess, sys, unittest\nfrom pathlib import Path\nclass TestSig(unittest.TestCase):\n    def test_sigign_child(self):\n        d = Path(__file__).resolve().parent.parent\n        pids_f = str(d / 'pids.txt')\n        with open(pids_f, 'a') as fh: fh.write(f'{os.getpid()}\\n')\n        p = subprocess.Popen([sys.executable, str(d / 'sigign_child.py'), pids_f, str(d / 'ready'), str(d / 'late')])\n        self.assertEqual(p.wait(), 0)\n"),
+    ])?
+    let argv: Vec<str> = [cs.exe.clone(), "run", "tests/test_sig.py", "--engine", "embed", "--no-cache", "--cache-dir", cs.cache.clone(), "--compact"]
+    if in_order { argv.push("--in-order") }
+    let cmd = std.sys.argv_command(argv)
+    cmd.cwd = cs.repo.clone()
+    let clean_env: Vec<str> = []
+    for (k, v) in std.sys.Env.vars() {
+        if !k.starts_with("BTEST_") && k != "PYTHONPATH" && k != "TMPDIR" && k != "PYTHONDONTWRITEBYTECODE" {
+            clean_env.push("$k=$v")
+        }
+    }
+    clean_env.push("BTEST_OFF=0")
+    clean_env.push("TMPDIR=${cs.root}")
+    clean_env.push("PYTHONDONTWRITEBYTECODE=1")
+    cmd.env = .Some(clean_env)
+    let opts = std.sys.SpawnOptions.piped()
+    opts.own_group = true
+    let child = std.sys.spawn_io(cmd, opts)?
+    let bpid = child.pid().to_i32()
+    let deadline = btest.shim.Shim.now_ns() + 15000000000
+    let saw_ready = false
+    while btest.shim.Shim.now_ns() < deadline {
+        if (std.sys.Fs.exists(ready) catch { std.sys.IoError { .. } => false }) {
+            saw_ready = true
+            break
+        }
+        let poll = child.wait_within(50000000) catch {
+            e => {
+                if bpid > 1 { let _ = btest.shim.Shim.proc_kill(-bpid, std.sys.SIGKILL) }
+                child.abort()
+                fail e
+            }
+        }
+        if poll.is_some() {
+            let out = child.close()?
+            return .Err("cs4 sig ($tag/$sig_name) exited early: ${out.stdout} ${out.stderr}")
+        }
+    }
+    if !saw_ready {
+        if bpid > 1 { let _ = btest.shim.Shim.proc_kill(-bpid, std.sys.SIGKILL) }
+        child.abort()
+        return .Err("cs4 sig ($tag/$sig_name) timed out waiting for ready")
+    }
+    let _ = btest.shim.Shim.proc_kill(bpid, sig_num)
+    let exited = child.wait_within(10000000000) catch {
+        e => {
+            if bpid > 1 { let _ = btest.shim.Shim.proc_kill(-bpid, std.sys.SIGKILL) }
+            child.abort()
+            fail e
+        }
+    }
+    if exited.is_none() {
+        if bpid > 1 { let _ = btest.shim.Shim.proc_kill(-bpid, std.sys.SIGKILL) }
+        child.abort()
+        return .Err("cs4 sig ($tag/$sig_name) did not exit after signal")
+    }
+    let _ = child.close()?
+    // Immediately after btest exits (0 ms sleep!), zero descendants may remain alive.
+    let raw_pids: Option<str> = try std.sys.Fs.read_text(pids_file)
+    let pid_count: u64 = 0
+    for line in (raw_pids ?? "").lines() {
+        let p_opt: Option<i32> = try std.num.parse_i32(line.trim())
+        if p_opt is .Some(pid) && pid > 1 {
+            pid_count += 1
+            if btest.shim.Shim.proc_kill(pid, 0) == 0 {
+                let _ = btest.shim.Shim.proc_kill(pid, std.sys.SIGKILL)
+                return .Err("cs4 sig ($tag/$sig_name): descendant pid $pid still alive immediately after btest exit")
+            }
+        }
+    }
+    if pid_count < 2 {
+        return .Err("cs4 sig ($tag/$sig_name): expected >=2 recorded pids, saw $pid_count")
+    }
+    let _ = std.sys.Process.run_status(std.sys.argv_command(["sleep", "2"]))?
+    if (std.sys.Fs.exists(late) catch { std.sys.IoError { .. } => false }) {
+        return .Err("cs4 sig ($tag/$sig_name): SIGTERM-ignoring child survived and wrote late marker")
+    }
+    .Ok(())
+}
+
+fn cs4_five_blockers48(base: T45) -> Result<(), str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let has_bp = btest.engine.discover_bpython_bin("").is_some()
+    let py312_nosp = match make_venv_stub48_no_pytest(base.root, "v312_cs4_nosp", "3.12.12")? { .Ok(p) => p, .Err(m) => return .Err(m) }
+    let modes: Vec<Vec<str>> = [
+        ["--engine", "auto"],
+        ["--engine", "bpy"],
+        ["--engine", "embed"],
+        ["--strict-blood"],
+        ["--engine", "auto", "--in-order"],
+        ["--engine", "bpy", "--in-order"],
+        ["--engine", "auto", "--python", py312_nosp.clone()],
+    ]
+    if has_bp { modes.push(["--engine", "bpython"]) }
+
+    // Findings 1 & 2: string xfail/skipif conditions and multiple positional conditions
+    let c1 = t45_case(base, "cs4_f12")?
+    t45_write(c1, [
+        ("tests/test_str_xfail.py", "import pytest\n@pytest.mark.xfail('False', raises=AssertionError)\ndef test_x():\n    assert False\n"),
+        ("tests/test_str_skipif.py", "import pytest\n@pytest.mark.skipif('False', reason='no')\ndef test_x():\n    assert False\n"),
+        ("tests/test_multi_xfail.py", "import pytest\n@pytest.mark.xfail(False, True, strict=True, reason='on')\ndef test_x():\n    pass\n"),
+        ("tests/test_multi_skipif.py", "import pytest\n@pytest.mark.skipif(False, True, reason='on')\ndef test_x():\n    assert False\n"),
+    ])?
+    for extra in modes {
+        for tf in ["tests/test_str_xfail.py", "tests/test_str_skipif.py", "tests/test_multi_xfail.py"] {
+            let args: Vec<str> = ["pytest", tf.clone(), "--no-cache"]
+            for x in extra { args.push(x.clone()) }
+            if t45(c1, s45(args, 1, []))? is .Err(m) { return .Err("cs4 f12 fail ($tf): $m") }
+        }
+        let sk_args: Vec<str> = ["pytest", "tests/test_multi_skipif.py", "--no-cache"]
+        for x in extra { sk_args.push(x.clone()) }
+        if t45(c1, s45(sk_args, 0, ["skip=1"]))? is .Err(m) { return .Err("cs4 f12 skipif: $m") }
+    }
+
+    // Finding 3: strict = true / strict_markers = true with unregistered custom marker
+    let sm_cfgs: Vec<(str, str, str)> = [
+        ("toml", "pytest.toml", "[pytest]\nstrict = true\n"),
+        ("ini", "pytest.ini", "[pytest]\nstrict_markers = true\n"),
+        ("pp", "pyproject.toml", "[tool.pytest.ini_options]\nstrict_markers = true\n"),
+    ]
+    for (tag, fname, body) in sm_cfgs {
+        let c3 = t45_case(base, "cs4_f3_$tag")?
+        t45_write(c3, [
+            ("tests/test_oops.py", "import pytest\n@pytest.mark.oops\ndef test_x():\n    pass\n"),
+        ])?
+        // Warm green without strict config, then enabling strict invalidates cache -> exit 1!
+        if t45(c3, s45(["pytest", "tests/test_oops.py"], 0, ["pass=1  fail=0  error=0"]))? is .Err(m) {
+            return .Err("cs4 f3 warm ($tag): $m")
+        }
+        t45_write(c3, [(fname.clone(), body.clone())])?
+        if t45(c3, s45(["pytest", "tests/test_oops.py"], 1, []))? is .Err(m) {
+            return .Err("cs4 f3 cache inv ($tag): $m")
+        }
+        for extra in modes {
+            let args: Vec<str> = ["pytest", "tests/test_oops.py", "--no-cache"]
+            for x in extra { args.push(x.clone()) }
+            if t45(c3, s45(args, 1, []))? is .Err(m) { return .Err("cs4 f3 ($tag): $m") }
+        }
+    }
+    let c3_cli = t45_case(base, "cs4_f3_cli")?
+    t45_write(c3_cli, [
+        ("pytest.toml", "[pytest]\nstrict = true\nmarkers = [\"allowed_mark: ok\"]\n"),
+        ("tests/test_allowed.py", "import pytest\n@pytest.mark.allowed_mark\ndef test_ok():\n    pass\n"),
+        ("tests/test_oops.py", "import pytest\n@pytest.mark.oops\ndef test_x():\n    pass\n"),
+    ])?
+    for extra in modes {
+        let ok_args: Vec<str> = ["pytest", "tests/test_allowed.py", "--no-cache"]
+        for x in extra { ok_args.push(x.clone()) }
+        if t45(c3_cli, s45(ok_args, 0, ["pass=1  fail=0  error=0"]))? is .Err(m) { return .Err("cs4 f3 registered: $m") }
+    }
+    let c3_nocfg = t45_case(base, "cs4_f3_flag")?
+    t45_write(c3_nocfg, [("tests/test_oops.py", "import pytest\n@pytest.mark.oops\ndef test_x():\n    pass\n")])?
+    if t45_all(c3_nocfg, [
+        s45(["pytest", "tests/test_oops.py", "--strict-markers", "--no-cache"], 1, []),
+        s45(["pytest", "tests/test_oops.py", "--strict", "--engine", "bpy", "--no-cache"], 1, []),
+    ])? is .Err(m) { return .Err("cs4 f3 cli flag: $m") }
+    match t45(c3_nocfg, e45(["BTEST_OFF=1", "BTEST_PYTEST_BIN=/bin/echo"], ["pytest", "tests/test_oops.py", "--strict-markers"], 0, []))? {
+        .Err(m) => return .Err(m),
+        .Ok(s) => if s.trim() != "tests/test_oops.py --strict-markers" { return .Err("BTEST_OFF dropped --strict-markers: $s") },
+    }
+
+    // Finding 4: pytest_sessionfinish / pytest_sessionstart setting session.exitstatus = 1
+    let c4 = t45_case(base, "cs4_f4_fin")?
+    t45_write(c4, [
+        ("conftest.py", "def pytest_sessionfinish(session):\n    session.exitstatus = 1\n"),
+        ("tests/test_x.py", "def test_x():\n    assert True\n"),
+    ])?
+    for extra in modes {
+        let args: Vec<str> = ["pytest", "tests/test_x.py", "--no-cache"]
+        for x in extra { args.push(x.clone()) }
+        if t45(c4, s45(args, 1, []))? is .Err(m) { return .Err("cs4 f4 sessionfinish: $m") }
+    }
+    let c4_ok = t45_case(base, "cs4_f4_ok")?
+    t45_write(c4_ok, [
+        ("conftest.py", "def pytest_sessionfinish(session):\n    session.exitstatus = 0\n"),
+        ("tests/test_x.py", "def test_x():\n    assert True\n"),
+    ])?
+    if t45(c4_ok, s45(["pytest", "tests/test_x.py", "--engine", "bpy", "--no-cache"], 0, ["pass=1  fail=0  error=0"]))? is .Err(m) {
+        return .Err("cs4 f4 ok control: $m")
+    }
+
+    // Finding 5: btest run --engine embed (zygote AND --in-order) with SIGTERM-ignoring child under SIGTERM & SIGINT
+    for (sig_name, sig_num) in [("SIGTERM", 15i32), ("SIGINT", 2i32)] {
+        if cs4_embed_run_sigign_check48(base, "zyg", sig_name, sig_num, false)? is .Err(m) { return .Err(m) }
+    }
+    if cs4_embed_run_sigign_check48(base, "ord", "SIGTERM", 15i32, true)? is .Err(m) { return .Err(m) }
+    .Ok(())
+}
+
 fn run_torture_48(exe: str) -> Result<str, str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let tmp = std.r#test.TempDir.with_prefix("btest-t48-")?
     defer std.r#test.TempDir.close_quiet(move tmp)
@@ -1625,6 +1821,7 @@ fn run_torture_48(exe: str) -> Result<str, str> needs { btest.shim.Shim, std.sys
     if cs3_blockers_1_to_4_48(base)? is .Err(m) { return .Err(m) }
     if cs3_blocker5_signal_tree48(base)? is .Err(m) { return .Err(m) }
     if qa11_xfail_config_precedence_and_bare_pytestmark48(base)? is .Err(m) { return .Err(m) }
+    if cs4_five_blockers48(base)? is .Err(m) { return .Err(m) }
     if polyglot_vue_and_compact48(base)? is .Err(m) { return .Err(m) }
     if blockers_1_to_4_and_polyglot48(base)? is .Err(m) { return .Err(m) }
     if fe_recheck_and_rust_ws48(base)? is .Err(m) { return .Err(m) }

@@ -1189,7 +1189,7 @@ def _main():
         os.close(wfd)
         os.set_blocking(rfd, False)
         active[rfd] = [pid, task, bytearray(), _mono_ns()]
-        _emit(b"__BTEST_ZYGOTE_START__", b"%d" % task["uidx"])
+        _emit(b"__BTEST_ZYGOTE_START__", b"%d %d" % (task["uidx"], pid))
         sel.register(rfd, selectors.EVENT_READ)
 
     def _payload(buf):
@@ -1219,6 +1219,7 @@ def _main():
             # Kill before reaping so the group id cannot be reused.
             _kill_group(pid, signal.SIGKILL)
             os.waitpid(pid, 0)
+            _emit(b"__BTEST_ZYGOTE_REAP__", b"%d" % pid)
             body = json.dumps(_make_error_payload(
                 task, f"btest: module timeout after {init['timeout']}s", elapsed // 1000,
             )).encode("utf-8")
@@ -1226,6 +1227,7 @@ def _main():
             status = _exit_status(pid)
             if status is None:
                 return
+            _emit(b"__BTEST_ZYGOTE_REAP__", b"%d" % pid)
             _drain(rfd)
             body = _payload(buf)
             if body is None:
@@ -1246,6 +1248,7 @@ def _main():
         for pid, limit in list(lingering.items()):
             if _exit_status(pid) is not None:
                 del lingering[pid]
+                _emit(b"__BTEST_ZYGOTE_REAP__", b"%d" % pid)
             elif _mono_ns() > limit:
                 os.kill(pid, signal.SIGKILL)
 
@@ -1435,8 +1438,21 @@ fn run_embed_zygote_pool(
         env_list.push("$k=$v")
     }
     cmd.env = .Some(env_list)
-    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+    let spawn_opts = std.sys.SpawnOptions.piped()
+    spawn_opts.own_group = true
+    let child = std.sys.spawn_io(cmd, spawn_opts) catch {
         e => return .Err("zygote spawn failed ($py_exe): ${e.kind.message()}")
+    }
+    let z_pgid = child.pid().to_i32()
+    let child_pgids: Vec<i32> = []
+    btest.shim.Shim.pgid_guard(z_pgid, 1)
+    defer {
+        let ci: u64 = 0
+        while ci < child_pgids.len() {
+            btest.shim.Shim.pgid_guard(child_pgids[ci], 0)
+            ci += 1
+        }
+        btest.shim.Shim.pgid_guard(z_pgid, 0)
     }
     let out_buf = std.bytes.Bytes.new()
 
@@ -1525,8 +1541,24 @@ fn run_embed_zygote_pool(
                 break
             }
             if cand.starts_with("__BTEST_ZYGOTE_START__ ") {
-                let idx = parse_u64_default(cand[23..cand.len()].trim(), units.len())
+                let parts = cand[23..cand.len()].trim().split(" ")
+                let idx = parse_u64_default(parts[0], units.len())
+                if parts.len() >= 2 {
+                    let cpg_opt: Option<i32> = try std.num.parse_i32(parts[1])
+                    if cpg_opt is .Some(cpg) && cpg > 1 {
+                        btest.shim.Shim.pgid_guard(cpg, 1)
+                        if !child_pgids.contains(cpg) { child_pgids.push(cpg) }
+                    }
+                }
                 if idx < units.len() { btest.progress.Live.start(units[idx].name) }
+                continue
+            }
+            if cand.starts_with("__BTEST_ZYGOTE_REAP__ ") {
+                let rpg_opt: Option<i32> = try std.num.parse_i32(cand[22..cand.len()].trim())
+                if rpg_opt is .Some(rpg) && rpg > 1 {
+                    btest.shim.Shim.pgid_guard(rpg, 0)
+                    child_pgids.retain(|p| p != rpg)
+                }
                 continue
             }
             if cand.starts_with("__BTEST_ZYGOTE_RESP__ ") {

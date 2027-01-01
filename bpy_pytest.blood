@@ -24,6 +24,7 @@ pub struct PytestFileRequest {
     pub invalidated_by: Vec<str>
     pub pg_url: str
     pub no_conftest: bool = false
+    pub strict_markers: bool = false
     pub worker_tag: str = ""
 }
 
@@ -431,6 +432,13 @@ fn vm_build_stage4a_module_part_3(mut vm: Vm, name: str) -> Option<u64> {
         let freq_cls = vm_reg_class(mut vm, "FixtureRequest", [obj_cls], "pytest")
         let ses_cls = vm_reg_class(mut vm, "Session", [obj_cls], "pytest")
         let parser_cls = vm_reg_class(mut vm, "Parser", [obj_cls], "pytest")
+        let exitcode_cls = vm_reg_class(mut vm, "ExitCode", [obj_cls], "pytest")
+        vm_class_set_attr(mut vm, exitcode_cls, "OK", PyVal.Int(0))
+        vm_class_set_attr(mut vm, exitcode_cls, "TESTS_FAILED", PyVal.Int(1))
+        vm_class_set_attr(mut vm, exitcode_cls, "INTERRUPTED", PyVal.Int(2))
+        vm_class_set_attr(mut vm, exitcode_cls, "INTERNAL_ERROR", PyVal.Int(3))
+        vm_class_set_attr(mut vm, exitcode_cls, "USAGE_ERROR", PyVal.Int(4))
+        vm_class_set_attr(mut vm, exitcode_cls, "NO_TESTS_COLLECTED", PyVal.Int(5))
         return .Some(vm_make_mod(mut vm, "pytest", [
             ("fixture", vm_make_builtin(mut vm, "pytest.fixture")),
             ("hookimpl", vm_make_builtin(mut vm, "pytest.mark.custom")),
@@ -446,6 +454,7 @@ fn vm_build_stage4a_module_part_3(mut vm: Vm, name: str) -> Option<u64> {
             ("Session", PyVal.Obj(ses_cls)),
             ("Parser", PyVal.Obj(parser_cls)),
             ("FixtureRequest", PyVal.Obj(freq_cls)),
+            ("ExitCode", PyVal.Obj(exitcode_cls)),
         ]))
     }
     .None
@@ -1377,17 +1386,34 @@ fn call_stage4a_builtin_part_6(mut vm: Vm,
     .Ok(.None)
 }
 
+fn eval_mark_conditions(mut vm: Vm, pos_args: Vec<PyVal>, kw_args: Vec<(str, PyVal)>, default_cond: bool) -> Result<bool, VmErr> {
+    let has_cond = !pos_args.is_empty()
+    let active = false
+    for arg in pos_args {
+        if arg is PyVal.Str(_) {
+            return .Err(vm_unsupported(mut vm, "string mark condition"))
+        }
+        if py_truthy(vm, arg) { active = true }
+    }
+    if attrs_get(kw_args.view_of(), "condition") is .Some(cv) {
+        has_cond = true
+        if cv is PyVal.Str(_) {
+            return .Err(vm_unsupported(mut vm, "string mark condition"))
+        }
+        if py_truthy(vm, cv) { active = true }
+    }
+    .Ok(if has_cond { active } else { default_cond })
+}
+
 fn call_stage4a_builtin_part_7(mut vm: Vm,
     id: str,
     bound_self: Option<PyVal>,
     pos_args: Vec<PyVal>,
     kw_args: Vec<(str, PyVal)>) -> Result<Option<PyVal>, VmErr> needs { btest.shim.Shim } {
     if id == "pytest.mark.skipif" {
-        let cond = if !pos_args.is_empty() { py_truthy(vm, pos_args[0]) } else { false }
+        let cond = eval_mark_conditions(mut vm, pos_args, kw_args, false)?
         let reason = if attrs_get(kw_args.view_of(), "reason") is .Some(rv) {
             py_str(vm, rv)
-        } else if pos_args.len() >= 2 {
-            py_str(vm, pos_args[1])
         } else { "skipif condition true" }
         return .Ok(.Some(make_mark(mut vm, "skipif", "skip", [("cond", PyVal.Bool(cond)), ("reason", PyVal.Str(reason))])))
     }
@@ -1413,9 +1439,7 @@ fn call_stage4a_builtin_part_7(mut vm: Vm,
             return .Ok(.Some(make_mark(mut vm, "skip", "skip", [("cond", PyVal.Bool(true)), ("reason", PyVal.Str(reason))])))
         }
         if kind == "xfail" {
-            let cond = if !pos_args.is_empty() { py_truthy(vm, pos_args[0]) }
-                else if attrs_get(kw_args.view_of(), "condition") is .Some(cv) { py_truthy(vm, cv) }
-                else { mark_on(vm, mark) }
+            let cond = eval_mark_conditions(mut vm, pos_args, kw_args, mark_on(vm, mark))?
             let strict_val = match attrs_get(kw_args.view_of(), "strict") {
                 .Some(PyVal.NoneVal) => PyVal.NoneVal,
                 .Some(sv) => PyVal.Bool(py_truthy(vm, sv)),
@@ -2221,6 +2245,11 @@ fn expand_parametrize(mut vm: Vm, fn_val: PyVal) -> Result<Vec<ParamCase>, VmErr
                     custom_id = py_str(vm, idv)
                 }
                 marks = mark_list(vm, attrs_get(pi.attrs.view_of(), "marks"))
+                for mk in marks {
+                    if is_unregistered_custom_marker(vm, mark_str(vm, mk, "name")) {
+                        return .Err(VmErr.Unsupported("strict_markers"))
+                    }
+                }
                 if attrs_get(pi.attrs.view_of(), "values") is .Some(PyVal.Obj(vtid)) && vtid < vm.heap.len() && vm.heap[vtid] is HeapObj.Tuple(vs) {
                     for v in vs { row_vals.push(v.clone()) }
                 }
@@ -2982,18 +3011,107 @@ fn parse_pytest_ini_bool(raw: str) -> Option<bool> {
     .None
 }
 
-@derive(Copy)
+const BUILTIN_PYTEST_MARKERS: [str; 8] = [
+    "filterwarnings", "skip", "skipif", "xfail", "usefixtures", "tryfirst", "trylast", "parametrize",
+]
+
+fn parse_marker_spec_name(line: str) -> str {
+    let trimmed = line.trim()
+    if trimmed.is_empty() || trimmed.starts_with("#") || trimmed.starts_with(";") { return "" }
+    let bytes = std.bytes.of_str(trimmed)
+    let v = bytes.view_of()
+    let end: u64 = 0
+    while end < v.len() && is_py_word_byte(v[end]) {
+        end += 1
+    }
+    if end == 0 { "" } else { trimmed[0..end].clone() }
+}
+
+fn is_unregistered_custom_marker(vm: Vm, name: str) -> bool {
+    vm.pytest.strict_markers
+        && !name.is_empty()
+        && !one_of_strs(name, BUILTIN_PYTEST_MARKERS)
+        && !vm.pytest.registered_markers.contains(name)
+}
+
+fn addopts_has_strict_markers(raw: str) -> bool {
+    for tok in raw.split(" ") {
+        let t = tok.trim().replace("\"", "").replace("'", "")
+        if t == "--strict-markers" || t == "--strict" { return true }
+    }
+    false
+}
+
+fn check_strict_markers_collected(vm: Vm, mod_id: u64, funcs: Vec<(str, PyVal)>, classes: Vec<(str, u64)>) -> Option<str> {
+    if !vm.pytest.strict_markers { return .None }
+    for m in mark_list(vm, vm_mod_get(vm, mod_id, "pytestmark")) {
+        if is_unregistered_custom_marker(vm, mark_str(vm, m, "name")) { return .Some("strict_markers") }
+    }
+    for (_, f) in funcs {
+        for n in mark_str(vm, f, "_pytest_marks").split("\n") {
+            if is_unregistered_custom_marker(vm, n) { return .Some("strict_markers") }
+        }
+    }
+    for (_, cid) in classes {
+        if cid < vm.heap.len() && vm.heap[cid] is HeapObj.Class(c) {
+            for base in c.mro {
+                for n in mark_str(vm, PyVal.Obj(base), "_pytest_marks").split("\n") {
+                    if is_unregistered_custom_marker(vm, n) { return .Some("strict_markers") }
+                }
+                for m in mark_list(vm, get_func_or_obj_attr(vm, PyVal.Obj(base), "pytestmark")) {
+                    if is_unregistered_custom_marker(vm, mark_str(vm, m, "name")) { return .Some("strict_markers") }
+                }
+            }
+        }
+        for method in collect_test_methods(vm, cid) {
+            let .Some(raw) = py_class_lookup_attr(vm, cid, method) else { continue }
+            let func = raw.clone()
+            if raw is PyVal.Obj(id) && id < vm.heap.len() {
+                match vm.heap[id] {
+                    HeapObj.StaticMethod(f) => func = f.clone(),
+                    HeapObj.ClassMethod(f) => func = f.clone(),
+                    _ => ()
+                }
+            }
+            for n in mark_str(vm, func, "_pytest_marks").split("\n") {
+                if is_unregistered_custom_marker(vm, n) { return .Some("strict_markers") }
+            }
+        }
+    }
+    .None
+}
+
 struct StrictScan {
     xfail: Option<bool> = .None
+    markers: Option<bool> = .None
     strict: Option<bool> = .None
+    addopts_strict: bool = false
+    registered: Vec<str> = []
 }
 
 priv fn uf_toml_record_strict(full_path: [str], val: bool, native_pytest_toml: bool, mut scan: StrictScan) {
     if uf_toml_is_pytest_key_path(full_path, "strict_xfail", native_pytest_toml)
         || uf_toml_is_pytest_key_path(full_path, "xfail_strict", native_pytest_toml) {
         scan.xfail = .Some(val)
+    } else if uf_toml_is_pytest_key_path(full_path, "strict_markers", native_pytest_toml) {
+        scan.markers = .Some(val)
     } else if uf_toml_is_pytest_key_path(full_path, "strict", native_pytest_toml) {
         scan.strict = .Some(val)
+    }
+}
+
+priv fn uf_toml_record_str_cfg(full_path: [str], s: str, native_pytest_toml: bool, mut scan: StrictScan) {
+    if parse_pytest_ini_bool(s) is .Some(val) {
+        uf_toml_record_strict(full_path, val, native_pytest_toml, mut scan)
+    }
+    if uf_toml_is_pytest_key_path(full_path, "addopts", native_pytest_toml) && addopts_has_strict_markers(s) {
+        scan.addopts_strict = true
+    }
+    if uf_toml_is_pytest_key_path(full_path, "markers", native_pytest_toml) {
+        for line in s.lines() {
+            let mname = parse_marker_spec_name(line)
+            if !mname.is_empty() && !scan.registered.contains(mname) { scan.registered.push(mname) }
+        }
     }
 }
 
@@ -3027,14 +3145,26 @@ fn uf_toml_scan_xfail_strict(v: [u8], mut pos: u64, full_path: [str], depth: u64
     }
     if b == '[' {
         pos += 1
+        let is_markers = uf_toml_is_pytest_key_path(full_path, "markers", native_pytest_toml)
+        let is_addopts = uf_toml_is_pytest_key_path(full_path, "addopts", native_pytest_toml)
         while pos < v.len() {
             uf_toml_skip_ws_nl_comments(v, mut pos)
             if pos >= v.len() { break }
             if v[pos] == ']' { pos += 1; break }
-            let elem_start = pos
-            let dummy = StrictScan {}
-            uf_toml_scan_xfail_strict(v, mut pos, [], depth + 1, native_pytest_toml, mut dummy)
-            if pos == elem_start { pos += 1 }
+            if (is_markers || is_addopts) && (v[pos] == '"' || v[pos] == '\'') {
+                if uf_toml_parse_string(v, mut pos, true) is .Some(s) {
+                    if is_markers {
+                        let mname = parse_marker_spec_name(s)
+                        if !mname.is_empty() && !scan.registered.contains(mname) { scan.registered.push(mname) }
+                    }
+                    if is_addopts && addopts_has_strict_markers(s) { scan.addopts_strict = true }
+                }
+            } else {
+                let elem_start = pos
+                let dummy = StrictScan {}
+                uf_toml_scan_xfail_strict(v, mut pos, [], depth + 1, native_pytest_toml, mut dummy)
+                if pos == elem_start { pos += 1 }
+            }
             uf_toml_skip_ws_nl_comments(v, mut pos)
             if pos < v.len() && v[pos] == ',' { pos += 1 }
             else if pos < v.len() && v[pos] == ']' { pos += 1; break }
@@ -3044,9 +3174,7 @@ fn uf_toml_scan_xfail_strict(v: [u8], mut pos: u64, full_path: [str], depth: u64
     }
     if b == '"' || b == '\'' {
         if uf_toml_parse_string(v, mut pos, true) is .Some(s) {
-            if parse_pytest_ini_bool(s) is .Some(val) {
-                uf_toml_record_strict(full_path, val, native_pytest_toml, mut scan)
-            }
+            uf_toml_record_str_cfg(full_path, s, native_pytest_toml, mut scan)
         }
         return ()
     }
@@ -3182,10 +3310,10 @@ pub fn toml_pyproject_has_pytest_section(text: str) -> bool {
     false
 }
 
-pub fn ini_section_xfail_strict(text: str, want_section: str) -> Option<bool> {
+fn ini_section_scan_strict(text: str, want_section: str) -> StrictScan {
     let in_section = false
-    let explicit_xfail: Option<bool> = .None
-    let global_strict: Option<bool> = .None
+    let cur_key = ""
+    let scan = StrictScan {}
     for line in text.lines() {
         let trimmed = line.trim()
         if trimmed.is_empty() || trimmed.starts_with("#") || trimmed.starts_with(";") { continue }
@@ -3193,12 +3321,22 @@ pub fn ini_section_xfail_strict(text: str, want_section: str) -> Option<bool> {
             let close_opt: Option<u64> = try trimmed.find("]")
             if close_opt is .Some(close) {
                 in_section = trimmed[1..close].trim().lower() == want_section
+                cur_key = ""
                 continue
             }
         }
         if !in_section { continue }
         let b0 = line.byte(0)
-        if b0 == ' ' || b0 == '\t' { continue }
+        if b0 == ' ' || b0 == '\t' {
+            if cur_key == "markers" {
+                let mname = parse_marker_spec_name(trimmed)
+                if !mname.is_empty() && !scan.registered.contains(mname) { scan.registered.push(mname) }
+            } else if cur_key == "addopts" && addopts_has_strict_markers(trimmed) {
+                scan.addopts_strict = true
+            }
+            continue
+        }
+        cur_key = ""
         let eq_opt: Option<u64> = try trimmed.find("=")
         let col_opt: Option<u64> = try trimmed.find(":")
         let sep_opt: Option<u64> = match (eq_opt, col_opt) {
@@ -3209,16 +3347,30 @@ pub fn ini_section_xfail_strict(text: str, want_section: str) -> Option<bool> {
         }
         let .Some(sep) = sep_opt else { continue }
         let key = trimmed[0..sep].trim().lower()
+        let val_raw = trimmed[(sep + 1)..trimmed.len()].trim()
+        cur_key = key.clone()
         if key == "xfail_strict" || key == "strict_xfail" {
-            if parse_pytest_ini_bool(trimmed[(sep + 1)..trimmed.len()]) is .Some(val) { explicit_xfail = .Some(val) }
+            if parse_pytest_ini_bool(val_raw) is .Some(val) { scan.xfail = .Some(val) }
+        } else if key == "strict_markers" {
+            if parse_pytest_ini_bool(val_raw) is .Some(val) { scan.markers = .Some(val) }
         } else if key == "strict" {
-            if parse_pytest_ini_bool(trimmed[(sep + 1)..trimmed.len()]) is .Some(val) { global_strict = .Some(val) }
+            if parse_pytest_ini_bool(val_raw) is .Some(val) { scan.strict = .Some(val) }
+        } else if key == "addopts" {
+            if addopts_has_strict_markers(val_raw) { scan.addopts_strict = true }
+        } else if key == "markers" {
+            let mname = parse_marker_spec_name(val_raw)
+            if !mname.is_empty() && !scan.registered.contains(mname) { scan.registered.push(mname) }
         }
     }
-    if explicit_xfail.is_some() { explicit_xfail } else { global_strict }
+    scan
 }
 
-pub fn toml_pytest_xfail_strict(text: str, native_pytest_toml: bool) -> Option<bool> {
+priv fn ini_section_xfail_strict(text: str, want_section: str) -> Option<bool> {
+    let scan = ini_section_scan_strict(text, want_section)
+    if scan.xfail.is_some() { scan.xfail } else { scan.strict }
+}
+
+fn toml_pytest_scan_strict(text: str, native_pytest_toml: bool) -> StrictScan {
     let bytes = std.bytes.of_str(text)
     let v = bytes.view_of()
     let pos: u64 = 0
@@ -3252,7 +3404,18 @@ pub fn toml_pytest_xfail_strict(text: str, native_pytest_toml: bool) -> Option<b
             while pos < v.len() && v[pos] != '\n' { pos += 1 }
         }
     }
+    scan
+}
+
+priv fn toml_pytest_xfail_strict(text: str, native_pytest_toml: bool) -> Option<bool> {
+    let scan = toml_pytest_scan_strict(text, native_pytest_toml)
     if scan.xfail.is_some() { scan.xfail } else { scan.strict }
+}
+
+fn strict_scan_markers_on(scan: StrictScan) -> bool {
+    if scan.addopts_strict { return true }
+    if scan.markers is .Some(b) { return b }
+    scan.strict ?? false
 }
 
 pub fn ini_section_has_usefixtures(text: str, want_section: str) -> bool {
@@ -3346,10 +3509,11 @@ pub fn toml_native_pytest_has_usefixtures(text: str) -> bool {
     toml_pytest_has_usefixtures_in(text, true)
 }
 
-@derive(Copy)
 struct PytestDirConfig {
     usefixtures: bool = false
     xfail_strict: bool = false
+    strict_markers: bool = false
+    registered_markers: Vec<str> = []
 }
 
 /// Pytest 9 config precedence within a directory:
@@ -3359,34 +3523,46 @@ fn dir_pytest_config(dir: str) -> Option<PytestDirConfig> needs { std.sys.Fs } {
     for fname in ["pytest.toml", ".pytest.toml"] {
         let toml_opt: Option<str> = try std.sys.Fs.read_text(std.path.join(dir, fname))
         if toml_opt is .Some(txt) {
+            let scan = toml_pytest_scan_strict(txt, true)
             return .Some(PytestDirConfig {
                 usefixtures: toml_native_pytest_has_usefixtures(txt),
-                xfail_strict: toml_pytest_xfail_strict(txt, true) ?? false,
+                xfail_strict: (if scan.xfail.is_some() { scan.xfail } else { scan.strict }) ?? false,
+                strict_markers: strict_scan_markers_on(scan),
+                registered_markers: scan.registered,
             })
         }
     }
     for fname in ["pytest.ini", ".pytest.ini"] {
         let txt_opt: Option<str> = try std.sys.Fs.read_text(std.path.join(dir, fname))
         if txt_opt is .Some(txt) {
+            let scan = ini_section_scan_strict(txt, "pytest")
             return .Some(PytestDirConfig {
                 usefixtures: ini_section_has_usefixtures(txt, "pytest"),
-                xfail_strict: ini_section_xfail_strict(txt, "pytest") ?? false,
+                xfail_strict: (if scan.xfail.is_some() { scan.xfail } else { scan.strict }) ?? false,
+                strict_markers: strict_scan_markers_on(scan),
+                registered_markers: scan.registered,
             })
         }
     }
     let pp_opt: Option<str> = try std.sys.Fs.read_text(std.path.join(dir, "pyproject.toml"))
     if pp_opt is .Some(txt) && toml_pyproject_has_pytest_section(txt) {
+        let scan = toml_pytest_scan_strict(txt, false)
         return .Some(PytestDirConfig {
             usefixtures: toml_pytest_has_usefixtures(txt),
-            xfail_strict: toml_pytest_xfail_strict(txt, false) ?? false,
+            xfail_strict: (if scan.xfail.is_some() { scan.xfail } else { scan.strict }) ?? false,
+            strict_markers: strict_scan_markers_on(scan),
+            registered_markers: scan.registered,
         })
     }
     for (fname, sec) in [("tox.ini", "pytest"), ("setup.cfg", "tool:pytest")] {
         let txt_opt: Option<str> = try std.sys.Fs.read_text(std.path.join(dir, fname))
         if txt_opt is .Some(txt) && ini_has_section(txt, sec) {
+            let scan = ini_section_scan_strict(txt, sec)
             return .Some(PytestDirConfig {
                 usefixtures: ini_section_has_usefixtures(txt, sec),
-                xfail_strict: ini_section_xfail_strict(txt, sec) ?? false,
+                xfail_strict: (if scan.xfail.is_some() { scan.xfail } else { scan.strict }) ?? false,
+                strict_markers: strict_scan_markers_on(scan),
+                registered_markers: scan.registered,
             })
         }
     }
@@ -3424,7 +3600,7 @@ fn resolve_pytest_config(repo: str, file_path: str) -> PytestDirConfig needs { b
     PytestDirConfig {}
 }
 
-pub fn has_pytest_config_xfail_strict(repo: str, file_path: str) -> bool needs { btest.shim.Shim, std.sys.Fs } {
+priv fn has_pytest_config_xfail_strict(repo: str, file_path: str) -> bool needs { btest.shim.Shim, std.sys.Fs } {
     resolve_pytest_config(repo, file_path).xfail_strict
 }
 
@@ -3991,7 +4167,12 @@ priv fn pytest_run_module(
     if check_pytest_plugins_unsupported(src) is .Err(VmErr.Unsupported(u)) {
         return BpyModuleOutcome.Fallback(u)
     }
-    vm.pytest.xfail_strict = has_pytest_config_xfail_strict(req.repo, full_path)
+    let dir_cfg = resolve_pytest_config(req.repo, full_path)
+    vm.pytest.xfail_strict = dir_cfg.xfail_strict
+    vm.pytest.strict_markers = req.strict_markers || dir_cfg.strict_markers
+    for rm in dir_cfg.registered_markers {
+        if !vm.pytest.registered_markers.contains(rm) { vm.pytest.registered_markers.push(rm.clone()) }
+    }
     // Selectors label results. They must never create a second instance of the same file.
     let name = req.module_name.split("::")[0].clone()
     let mod_id = if vm.modules.get_view(name) is .Some(mid) && vm.heap[mid] is HeapObj.Module(m) && m.file == full_path {
@@ -4048,6 +4229,9 @@ priv fn pytest_run_module(
 
     let fallback: Option<str> = .None
     apply_pytestmark(mut vm, mod_id, top_funcs, test_classes)
+    if check_strict_markers_collected(vm, mod_id, top_funcs, test_classes) is .Some(why) {
+        return BpyModuleOutcome.Fallback(why)
+    }
     let mod_xfail = xfail_spec_from_marks(vm, mark_list(vm, vm_mod_get(vm, mod_id, "pytestmark")))
     if req.selection.filters() {
         match filter_collected(mut vm, mod_id, req, mut top_funcs, mut test_classes, mut cnt) {
@@ -4650,6 +4834,144 @@ test "bpy_pytest handles overlapping xfail marks, pytest 9 config precedence, st
         }) {
             BpyModuleOutcome.Executed(res) => assert !res.ok && res.failed == 1 && res.passed == 0,
             BpyModuleOutcome.Fallback(_) => assert false,
+        }
+    }
+}
+
+test "bpy_pytest handles string/multi-positional mark conditions, strict_markers, and session.exitstatus" {
+    assert parse_marker_spec_name("slow: slow tests") == "slow"
+    assert parse_marker_spec_name("smoke(name): smoke tests") == "smoke"
+    assert parse_marker_spec_name("  # comment") == ""
+
+    provide { std.sys.Host, btest.shim.Shim } {
+        let tmp = std.r#test.TempDir.with_prefix("btest-cs4-unit-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let tests_dir = std.path.join(root, "tests")
+        std.sys.Fs.make_dir_all(tests_dir)?
+
+        // 1. String xfail/skipif conditions refuse via Fallback (0 false greens)
+        std.sys.write_text(
+            std.path.join(tests_dir, "test_str_xfail.py"),
+            "import pytest\n@pytest.mark.xfail('False', raises=AssertionError)\ndef test_x():\n    assert False\n"
+        )?
+        match run_pytest_file_bpy(PytestFileRequest {
+            repo: root.clone(), module_name: "tests/test_str_xfail", rel_path: "tests/test_str_xfail.py",
+            cache_key: "cs4-sx", invalidated_by: [], pg_url: "", no_conftest: true,
+        }) {
+            BpyModuleOutcome.Fallback(why) => assert why.contains("string mark condition"),
+            BpyModuleOutcome.Executed(_) => assert false,
+        }
+
+        std.sys.write_text(
+            std.path.join(tests_dir, "test_str_skipif.py"),
+            "import pytest\n@pytest.mark.skipif('False', reason='no')\ndef test_x():\n    assert False\n"
+        )?
+        match run_pytest_file_bpy(PytestFileRequest {
+            repo: root.clone(), module_name: "tests/test_str_skipif", rel_path: "tests/test_str_skipif.py",
+            cache_key: "cs4-ss", invalidated_by: [], pg_url: "", no_conftest: true,
+        }) {
+            BpyModuleOutcome.Fallback(why) => assert why.contains("string mark condition"),
+            BpyModuleOutcome.Executed(_) => assert false,
+        }
+
+        // 2. Multiple positional conditions evaluate with any(...)
+        std.sys.write_text(
+            std.path.join(tests_dir, "test_multi_xfail.py"),
+            "import pytest\n@pytest.mark.xfail(False, True, strict=True, reason='on')\ndef test_x():\n    pass\n"
+        )?
+        match run_pytest_file_bpy(PytestFileRequest {
+            repo: root.clone(), module_name: "tests/test_multi_xfail", rel_path: "tests/test_multi_xfail.py",
+            cache_key: "cs4-mx", invalidated_by: [], pg_url: "", no_conftest: true,
+        }) {
+            BpyModuleOutcome.Executed(res) => assert !res.ok && res.failed == 1 && res.passed == 0,
+            BpyModuleOutcome.Fallback(_) => assert false,
+        }
+
+        std.sys.write_text(
+            std.path.join(tests_dir, "test_multi_skipif.py"),
+            "import pytest\n@pytest.mark.skipif(False, True, reason='on')\ndef test_x():\n    assert False\n"
+        )?
+        match run_pytest_file_bpy(PytestFileRequest {
+            repo: root.clone(), module_name: "tests/test_multi_skipif", rel_path: "tests/test_multi_skipif.py",
+            cache_key: "cs4-ms", invalidated_by: [], pg_url: "", no_conftest: true,
+        }) {
+            BpyModuleOutcome.Executed(res) => assert res.ok && res.skipped == 1 && res.passed == 0,
+            BpyModuleOutcome.Fallback(_) => assert false,
+        }
+
+        std.sys.write_text(
+            std.path.join(tests_dir, "test_multi_str.py"),
+            "import pytest\n@pytest.mark.xfail(False, 'True', strict=True)\ndef test_x():\n    pass\n"
+        )?
+        match run_pytest_file_bpy(PytestFileRequest {
+            repo: root.clone(), module_name: "tests/test_multi_str", rel_path: "tests/test_multi_str.py",
+            cache_key: "cs4-mstr", invalidated_by: [], pg_url: "", no_conftest: true,
+        }) {
+            BpyModuleOutcome.Fallback(why) => assert why.contains("string mark condition"),
+            BpyModuleOutcome.Executed(_) => assert false,
+        }
+
+        // 3. strict = true / strict_markers = true rejects unregistered custom marker, allows registered
+        for (tag, fname, body) in [
+            ("toml", "pytest.toml", "[pytest]\nstrict = true\n"),
+            ("ini", "pytest.ini", "[pytest]\nstrict_markers = true\n"),
+            ("pp", "pyproject.toml", "[tool.pytest.ini_options]\nstrict_markers = true\n"),
+        ] {
+            let sub = std.path.join(root, "sm_$tag")
+            let sub_t = std.path.join(sub, "tests")
+            std.sys.Fs.make_dir_all(sub_t)?
+            std.sys.write_text(std.path.join(sub, fname), body)?
+            std.sys.write_text(std.path.join(sub_t, "test_oops.py"), "import pytest\n@pytest.mark.oops\ndef test_x():\n    pass\n")?
+            match run_pytest_file_bpy(PytestFileRequest {
+                repo: sub.clone(), module_name: "tests/test_oops", rel_path: "tests/test_oops.py",
+                cache_key: "sm-$tag", invalidated_by: [], pg_url: "", no_conftest: true,
+            }) {
+                BpyModuleOutcome.Fallback(why) => assert why.contains("strict_markers"),
+                BpyModuleOutcome.Executed(_) => assert false,
+            }
+        }
+        // CLI strict_markers = true also rejects unregistered marker
+        std.sys.write_text(std.path.join(tests_dir, "test_cli_oops.py"), "import pytest\n@pytest.mark.oops\ndef test_x():\n    pass\n")?
+        match run_pytest_file_bpy(PytestFileRequest {
+            repo: root.clone(), module_name: "tests/test_cli_oops", rel_path: "tests/test_cli_oops.py",
+            cache_key: "sm-cli", invalidated_by: [], pg_url: "", no_conftest: true, strict_markers: true,
+        }) {
+            BpyModuleOutcome.Fallback(why) => assert why.contains("strict_markers"),
+            BpyModuleOutcome.Executed(_) => assert false,
+        }
+        // Registered marker passes under strict = true
+        let sm_ok = std.path.join(root, "sm_ok")
+        let sm_ok_t = std.path.join(sm_ok, "tests")
+        std.sys.Fs.make_dir_all(sm_ok_t)?
+        std.sys.write_text(std.path.join(sm_ok, "pytest.toml"), "[pytest]\nstrict = true\nmarkers = [\"oops: allowed\"]\n")?
+        std.sys.write_text(std.path.join(sm_ok_t, "test_oops.py"), "import pytest\n@pytest.mark.oops\ndef test_x():\n    pass\n")?
+        match run_pytest_file_bpy(PytestFileRequest {
+            repo: sm_ok.clone(), module_name: "tests/test_oops", rel_path: "tests/test_oops.py",
+            cache_key: "sm-ok", invalidated_by: [], pg_url: "", no_conftest: true,
+        }) {
+            BpyModuleOutcome.Executed(res) => assert res.ok && res.passed == 1,
+            BpyModuleOutcome.Fallback(_) => assert false,
+        }
+
+        // 4. pytest_sessionfinish / pytest_sessionstart setting session.exitstatus = 1 refuses green
+        for (tag, cf_body, want_fb) in [
+            ("fin1", "def pytest_sessionfinish(session):\n    session.exitstatus = 1\n", true),
+            ("start1", "import pytest\ndef pytest_sessionstart(session):\n    session.exitstatus = pytest.ExitCode.TESTS_FAILED\n", true),
+            ("fin0", "def pytest_sessionfinish(session):\n    session.exitstatus = 0\n", false),
+        ] {
+            let sub = std.path.join(root, "es_$tag")
+            let sub_t = std.path.join(sub, "tests")
+            std.sys.Fs.make_dir_all(sub_t)?
+            std.sys.write_text(std.path.join(sub, "conftest.py"), cf_body)?
+            std.sys.write_text(std.path.join(sub_t, "test_ok.py"), "def test_x():\n    assert True\n")?
+            match run_pytest_file_bpy(PytestFileRequest {
+                repo: sub.clone(), module_name: "tests/test_ok", rel_path: "tests/test_ok.py",
+                cache_key: "es-$tag", invalidated_by: [], pg_url: "", no_conftest: false,
+            }) {
+                BpyModuleOutcome.Fallback(why) => assert want_fb && why.contains("session.exitstatus"),
+                BpyModuleOutcome.Executed(res) => assert !want_fb && res.ok && res.passed == 1,
+            }
         }
     }
 }

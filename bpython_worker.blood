@@ -44,6 +44,7 @@ struct WorkerJsonReq {
     sys_path: Vec<str>
     pg_url: str
     no_conftest: bool
+    strict_markers: bool = false
     tx_rollback: bool
     sys_executable: str
     /// The caller runs the file again in embed or stock pytest when bpython lacks a feature.
@@ -85,6 +86,7 @@ pub struct BpythonPoolConfig {
     pub cache_dir: str
     pub jobs: u64
     pub no_conftest: bool
+    pub strict_markers: bool = false
     pub pg_pool_flag: bool
     pub tx_rollback: bool
     pub pg_dsn: str
@@ -189,7 +191,9 @@ fn spawn_bpython_child(
         env_list.push("BTEST_PG_BRIDGE=$sock_path")
     }
     cmd.env = .Some(env_list)
-    let ch = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+    let opts = std.sys.SpawnOptions.piped()
+    opts.own_group = true
+    let ch = std.sys.spawn_io(cmd, opts) catch {
         e => return .Err("failed spawning bpython --btest-worker ($bpython_bin): ${e.kind.message()}")
     }
     .Ok(move ch)
@@ -441,11 +445,14 @@ fn worker_exec_loop(
     let child_opt: Vec<std.sys.IoChild> = []
     defer {
         std.Vec.drain_with(move child_opt) { move ch =>
+            let pgid = ch.pid().to_i32()
             let q = "${std.json.encode(QuitCmd { cmd: "quit" })}\n"
             let _ = ch.write_all(std.bytes.of_str(q).view_of()) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("btest: worker quit pipe closed") }
             ch.close_stdin()
             let _ = ch.wait_within(1000000000) catch { std.sys.IoError { .. } => .None }
+            if pgid > 1 { let _ = btest.shim.Shim.proc_kill(-pgid, std.sys.SIGKILL) }
             ch.abort()
+            if pgid > 1 { btest.shim.Shim.pgid_guard(pgid, 0) }
         }
     }
     let out_buf = std.bytes.Bytes.new()
@@ -462,7 +469,10 @@ fn worker_exec_loop(
 
         if child_opt.is_empty() {
             match spawn_bpython_child(cfg.bpython_bin, layout, extra_paths, sock_path) {
-                .Ok(ch) => child_opt.push(move ch),
+                .Ok(ch) => {
+                    btest.shim.Shim.pgid_guard(ch.pid().to_i32(), 1)
+                    child_opt.push(move ch)
+                }
                 .Err(msg) => {
                     let finished = BpythonItemOutcome {
                         orig_idx: item.orig_idx,
@@ -516,6 +526,7 @@ fn worker_exec_loop(
             sys_path: extra_paths.clone(),
             pg_url: active_pg_url.clone(),
             no_conftest: cfg.no_conftest,
+            strict_markers: cfg.strict_markers,
             tx_rollback,
             sys_executable: layout.bpython_wrapper.clone(),
             can_fall_back: cfg.can_fall_back,
@@ -523,12 +534,15 @@ fn worker_exec_loop(
 
         let resp_res: Result<WorkerJsonResp, str> = match try child_opt.pop() {
             .Ok(ch) => {
+                let pgid = ch.pid().to_i32()
                 let r = send_one_module(mut ch, mut out_buf, req)
                 if r.is_ok() {
                     child_opt.push(move ch)
                 } else {
                     out_buf.clear()
+                    if pgid > 1 { let _ = btest.shim.Shim.proc_kill(-pgid, std.sys.SIGKILL) }
                     ch.abort()
+                    if pgid > 1 { btest.shim.Shim.pgid_guard(pgid, 0) }
                 }
                 r
             }
@@ -582,17 +596,21 @@ fn worker_exec_loop(
                                 sys_path: extra_paths.clone(),
                                 pg_url: fb_dsn.clone(),
                                 no_conftest: cfg.no_conftest,
+                                strict_markers: cfg.strict_markers,
                                 tx_rollback: false,
                                 sys_executable: layout.bpython_wrapper.clone(),
                                 can_fall_back: cfg.can_fall_back,
                             }
                             let fb_res: Result<WorkerJsonResp, str> = match try child_opt.pop() {
                                 .Ok(ch) => {
+                                    let pgid = ch.pid().to_i32()
                                     let r = send_one_module(mut ch, mut out_buf, fb_req)
                                     if r.is_ok() {
                                         child_opt.push(move ch)
                                     } else {
+                                        if pgid > 1 { let _ = btest.shim.Shim.proc_kill(-pgid, std.sys.SIGKILL) }
                                         ch.abort()
+                                        if pgid > 1 { btest.shim.Shim.pgid_guard(pgid, 0) }
                                     }
                                     r
                                 }
@@ -752,6 +770,7 @@ pub fn run_cpython_pytest_one(
         sys_path: extra_paths,
         pg_url: pg_url.clone(),
         no_conftest,
+        strict_markers: item.strict_markers,
         tx_rollback: false,
         sys_executable: "",
         can_fall_back: false,
@@ -853,6 +872,7 @@ pub fn run_cpython_pytest_session(
             sys_path: extra_paths.clone(),
             pg_url: pg_url.clone(),
             no_conftest,
+            strict_markers: items[i].strict_markers,
             tx_rollback: false,
             sys_executable: "",
             can_fall_back: false,
