@@ -3745,7 +3745,44 @@ fn vm_budget_reason(vm: Vm) -> Option<str> {
     .None
 }
 
+fn bpy_witness_begin_test(mut vm: Vm) {
+    if !vm.witness_enabled { return () }
+    vm.witness_seen_codes.clear()
+    vm.witness_cur_hits.clear()
+    vm.witness_active = true
+}
+
+fn bpy_witness_end_test(mut vm: Vm, tid: str, passed: bool) {
+    let was_active = vm.witness_active
+    vm.witness_active = false
+    if was_active && passed && !vm.witness_cur_hits.is_empty() {
+        vm.witness_committed.push(btest.witness.TestWitness {
+            id: tid.clone(),
+            calls: vm.witness_cur_hits.clone(),
+        })
+    }
+    vm.witness_cur_hits.clear()
+    vm.witness_seen_codes.clear()
+}
+
+fn bpy_witness_record_frame(mut vm: Vm, frame: ExecFrame, co: CodeObj) {
+    if !vm.witness_active || co.is_module || co.is_class { return () }
+    if co.filename.is_empty() || co.filename.starts_with("<") { return () }
+    if co.name.is_empty() || co.name.starts_with("<") { return () }
+    let wkey = vm_code_key(frame.code_unit_id, frame.code_id)
+    if !vm.witness_seen_codes.insert(wkey) { return () }
+    let sym = co.name.clone()
+    if !vm.super_stack.is_empty() {
+        let top = vm.super_stack[vm.super_stack.len() - 1]
+        if top.0 is .Some(cid) && cid < vm.heap.len() && vm.heap[cid] is HeapObj.Class(cls) {
+            sym = "${cls.name}.${co.name}"
+        }
+    }
+    vm.witness_cur_hits.push([co.filename.clone(), sym])
+}
+
 fn vm_exec_frame_code(mut vm: Vm, mut frame: ExecFrame, co: CodeObj) -> Result<StepResult, VmErr> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    if vm.witness_active { bpy_witness_record_frame(mut vm, frame, co) }
     let prev_gmod = vm.current_globals_mod
     vm.current_globals_mod = frame.globals_mod
     defer { vm.current_globals_mod = prev_gmod }
@@ -3920,6 +3957,7 @@ pub struct BpyRunRequest {
     pub rel_path: str
     pub cache_key: str
     pub invalidated_by: Vec<str>
+    pub witness_out: str = ""
 }
 
 pub fn run_compiled_bpy_with_chaos(
@@ -4257,9 +4295,16 @@ fn run_unittest_in_vm(mut vm: Vm, req: BpyRunRequest) -> BpyModuleOutcome
         }
     }
 
+    vm.witness_enabled = !req.witness_out.is_empty()
+    vm.witness_active = false
+    vm.witness_committed.clear()
     vm_populate_sys_path(mut vm, repo, full_path)
     if vm.modules.get_view(module_name) is .Some(mid) && vm.heap[mid] is HeapObj.Module(m) && m.file == full_path {
-        return vm_run_loaded_module_tests(mut vm, mid, module_name, cache_key, invalidated_by, t0, req.selection, rel_path)
+        let out = vm_run_loaded_module_tests(mut vm, mid, module_name, cache_key, invalidated_by, t0, req.selection, rel_path)
+        if out is .Executed(_) && !req.witness_out.is_empty() {
+            btest.witness.write_stage_file(req.witness_out, "bpy", vm.witness_committed)
+        }
+        return out
     }
 
     let mod_id = vm_alloc(mut vm, move HeapObj.Module(PyModule {
@@ -4313,7 +4358,11 @@ fn run_unittest_in_vm(mut vm: Vm, req: BpyRunRequest) -> BpyModuleOutcome
         }
     }
 
-    vm_run_loaded_module_tests(mut vm, mod_id, module_name, cache_key, invalidated_by, t0, req.selection, rel_path)
+    let out = vm_run_loaded_module_tests(mut vm, mod_id, module_name, cache_key, invalidated_by, t0, req.selection, rel_path)
+    if out is .Executed(_) && !req.witness_out.is_empty() {
+        btest.witness.write_stage_file(req.witness_out, "bpy", vm.witness_committed)
+    }
+    out
 }
 
 fn has_usefixtures_mark(vm: Vm, val: Option<PyVal>) -> bool {
@@ -4643,6 +4692,8 @@ fn run_unittest_classes(
 
             let fn_scope = scope_state_new_at(vm.pg_conns.len())
             let tx_sp = pytest_tx_test_enter(mut vm, cnt.outcomes.len())
+            let errs_before = cnt.errors
+            bpy_witness_begin_test(mut vm)
             if resolve_autouse(mut vm, fixtures, mut fn_scope, mut mod_scope, mut ses_scope, pg_url) is .Err(e) {
                 teardown_scope(mut vm, mut fn_scope, mut cnt, tid)
                 pytest_tx_test_exit(mut vm, tx_sp)
@@ -4780,6 +4831,7 @@ fn run_unittest_classes(
 
             // Handle subTest failures
             let had_subtest_fail = !vm.subtest_failures.is_empty()
+            bpy_witness_end_test(mut vm, tid, status == "pass" && !is_xfail && !pt_xfail.active && !had_subtest_fail && cnt.errors == errs_before)
             for sf in vm.subtest_failures {
                 if sf.status == "fail" { cnt.failed += 1 } else { cnt.errors += 1 }
                 cnt.outcomes.push(btest.py_embed.TestCaseOutcome {

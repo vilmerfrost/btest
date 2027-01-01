@@ -14,6 +14,7 @@ pub struct Item {
     pub cache_key: str
     pub invalidated_by: Vec<str>
     pub deps: Vec<btest.graph.DepEntry>
+    pub witness_out: str = ""
 }
 
 struct Case {
@@ -211,6 +212,10 @@ pub fn run(repo: str, items: Vec<Item>, pg_url: str) -> Vec<btest.py_embed.Modul
 pub fn run_session(repo: str, items: Vec<Item>, pg_url: str, no_conftest: bool) -> Vec<btest.py_embed.ModuleRunResult>
     needs { btest.progress.Live, btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let report = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "btest-junit-${btest.shim.Shim.now_ns()}-${items[0].orig_idx}.xml")
+    let want_witness = for it in items { if !it.witness_out.is_empty() { break true } } else { false }
+    let witness_tmp = if want_witness {
+        std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", ".btest-witness-${btest.shim.Shim.now_ns()}-${items[0].orig_idx}.json")
+    } else { "" }
     let argv: Vec<str> = [
         std.sys.Env.var("BTEST_PYTHON") ?? "python3", "-m", "pytest", "-q", "-p", "no:cacheprovider", "--tb=short",
         "-o", "junit_family=xunit1", "--junitxml=$report",
@@ -233,6 +238,10 @@ pub fn run_session(repo: str, items: Vec<Item>, pg_url: str, no_conftest: bool) 
     if imports is .Some(pp) { set.push(("PYTHONPATH", pp)) }
     // Under `--time-scale` the marks of this process belong to its file, or to all files.
     if btest.is_dilated() { set.push(("BTEST_TIME_SCALE_UNIT", if items.len() == 1 { "${items[0].orig_idx}" } else { "any" })) }
+    if want_witness {
+        set.push(("_BTEST_WITNESS_OUT", witness_tmp.clone()))
+        set.push(("_BTEST_WITNESS_REPO", repo.clone()))
+    }
     let env: Vec<str> = []
     for (k, v) in std.sys.Env.vars() {
         if !(for (sk, _) in set { if sk == k { break true } } else { false }) { env.push("$k=$v") }
@@ -245,14 +254,20 @@ pub fn run_session(repo: str, items: Vec<Item>, pg_url: str, no_conftest: bool) 
     let current: u64 = 0
     let out = if items.len() > 1 {
         cmd.args[0] = "-c"
-        cmd.args[1] = ORDERED_DRIVER
+        cmd.args[1] = if want_witness { ordered_witness_driver() } else { ORDERED_DRIVER }
         run_monitored(cmd, items, mut current)?
     } else {
+        if want_witness {
+            cmd.args[0] = "-c"
+            cmd.args[1] = single_witness_driver()
+        }
         run_single_guarded(cmd, btest.module_budget())?
     }
     let clean = out.status == (std.sys.Exit.Code { code: 0 }) || out.status == (std.sys.Exit.Code { code: 5 })
     let xml: Option<str> = try std.sys.Fs.read_text(report)
     if xml.is_some() { std.sys.Fs.remove(report)? }
+    let w_txt: Option<str> = if want_witness { try std.sys.Fs.read_text(witness_tmp) } else { .None }
+    if w_txt.is_some() { std.sys.Fs.remove(witness_tmp)? }
     if out.timed_out {
         let failures: Vec<btest.py_embed.ModuleRunResult> = []
         for i in 0u64..items.len() {
@@ -265,6 +280,7 @@ pub fn run_session(repo: str, items: Vec<Item>, pg_url: str, no_conftest: bool) 
         }
         return failures
     }
+    if w_txt is .Some(raw_w) { distribute_stock_witnesses(items, raw_w) }
     let cases = parse_junit(xml ?? "")
     let results = session_results(items, cases)
     let explained = clean
@@ -298,6 +314,118 @@ class Boundaries:
             os.write(control, (json.dumps(path) + "\n").encode())
 sys.exit(pytest.main(sys.argv[1:], plugins=[Boundaries()]))
 "#
+
+fn single_witness_driver() -> str {
+    let body = r#"import os, runpy, sys
+_w_out = os.environ.pop("_BTEST_WITNESS_OUT", "")
+_w_repo = os.environ.pop("_BTEST_WITNESS_REPO", "")
+import pytest
+if not hasattr(pytest, "main"):
+    sys.argv = ["pytest"] + sys.argv[1:]
+    runpy.run_module("pytest", run_name="__main__")
+    sys.exit(0)
+class _WitnessPlugin:
+    def __init__(self):
+        self._w = _BTestWitness(_w_repo, _w_out, "pytest") if _w_out else None
+        self._pending = {}
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_runtest_setup(self, item):
+        if self._w is not None:
+            self._w.begin_test()
+    @pytest.hookimpl(hookwrapper=True)
+    def pytest_runtest_makereport(self, item, call):
+        outcome = yield
+        if self._w is None:
+            return
+        rep = outcome.get_result()
+        if rep.when == "setup":
+            if rep.outcome != "passed":
+                self._w.take_calls()
+        elif rep.when == "call":
+            calls = self._w.take_calls()
+            if rep.outcome == "passed" and not getattr(rep, "wasxfail", None) and calls:
+                self._pending[item.nodeid] = calls
+        elif rep.when == "teardown":
+            if rep.outcome != "passed":
+                self._pending.pop(item.nodeid, None)
+    def pytest_sessionfinish(self, session, exitstatus):
+        if self._w is not None:
+            self._w.tests = [{"id": k, "calls": v} for k, v in self._pending.items()]
+            self._w.flush()
+sys.exit(pytest.main(sys.argv[1:], plugins=[_WitnessPlugin()]))
+"#
+    "${btest.witness.PY_WITNESS_HELPER}\n$body"
+}
+
+fn ordered_witness_driver() -> str {
+    let body = r#"import json, os, sys
+_w_out = os.environ.pop("_BTEST_WITNESS_OUT", "")
+_w_repo = os.environ.pop("_BTEST_WITNESS_REPO", "")
+control = os.dup(1)
+os.dup2(2, 1)
+import pytest
+class Boundaries:
+    path = None
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_runtest_protocol(self, item, nextitem):
+        path = os.path.relpath(str(item.path))
+        if path != self.path:
+            self.path = path
+            os.write(control, (json.dumps(path) + "\n").encode())
+class _WitnessPlugin:
+    def __init__(self):
+        self._w = _BTestWitness(_w_repo, _w_out, "pytest") if _w_out else None
+        self._pending = {}
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_runtest_setup(self, item):
+        if self._w is not None:
+            self._w.begin_test()
+    @pytest.hookimpl(hookwrapper=True)
+    def pytest_runtest_makereport(self, item, call):
+        outcome = yield
+        if self._w is None:
+            return
+        rep = outcome.get_result()
+        if rep.when == "setup":
+            if rep.outcome != "passed":
+                self._w.take_calls()
+        elif rep.when == "call":
+            calls = self._w.take_calls()
+            if rep.outcome == "passed" and not getattr(rep, "wasxfail", None) and calls:
+                self._pending[item.nodeid] = calls
+        elif rep.when == "teardown":
+            if rep.outcome != "passed":
+                self._pending.pop(item.nodeid, None)
+    def pytest_sessionfinish(self, session, exitstatus):
+        if self._w is not None:
+            self._w.tests = [{"id": k, "calls": v} for k, v in self._pending.items()]
+            self._w.flush()
+sys.exit(pytest.main(sys.argv[1:], plugins=[Boundaries(), _WitnessPlugin()]))
+"#
+    "${btest.witness.PY_WITNESS_HELPER}\n$body"
+}
+
+fn distribute_stock_witnesses(items: Vec<Item>, raw_json: str) needs { std.sys.Fs } {
+    let stage = std.json.decode<btest.witness.StageFile>(raw_json) catch { std.json.Bad { .. } => return () }
+    let eng = if !stage.engine.is_empty() { stage.engine.clone() } else { "pytest" }
+    if items.len() == 1 {
+        if !items[0].witness_out.is_empty() {
+            btest.witness.write_stage_file(items[0].witness_out, eng, stage.tests)
+        }
+        return ()
+    }
+    for it in items {
+        if it.witness_out.is_empty() { continue }
+        let matched: Vec<btest.witness.TestWitness> = []
+        for tw in stage.tests {
+            let file_part = tw.id.split("::")[0].clone()
+            if file_part == it.rel_path || it.rel_path.ends_with("/$file_part") || file_part.ends_with("/${it.rel_path}") {
+                matched.push(tw.clone())
+            }
+        }
+        btest.witness.write_stage_file(it.witness_out, eng, matched)
+    }
+}
 
 fn run_single_guarded(cmd: std.sys.Command, timeout_ns: u64) -> std.sys.Output
     needs { btest.shim.Shim, std.sys.Process } fails { std.sys.IoError } {

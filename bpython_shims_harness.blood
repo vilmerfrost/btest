@@ -1147,7 +1147,7 @@ def _load_pytest_config(repo, filepath):
 
 
 class _PytestModuleRunner:
-    def __init__(self, repo, filepath, mod_name, pg_url, no_conftest, tx_rollback, session_state=None, strict_markers_cli=False, strict_cli=False):
+    def __init__(self, repo, filepath, mod_name, pg_url, no_conftest, tx_rollback, session_state=None, strict_markers_cli=False, strict_cli=False, witness=None):
         self.repo = repo
         self.filepath = filepath
         self.mod_name = mod_name
@@ -1155,6 +1155,7 @@ class _PytestModuleRunner:
         self.no_conftest = no_conftest
         self.tx_rollback = tx_rollback
         self.session_state = session_state
+        self.witness = witness
         if session_state is not None:
             self.config = session_state["config"]
             self.session = session_state["session"]
@@ -1605,6 +1606,9 @@ class _PytestModuleRunner:
         c_ext_fb = None
         method_ready = False
         in_body = False
+        td_errs_before = len(self.teardown_errors)
+        if self.witness is not None:
+            self.witness.begin_test()
         try:
             if instance is not None:
                 _call_method_hook(instance, "setup_method", fn)
@@ -1705,6 +1709,9 @@ class _PytestModuleRunner:
                 _pg_bridge_op("tx_end_test", sp_name)
 
         dur_us = int((time.perf_counter() - t0) * 1_000_000)
+        if self.witness is not None:
+            w_ok = (status == "pass" and xfail_mark is None and clone_fb is None and c_ext_fb is None and len(self.teardown_errors) == td_errs_before)
+            self.witness.end_test(full_id, w_ok)
         if clone_fb is not None:
             return {"_clone_fallback": clone_fb}
         if c_ext_fb is not None:
@@ -1726,16 +1733,21 @@ def _load_py_module(filepath, mod_name):
 
 
 class _DetailedUnittestResult(unittest.TestResult):
-    def __init__(self, pytest_mode=False):
+    def __init__(self, pytest_mode=False, witness=None):
         super().__init__()
         self.pytest_mode = pytest_mode
         self.items = []
         self._starts = {}
         self.fallback_reason = ""
+        self._witness = witness
+        self._subtest_failed = False
 
     def startTest(self, test):
         super().startTest(test)
         self._starts[test.id()] = time.perf_counter()
+        self._subtest_failed = False
+        if self._witness is not None:
+            self._witness.begin_test()
 
     def _dur(self, test):
         t0 = self._starts.pop(test.id(), None)
@@ -1743,13 +1755,19 @@ class _DetailedUnittestResult(unittest.TestResult):
 
     def addSuccess(self, test):
         super().addSuccess(test)
+        if self._witness is not None:
+            self._witness.end_test(test.id(), not self._subtest_failed)
         self.items.append({"id": test.id(), "status": "pass", "duration_us": self._dur(test), "detail": ""})
 
     def addFailure(self, test, err):
         super().addFailure(test, err)
+        if self._witness is not None:
+            self._witness.end_test(test.id(), False)
         self.items.append({"id": test.id(), "status": "fail", "duration_us": self._dur(test), "detail": self._exc_info_to_string(err, test)})
 
     def addError(self, test, err):
+        if self._witness is not None:
+            self._witness.end_test(test.id(), False)
         fb = _detect_c_ext_fallback(err[1]) if (err and len(err) > 1) else None
         if fb is not None:
             self.fallback_reason = fb
@@ -1770,17 +1788,25 @@ class _DetailedUnittestResult(unittest.TestResult):
 
     def addSkip(self, test, reason):
         super().addSkip(test, reason)
+        if self._witness is not None:
+            self._witness.end_test(test.id(), False)
         self.items.append({"id": test.id(), "status": "skip", "duration_us": self._dur(test), "detail": str(reason)})
 
     def addExpectedFailure(self, test, err):
         super().addExpectedFailure(test, err)
+        if self._witness is not None:
+            self._witness.end_test(test.id(), False)
         self.items.append({"id": test.id(), "status": "skip", "duration_us": self._dur(test), "detail": "expected failure"})
 
     def addUnexpectedSuccess(self, test):
         super().addUnexpectedSuccess(test)
+        if self._witness is not None:
+            self._witness.end_test(test.id(), False)
         self.items.append({"id": test.id(), "status": "fail", "duration_us": self._dur(test), "detail": "AssertionError: Unexpected success"})
 
     def addSubTest(self, test, subtest, err):
+        if err is not None:
+            self._subtest_failed = True
         if err is not None and len(err) > 1:
             fb = _detect_c_ext_fallback(err[1])
             if fb is not None:
@@ -1791,6 +1817,11 @@ class _DetailedUnittestResult(unittest.TestResult):
         if err is not None:
             is_fail = self.pytest_mode or issubclass(err[0], test.failureException)
             self.items.append({"id": subtest.id(), "status": "fail" if is_fail else "error", "duration_us": 0, "detail": self._exc_info_to_string(err, subtest)})
+
+    def stopTest(self, test):
+        if self._witness is not None:
+            self._witness.end_test(test.id(), False)
+        super().stopTest(test)
 
 
 def _call_method_hook(instance, name, method):
@@ -1934,7 +1965,7 @@ def _split_param_selector(selector):
     return selector, ""
 
 
-def _run_pytest_full(req, mod_name, session_state=None):
+def _run_pytest_full(req, mod_name, session_state=None, witness=None):
     filepath = req["file"]
     repo = req.get("repo") or "."
     pg_url = req.get("pg_url") or ""
@@ -1951,7 +1982,7 @@ def _run_pytest_full(req, mod_name, session_state=None):
         _inject_dsn_env(pg_url)
     strict_markers_cli = bool(req.get("strict_markers", False))
     strict_cli = bool(req.get("strict_cli", False))
-    runner = _PytestModuleRunner(repo, filepath, mod_name, pg_url, no_conftest, tx_rollback, session_state=session_state, strict_markers_cli=strict_markers_cli, strict_cli=strict_cli)
+    runner = _PytestModuleRunner(repo, filepath, mod_name, pg_url, no_conftest, tx_rollback, session_state=session_state, strict_markers_cli=strict_markers_cli, strict_cli=strict_cli, witness=witness)
     tests_out = []
     fallback_reason = ""
     needs_clone_fb = False
@@ -2054,7 +2085,7 @@ def _run_pytest_full(req, mod_name, session_state=None):
                     if kind == "tc":
                         cases = [_with_case_fixtures(obj(m), runner, mod, _get_marks(fn) + marks_base, tests_out)
                                  for m, fn in entries]
-                        ures = _DetailedUnittestResult(pytest_mode=True)
+                        ures = _DetailedUnittestResult(pytest_mode=True, witness=witness)
                         if exitfirst:
                             ures.failfast = True
                         unittest.TestSuite(cases).run(ures)
@@ -2217,9 +2248,14 @@ def handle_ordered_session(reqs, out_stream=None):
         t0 = time.perf_counter()
         sys.stdout = cap_out
         sys.stderr = cap_err
+        w_out = req.get("witness_out") or ""
+        w_eng = req.get("witness_engine") or "embed"
+        witness = _BTestWitness(repo, w_out, w_eng) if w_out else None
         try:
-            tests_out, needs_clone_fb, fallback_reason = _run_pytest_full(req, mod_name, session_state=session_state)
+            tests_out, needs_clone_fb, fallback_reason = _run_pytest_full(req, mod_name, session_state=session_state, witness=witness)
         finally:
+            if witness is not None:
+                witness.flush()
             sys.stdout = orig_out
             sys.stderr = orig_err
         failed_here = any(x["status"] in ("fail", "error") for x in tests_out) or bool(needs_clone_fb) or bool(fallback_reason)
@@ -2259,13 +2295,13 @@ def handle_ordered_session(reqs, out_stream=None):
             break
 
 
-def _run_unittest_full(filepath, mod_name):
+def _run_unittest_full(filepath, mod_name, witness=None):
     tests_out = []
     fallback_reason = ""
     try:
         mod = _load_py_module(filepath, mod_name)
         suite = unittest.defaultTestLoader.loadTestsFromModule(mod)
-        res = _DetailedUnittestResult()
+        res = _DetailedUnittestResult(witness=witness)
         suite.run(res)
         if res.fallback_reason:
             return [], res.fallback_reason
@@ -2312,6 +2348,9 @@ def handle_request(req, seq):
     tests_out = []
     needs_clone_fb = False
     fallback_reason = ""
+    w_out = req.get("witness_out") or ""
+    w_eng = req.get("witness_engine") or "bpython"
+    witness = _BTestWitness(repo, w_out, w_eng) if (w_out and mode != "exec") else None
     try:
         new_paths = []
         if _shim_dir and _shim_dir not in new_paths:
@@ -2356,7 +2395,7 @@ def handle_request(req, seq):
         sys.stderr = cap_err
 
         if mode == "pytest":
-            tests_out, needs_clone_fb, fallback_reason = _run_pytest_full(req, mod_name)
+            tests_out, needs_clone_fb, fallback_reason = _run_pytest_full(req, mod_name, witness=witness)
         elif mode == "exec":
             try:
                 _load_py_module(filepath, "__main__")
@@ -2373,10 +2412,12 @@ def handle_request(req, seq):
                 else:
                     tests_out.append({"id": filepath, "status": "error", "duration_us": 0, "detail": traceback.format_exc()})
         else:
-            tests_out, fallback_reason = _run_unittest_full(filepath, mod_name)
+            tests_out, fallback_reason = _run_unittest_full(filepath, mod_name, witness=witness)
         if not fallback_reason and not needs_clone_fb:
             fallback_reason = _hidden_native_call()
     finally:
+        if witness is not None:
+            witness.flush()
         sys.stdout = orig_out
         sys.stderr = orig_err
         sys.executable = orig_exe
@@ -2465,6 +2506,7 @@ pub fn compute_shims_fingerprint() -> str {
     h.update(std.bytes.of_str(SHIM_TYPESAFE_SDK_INIT).view_of())
     h.update(std.bytes.of_str(SHIM_PYTEST_INIT).view_of())
     h.update(std.bytes.of_str(SHIM_BTEST_HARNESS).view_of())
+    h.update(std.bytes.of_str(btest.witness.PY_WITNESS_HELPER).view_of())
     let hex = std.enc.hex_32(h.finish())
     hex[0..12].clone()
 }
@@ -2516,7 +2558,7 @@ pub fn materialize_bpython_shims(
             write_shim_file(shim_dir, "psycopg_pool/__init__.py", SHIM_PSYCOPG_POOL_INIT)?
             write_shim_file(shim_dir, "pytest/__init__.py", SHIM_PYTEST_INIT)?
             write_shim_file(shim_dir, "pytest/__main__.py", SHIM_PYTEST_MAIN)?
-            write_shim_file(shim_dir, "_btest_harness.py", SHIM_BTEST_HARNESS)?
+            write_shim_file(shim_dir, "_btest_harness.py", "${btest.witness.PY_WITNESS_HELPER}\n${SHIM_BTEST_HARNESS}")?
             std.sys.write_text(stamp, "$fp\n")?
             true
         } catch {
@@ -2588,7 +2630,7 @@ pub fn materialize_cpython_pytest_harness(cache_dir: str) -> Result<str, str> ne
             std.sys.Fs.make_dir_all(dir)?
             write_shim_file(dir, "pytest/__init__.py", SHIM_PYTEST_INIT)?
             write_shim_file(dir, "pytest/__main__.py", SHIM_PYTEST_MAIN)?
-            write_shim_file(dir, "_btest_harness.py", SHIM_BTEST_HARNESS)?
+            write_shim_file(dir, "_btest_harness.py", "${btest.witness.PY_WITNESS_HELPER}\n${SHIM_BTEST_HARNESS}")?
             std.sys.write_text(stamp, "$fp\n")?
         } catch {
             e => return .Err("failed materializing cpython pytest harness: ${e.kind.message()}")

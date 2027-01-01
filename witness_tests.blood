@@ -1,0 +1,493 @@
+namespace btest
+
+fn witness_test_git(repo: str, args: Vec<str>) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let argv: Vec<str> = ["git", "-C", repo.clone()]
+    for a in args { argv.push(a.clone()) }
+    let cmd = std.sys.argv_command(argv)
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { .. } => return false
+        e => fail e
+    }
+    out.status == (std.sys.Exit.Code { code: 0 })
+}
+
+fn witness_init_git_repo(repo: str) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    if !witness_test_git(repo, ["init", "-q", "-b", "main"])? { return false }
+    let _ = witness_test_git(repo, ["config", "user.email", "test@example.com"])?
+    let _ = witness_test_git(repo, ["config", "user.name", "Test User"])?
+    true
+}
+
+fn query_witness_rows(db_path: str) -> Vec<Vec<str>> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(db_path)?
+    defer bsqlite.Database.close(move db)
+    let rs = db.query(
+        "SELECT repo_id, target_path, target_symbol, target_sha256, test_path, test_id, test_sha256, engine, passed_at_s FROM runtime_witness_v1 ORDER BY target_path, target_symbol, test_id"
+    )?
+    let out: Vec<Vec<str>> = []
+    for i in 0u64..rs.len() {
+        let row: Vec<str> = []
+        for col in 0u64..9u64 {
+            let txt = match rs.cell(i, col) {
+                .Some(v) => match v.as_str() {
+                    .Some(s) => s.clone(),
+                    .None => match v.as_i64() {
+                        .Some(n) => "$n",
+                        .None => "",
+                    },
+                },
+                .None => "",
+            }
+            row.push(txt)
+        }
+        out.push(row)
+    }
+    out
+}
+
+fn is_lower_hex_32(s: str) -> bool {
+    if s.len() != 32u64 { return false }
+    let bs = std.bytes.of_str(s)
+    let v = bs.view_of()
+    for i in 0u64..v.len() {
+        let b = v[i]
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok { return false }
+    }
+    true
+}
+
+fn run_witness_cmd(args: Vec<str>, is_pytest: bool) -> u8
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, btest.shim.Shim }
+    fails { std.sys.IoError } {
+    let snap = std.sys.Env.snapshot()
+    provide { std.sys.Env.Fixed(move snap) } {
+        provide { btest.progress.Quiet } {
+            if is_pytest { cmd_pytest(args)? } else { cmd_run(args)? }
+        }
+    }
+}
+
+test "witness path resolves git-common-dir including linked worktree and non-git cache dir" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("btest-wit-path-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let nogit = std.path.join(tmp.path(), "nogit")
+        let cache = std.path.join(tmp.path(), "cache")
+        std.sys.Fs.make_dir_all(nogit)?
+        std.sys.Fs.make_dir_all(cache)?
+        assert btest.witness.git_common_dir_of(nogit).is_none()
+        assert btest.witness.witness_db_path(nogit, cache) == std.path.join(cache, "witnesses.sqlite")
+
+        let repo = std.path.join(tmp.path(), "repo")
+        std.sys.Fs.make_dir_all(repo)?
+        std.sys.write_text(std.path.join(repo, "a.py"), "x = 1\n")?
+        assert witness_init_git_repo(repo)?
+        assert witness_test_git(repo, ["add", "."])?
+        assert witness_test_git(repo, ["commit", "-q", "-m", "init"])?
+
+        let common = btest.witness.git_common_dir_of(repo)
+        assert common.is_some()
+        let expected_db = std.path.join(std.path.join(std.path.join(common ?? "", "blood-index"), "v1"), "witnesses.sqlite")
+        assert btest.witness.witness_db_path(repo, cache) == expected_db
+
+        let wt = std.path.join(tmp.path(), "wt")
+        assert witness_test_git(repo, ["worktree", "add", "-q", "-b", "wt-branch", wt.clone()])?
+        assert btest.witness.witness_db_path(wt, cache) == expected_db
+
+        let h = btest.witness.content_hash_32(std.path.join(repo, "a.py")) ?? ""
+        assert is_lower_hex_32(h)
+        let sum = std.crypto.sha256(std.bytes.of_str("x = 1\n").view_of())
+        assert h == std.enc.hex_str(sum[0u64..16u64])
+    }
+}
+
+test "passing embed and bpy tests write exact runtime_witness_v1 rows with 32-hex SHA-256s" {
+    provide { std.sys.Host, btest.shim.Shim, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("btest-wit-pass-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        let cache = std.path.join(tmp.path(), "cache")
+        std.sys.Fs.make_dir_all(std.path.join(repo, "src"))?
+        std.sys.Fs.make_dir_all(std.path.join(repo, "tests"))?
+        std.sys.Fs.make_dir_all(cache)?
+        assert witness_init_git_repo(repo)?
+
+        std.sys.write_text(std.path.join(repo, "src/__init__.py"), "")?
+        std.sys.write_text(std.path.join(repo, "src/real.py"), """
+def real_fn(x):
+    return x + 1
+
+class Western:
+    def finalize_charge(self, amount):
+        return amount * 2
+""")?
+        std.sys.write_text(std.path.join(repo, "tests/test_real.py"), """
+import unittest
+from src.real import real_fn, Western
+
+class TestReal(unittest.TestCase):
+    def test_calls_real(self):
+        self.assertEqual(real_fn(41), 42)
+        self.assertEqual(Western().finalize_charge(5), 10)
+""")?
+
+        let rc = run_witness_cmd(["run", "--repo", repo.clone(), "--cache-dir", cache.clone(), "--engine", "embed", "--jobs", "2", "--compact"], false)?
+        assert rc == 0
+
+        let db_path = btest.witness.witness_db_path(repo, cache)
+        assert std.sys.Fs.exists(db_path)?
+        let rows = query_witness_rows(db_path)?
+        assert rows.len() == 2
+
+        let want_repo = btest.witness.canonical_repo_id(repo)
+        let want_target_sha = btest.witness.content_hash_32(std.path.join(repo, "src/real.py")) ?? ""
+        let want_test_sha = btest.witness.content_hash_32(std.path.join(repo, "tests/test_real.py")) ?? ""
+        assert is_lower_hex_32(want_target_sha)
+        assert is_lower_hex_32(want_test_sha)
+
+        // Ordered by target_path, target_symbol, test_id: "Western.finalize_charge" < "real_fn"
+        assert rows[0][0] == want_repo
+        assert rows[0][1] == "src/real.py"
+        assert rows[0][2] == "Western.finalize_charge"
+        assert rows[0][3] == want_target_sha
+        assert rows[0][4] == "tests/test_real.py"
+        assert rows[0][5] == "tests/test_real.py::TestReal::test_calls_real"
+        assert rows[0][6] == want_test_sha
+        assert rows[0][7] == "embed"
+        assert (std.num.parse_i64(rows[0][8]) ?? 0i64) > 0i64
+
+        assert rows[1][0] == want_repo
+        assert rows[1][1] == "src/real.py"
+        assert rows[1][2] == "real_fn"
+        assert rows[1][3] == want_target_sha
+        assert rows[1][4] == "tests/test_real.py"
+        assert rows[1][5] == "tests/test_real.py::TestReal::test_calls_real"
+        assert rows[1][6] == want_test_sha
+        assert rows[1][7] == "embed"
+
+        // Also verify native `bpy` engine captures the same witnesses accurately.
+        let stage_file = std.path.join(tmp.path(), "bpy-stage.json")
+        let bpy_out = btest.bpy.run_python_module_bpy(btest.bpy.BpyRunRequest {
+            repo: repo.clone(),
+            module_name: "tests/test_real",
+            rel_path: "tests/test_real.py",
+            cache_key: "",
+            invalidated_by: [],
+            witness_out: stage_file.clone(),
+        })
+        match bpy_out {
+            btest.bpy.BpyModuleOutcome.Executed(res) => {
+                assert res.ok && res.passed == 1
+                let bpy_cache = std.path.join(tmp.path(), "bpy-cache")
+                std.sys.Fs.make_dir_all(bpy_cache)?
+                btest.witness.publish_batch(repo, bpy_cache, [btest.witness.PublishUnit {
+                    test_path: "tests/test_real.py",
+                    witness_out: stage_file,
+                    full_file_run: true,
+                    fallback_engine: "bpy",
+                    result: res,
+                }])
+                let bpy_rows = query_witness_rows(db_path)?
+                assert bpy_rows.len() == 2
+                assert bpy_rows[0][2] == "Western.finalize_charge" && bpy_rows[0][7] == "bpy"
+                assert bpy_rows[1][2] == "real_fn" && bpy_rows[1][7] == "bpy"
+            }
+            btest.bpy.BpyModuleOutcome.Fallback(_) => assert false,
+        }
+    }
+}
+
+test "dead branch if False and callable(real_fn) write zero witness rows" {
+    provide { std.sys.Host, btest.shim.Shim, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("btest-wit-dead-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        let cache = std.path.join(tmp.path(), "cache")
+        std.sys.Fs.make_dir_all(std.path.join(repo, "src"))?
+        std.sys.Fs.make_dir_all(std.path.join(repo, "tests"))?
+        std.sys.Fs.make_dir_all(cache)?
+        assert witness_init_git_repo(repo)?
+
+        std.sys.write_text(std.path.join(repo, "src/__init__.py"), "")?
+        std.sys.write_text(std.path.join(repo, "src/real.py"), """
+def real_fn():
+    return 42
+""")?
+        std.sys.write_text(std.path.join(repo, "tests/test_dead.py"), """
+import unittest
+from src.real import real_fn
+
+class TestDead(unittest.TestCase):
+    def test_if_false(self):
+        if False:
+            real_fn()
+        self.assertTrue(True)
+
+    def test_callable_only(self):
+        self.assertTrue(callable(real_fn))
+""")?
+
+        let rc = run_witness_cmd(["run", "--repo", repo.clone(), "--cache-dir", cache.clone(), "--engine", "embed", "--jobs", "2", "--compact"], false)?
+        assert rc == 0
+
+        let db_path = btest.witness.witness_db_path(repo, cache)
+        if std.sys.Fs.exists(db_path)? {
+            let rows = query_witness_rows(db_path)?
+            assert rows.is_empty()
+        }
+
+        // Verify `bpy` engine also emits 0 witness rows for dead branch and callable().
+        let stage_file = std.path.join(tmp.path(), "bpy-dead.json")
+        let bpy_out = btest.bpy.run_python_module_bpy(btest.bpy.BpyRunRequest {
+            repo: repo.clone(),
+            module_name: "tests/test_dead",
+            rel_path: "tests/test_dead.py",
+            cache_key: "",
+            invalidated_by: [],
+            witness_out: stage_file.clone(),
+        })
+        match bpy_out {
+            btest.bpy.BpyModuleOutcome.Executed(res) => {
+                assert res.ok && res.passed == 2
+                btest.witness.publish_batch(repo, cache, [btest.witness.PublishUnit {
+                    test_path: "tests/test_dead.py",
+                    witness_out: stage_file,
+                    full_file_run: true,
+                    fallback_engine: "bpy",
+                    result: res,
+                }])
+                if std.sys.Fs.exists(db_path)? {
+                    let rows = query_witness_rows(db_path)?
+                    assert rows.is_empty()
+                }
+            }
+            btest.bpy.BpyModuleOutcome.Fallback(_) => assert false,
+        }
+    }
+}
+
+test "failing, skipped, and xfail tests write zero witness rows" {
+    provide { std.sys.Host, btest.shim.Shim, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("btest-wit-nonpass-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        let cache = std.path.join(tmp.path(), "cache")
+        std.sys.Fs.make_dir_all(std.path.join(repo, "src"))?
+        std.sys.Fs.make_dir_all(std.path.join(repo, "tests"))?
+        std.sys.Fs.make_dir_all(cache)?
+        assert witness_init_git_repo(repo)?
+
+        std.sys.write_text(std.path.join(repo, "src/real.py"), """
+def real_fn():
+    return 42
+""")?
+        std.sys.write_text(std.path.join(repo, "tests/test_nonpass.py"), """
+import unittest
+from src.real import real_fn
+
+class TestNonPass(unittest.TestCase):
+    def test_fails(self):
+        real_fn()
+        self.assertEqual(1, 2)
+
+    @unittest.skip("skipped")
+    def test_skipped(self):
+        real_fn()
+
+    def test_runtime_skip(self):
+        real_fn()
+        self.skipTest("later skip")
+
+    @unittest.expectedFailure
+    def test_xfail(self):
+        real_fn()
+        self.assertEqual(1, 2)
+""")?
+
+        let rc = run_witness_cmd(["run", "--repo", repo.clone(), "--cache-dir", cache.clone(), "--engine", "embed", "--jobs", "2", "--compact"], false)?
+        assert rc != 0
+
+        let db_path = btest.witness.witness_db_path(repo, cache)
+        if std.sys.Fs.exists(db_path)? {
+            let rows = query_witness_rows(db_path)?
+            assert rows.is_empty()
+        }
+    }
+}
+
+test "editing a test to stop calling real_fn prunes stale witness rows" {
+    provide { std.sys.Host, btest.shim.Shim, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("btest-wit-prune-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        let cache = std.path.join(tmp.path(), "cache")
+        std.sys.Fs.make_dir_all(std.path.join(repo, "src"))?
+        std.sys.Fs.make_dir_all(std.path.join(repo, "tests"))?
+        std.sys.Fs.make_dir_all(cache)?
+        assert witness_init_git_repo(repo)?
+
+        std.sys.write_text(std.path.join(repo, "src/real.py"), """
+def real_fn():
+    return 42
+""")?
+        std.sys.write_text(std.path.join(repo, "tests/test_prune.py"), """
+import unittest
+from src.real import real_fn
+
+class TestPrune(unittest.TestCase):
+    def test_one(self):
+        self.assertEqual(real_fn(), 42)
+""")?
+
+        let rc1 = run_witness_cmd(["run", "--repo", repo.clone(), "--cache-dir", cache.clone(), "--engine", "embed", "--jobs", "2", "--compact"], false)?
+        assert rc1 == 0
+        let db_path = btest.witness.witness_db_path(repo, cache)
+        let rows1 = query_witness_rows(db_path)?
+        assert rows1.len() == 1 && rows1[0][2] == "real_fn"
+
+        // Edit the test so it no longer calls real_fn, and re-run.
+        std.sys.write_text(std.path.join(repo, "tests/test_prune.py"), """
+import unittest
+from src.real import real_fn
+
+class TestPrune(unittest.TestCase):
+    def test_one(self):
+        self.assertTrue(callable(real_fn))
+""")?
+
+        let rc2 = run_witness_cmd(["run", "--repo", repo.clone(), "--cache-dir", cache.clone(), "--engine", "embed", "--jobs", "2", "--compact"], false)?
+        assert rc2 == 0
+        let rows2 = query_witness_rows(db_path)?
+        assert rows2.is_empty()
+    }
+}
+
+test "BTEST_NO_WITNESS=1 and --no-cache skip writing witnesses cleanly" {
+    provide { std.sys.Host, btest.shim.Shim, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("btest-wit-off-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        let cache = std.path.join(tmp.path(), "cache")
+        std.sys.Fs.make_dir_all(std.path.join(repo, "src"))?
+        std.sys.Fs.make_dir_all(std.path.join(repo, "tests"))?
+        std.sys.Fs.make_dir_all(cache)?
+        assert witness_init_git_repo(repo)?
+
+        std.sys.write_text(std.path.join(repo, "src/real.py"), """
+def real_fn():
+    return 42
+""")?
+        std.sys.write_text(std.path.join(repo, "tests/test_off.py"), """
+import unittest
+from src.real import real_fn
+
+class TestOff(unittest.TestCase):
+    def test_one(self):
+        self.assertEqual(real_fn(), 42)
+""")?
+
+        let db_path = btest.witness.witness_db_path(repo, cache)
+
+        // 1. `--no-cache` skips witness publishing.
+        let rc_nc = run_witness_cmd(["run", "--repo", repo.clone(), "--cache-dir", cache.clone(), "--engine", "embed", "--no-cache", "--jobs", "2", "--compact"], false)?
+        assert rc_nc == 0
+        assert !std.sys.Fs.exists(db_path)?
+
+        // 2. `BTEST_NO_WITNESS=1` skips witness publishing even when cache is enabled.
+        let env_snap = std.sys.EnvMap.set(std.sys.Env.snapshot(), "BTEST_NO_WITNESS", "1")?
+        let rc_env = provide { std.sys.Env.Fixed(move env_snap) } {
+            run_witness_cmd(["run", "--repo", repo.clone(), "--cache-dir", cache.clone(), "--engine", "embed", "--jobs", "2", "--compact"], false)?
+        }
+        assert rc_env == 0
+        assert !std.sys.Fs.exists(db_path)?
+    }
+}
+
+test "pytest engine captures passing witnesses and excludes dead, callable, fail, skip, xfail" {
+    provide { std.sys.Host, btest.shim.Shim, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("btest-wit-pt-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        let cache = std.path.join(tmp.path(), "cache")
+        std.sys.Fs.make_dir_all(std.path.join(repo, "src"))?
+        std.sys.Fs.make_dir_all(std.path.join(repo, "tests"))?
+        std.sys.Fs.make_dir_all(cache)?
+        assert witness_init_git_repo(repo)?
+
+        std.sys.write_text(std.path.join(repo, "src/real.py"), """
+def real_pass():
+    return 1
+
+def real_dead():
+    return 2
+
+def real_callable():
+    return 3
+
+def real_fail():
+    return 4
+
+def real_skip():
+    return 5
+
+def real_xfail():
+    return 6
+""")?
+        std.sys.write_text(std.path.join(repo, "tests/test_mix.py"), """
+import pytest
+from src.real import real_pass, real_dead, real_callable, real_fail, real_skip, real_xfail
+
+def test_pass():
+    assert real_pass() == 1
+
+def test_dead():
+    if False:
+        real_dead()
+    assert True
+
+def test_callable():
+    assert callable(real_callable)
+
+def test_fail():
+    real_fail()
+    assert False
+
+@pytest.mark.skip(reason="skip")
+def test_skip():
+    real_skip()
+
+@pytest.mark.xfail(reason="expected")
+def test_xfail():
+    real_xfail()
+    assert False
+""")?
+
+        let rc = run_witness_cmd(["pytest", "--repo", repo.clone(), "--cache-dir", cache.clone(), "--engine", "embed", "tests/test_mix.py", "--compact"], true)?
+        assert rc != 0
+
+        let db_path = btest.witness.witness_db_path(repo, cache)
+        assert std.sys.Fs.exists(db_path)?
+        let rows = query_witness_rows(db_path)?
+        assert rows.len() == 1
+        assert rows[0][1] == "src/real.py"
+        assert rows[0][2] == "real_pass"
+        assert rows[0][4] == "tests/test_mix.py"
+        assert rows[0][5] == "tests/test_mix.py::test_pass"
+
+        // If `bpython` is available on this host, verify `bpython` engine too!
+        if btest.engine.discover_bpython_bin("") is .Some(_) {
+            let bp_cache = std.path.join(tmp.path(), "bp-cache")
+            std.sys.Fs.make_dir_all(bp_cache)?
+            let rc_bp = run_witness_cmd(["pytest", "--repo", repo.clone(), "--cache-dir", bp_cache, "--engine", "bpython", "tests/test_mix.py", "--compact"], true)?
+            assert rc_bp != 0
+            let rows_bp = query_witness_rows(db_path)?
+            assert rows_bp.len() == 1
+            assert rows_bp[0][1] == "src/real.py"
+            assert rows_bp[0][2] == "real_pass"
+            assert rows_bp[0][7] == "bpython"
+        }
+    }
+}

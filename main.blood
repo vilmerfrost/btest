@@ -41,6 +41,7 @@ struct WorkerTaskReq {
     script_path: str
     cache_key: str
     invalidated_by: Vec<str>
+    witness_out: str = ""
 }
 
 @derive(std.Json)
@@ -72,6 +73,7 @@ struct WorkUnit {
     cache_hit: bool
     invalidated_by: Vec<str>
     deps: Vec<btest.graph.DepEntry>
+    witness_out: str = ""
 }
 
 struct WorkerCollected {
@@ -437,6 +439,7 @@ fn cmd_worker(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sy
             cow_dir,
             cache_key: req.cache_key.clone(),
             invalidated_by: req.invalidated_by.clone(),
+            witness_out: req.witness_out.clone(),
         }
         let res = if req.kind == "selftest" {
             btest.py_embed.run_selftest_inproc(target)
@@ -958,6 +961,11 @@ priv fn run_parallel_worker_task(
             let deadline = btest.shim.Shim.now_ns() + module_budget().to_i64()
             let filter = u.filter.clone()
             filter.part = order[slot].part
+            let w_out = if filter.parts > 1 && !u.witness_out.is_empty() {
+                "${u.witness_out}.p${filter.part}"
+            } else {
+                u.witness_out.clone()
+            }
             let req = WorkerTaskReq {
                 version: 1, sequence: slot,
                 filter,
@@ -966,6 +974,7 @@ priv fn run_parallel_worker_task(
                 script_path: u.full_path.clone(),
                 cache_key: u.cache_key.clone(),
                 invalidated_by: u.invalidated_by.clone(),
+                witness_out: w_out,
             }
             let line = "${std.json.encode(req)}\n"
             let wrote_ok = child.write_all(std.bytes.of_str(line).view_of()) catch {
@@ -1559,6 +1568,7 @@ priv fn cmd_run_bpython_phase(
             invalidated_by: u.invalidated_by.clone(),
             selection: u.filter.selection.clone(),
             scope: u.filter.scope.clone(),
+            witness_out: u.witness_out.clone(),
         })
     }
     let pool_mtx = std.sync.Mutex.new<Option<btest.pg.PgTemplatePool>>(.None)
@@ -1684,6 +1694,7 @@ fn bpy_slots(repo: str, units: [WorkUnit], ids: [u64], next: std.sync.Atomic<u64
             rel_path: u.rel_path.clone(),
             cache_key: u.cache_key.clone(),
             invalidated_by: u.invalidated_by.clone(),
+            witness_out: u.witness_out.clone(),
         }) })
         if outcome is .Executed(res) {
             if !res.ok && confirm && !timed_out(res) {
@@ -2434,6 +2445,86 @@ fn invalidate_result(mut cache: Vec<btest.graph.CacheDb>, path: str, name: str)
     }
 }
 
+priv fn publish_run_witnesses(
+    repo: str,
+    cache_dir: str,
+    witness_stage: str,
+    units: Vec<WorkUnit>,
+    uncached_indices: Vec<u64>,
+    results: Vec<btest.py_embed.ModuleRunResult>,
+    engines: Map<u64, str>,
+    select: TestSelection,
+    ordered: bool,
+    use_cache: bool,
+    publish: bool,
+    graph: btest.graph.DepGraph,
+    roots: Vec<str>,
+    args: Vec<str>
+) needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks, std.sys.Env, btest.shim.Shim, std.sys.Stdio } {
+    if witness_stage.is_empty() || uncached_indices.is_empty() { return () }
+    let ok_to_publish = publish || (!use_cache && can_publish(graph, roots, args))
+    if !ok_to_publish { return () }
+    let pub_units: Vec<btest.witness.PublishUnit> = []
+    let full_file = !select.active() && !ordered
+    for idx in uncached_indices {
+        if idx >= units.len() || idx >= results.len() { continue }
+        let u = units[idx]
+        if u.kind != "module" || u.external || u.rel_path.is_empty() || u.witness_out.is_empty() { continue }
+        let eng = engines.lookup(idx) ?? "embed"
+        if u.filter.parts > 1 {
+            for p in 0u64..u.filter.parts {
+                pub_units.push(btest.witness.PublishUnit {
+                    test_path: u.rel_path.clone(),
+                    witness_out: "${u.witness_out}.p$p",
+                    full_file_run: full_file,
+                    fallback_engine: eng.clone(),
+                    result: results[idx].clone(),
+                })
+            }
+        } else {
+            pub_units.push(btest.witness.PublishUnit {
+                test_path: u.rel_path.clone(),
+                witness_out: u.witness_out.clone(),
+                full_file_run: full_file,
+                fallback_engine: eng,
+                result: results[idx].clone(),
+            })
+        }
+    }
+    btest.witness.publish_batch(repo, cache_dir, pub_units)
+}
+
+priv fn publish_pytest_witnesses(
+    repo: str,
+    cache_dir: str,
+    witness_stage: str,
+    uncached_items: Vec<btest.stock_pytest.Item>,
+    results: Vec<btest.py_embed.ModuleRunResult>,
+    select: TestSelection,
+    ordered: bool,
+    use_cache: bool,
+    publish: bool,
+    graph: btest.graph.DepGraph,
+    args: Vec<str>
+) needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks, std.sys.Env, btest.shim.Shim, std.sys.Stdio } {
+    if witness_stage.is_empty() || uncached_items.is_empty() { return () }
+    let ok_to_publish = publish || (!use_cache && can_publish(graph, [], args))
+    if !ok_to_publish { return () }
+    let pub_units: Vec<btest.witness.PublishUnit> = []
+    for it in uncached_items {
+        if it.orig_idx >= results.len() || it.rel_path.is_empty() || it.witness_out.is_empty() { continue }
+        let full_file = !select.active() && !ordered && btest.bpy.node_selector(it.label).is_empty()
+        pub_units.push(btest.witness.PublishUnit {
+            test_path: it.rel_path.clone(),
+            witness_out: it.witness_out.clone(),
+            full_file_run: full_file,
+            fallback_engine: "pytest",
+            result: results[it.orig_idx].clone(),
+        })
+    }
+    btest.witness.publish_batch(repo, cache_dir, pub_units)
+}
+
 priv fn cmd_run_merge_results(
     units: Vec<WorkUnit>,
     mut executed_map: Map<u64, btest.py_embed.ModuleRunResult>,
@@ -3020,8 +3111,15 @@ fn cmd_run(args: Vec<str>) -> u8 needs { btest.progress.Live, std.sys.Clock, bte
         ui += 1
     }
 
+    let witness_stage = if !no_cache && !chaos_mode && !uncached_indices.is_empty() && btest.witness.witness_enabled() {
+        btest.witness.make_stage_dir(btest.shim.Shim.proc_getpid(), t_total0)
+    } else { "" }
+    defer btest.witness.cleanup_stage_dir(witness_stage)
     for idx in uncached_indices {
         units[idx].filter = btest.py_embed.SuiteFilter { selection: file_selection(select, known_red, repo, units[idx].rel_path), scope: select.scope(units[idx].rel_path) }
+        if !witness_stage.is_empty() && units[idx].kind == "module" {
+            units[idx].witness_out = std.path.join(witness_stage, "u$idx.json")
+        }
     }
     let extra_jobs = if !ordered && !strict_blood && !chaos_mode && (requested_engine == btest.engine.EngineKind.Auto || requested_engine == btest.engine.EngineKind.Embed) {
         if split_tests {
@@ -3101,6 +3199,7 @@ fn cmd_run(args: Vec<str>) -> u8 needs { btest.progress.Live, std.sys.Clock, bte
     let top = Slowest { limit: out.slowest }
     let merged = cmd_run_merge_results(units, mut acc.executed_map, acc.engines, mut top, mut cache_db, cache_file, publish)
     let results = merged.results
+    publish_run_witnesses(repo, cache_dir, witness_stage, units, uncached_indices, results, acc.engines, select, ordered, use_cache, publish, graph, roots, args)
     if !chaos_mode && btest.progress.Live.publish_failures() { record_last_failed(mut cache_db, cache_file, !no_cache, repo, run_verdicts(units, results)) }
     let parity_items = merged.parity_items
     let any_fail = merged.any_fail
@@ -4455,6 +4554,7 @@ priv fn run_cpython_pytest_indices(
             cache_key: u.cache_key.clone(),
             invalidated_by: u.invalidated_by.clone(),
             deps: u.deps.clone(),
+            witness_out: u.witness_out.clone(),
         }
         let ran = run_stock_pytest_one(repo, cache_dir, pt_item, "", false, has_sp)?
         let ran_total = ran.passed + ran.failed + ran.errors + ran.skipped
@@ -4537,6 +4637,7 @@ priv fn reconcile_bpython_red_confirmations(
             cache_key: u.cache_key.clone(),
             invalidated_by: u.invalidated_by.clone(),
             deps: u.deps.clone(),
+            witness_out: u.witness_out.clone(),
         }
         let confirmed = run_stock_pytest_one(repo, cache_dir, pt_item, "", false, has_sp)?
         let conf_total = confirmed.passed + confirmed.failed + confirmed.errors + confirmed.skipped
@@ -4646,6 +4747,7 @@ priv fn pytest_run_unit_isolated(
             strict_markers: cfg.strict_markers,
             strict_cli: cfg.strict_cli,
             worker_tag: "gw_$suffix",
+            witness_out: item.witness_out.clone(),
         }) })
         match outcome {
             btest.bpy.BpyModuleOutcome.Executed(r) => (r, true, false, ""),
@@ -4724,6 +4826,7 @@ priv fn pytest_worker_loop(
                     strict_markers: cfg.strict_markers,
                     strict_cli: cfg.strict_cli,
                     worker_tag: "gw$worker_idx",
+                    witness_out: item.witness_out.clone(),
                 }
             ) })
             match pout {
@@ -4866,6 +4969,7 @@ priv fn execute_pytest_bpython_pool(
                 invalidated_by: it.invalidated_by.clone(),
                 selection: it.selection.clone(),
                 scope: it.selection.scope(it.rel_path),
+                witness_out: it.witness_out.clone(),
             })
             item_by_idx.insert(it.orig_idx, it.clone())
         }
@@ -5220,6 +5324,10 @@ priv fn execute_pytest_units(
     if preflight(extra.args, repo, units, btest.engine.engine_name(requested_engine), extra.timings, stock, bp_plan)? is .Some(code) { return code }
     let cached_map = Map.new<u64, btest.py_embed.ModuleRunResult>()
     btest.progress.Live.plan(units.len())
+    let witness_stage = if !no_cache && !has_flag(extra.args, "--plan") && btest.witness.witness_enabled() {
+        btest.witness.make_stage_dir(btest.shim.Shim.proc_getpid(), t_total0)
+    } else { "" }
+    defer btest.witness.cleanup_stage_dir(witness_stage)
     let uncached_items: Vec<btest.stock_pytest.Item> = []
     let uidx: u64 = 0
     for (label, rel_path) in units {
@@ -5254,6 +5362,7 @@ priv fn execute_pytest_units(
                 strict_cli,
                 selection: if label.contains("::") { select.clone() } else { file_selection(select, known_red, repo, rel_path) }, orig_idx: uidx, label: label.clone(), rel_path: rel_path.clone(),
                 cache_key: proof.cache_key, invalidated_by: proof.invalidated_by, deps: proof.deps,
+                witness_out: if !witness_stage.is_empty() { std.path.join(witness_stage, "u$uidx.json") } else { "" },
             })
         }
         uidx += 1
@@ -5404,6 +5513,7 @@ priv fn execute_pytest_units(
     if btest.progress.Live.publish_failures() {
         record_last_failed(mut cache, cache_file, !no_cache, repo, pytest_verdicts(units, uncached_items, results))
     }
+    publish_pytest_witnesses(repo, cache_dir, witness_stage, uncached_items, results, select, ordered, use_cache, publish, graph, extra.args)
     let exec_us: u64 = if modules_executed == 0 { 0u64 } else { ((btest.shim.Shim.now_ns() - t_exec0) / 1000).to_u64() }
     let total_us: u64 = ((btest.shim.Shim.now_ns() - t_total0) / 1000).to_u64()
     let peak_rss = btest.shim.Shim.peak_rss_kb()

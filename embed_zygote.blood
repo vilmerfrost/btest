@@ -44,6 +44,7 @@ struct ZygoteTaskReq {
     cache_key: str
     invalidated_by: Vec<str>
     filter: btest.py_embed.SuiteFilter
+    witness_out: str = ""
 }
 
 @derive(std.Json)
@@ -152,14 +153,19 @@ class _CaptureStream(io.TextIOWrapper):
 
 
 class _ZygoteResult(unittest.TestResult):
-    def __init__(self):
+    def __init__(self, witness=None):
         super().__init__()
         self.outcomes = []
         self._starts = {}
+        self._witness = witness
+        self._subtest_failed = False
 
     def startTest(self, test):
         super().startTest(test)
         self._starts[id(test)] = _mono_ns()
+        self._subtest_failed = False
+        if self._witness is not None:
+            self._witness.begin_test()
 
     def _elapsed_us(self, test):
         t0 = self._starts.pop(id(test), None)
@@ -167,33 +173,51 @@ class _ZygoteResult(unittest.TestResult):
 
     def addSuccess(self, test):
         super().addSuccess(test)
+        if self._witness is not None:
+            self._witness.end_test(test.id(), not self._subtest_failed)
         self.outcomes.append({"id": test.id(), "status": "pass", "duration_us": self._elapsed_us(test), "detail": ""})
 
     def addFailure(self, test, err):
         super().addFailure(test, err)
+        if self._witness is not None:
+            self._witness.end_test(test.id(), False)
         self.outcomes.append({"id": test.id(), "status": "fail", "duration_us": self._elapsed_us(test), "detail": "".join(traceback.format_exception(*err))})
 
     def addError(self, test, err):
         super().addError(test, err)
+        if self._witness is not None:
+            self._witness.end_test(test.id(), False)
         self.outcomes.append({"id": test.id(), "status": "error", "duration_us": self._elapsed_us(test), "detail": "".join(traceback.format_exception(*err))})
 
     def addSkip(self, test, reason):
         super().addSkip(test, reason)
+        if self._witness is not None:
+            self._witness.end_test(test.id(), False)
         self.outcomes.append({"id": test.id(), "status": "skip", "duration_us": self._elapsed_us(test), "detail": str(reason)})
 
     def addExpectedFailure(self, test, err):
         super().addExpectedFailure(test, err)
+        if self._witness is not None:
+            self._witness.end_test(test.id(), False)
         self.outcomes.append({"id": test.id(), "status": "xfail", "duration_us": self._elapsed_us(test), "detail": ""})
 
     def addSubTest(self, test, subtest, err):
         super().addSubTest(test, subtest, err)
         if err is not None:
+            self._subtest_failed = True
             st = "fail" if issubclass(err[0], test.failureException) else "error"
             self.outcomes.append({"id": subtest.id(), "status": st, "duration_us": 0, "detail": "".join(traceback.format_exception(*err))})
 
     def addUnexpectedSuccess(self, test):
         super().addUnexpectedSuccess(test)
+        if self._witness is not None:
+            self._witness.end_test(test.id(), False)
         self.outcomes.append({"id": test.id(), "status": "fail", "duration_us": self._elapsed_us(test), "detail": "unexpected success"})
+
+    def stopTest(self, test):
+        if self._witness is not None:
+            self._witness.end_test(test.id(), False)
+        super().stopTest(test)
 
 
 def _write_all_fd(fd, data):
@@ -321,6 +345,8 @@ def _run_child_task(repo, task, wfd):
     needs_pytest = False
     outcomes = []
     plan_sig = ""
+    witness_out = task.get("witness_out", "")
+    witness = _BTestWitness(repo, witness_out, "embed") if (kind != "selftest" and witness_out) else None
 
     try:
         if kind == "selftest":
@@ -363,7 +389,7 @@ def _run_child_task(repo, task, wfd):
                 errors += 1
                 outcomes.append({"id": mod_name, "status": "error", "duration_us": 0, "detail": "pytest fixtures require pytest runner"})
             else:
-                res = _ZygoteResult()
+                res = _ZygoteResult(witness=witness)
                 _apply_plan(suite, res, task["filter"])
                 plan_sig = res.plan_sig
                 suite.run(res)
@@ -401,6 +427,8 @@ def _run_child_task(repo, task, wfd):
         outcomes.append({"id": mod_name, "status": "error", "duration_us": 0, "detail": traceback.format_exc()})
     if os.getpid() != _CHILD_PID:
         _ORIG_OS__EXIT(1)  # a fork inside a test came back here: its parent reports the result
+    if witness is not None:
+        witness.flush()
 
     dur_us = max(0, (_mono_ns() - t0) // 1000)
     payload = {
@@ -438,6 +466,7 @@ def _run_child_task(repo, task, wfd):
 "##
     let out = head
     out.push(btest.vexec.select_source())
+    out.push(btest.witness.PY_WITNESS_HELPER)
     out.push(child_body)
     out
 }
@@ -1323,6 +1352,11 @@ fn zygote_send_task(
 ) -> bool {
     let filter = u.filter.clone()
     filter.part = slot.part
+    let w_out = if filter.parts > 1 && !u.witness_out.is_empty() {
+        "${u.witness_out}.p${slot.part}"
+    } else {
+        u.witness_out.clone()
+    }
     let req = ZygoteTaskReq {
         op: "task",
         slot: slot_idx,
@@ -1335,6 +1369,7 @@ fn zygote_send_task(
         cache_key: u.cache_key.clone(),
         invalidated_by: u.invalidated_by.clone(),
         filter,
+        witness_out: w_out,
     }
     let line = "${std.json.encode(req)}\n"
     try {
