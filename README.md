@@ -314,7 +314,7 @@ In `--engine bpy`, `import psycopg` is a Postgres Wire v3 client in Blood. It co
 
 The loopback Postgres server in `btest`'s own tests also knows `CREATE EXTENSION vector`, `vector(N)` columns, `<->`, `<=>`, `<#>` and `<+>`, roles, `GRANT`/`REVOKE`, `SET LOCAL ROLE`, `set_config`/`current_setting`, and row security with permissive and restrictive policies. It enforces foreign keys. It stores rows in `bsqlite` and is a test server, not PostgreSQL; `btest pg compare` shows where the two differ. Known differences: `DROP TABLE` of a referenced table works (PostgreSQL: `2BP01`), `avg` and `sum` do not return `numeric`, `numeric(p,s)` columns do not pad the scale, and `version()` differs. Other limits: roles belong to one database, and policies with subqueries, column privileges, arrays and functions return SQLSTATE `0A000`.
 
-`btest` `2.0.1` uses Blood `0.0.28`. The following stage measurements come from earlier releases.
+`btest` `2.0.1` uses Blood `0.0.30`. The following stage measurements come from earlier releases.
 
 - **Stage 1 (`--engine embed`):** Supervised CPython with `VExec` in-process subprocess virtualization, persistent macOS Seatbelt micro-child pool (`~17–75 µs/probe`), APFS `clonefile` / Linux reflink CoW fixtures, parallel AST discovery, transitive `bsqlite` skip cache, and native `--blood-pkg` passthrough. Verified at **100% parity across 1,271 real modules (`22,494` test/subtest outcomes)** with **0 false greens, 0 false reds** and **3.8x** aggregate cold speedup (**141.6x** warm).
 - **Stage 2 (`--engine bpy`, default via `--engine auto`):** Pure-Blood Python `.py` compiler, CPython `.pyc` `marshal` v4 decoder, zero-GC bytecode VM, and Blood-native stdlib (`unittest`/`mock`, `json`, `re`->`regex`, `sqlite3`->`bsqlite`, `os`/`pathlib`/`tempfile`/`io`, `hashlib`/`base64`/`collections`/`itertools`/`functools`/`dataclasses`/`datetime`). Runs pure-Python suites with **`libpython_loaded=false`**, `0` `python3` spawns, and **`9–10 MB` RSS** (`3.1x` batch / up to `8.1x` per-module speedup), falling back transparently to Stage 1 only on C extensions.
@@ -375,7 +375,7 @@ The full torture suite also needs `pytest` on PATH and `bpython` on PATH
 or in `BTEST_BPYTHON_BIN`, with its `stdlib` directory beside the binary.
 
 ```sh
-blood check && blood lint && blood test   # needs Blood 0.0.28 and a C compiler for shim.c
+blood check && blood lint && blood test   # needs Blood 0.0.30 and a C compiler for shim.c
 blood build --release -o btest            # builds the native release binary (22.5 s cold, 2.59 GiB peak footprint)
 ./btest doctor --e2b                      # <10 ms E2B / container cgroup & pure-Blood readiness check
 ./btest mutate-check                      # 50/50 mutation gauntlet (0 false greens)

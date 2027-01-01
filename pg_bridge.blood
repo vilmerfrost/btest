@@ -303,16 +303,23 @@ fn read_line_from_fd(fd: std.os.Fd) -> Option<str> needs { std.sys.Net } {
     read_next_line_fd(fd, mut buf)
 }
 
+linear struct StreamJob {
+    cfd: std.os.Fd
+    dsn: str
+    autocommit: bool
+}
+
+fn close_stream_job(move job: StreamJob) needs { std.sys.Net } {
+    let StreamJob { cfd, dsn: _, autocommit: _ } = move job
+    std.sys.Net.close_quiet(move cfd)
+}
+
 fn serve_stream_conn(
-    raw_cfd: i32,
-    seq: u64,
-    autocommit: bool,
-    pending_dsns: std.sync.Mutex<Map<u64, str>>
+    move job: StreamJob
 ) needs { btest.shim.Shim, std.sys.Net } {
-    let cfd = std.os.from_raw(raw_cfd)
+    let StreamJob { cfd, dsn: dsn_raw, autocommit } = move job
     defer std.sys.Net.close_quiet(move cfd)
 
-    let dsn_raw = pending_dsns.with { mut m => m.remove(seq) ?? "" }
     let dsn = match btest.pg.parse_pg_dsn(dsn_raw) {
         .Ok(d) => d,
         .Err(msg) => {
@@ -675,9 +682,10 @@ pub fn serve_pg_bridge(
         }
     }
 
-    let pending_dsns = std.sync.Mutex.new(Map.new<u64, str>())
-    defer { let _ = std.sync.Mutex.into_inner(move pending_dsns) }
-    let stream_seq: u64 = 0
+    let stream_ch = std.sync.Channel.new<StreamJob>(0)
+    defer {
+        std.sync.Channel.close_drain(move stream_ch) { move job => close_stream_job(move job) }
+    }
 
     scope {
         let stream_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
@@ -717,15 +725,18 @@ pub fn serve_pg_bridge(
             // Concurrent persistent stream connection when NOT in outer tx_rollback mode:
             // eliminates deadlocks on multi-connection row/advisory lock tests!
             if req.op == "connect" && !active_tx_rollback {
-                let raw_cfd = std.os.into_raw(move cfd)
-                let ac = req.autocommit
-                stream_seq += 1
-                let my_seq = stream_seq
-                pending_dsns.with { mut m => m.insert(my_seq, req.dsn.clone()) }
-                let st = fork {
-                    serve_stream_conn(raw_cfd, my_seq, ac, pending_dsns)
+                match stream_ch.send(StreamJob { cfd: move cfd, dsn: req.dsn.clone(), autocommit: req.autocommit }) {
+                    .Ok(()) => {
+                        let st = fork {
+                            if (try stream_ch.recv()) is .Ok(job) {
+                                serve_stream_conn(move job)
+                            }
+                        }
+                        stream_tasks.push(move st)
+                    }
+                    .Err(.Closed { item }) => close_stream_job(move item),
+                    .Err(.Full { item }) => close_stream_job(move item),
                 }
-                stream_tasks.push(move st)
                 continue
             }
 
@@ -804,15 +815,18 @@ pub fn serve_pg_bridge(
                 if !same_server {
                     // Different host/port (e.g. unreachable port test or custom fake PG server):
                     // never touches worker DB, so connect directly without triggering clone fallback!
-                    let raw_cfd = std.os.into_raw(move cfd)
-                    let ac = req.autocommit
-                    stream_seq += 1
-                    let my_seq = stream_seq
-                    pending_dsns.with { mut m => m.insert(my_seq, req.dsn.clone()) }
-                    let st = fork {
-                        serve_stream_conn(raw_cfd, my_seq, ac, pending_dsns)
+                    match stream_ch.send(StreamJob { cfd: move cfd, dsn: req.dsn.clone(), autocommit: req.autocommit }) {
+                        .Ok(()) => {
+                            let st = fork {
+                                if (try stream_ch.recv()) is .Ok(job) {
+                                    serve_stream_conn(move job)
+                                }
+                            }
+                            stream_tasks.push(move st)
+                        }
+                        .Err(.Closed { item }) => close_stream_job(move item),
+                        .Err(.Full { item }) => close_stream_job(move item),
                     }
-                    stream_tasks.push(move st)
                     continue
                 }
                 let matches_worker = match worker_dsn_parsed {
