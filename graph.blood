@@ -36,6 +36,7 @@ pub struct DepGraph {
     pub runtime_inputs_hash: u64
     pub runtime_inputs_sha256: str
     pub sources_sha256: str
+    pub skip_dir: str = ""
     // False when linked directories hold more files than `LINK_BUDGET`. Such a graph proves nothing.
     pub complete: bool = true
 }
@@ -76,6 +77,76 @@ fn should_skip_dir(name: str) -> bool {
         || name == "dist"
         || name == "build"
         || name.starts_with(".")
+        || name.starts_with("bpython-shims-")
+        || name.starts_with("bpython-bin-")
+        || name.starts_with("cpython-pytest-")
+}
+
+fn strip_trailing_slashes(p: str) -> str {
+    let out = p.clone()
+    while out.len() > 1u64 && out.ends_with("/") {
+        out = out[0u64..(out.len() - 1u64)].clone()
+    }
+    out
+}
+
+fn normalize_lexical_abs(abs: str) -> str {
+    let segs: Vec<str> = []
+    for part in abs.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." {
+            if !segs.is_empty() {
+                let _ = segs.pop() catch { std.NotFound { .. } => continue }
+            }
+            continue
+        }
+        segs.push(part.clone())
+    }
+    if segs.is_empty() { "/" } else { "/${std.text.join(segs, "/")}" }
+}
+
+fn resolve_maybe_missing(path: str) -> str needs { std.sys.Fs } {
+    if (try std.sys.Fs.resolve(path)) is .Ok(r) { return strip_trailing_slashes(r) }
+    let raw_abs = if path.starts_with("/") {
+        path.clone()
+    } else {
+        let cwd = std.sys.Fs.resolve(".") ?? "."
+        std.path.join(cwd, path)
+    }
+    let clean = normalize_lexical_abs(raw_abs)
+    let tail: Vec<str> = []
+    let cur = clean.clone()
+    while cur.len() > 1u64 {
+        if (try std.sys.Fs.resolve(cur)) is .Ok(base) {
+            let out = strip_trailing_slashes(base)
+            let i = tail.len()
+            while i > 0u64 {
+                i -= 1u64
+                out = std.path.join(out, tail[i])
+            }
+            return strip_trailing_slashes(out)
+        }
+        let name = std.path.file_name(cur) ?? ""
+        let parent = std.path.parent(cur) ?? ""
+        if name.is_empty() || parent.is_empty() || parent == cur { break }
+        tail.push(name)
+        cur = parent
+    }
+    clean
+}
+
+/// If `dir` lies strictly inside `repo`, returns its clean repo-relative path (e.g. `"cache"`).
+/// Otherwise returns `""` (including when `dir` is outside `repo` or equals `repo`).
+pub fn repo_relative_skip_dir(repo: str, dir: str) -> str needs { std.sys.Fs } {
+    if repo.is_empty() || dir.is_empty() { return "" }
+    let repo_abs = resolve_maybe_missing(repo)
+    let dir_abs = resolve_maybe_missing(dir)
+    if repo_abs.is_empty() || dir_abs.is_empty() { return "" }
+    let prefix = if repo_abs == "/" { "/" } else { "$repo_abs/" }
+    if !dir_abs.starts_with(prefix) { return "" }
+    let rel = dir_abs[prefix.len()..dir_abs.len()].clone()
+    while rel.starts_with("/") { rel = rel[1u64..rel.len()].clone() }
+    strip_trailing_slashes(rel)
 }
 
 pub fn is_env_file(name: str) -> bool {
@@ -140,6 +211,7 @@ pub fn is_runtime_input_file(rel: str, name: str) -> bool {
 struct LinkWalk {
     trail: Vec<str> = []
     left: u64 = LINK_BUDGET
+    skip_dir: str = ""
 }
 
 /// The content of a regular file, also through a link. A link never opens a secret file.
@@ -173,6 +245,7 @@ fn collect_repo_files(
         let kind = if e.kind == .Symlink { btest.discover.path_kind(std.path.join(repo, rel)) } else { e.kind }
         if kind == .Dir {
             if should_skip_dir(e.name) { continue }
+            if !links.skip_dir.is_empty() && rel == links.skip_dir { continue }
             if e.kind != .Symlink {
                 collect_repo_files(repo, rel, depth + 1, mut links, mut out_py, mut out_rt)?
                 continue
@@ -311,6 +384,10 @@ pub fn build_dep_graph(repo: str) -> DepGraph needs { std.sys.Fs, std.tasks.Task
     build_selected_graph(repo, [])?
 }
 
+pub fn build_dep_graph_excluding(repo: str, skip_dir: str) -> DepGraph needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    build_selected_graph_excluding(repo, [], skip_dir)?
+}
+
 // Include fixtures from the repository root through the test's own directory.
 fn fixture_paths(path: str) -> Vec<str> {
     let paths: Vec<str> = ["conftest.py"]
@@ -393,9 +470,13 @@ fn import_candidates(imp: str) -> Vec<str> {
 }
 
 pub fn build_selected_graph(repo: str, roots: Vec<str>) -> DepGraph needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    build_selected_graph_excluding(repo, roots, "")?
+}
+
+pub fn build_selected_graph_excluding(repo: str, roots: Vec<str>, skip_dir: str) -> DepGraph needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     let rels: Vec<str> = []
     let rt_rels: Vec<str> = []
-    let links = LinkWalk {}
+    let links = LinkWalk { skip_dir: skip_dir.clone() }
     collect_repo_files(repo, "", 0, mut links, mut rels, mut rt_rels)?
     rels.sort()
     rt_rels.sort()
@@ -521,6 +602,7 @@ pub fn build_selected_graph(repo: str, roots: Vec<str>) -> DepGraph needs { std.
         runtime_inputs_hash: rt_hash,
         runtime_inputs_sha256: rt_sha256,
         sources_sha256: std.enc.hex_32(sources.finish()),
+        skip_dir: skip_dir.clone(),
         complete: links.left > 0,
     }
 }

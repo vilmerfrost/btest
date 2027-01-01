@@ -269,6 +269,7 @@ pub fn run_session(repo: str, items: Vec<Item>, pg_url: str, no_conftest: bool) 
     let w_txt: Option<str> = if want_witness { try std.sys.Fs.read_text(witness_tmp) } else { .None }
     if w_txt.is_some() { std.sys.Fs.remove(witness_tmp)? }
     if out.timed_out {
+        clear_staged_witness_outputs(items)?
         let failures: Vec<btest.py_embed.ModuleRunResult> = []
         for i in 0u64..items.len() {
             let it = items[i]
@@ -280,13 +281,17 @@ pub fn run_session(repo: str, items: Vec<Item>, pg_url: str, no_conftest: bool) 
         }
         return failures
     }
-    if w_txt is .Some(raw_w) { distribute_stock_witnesses(items, raw_w) }
+    let normal_exit = out.status == (std.sys.Exit.Code { code: 0 }) || out.status == (std.sys.Exit.Code { code: 1 })
+    let interrupted_exit = out.status == (std.sys.Exit.Code { code: 2 })
+    let crashed_session = !normal_exit && !clean && !interrupted_exit
     let cases = parse_junit(xml ?? "")
     let results = session_results(items, cases)
     let explained = clean
     for r in results { if !r.ok { explained = true } }
-    // pytest exits 5 when it finds no test; any other failure without a red test is an error of the run itself.
-    if !explained || (clean && xml.is_none()) {
+    // pytest exits 5 when it finds no test; any other failure without a red test (or an abnormal
+    // session crash such as INTERNALERROR exit 3 / USAGEERROR exit 4 / signal) is an error of the run itself.
+    let synthetic_error = !explained || crashed_session || (clean && xml.is_none())
+    if synthetic_error {
         for i in 0u64..results.len() {
             results[i].ok = false
             results[i].errors += 1
@@ -294,6 +299,15 @@ pub fn run_session(repo: str, items: Vec<Item>, pg_url: str, no_conftest: bool) 
                 id: "${results[i].module}::stock_pytest", status: "error", duration_us: 0, detail: "${out.stdout}\n${out.stderr}",
             })
         }
+    }
+    if normal_exit && !synthetic_error && xml.is_some() {
+        if w_txt is .Some(raw_w) {
+            distribute_stock_witnesses(items, raw_w)
+        } else {
+            clear_staged_witness_outputs(items)?
+        }
+    } else {
+        clear_staged_witness_outputs(items)?
     }
     results
 }
@@ -322,6 +336,24 @@ const WITNESS_PLUGIN: str = r#"class _WitnessPlugin:
         self._item_chains = {}
         self._failed_scopes = set()
         self._last_popped = []
+        self._session_failed = False
+        self._unconfigured_ok = False
+    def _invalidate(self):
+        self._session_failed = True
+        self._pending.clear()
+        if self._w is not None:
+            self._w.active = False
+            self._w.tests = []
+            self._w._free()
+            if self._w.out_path:
+                try:
+                    os.unlink(self._w.out_path)
+                except OSError:
+                    pass
+    def pytest_internalerror(self, excrepr, excinfo):
+        self._invalidate()
+    def pytest_keyboard_interrupt(self, excinfo):
+        self._invalidate()
     @pytest.hookimpl(tryfirst=True)
     def pytest_runtest_setup(self, item):
         if self._w is not None:
@@ -402,12 +434,41 @@ const WITNESS_PLUGIN: str = r#"class _WitnessPlugin:
                         self._discard_scope(item.listchain())
                     except Exception:
                         self._pending.clear()
+    @pytest.hookimpl(trylast=True)
     def pytest_sessionfinish(self, session, exitstatus):
-        if self._w is not None:
-            if self._failed_scopes:
-                self._discard_scope(self._failed_scopes)
-            self._w.tests = [{"id": k, "calls": v[0], "test_sha256": v[1]} for k, v in self._pending.items()]
-            self._w.flush()
+        if self._w is None:
+            return
+        if self._failed_scopes:
+            self._discard_scope(self._failed_scopes)
+        ses_status = getattr(session, "exitstatus", None)
+        try:
+            es_int = int(exitstatus)
+        except Exception:
+            es_int = 3
+        try:
+            ss_int = int(ses_status) if ses_status is not None else None
+        except Exception:
+            ss_int = 3
+        if es_int not in (0, 1) or (ss_int is not None and ss_int not in (0, 1)):
+            self._invalidate()
+    @pytest.hookimpl(trylast=True)
+    def pytest_unconfigure(self, config):
+        if not self._session_failed:
+            self._unconfigured_ok = True
+    def _finish(self, rc):
+        if self._w is None:
+            return
+        try:
+            rc_int = int(rc)
+        except Exception:
+            rc_int = 3
+        if rc_int not in (0, 1) or self._session_failed or not self._unconfigured_ok:
+            self._invalidate()
+            return
+        if self._failed_scopes:
+            self._discard_scope(self._failed_scopes)
+        self._w.tests = [{"id": k, "calls": v[0], "test_sha256": v[1]} for k, v in self._pending.items()]
+        self._w.flush()
 "#
 
 fn single_witness_driver() -> str {
@@ -420,7 +481,7 @@ if not hasattr(pytest, "main"):
     runpy.run_module("pytest", run_name="__main__")
     sys.exit(0)
 "#
-    let tail = "sys.exit(pytest.main(sys.argv[1:], plugins=[_WitnessPlugin()]))\n"
+    let tail = "_wp = _WitnessPlugin()\ntry:\n    _rc = pytest.main(sys.argv[1:], plugins=[_wp])\nexcept BaseException:\n    _wp._invalidate()\n    raise\n_wp._finish(_rc)\nsys.exit(_rc)\n"
     "${btest.witness.PY_WITNESS_HELPER}\n$head${WITNESS_PLUGIN}$tail"
 }
 
@@ -440,8 +501,16 @@ class Boundaries:
             self.path = path
             os.write(control, (json.dumps(path) + "\n").encode())
 "#
-    let tail = "sys.exit(pytest.main(sys.argv[1:], plugins=[Boundaries(), _WitnessPlugin()]))\n"
+    let tail = "_wp = _WitnessPlugin()\ntry:\n    _rc = pytest.main(sys.argv[1:], plugins=[Boundaries(), _wp])\nexcept BaseException:\n    _wp._invalidate()\n    raise\n_wp._finish(_rc)\nsys.exit(_rc)\n"
     "${btest.witness.PY_WITNESS_HELPER}\n$head${WITNESS_PLUGIN}$tail"
+}
+
+fn clear_staged_witness_outputs(items: Vec<Item>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for it in items {
+        if !it.witness_out.is_empty() && std.sys.Fs.exists(it.witness_out)? {
+            std.sys.Fs.remove(it.witness_out)?
+        }
+    }
 }
 
 fn distribute_stock_witnesses(items: Vec<Item>, raw_json: str) needs { std.sys.Fs } {

@@ -126,7 +126,13 @@ def fixture(fixture_function=None, *, scope="function", params=None, autouse=Fal
 
 
 def hookimpl(*args, **kwargs):
+    hw = bool(kwargs.get("hookwrapper", False) or kwargs.get("wrapper", False))
     def deco(fn):
+        if hw:
+            try:
+                fn._btest_hookwrapper = True
+            except Exception:
+                pass
         return fn
     if len(args) == 1 and callable(args[0]) and not kwargs:
         return args[0]
@@ -1146,6 +1152,25 @@ def _load_pytest_config(repo, filepath):
     return [], (None, None), False, set()
 
 
+class _HookOutcome:
+    def __init__(self, result=None):
+        self._result = result
+
+    def get_result(self):
+        return self._result
+
+    def force_result(self, result):
+        self._result = result
+
+
+_SESSION_HOOKS = (
+    "pytest_configure",
+    "pytest_sessionstart",
+    "pytest_sessionfinish",
+    "pytest_unconfigure",
+)
+
+
 class _PytestModuleRunner:
     def __init__(self, repo, filepath, mod_name, pg_url, no_conftest, tx_rollback, session_state=None, strict_markers_cli=False, strict_cli=False, witness=None):
         self.repo = repo
@@ -1156,6 +1181,7 @@ class _PytestModuleRunner:
         self.tx_rollback = tx_rollback
         self.session_state = session_state
         self.witness = witness
+        self.session_hook_failed = False
         if session_state is not None:
             self.config = session_state["config"]
             self.session = session_state["session"]
@@ -1309,6 +1335,11 @@ class _PytestModuleRunner:
                             if _can_fall_back:
                                 raise _HarnessFallbackNeeded(f"conftest defines {hook}")
                             raise RuntimeError(f"conftest defines unsupported hook {hook!r} (requires pytest)")
+                    if _can_fall_back:
+                        for hook in _SESSION_HOOKS:
+                            hobj = inspect.getattr_static(mod, hook, None)
+                            if hobj is not None and (getattr(hobj, "_btest_hookwrapper", False) or inspect.isgeneratorfunction(hobj)):
+                                raise _HarnessFallbackNeeded(f"conftest defines hookwrapper {hook}")
                     if mod_key != "conftest" and "conftest" not in sys.modules:
                         sys.modules["conftest"] = mod
                     if self.session_state is not None:
@@ -1334,6 +1365,9 @@ class _PytestModuleRunner:
         if es is not None and es != 0:
             if _can_fall_back:
                 raise _HarnessFallbackNeeded(f"conftest {hook_name} set session.exitstatus={es}")
+            self.session_hook_failed = True
+            if self.session_state is not None:
+                self.session_state["hook_failed"] = True
             self.teardown_errors.append({
                 "id": f"{self.filepath}::{hook_name}",
                 "status": "error",
@@ -1363,8 +1397,23 @@ class _PytestModuleRunner:
             hook = getattr(mod, name, None)
             if callable(hook):
                 try:
-                    hook(**{p: have[p] for p in inspect.signature(hook).parameters})
+                    ret = hook(**{p: have[p] for p in inspect.signature(hook).parameters})
+                    if inspect.isgenerator(ret):
+                        try:
+                            next(ret)
+                        except StopIteration:
+                            pass
+                        else:
+                            try:
+                                ret.send(_HookOutcome(None))
+                            except StopIteration:
+                                pass
+                            else:
+                                raise RuntimeError(f"hookwrapper {name} yielded more than once")
                 except BaseException:
+                    self.session_hook_failed = True
+                    if self.session_state is not None:
+                        self.session_state["hook_failed"] = True
                     self.teardown_errors.append({"id": f"{self.filepath}::{name}", "status": "error",
                                                  "duration_us": 0, "detail": traceback.format_exc()})
 
@@ -2197,7 +2246,7 @@ def _run_pytest_full(req, mod_name, session_state=None, witness=None):
                         "detail": f"conftest pytest_sessionfinish set session.exitstatus={es}",
                     })
             runner.run_hook("pytest_unconfigure", config=runner.config)
-            if witness is not None and (len(runner.teardown_errors) > ses_td_before or (es is not None and es != 0)):
+            if witness is not None and (len(runner.teardown_errors) > ses_td_before or runner.session_hook_failed or (es is not None and es != 0)):
                 witness.tests.clear()
             runner.tmp_factory.cleanup()
         tests_out.extend(runner.teardown_errors)
@@ -2259,6 +2308,7 @@ def handle_ordered_session(reqs, out_stream=None):
         "conftest_mods": [],
         "plugins": {},
         "mods": {},
+        "hook_failed": False,
     }
     any_failed = False
     orig_out = sys.stdout
@@ -2303,7 +2353,7 @@ def handle_ordered_session(reqs, out_stream=None):
                 sys.stdout = orig_out
                 sys.stderr = orig_err
             tests_out.extend(td_errs)
-            if td_errs:
+            if td_errs or session_state.get("hook_failed", False):
                 for sw in session_witnesses:
                     sw.tests.clear()
             for sw in session_witnesses:

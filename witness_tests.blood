@@ -1780,3 +1780,205 @@ class GoodCls(unittest.TestCase):
         }
     }
 }
+
+test "Cold Stress #11 P0: failing pytest_sessionfinish hookwrapper and pytest_unconfigure write zero witnesses while mixed pass/fail preserves passing witness" {
+    provide { std.sys.Host, btest.shim.Shim, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("btest-wit-cs11-p0-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let hook_cases: Vec<(str, str)> = [
+            ("sessionfinish_wrapper", "import pytest\n@pytest.hookimpl(hookwrapper=True)\ndef pytest_sessionfinish(session, exitstatus):\n    yield\n    raise RuntimeError(\"SESSION_TEARDOWN_FAILED\")\n"),
+            ("unconfigure", "def pytest_unconfigure(config):\n    raise RuntimeError(\"UNCONFIGURE_FAILED\")\n"),
+        ]
+
+        // 1. Verify both P0 session-hook failure variants across embed (default + stock pytest when present),
+        //    bpython (when present), ordered stock pytest, and native bpy fallback.
+        for (cname, hook_src) in hook_cases {
+            let repo = std.path.join(tmp.path(), "repo-$cname")
+            std.sys.Fs.make_dir_all(std.path.join(repo, "tests"))?
+            std.sys.write_text(std.path.join(repo, "app.py"), "def target():\n    return 42\n")?
+            std.sys.write_text(std.path.join(repo, "tests/test_one.py"), "from app import target\n\ndef test_one():\n    assert target() == 42\n")?
+            std.sys.write_text(std.path.join(repo, "tests/test_two.py"), "from app import target\n\ndef test_two():\n    assert target() == 42\n")?
+            std.sys.write_text(std.path.join(repo, "conftest.py"), hook_src)?
+
+            // Native bpy must fall back and stage zero witnesses.
+            let bpy_stage = std.path.join(tmp.path(), "bpy-$cname.json")
+            let bpy_out = btest.bpy.run_pytest_file_bpy(btest.bpy.PytestFileRequest {
+                repo: repo.clone(),
+                module_name: "tests/test_one",
+                rel_path: "tests/test_one.py",
+                cache_key: "",
+                invalidated_by: [],
+                pg_url: "",
+                witness_out: bpy_stage.clone(),
+            })
+            assert bpy_out is btest.bpy.BpyModuleOutcome.Fallback(_)
+            assert !std.sys.Fs.exists(bpy_stage)?
+
+            // Default embed runner
+            let c_emb = std.path.join(repo, ".cache-emb")
+            let rc_emb = run_witness_cmd(["pytest", "tests/test_one.py", "--engine", "embed", "--repo", repo.clone(), "--cache-dir", c_emb.clone(), "--compact"], true)?
+            assert rc_emb == 1
+            let db_emb = btest.witness.witness_db_path(repo, c_emb)
+            if std.sys.Fs.exists(db_emb)? {
+                assert query_witness_rows(db_emb)?.is_empty()
+            }
+
+            // Real stock pytest 3.12+ (both single and ordered --in-order) when available
+            if find_pytest_py312_plus() is .Some(py_pt) {
+                let c_pt = std.path.join(repo, ".cache-pt")
+                let env_snap = std.sys.EnvMap.set(std.sys.Env.snapshot(), "BTEST_PYTHON", py_pt)?
+                let rc_pt = provide { std.sys.Env.Fixed(move env_snap) } {
+                    run_witness_cmd(["pytest", "tests/test_one.py", "--engine", "embed", "--repo", repo.clone(), "--cache-dir", c_pt.clone(), "--compact"], true)?
+                }
+                assert rc_pt == 1
+                let db_pt = btest.witness.witness_db_path(repo, c_pt)
+                if std.sys.Fs.exists(db_pt)? {
+                    assert query_witness_rows(db_pt)?.is_empty()
+                }
+
+                let c_ord = std.path.join(repo, ".cache-ord")
+                let env_snap2 = std.sys.EnvMap.set(std.sys.Env.snapshot(), "BTEST_PYTHON", py_pt)?
+                let rc_ord = provide { std.sys.Env.Fixed(move env_snap2) } {
+                    run_witness_cmd(["pytest", "tests/test_one.py", "tests/test_two.py", "--in-order", "--engine", "embed", "--repo", repo.clone(), "--cache-dir", c_ord.clone(), "--compact"], true)?
+                }
+                assert rc_ord == 1
+                let db_ord = btest.witness.witness_db_path(repo, c_ord)
+                if std.sys.Fs.exists(db_ord)? {
+                    assert query_witness_rows(db_ord)?.is_empty()
+                }
+            }
+
+            // bpython engine when available
+            if btest.engine.discover_bpython_bin("") is .Some(_) {
+                let c_bp = std.path.join(repo, ".cache-bp")
+                let rc_bp = run_witness_cmd(["pytest", "tests/test_one.py", "--engine", "bpython", "--repo", repo.clone(), "--cache-dir", c_bp.clone(), "--compact"], true)?
+                assert rc_bp == 1
+                let db_bp = btest.witness.witness_db_path(repo, c_bp)
+                if std.sys.Fs.exists(db_bp)? {
+                    assert query_witness_rows(db_bp)?.is_empty()
+                }
+            }
+        }
+
+        // 2. Ordinary mixed pass/fail control (no hook error): exit 1, test_pass STILL publishes witness!
+        let repo_mix = std.path.join(tmp.path(), "repo-mix")
+        std.sys.Fs.make_dir_all(std.path.join(repo_mix, "tests"))?
+        std.sys.write_text(std.path.join(repo_mix, "app.py"), "def target_pass():\n    return 42\n\ndef target_fail():\n    return 99\n")?
+        std.sys.write_text(std.path.join(repo_mix, "tests/test_mix.py"), """
+from app import target_pass, target_fail
+
+def test_pass():
+    assert target_pass() == 42
+
+def test_fail():
+    assert target_fail() == 0
+""")?
+
+        let c_mix = std.path.join(repo_mix, ".cache-mix")
+        let rc_mix = run_witness_cmd(["pytest", "tests/test_mix.py", "--engine", "embed", "--repo", repo_mix.clone(), "--cache-dir", c_mix.clone(), "--compact"], true)?
+        assert rc_mix == 1
+        let db_mix = btest.witness.witness_db_path(repo_mix, c_mix)
+        assert std.sys.Fs.exists(db_mix)?
+        let rows_mix = query_witness_rows(db_mix)?
+        assert rows_mix.len() == 1
+        assert rows_mix[0][1] == "app.py" && rows_mix[0][2] == "target_pass" && rows_mix[0][6] == "tests/test_mix.py::test_pass"
+
+        if find_pytest_py312_plus() is .Some(py_pt) {
+            let c_mix_pt = std.path.join(repo_mix, ".cache-mix-pt")
+            let env_snap = std.sys.EnvMap.set(std.sys.Env.snapshot(), "BTEST_PYTHON", py_pt)?
+            let rc_mix_pt = provide { std.sys.Env.Fixed(move env_snap) } {
+                run_witness_cmd(["pytest", "tests/test_mix.py", "--engine", "embed", "--repo", repo_mix.clone(), "--cache-dir", c_mix_pt.clone(), "--compact"], true)?
+            }
+            assert rc_mix_pt == 1
+            let db_mix_pt = btest.witness.witness_db_path(repo_mix, c_mix_pt)
+            assert std.sys.Fs.exists(db_mix_pt)?
+            let rows_mix_pt = query_witness_rows(db_mix_pt)?
+            assert rows_mix_pt.len() == 1
+            assert rows_mix_pt[0][1] == "app.py" && rows_mix_pt[0][2] == "target_pass" && rows_mix_pt[0][8] == "pytest"
+        }
+
+        // 3. Direct defense-in-depth check on `publish_batch`: refuse unit with synthetic `::stock_pytest` error.
+        let stage_path = std.path.join(tmp.path(), "synthetic-stage.json")
+        let app_sha = btest.witness.content_hash_32(std.path.join(repo_mix, "app.py")) ?? ""
+        let test_sha = btest.witness.content_hash_32(std.path.join(repo_mix, "tests/test_mix.py")) ?? ""
+        btest.witness.write_stage_file(stage_path, "pytest", [
+            btest.witness.TestWitness {
+                id: "tests/test_mix.py::test_pass",
+                calls: [[std.path.join(repo_mix, "app.py"), "target_pass", "1", app_sha.clone()]],
+                test_sha256: test_sha.clone(),
+            },
+        ])
+        let c_def = std.path.join(tmp.path(), "cache-def")
+        std.sys.Fs.make_dir_all(c_def)?
+        let res_err = btest.py_embed.ModuleRunResult {
+            module: "tests/test_mix.py", ok: false, passed: 1, failed: 0, errors: 1, skipped: 0, duration_us: 1,
+            path_mutated: false, sigaction_leaked: false, vexec_inproc: 0, vexec_real: 1,
+            vexec_python_real: 1, vexec_sandbox_pool_hits: 0, cached_pass: false,
+            cache_key: "", invalidated_by: [],
+            tests: [
+                btest.py_embed.TestCaseOutcome { id: "tests/test_mix.py::test_pass", status: "pass", duration_us: 1, detail: "" },
+                btest.py_embed.TestCaseOutcome { id: "tests/test_mix.py::stock_pytest", status: "error", duration_us: 0, detail: "UNCONFIGURE_FAILED" },
+            ],
+        }
+        btest.witness.publish_batch(repo_mix, c_def, [btest.witness.PublishUnit {
+            test_path: "tests/test_mix.py", witness_out: stage_path, full_file_run: true, fallback_engine: "pytest", result: res_err,
+        }])
+        let db_def = btest.witness.witness_db_path(repo_mix, c_def)
+        if std.sys.Fs.exists(db_def)? {
+            assert query_witness_rows(db_def)?.is_empty()
+        }
+    }
+}
+
+test "Cold Stress #11 P2: visible in-repo --cache-dir cache emits passing bpython witnesses identically to .cache" {
+    provide { std.sys.Host, btest.shim.Shim, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("btest-wit-cs11-p2-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        std.sys.Fs.make_dir_all(std.path.join(repo, "tests"))?
+        std.sys.write_text(std.path.join(repo, "app.py"), "def target():\n    return 42\n")?
+        std.sys.write_text(std.path.join(repo, "tests/test_one.py"), "from app import target\n\ndef test_one():\n    assert target() == 42\n")?
+
+        // Verify repo_relative_skip_dir handles non-existent, existing, nested, equal, and outside paths.
+        assert btest.graph.repo_relative_skip_dir(repo, std.path.join(repo, "cache")) == "cache"
+        assert btest.graph.repo_relative_skip_dir(repo, std.path.join(repo, "sub/cache")) == "sub/cache"
+        assert btest.graph.repo_relative_skip_dir(repo, repo).is_empty()
+        assert btest.graph.repo_relative_skip_dir(repo, std.path.join(tmp.path(), "external-cache")).is_empty()
+
+        // Verify DepGraph excluding visible in-repo cache dir stays identical before & after shim materialization.
+        let skip = btest.graph.repo_relative_skip_dir(repo, std.path.join(repo, "cache"))
+        let g_before = btest.graph.build_dep_graph_excluding(repo, skip)?
+        std.sys.Fs.make_dir_all(std.path.join(repo, "cache/bpython-shims-abc123"))?
+        std.sys.write_text(std.path.join(repo, "cache/bpython-shims-abc123/_btest_harness.py"), "x = 1\n")?
+        let g_after = btest.graph.build_dep_graph_excluding(repo, skip)?
+        assert g_after.sources_sha256 == g_before.sources_sha256
+        assert g_after.runtime_inputs_sha256 == g_before.runtime_inputs_sha256
+        // Even default build_dep_graph skips bpython-shims-* directories!
+        let g_plain = btest.graph.build_dep_graph(repo)?
+        assert g_plain.sources_sha256 == g_before.sources_sha256
+
+        // End-to-end with bpython on fresh non-git repo using both `.cache` and visible `cache`!
+        if btest.engine.discover_bpython_bin("") is .Some(_) {
+            let repo2 = std.path.join(tmp.path(), "repo-bp")
+            std.sys.Fs.make_dir_all(std.path.join(repo2, "tests"))?
+            std.sys.write_text(std.path.join(repo2, "app.py"), "def target():\n    return 42\n")?
+            std.sys.write_text(std.path.join(repo2, "tests/test_one.py"), "from app import target\n\ndef test_one():\n    assert target() == 42\n")?
+
+            for cname in [".cache", "cache"] {
+                let cdir = std.path.join(repo2, cname)
+                let rc = run_witness_cmd(["pytest", "tests/test_one.py", "--engine", "bpython", "--repo", repo2.clone(), "--cache-dir", cdir.clone(), "--compact"], true)?
+                assert rc == 0
+                let db_path = btest.witness.witness_db_path(repo2, cdir)
+                assert std.sys.Fs.exists(db_path)?
+                let rows = query_witness_rows(db_path)?
+                assert rows.len() == 1
+                assert rows[0][1] == "app.py"
+                assert rows[0][2] == "target"
+                assert rows[0][3] == "1"
+                assert rows[0][6] == "tests/test_one.py::test_one"
+                assert rows[0][8] == "bpython"
+            }
+        }
+    }
+}
