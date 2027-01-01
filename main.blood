@@ -388,8 +388,22 @@ fn cmd_worker(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sy
         return 1
     }
 
-    let pool = btest.cow_fixture.FixturePool.create()?
-    defer btest.cow_fixture.FixturePool.close(move pool)
+    let ext_pool = find_flag(args, "--cow-pool") ?? ""
+    let owned_pool: Vec<btest.cow_fixture.FixturePool> = []
+    let own_pool_path = ""
+    defer {
+        std.Vec.drain_with(move owned_pool) { move fp => btest.cow_fixture.FixturePool.close(move fp) }
+        if !own_pool_path.is_empty() {
+            btest.shim.Shim.scratch_guard(std.bytes.of_str(own_pool_path).view_of(), 0)
+        }
+    }
+    if ext_pool.is_empty() {
+        let p = btest.cow_fixture.FixturePool.create()?
+        own_pool_path = p.path()
+        btest.shim.Shim.scratch_guard(std.bytes.of_str(own_pool_path).view_of(), 1)
+        owned_pool.push(move p)
+    }
+    let ext_lease: u64 = 0
 
     let in_buf = std.bytes.Bytes.new()
     loop {
@@ -407,7 +421,12 @@ fn cmd_worker(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sy
             }
         }
         if req.version != 1 { return 2 }
-        let cow_dir = pool.lease_home(req.module)?
+        let cow_dir = if !ext_pool.is_empty() {
+            ext_lease += 1
+            btest.cow_fixture.lease_home_in(ext_pool, ext_lease, req.module)?
+        } else {
+            owned_pool[0].lease_home(req.module)?
+        }
         let home_dir = if isolate_home { cow_dir.clone() } else { "" }
         let target = btest.py_embed.RunTarget {
             repo: repo.clone(),
@@ -875,8 +894,13 @@ priv fn spawn_worker_child(
     host: btest.py_embed.PythonHostInfo,
     repo: str,
     opts: WorkerOpts,
+    cow_pool: str,
 ) -> std.sys.IoChild needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
     let w_args: Vec<str> = [self_exe.clone(), "_worker", "--repo", repo.clone(), "--worker-lib", host.lib_path.clone(), "--worker-exe", host.exe_path.clone()]
+    if !cow_pool.is_empty() {
+        w_args.push("--cow-pool")
+        w_args.push(cow_pool.clone())
+    }
     if std.sys.Env.var("BTEST_PYTHON") is .Some(py) && !py.is_empty() {
         w_args.push("--python")
         w_args.push(py)
@@ -906,9 +930,16 @@ priv fn run_parallel_worker_task(
     let crashed_uidxs: Vec<u64> = []
     let max_rss: u64 = 0
     let total = order.len()
+    let cow_pool = btest.cow_fixture.FixturePool.create()?
+    let cow_pool_path = cow_pool.path()
+    btest.shim.Shim.scratch_guard(std.bytes.of_str(cow_pool_path).view_of(), 1)
+    defer {
+        btest.cow_fixture.FixturePool.close(move cow_pool)
+        btest.shim.Shim.scratch_guard(std.bytes.of_str(cow_pool_path).view_of(), 0)
+    }
 
     loop {
-        let child = spawn_worker_child(self_exe, host, repo, opts)?
+        let child = spawn_worker_child(self_exe, host, repo, opts, cow_pool_path)?
         let w_pgid = child.pid().to_i32()
         btest.shim.Shim.pgid_guard(w_pgid, 1)
         let out_buf = std.bytes.Bytes.new()
@@ -3786,6 +3817,33 @@ fn cmd_doctor(args: Vec<str>) -> u8 needs { btest.shim.Shim, std.sys.Env, std.sy
     btest.e2b.run_doctor_e2b(cache_dir, as_json)?
 }
 
+fn cmd_weed(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let repo = find_flag(args, "--repo") ?? "."
+    let slow_ms = parse_u64_default(find_flag(args, "--slow-ms") ?? "", 2000)
+    let timings_paths = find_flags(args, "--timings")
+    let as_json = has_flag(args, "--json")
+    let fail_on_findings = has_flag(args, "--fail-on-findings")
+    let cache_dir = if has_flag(args, "--no-cache") {
+        ""
+    } else {
+        find_flag(args, "--cache-dir") ?? std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "btest-cache")
+    }
+    let report = match btest.weed.scan_repo(btest.weed.WeedOptions { repo, slow_ms, timings_paths, cache_dir }) {
+        .Ok(r) => r,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            return 2
+        }
+    }
+    if as_json {
+        let out = std.json.encode(report)
+        std.sys.Stdio.write_out("$out\n")?
+    } else {
+        std.sys.Stdio.write_out(btest.weed.format_text(report))?
+    }
+    if fail_on_findings && !report.findings.is_empty() { 1 } else { 0 }
+}
+
 fn cmd_cache(args: Vec<str>) -> u8 needs { std.sys.Clock, btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     if args.len() < 2 {
         std.sys.Stdio.eprintln("btest cache: expected subcommand (pack | unpack | merge)")
@@ -3994,6 +4052,7 @@ struct PytestWorkerCfg {
     requested_engine: btest.engine.EngineKind
     no_conftest: bool
     strict_markers: bool = false
+    strict_cli: bool = false
     pg_pool_flag: bool
     tx_rollback: bool
     pg_dsn: str
@@ -4585,6 +4644,7 @@ priv fn pytest_run_unit_isolated(
             pg_url: active_pg_url.clone(),
             no_conftest: cfg.no_conftest,
             strict_markers: cfg.strict_markers,
+            strict_cli: cfg.strict_cli,
             worker_tag: "gw_$suffix",
         }) })
         match outcome {
@@ -4662,6 +4722,7 @@ priv fn pytest_worker_loop(
                     pg_url: worker_dsn.clone(),
                     no_conftest: cfg.no_conftest,
                     strict_markers: cfg.strict_markers,
+                    strict_cli: cfg.strict_cli,
                     worker_tag: "gw$worker_idx",
                 }
             ) })
@@ -4818,6 +4879,7 @@ priv fn execute_pytest_bpython_pool(
             jobs: job.n_workers,
             no_conftest: job.no_conftest,
             strict_markers: job.strict_markers,
+            strict_cli: job.strict_cli,
             pg_pool_flag: job.pg.pool_flag,
             tx_rollback: job.pg.tx_rollback,
             pg_dsn: job.pg_dsn.clone(),
@@ -4920,6 +4982,7 @@ struct PytestJob {
     strict_blood: bool
     no_conftest: bool
     strict_markers: bool = false
+    strict_cli: bool = false
     n_workers: u64
     progress: str
     confirm_red: bool
@@ -4976,6 +5039,7 @@ fn execute_pytest_items(
             requested_engine: job.requested_engine,
             no_conftest: job.no_conftest,
             strict_markers: job.strict_markers,
+            strict_cli: job.strict_cli,
             pg_pool_flag: job.pg.pool_flag,
             tx_rollback: job.pg.tx_rollback,
             pg_dsn: job.pg_dsn.clone(),
@@ -5116,8 +5180,9 @@ priv fn execute_pytest_units(
     if requested_engine == btest.engine.EngineKind.Bpython || requested_engine == btest.engine.EngineKind.Auto {
         env_contract.push("|bpython=${btest.engine.bpython_cache_identity(bpython_bin_opt)}")
     }
-    let strict_markers = has_flag(extra.args, "--strict-markers") || has_flag(extra.args, "--strict")
-    env_contract.push("|noconf=$no_conftest|smark=$strict_markers|pg=$dsn_hash|pool=${pg.pool_flag}|tx=${pg.tx_rollback}|strict=${extra.strict_blood}")
+    let strict_cli = has_flag(extra.args, "--strict")
+    let strict_markers = has_flag(extra.args, "--strict-markers") || strict_cli
+    env_contract.push("|noconf=$no_conftest|smark=$strict_markers|scli=$strict_cli|pg=$dsn_hash|pool=${pg.pool_flag}|tx=${pg.tx_rollback}|strict=${extra.strict_blood}")
 
     let use_cache = !has_flag(extra.args, "--plan") && !ordered && !select.active() && !no_cache && !verify_parity && !change.fallback_full && time_scale <= 1
     if (use_cache || use_bpython) && !prepare_cache_dir(cache_dir) { return 1 }
@@ -5186,6 +5251,7 @@ priv fn execute_pytest_units(
             uncached_items.push(btest.stock_pytest.Item {
                 capability, stock_only: label.contains("::") && label.contains("[") && !extra.strict_blood && requested_engine == .Auto && !use_bpython,
                 strict_markers,
+                strict_cli,
                 selection: if label.contains("::") { select.clone() } else { file_selection(select, known_red, repo, rel_path) }, orig_idx: uidx, label: label.clone(), rel_path: rel_path.clone(),
                 cache_key: proof.cache_key, invalidated_by: proof.invalidated_by, deps: proof.deps,
             })
@@ -5245,7 +5311,7 @@ priv fn execute_pytest_units(
         let confirm_bpython_red = requested_engine == btest.engine.EngineKind.Auto && !extra.strict_blood && (extra.confirm_red || has_cpython())
         let job = PytestJob {
             repo: repo.clone(), cache_dir: cache_dir.clone(), pg: pg.clone(), pg_dsn: pg_dsn.clone(), worker_dsns: worker_dsns.clone(),
-            requested_engine, use_bpython, bpython_auto_ok, has_stock_pytest, bpython_bin: bpython_bin_opt ?? "", strict_blood: extra.strict_blood, no_conftest, strict_markers, n_workers,
+            requested_engine, use_bpython, bpython_auto_ok, has_stock_pytest, bpython_bin: bpython_bin_opt ?? "", strict_blood: extra.strict_blood, no_conftest, strict_markers, strict_cli, n_workers,
             progress: extra.progress.clone(), confirm_red: extra.confirm_red, confirm_bpython_red, exitfirst: select.exitfirst, as_json,
         }
         let pool_err = if ordered {
@@ -6318,6 +6384,7 @@ fn measured_cli(move args: Vec<str>, help: Option<str>, out: std.sync.Atomic<u64
         if sub == "diff-runs" { return cmd_diff_runs(args)? }
         if sub == "merge-ledgers" { return cmd_merge_ledgers(args)? }
         if sub == "affected" { return cmd_affected(args)? }
+        if sub == "weed" { return cmd_weed(args)? }
         if sub == "pg" { return cmd_pg(args)? }
         if sub == "graph" {
             return cmd_graph(args)?

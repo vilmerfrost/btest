@@ -1,0 +1,1387 @@
+namespace btest.weed
+
+// Test-suite weeding: fast, high-precision static analysis for low-signal tests
+// across Python (`test_*.py`, `*_test.py`), JS/TS (`*.test.*`, `*.spec.*`), and
+// Blood (`*.blood` `test "..."` blocks), correlated with cache / `--timings`
+// durations to highlight slow low-signal modules.
+
+@derive(std.Json)
+pub struct WeedFinding {
+    pub file: str
+    pub line: u64
+    pub test_name: str
+    pub kind: str
+    pub reason: str
+}
+
+@derive(Copy, std.Json)
+pub struct WeedCounts {
+    pub zero_assertion: u64 = 0
+    pub tautological: u64 = 0
+    pub mock_mirror: u64 = 0
+    pub slow_low_signal: u64 = 0
+}
+
+@derive(std.Json)
+pub struct WeedReport {
+    pub repo: str
+    pub files_scanned: u64
+    pub tests_scanned: u64
+    pub slow_ms_threshold: u64
+    pub counts: WeedCounts
+    pub findings: Vec<WeedFinding>
+}
+
+pub struct WeedOptions {
+    pub repo: str
+    pub slow_ms: u64 = 2000
+    pub timings_paths: Vec<str> = []
+    pub cache_dir: str = ""
+}
+
+@derive(Copy)
+struct FileStats {
+    tests: u64 = 0
+    real_assertions: u64 = 0
+    hygiene_findings: u64 = 0
+}
+
+const SKIP_DIRS: [str; 12] = [
+    ".git", "node_modules", ".venv", "venv", "target", "dist", "build", "__pycache__",
+    ".blood", ".pytest_cache", "vendor", "coverage",
+]
+
+fn is_skip_dir(name: str) -> bool {
+    if name.starts_with(".") { return true }
+    for s in SKIP_DIRS {
+        if name == s { return true }
+    }
+    false
+}
+
+fn is_python_test_name(name: str) -> bool {
+    name.ends_with(".py") && (name.starts_with("test_") || name.ends_with("_test.py"))
+}
+
+fn is_js_ts_test_name(name: str) -> bool {
+    let exts: [str; 8] = [".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs"]
+    for ext in exts {
+        if name.ends_with(ext) && name.len() > ext.len() {
+            let stem = name[0..(name.len() - ext.len())].clone()
+            if stem.ends_with(".test") || stem.ends_with(".spec") { return true }
+            return false
+        }
+    }
+    false
+}
+
+fn file_lang(name: str) -> str {
+    if is_python_test_name(name) { return "python" }
+    if is_js_ts_test_name(name) { return "jsts" }
+    if name.ends_with(".blood") { return "blood" }
+    ""
+}
+
+fn collect_test_files(repo: str, rel_dir: str, depth: u64, mut out: Vec<(str, str)>) needs { std.sys.Fs } {
+    if depth > 12 { return () }
+    let full = if rel_dir.is_empty() { repo.clone() } else { std.path.join(repo, rel_dir) }
+    let entries = std.sys.Fs.list(full) catch { std.sys.IoError { .. } => return () }
+    for e in entries {
+        if e.kind == .Dir {
+            if is_skip_dir(e.name) { continue }
+            let next_rel = if rel_dir.is_empty() { e.name.clone() } else { "$rel_dir/${e.name}" }
+            collect_test_files(repo, next_rel, depth + 1, mut out)
+        } else if e.kind == .File {
+            let lang = file_lang(e.name)
+            if !lang.is_empty() {
+                let rel = if rel_dir.is_empty() { e.name.clone() } else { "$rel_dir/${e.name}" }
+                out.push((rel, lang))
+            }
+        }
+    }
+}
+
+fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+fn is_ident_char(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+fn is_simple_ident(s: str) -> bool {
+    let t = s.trim()
+    if t.is_empty() { return false }
+    if !is_ident_start(t.byte(0)) { return false }
+    for i in 1u64..t.len() {
+        if !is_ident_char(t.byte(i)) { return false }
+    }
+    true
+}
+
+fn is_simple_literal(s: str) -> bool {
+    let t = s.trim()
+    if t.is_empty() { return false }
+    if t == "True" || t == "False" || t == "None" || t == "true" || t == "false" || t == "null" || t == "undefined" {
+        return true
+    }
+    if t.len() >= 2 && ((t.starts_with("\"") && t.ends_with("\"")) || (t.starts_with("'") && t.ends_with("'"))) {
+        let q = t.byte(0)
+        for i in 1u64..(t.len() - 1) {
+            if t.byte(i) == q || t.byte(i) == '\\' { return false }
+        }
+        return true
+    }
+    let idx: u64 = if t.starts_with("-") && t.len() > 1 { 1 } else { 0 }
+    let digits: u64 = 0
+    for i in idx..t.len() {
+        let b = t.byte(i)
+        if b >= '0' && b <= '9' { digits += 1 }
+        else if b != '.' && b != '_' { return false }
+    }
+    digits > 0
+}
+
+/// Checks if `hay` contains `needle` as a standalone word (non-ident before and after).
+fn contains_word(hay: str, needle: str) -> bool {
+    if needle.is_empty() || hay.len() < needle.len() { return false }
+    let pos: u64 = 0
+    while pos + needle.len() <= hay.len() {
+        let found = hay.find_from(needle, pos) catch { std.NotFound { .. } => return false }
+        let left_ok = found == 0 || !is_ident_char(hay.byte(found - 1))
+        let right = found + needle.len()
+        let right_ok = right >= hay.len() || !is_ident_char(hay.byte(right))
+        if left_ok && right_ok { return true }
+        pos = found + 1
+    }
+    false
+}
+
+/// Checks if `hay` contains a call to `<prefix><ident>(` (e.g. `assert_eq(`, `check_ok(`, `verify_state(`).
+fn contains_helper_call(hay: str, prefix: str) -> bool {
+    let pos: u64 = 0
+    while pos < hay.len() {
+        let found = hay.find_from(prefix, pos) catch { std.NotFound { .. } => return false }
+        let left_ok = found == 0 || !is_ident_char(hay.byte(found - 1))
+        if left_ok {
+            let i = found + prefix.len()
+            let id_len: u64 = 0
+            while i < hay.len() && is_ident_char(hay.byte(i)) {
+                i += 1
+                id_len += 1
+            }
+            if id_len > 0 && i < hay.len() && hay.byte(i) == '(' { return true }
+        }
+        pos = found + 1
+    }
+    false
+}
+
+/// Strips a trailing `# ...` comment outside quotes (for Python lines).
+fn strip_py_comment(line: str) -> str {
+    let in_s = false
+    let in_d = false
+    let i: u64 = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == '\\' && (in_s || in_d) { i += 2; continue }
+        if b == '\'' && !in_d { in_s = !in_s }
+        else if b == '"' && !in_s { in_d = !in_d }
+        else if b == '#' && !in_s && !in_d { return line[0..i].clone() }
+        i += 1
+    }
+    line.clone()
+}
+
+/// Strips a trailing `// ...` comment outside quotes (for JS/TS and Blood lines).
+fn strip_slash_comment(line: str) -> str {
+    let in_s = false
+    let in_d = false
+    let in_bt = false
+    let i: u64 = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == '\\' && (in_s || in_d || in_bt) { i += 2; continue }
+        if b == '\'' && !in_d && !in_bt { in_s = !in_s }
+        else if b == '"' && !in_s && !in_bt { in_d = !in_d }
+        else if b == '`' && !in_s && !in_d { in_bt = !in_bt }
+        else if b == '/' && i + 1 < line.len() && line.byte(i + 1) == '/' && !in_s && !in_d && !in_bt {
+            return line[0..i].clone()
+        }
+        i += 1
+    }
+    line.clone()
+}
+
+/// Counts occurrences of `"""` or `'''` on a line (ignoring escaped quotes).
+fn toggle_py_triple(line: str, mut quote: u8) {
+    let i: u64 = 0
+    while i + 2 < line.len() {
+        let b = line.byte(i)
+        if b == '\\' && quote != 0 { i += 2; continue }
+        if quote == 0 && b == '#' { return () }
+        if (b == '"' || b == '\'') && line.byte(i + 1) == b && line.byte(i + 2) == b {
+            if quote == 0 { quote = b }
+            else if quote == b { quote = 0 }
+            i += 3
+            continue
+        }
+        i += 1
+    }
+}
+
+fn leading_indent(line: str) -> u64 {
+    let n: u64 = 0
+    while n < line.len() {
+        let b = line.byte(n)
+        if b == ' ' { n += 1 }
+        else if b == '\t' { n += 4 }
+        else { break }
+    }
+    n
+}
+
+fn strip_py_assert_message(expr: str) -> str {
+    let depth: i64 = 0
+    let in_s = false
+    let in_d = false
+    let i: u64 = 0
+    while i < expr.len() {
+        let b = expr.byte(i)
+        if b == '\\' && (in_s || in_d) { i += 2; continue }
+        if b == '\'' && !in_d { in_s = !in_s }
+        else if b == '"' && !in_s { in_d = !in_d }
+        else if !in_s && !in_d {
+            if b == '(' || b == '[' || b == '{' { depth += 1 }
+            else if b == ')' || b == ']' || b == '}' { depth -= 1 }
+            else if b == ',' && depth == 0 { return expr[0..i].trim() }
+        }
+        i += 1
+    }
+    expr.trim()
+}
+
+fn strip_outer_parens(s: str) -> str {
+    let cur = s.trim()
+    while cur.len() >= 2 && cur.starts_with("(") && cur.ends_with(")") {
+        let depth: i64 = 0
+        let wraps = for i in 0u64..cur.len() {
+            let b = cur.byte(i)
+            if b == '(' { depth += 1 }
+            else if b == ')' { depth -= 1 }
+            if depth == 0 && i + 1 < cur.len() { break false }
+        } else { true }
+        if !wraps { break }
+        cur = cur[1..(cur.len() - 1)].trim()
+    }
+    cur
+}
+
+fn is_tautological_comparison(expr: str, op: str) -> Option<str> {
+    let pos = expr.find(op) catch { std.NotFound { .. } => return .None }
+    // Avoid matching `==` inside `===` or `!=` when checking `==`.
+    if op == "==" {
+        if pos > 0 && (expr.byte(pos - 1) == '!' || expr.byte(pos - 1) == '=' || expr.byte(pos - 1) == '<' || expr.byte(pos - 1) == '>') {
+            return .None
+        }
+        if pos + 2 < expr.len() && expr.byte(pos + 2) == '=' { return .None }
+    }
+    let lhs = strip_outer_parens(expr[0..pos].trim())
+    let rhs = strip_outer_parens(expr[(pos + op.len())..expr.len()].trim())
+    if lhs.is_empty() || rhs.is_empty() { return .None }
+    if lhs == rhs && (is_simple_ident(lhs) || is_simple_literal(lhs)) {
+        return .Some("tautological comparison '$lhs ${op.trim()} $rhs'")
+    }
+    .None
+}
+
+fn py_tautology_reason(trimmed_code: str) -> Option<str> {
+    if trimmed_code.starts_with("assert ") || trimmed_code.starts_with("assert(") {
+        let rest = if trimmed_code.starts_with("assert ") {
+            trimmed_code[7..trimmed_code.len()].trim()
+        } else {
+            trimmed_code[6..trimmed_code.len()].trim()
+        }
+        let expr = strip_outer_parens(strip_py_assert_message(rest))
+        if expr == "True" || expr == "not False" || expr == "1" {
+            return .Some("tautological assertion 'assert $expr' always passes")
+        }
+        if is_tautological_comparison(expr, "==") is .Some(r) { return .Some(r) }
+        if is_tautological_comparison(expr, " is ") is .Some(r) { return .Some(r) }
+    }
+    if trimmed_code.contains("assertTrue(") {
+        if (try trimmed_code.find("assertTrue(")) is .Ok(p) {
+            let inner = trimmed_code[(p + 11)..trimmed_code.len()].trim()
+            if (try inner.find(")")) is .Ok(e) {
+                let arg = strip_py_assert_message(inner[0..e].clone())
+                if arg == "True" || arg == "1" { return .Some("tautological assertion 'assertTrue($arg)' always passes") }
+            }
+        }
+    }
+    if trimmed_code.contains("assertFalse(") {
+        if (try trimmed_code.find("assertFalse(")) is .Ok(p) {
+            let inner = trimmed_code[(p + 12)..trimmed_code.len()].trim()
+            if (try inner.find(")")) is .Ok(e) {
+                let arg = strip_py_assert_message(inner[0..e].clone())
+                if arg == "False" || arg == "0" { return .Some("tautological assertion 'assertFalse($arg)' always passes") }
+            }
+        }
+    }
+    for meth in ["assertEqual(", "assertIs("] {
+        if trimmed_code.contains(meth) {
+            if (try trimmed_code.find(meth)) is .Ok(p) {
+                let inner = trimmed_code[(p + meth.len())..trimmed_code.len()].trim()
+                if (try inner.find(")")) is .Ok(e) {
+                    let args_str = inner[0..e].clone()
+                    let parts = args_str.split(",")
+                    if parts.len() == 2 {
+                        let a = strip_outer_parens(parts[0].trim())
+                        let b = strip_outer_parens(parts[1].trim())
+                        if a == b && (is_simple_ident(a) || is_simple_literal(a)) {
+                            return .Some("tautological assertion '${meth}$a, $b)' compares identical operands")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+fn py_is_mock_setup(line: str) -> bool {
+    line.contains("MagicMock(") || line.contains("AsyncMock(") || contains_word(line, "Mock") && line.contains("Mock(")
+        || line.contains("mock.patch") || line.contains("mocker.patch") || line.contains("mocker.MagicMock")
+        || line.starts_with("@patch(") || line.starts_with("@mock.patch") || line.contains(".return_value =")
+        || line.contains(".return_value=")
+}
+
+fn py_extract_assigned_var(line: str) -> Option<(str, str)> {
+    let eq = line.find("=") catch { std.NotFound { .. } => return .None }
+    if eq == 0 || eq + 1 >= line.len() { return .None }
+    if line.byte(eq + 1) == '=' { return .None }
+    let prev = line.byte(eq - 1)
+    if prev == '!' || prev == '<' || prev == '>' || prev == ':' { return .None }
+    let lhs = line[0..eq].trim()
+    let rhs = line[(eq + 1)..line.len()].trim()
+    if is_simple_ident(lhs) { return .Some((lhs, rhs)) }
+    .None
+}
+
+fn is_pure_mock_call(rhs_in: str, mv: str) -> bool {
+    let r = rhs_in.trim()
+    if r.ends_with(";") { r = r[0..(r.len() - 1)].trim() }
+    if r.starts_with("await ") { r = r[6..r.len()].trim() }
+    if r == "$mv.return_value" || (r.starts_with("$mv.") && r.ends_with(".return_value")) { return true }
+    if !r.starts_with("$mv(") && !r.starts_with("$mv.") { return false }
+    let lp = r.find("(") catch { std.NotFound { .. } => return false }
+    let depth: i64 = 0
+    for i in lp..r.len() {
+        let b = r.byte(i)
+        if b == '(' { depth += 1 }
+        else if b == ')' {
+            depth -= 1
+            if depth == 0 { return i + 1 == r.len() }
+        }
+    }
+    false
+}
+
+fn py_is_mock_assertion(line: str, mock_vars: Set<str>, mock_ret_vars: Set<str>) -> bool {
+    let mock_methods: [str; 8] = [
+        ".assert_called", ".assert_called_once", ".assert_called_with", ".assert_called_once_with",
+        ".assert_any_call", ".assert_has_calls", ".assert_not_called", ".assert_awaited",
+    ]
+    for m in mock_methods {
+        if line.contains(m) { return true }
+    }
+    if line.starts_with("assert ") || line.starts_with("assert(") || line.contains("self.assert") {
+        if line.contains(".return_value") || line.contains(".call_count") || line.contains(".call_args") || line.contains(".called") {
+            return true
+        }
+        for mv in mock_vars.items_view() {
+            if line.contains("$mv(") || line.contains("$mv.") { return true }
+        }
+        for rv in mock_ret_vars.items_view() {
+            if contains_word(line, rv) { return true }
+        }
+    }
+    false
+}
+
+fn py_is_assertion(line: str) -> bool {
+    if line.starts_with("assert ") || line.starts_with("assert(") { return true }
+    if line.contains("pytest.raises(") || line.contains("pytest.warns(") || line.contains("pytest.fail(")
+        || line.contains("pytest.deprecated_call(") || line.contains("raise AssertionError") {
+        return true
+    }
+    if line.contains(".assert") && line.contains("(") { return true }
+    if line.contains("self.fail(") || contains_word(line, "expect") && line.contains("expect(") { return true }
+    if contains_helper_call(line, "assert_") || contains_helper_call(line, "check_")
+        || contains_helper_call(line, "verify_") || contains_helper_call(line, "expect_") {
+        return true
+    }
+    false
+}
+
+fn py_decorator_skips(decs: Vec<str>) -> bool {
+    for d in decs {
+        if d.contains("mark.skip") || d.contains("mark.xfail") || d.contains("unittest.skip")
+            || d.contains("expectedFailure") || d.starts_with("@skip") || d.starts_with("@xfail") {
+            return true
+        }
+    }
+    false
+}
+
+fn py_is_stub_body(body_lines: Vec<str>, raw_lines: Vec<str>) -> bool {
+    let has_todo_comment = false
+    for r in raw_lines {
+        let lo = r.lower()
+        if lo.contains("# todo") || lo.contains("# fixme") || lo.contains("# stub") || lo.contains("# wip") {
+            has_todo_comment = true
+        }
+    }
+    let stmts: Vec<str> = []
+    for l in body_lines {
+        let t = l.trim()
+        if t.is_empty() { continue }
+        // Ignore standalone docstring lines (single-line "..." or '...')
+        if (t.starts_with("\"") && t.ends_with("\"")) || (t.starts_with("'") && t.ends_with("'")) { continue }
+        stmts.push(t)
+    }
+    if stmts.is_empty() { return true }
+    if stmts.len() == 1 {
+        let only = stmts[0]
+        if only == "..." || only.contains("NotImplementedError") || only.starts_with("pytest.skip(")
+            || only.starts_with("pytest.xfail(") || only.starts_with("self.skipTest(")
+            || only.starts_with("unittest.SkipTest") {
+            return true
+        }
+        if only == "pass" && has_todo_comment { return true }
+    }
+    false
+}
+
+fn py_extract_def_name(trimmed: str) -> Option<str> {
+    let rest = if trimmed.starts_with("async def ") {
+        trimmed[10..trimmed.len()].trim()
+    } else if trimmed.starts_with("def ") {
+        trimmed[4..trimmed.len()].trim()
+    } else {
+        return .None
+    }
+    let lp = rest.find("(") catch { std.NotFound { .. } => return .None }
+    let name = rest[0..lp].trim()
+    if name.starts_with("test_") && is_simple_ident(name) { return .Some(name) }
+    .None
+}
+
+fn py_extract_class_name(trimmed: str) -> Option<str> {
+    if !trimmed.starts_with("class ") { return .None }
+    let rest = trimmed[6..trimmed.len()].trim()
+    let end: u64 = 0
+    while end < rest.len() && is_ident_char(rest.byte(end)) { end += 1 }
+    if end == 0 { return .None }
+    .Some(rest[0..end].clone())
+}
+
+fn analyze_python_test(
+    rel: str,
+    def_line: u64,
+    test_name: str,
+    decs: Vec<str>,
+    body_code: Vec<(u64, str)>,
+    body_raw: Vec<str>,
+    mut stats: FileStats,
+    mut findings: Vec<WeedFinding>
+) {
+    stats.tests += 1
+    let skipped = py_decorator_skips(decs)
+    let code_only: Vec<str> = []
+    for (_, c) in body_code { code_only.push(c.clone()) }
+    let is_stub = py_is_stub_body(code_only, body_raw)
+
+    let has_mock = false
+    for d in decs {
+        if py_is_mock_setup(d) { has_mock = true }
+    }
+    let mock_vars = Set.new<str>()
+    let mock_ret_vars = Set.new<str>()
+    let real_asserts: u64 = 0
+    let mock_asserts: u64 = 0
+    let taut_flagged = false
+
+    for (lno, line) in body_code {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        if py_is_mock_setup(t) {
+            has_mock = true
+            if py_extract_assigned_var(t) is .Some((lhs, _)) {
+                let _ = mock_vars.insert(lhs)
+            }
+        } else if t.starts_with("with ") && (t.contains("patch(") || t.contains("mock.patch")) && t.contains(" as ") {
+            has_mock = true
+            if (try t.find(" as ")) is .Ok(ap) {
+                let after = t[(ap + 4)..t.len()].trim().replace(":", "").trim()
+                if is_simple_ident(after) { let _ = mock_vars.insert(after) }
+            }
+        } else if py_extract_assigned_var(t) is .Some((lhs, rhs)) {
+            let from_mock = for mv in mock_vars.items_view() {
+                if is_pure_mock_call(rhs, mv) { break true }
+            } else { false }
+            if from_mock { let _ = mock_ret_vars.insert(lhs) }
+        }
+
+        if py_tautology_reason(t) is .Some(why) {
+            if !taut_flagged {
+                taut_flagged = true
+                stats.hygiene_findings += 1
+                findings.push(WeedFinding { file: rel.clone(), line: lno, test_name: test_name.clone(), kind: "tautological", reason: why })
+            }
+            continue
+        }
+        if py_is_assertion(t) {
+            if has_mock && py_is_mock_assertion(t, mock_vars, mock_ret_vars) {
+                mock_asserts += 1
+            } else {
+                real_asserts += 1
+            }
+        }
+    }
+
+    stats.real_assertions += real_asserts
+    if !skipped && !is_stub && real_asserts == 0 && mock_asserts == 0 && !taut_flagged {
+        stats.hygiene_findings += 1
+        findings.push(WeedFinding {
+            file: rel.clone(), line: def_line, test_name: test_name.clone(),
+            kind: "zero_assertion", reason: "test executes with zero observable assertions",
+        })
+    } else if has_mock && mock_asserts > 0 && real_asserts == 0 {
+        stats.hygiene_findings += 1
+        findings.push(WeedFinding {
+            file: rel.clone(), line: def_line, test_name: test_name.clone(),
+            kind: "mock_mirror", reason: "test configures mocks and only asserts mock calls or canned return values without asserting real SUT state",
+        })
+    }
+}
+
+fn analyze_python_file(rel: str, src: str, mut findings: Vec<WeedFinding>) -> FileStats {
+    let stats = FileStats {}
+    let lines = src.lines()
+    let triple_q: u8 = 0
+    let pending_decs: Vec<str> = []
+    let cur_cls = ""
+    let cur_cls_indent: u64 = 0
+    let cur_cls_decs: Vec<str> = []
+    let i: u64 = 0
+
+    while i < lines.len() {
+        let raw = lines[i]
+        if triple_q != 0 {
+            toggle_py_triple(raw, mut triple_q)
+            i += 1
+            continue
+        }
+        let code = strip_py_comment(raw)
+        let t = code.trim()
+        let ind = leading_indent(raw)
+        if t.is_empty() {
+            i += 1
+            continue
+        }
+        if !cur_cls.is_empty() && ind <= cur_cls_indent && !t.starts_with("@") {
+            cur_cls = ""
+            cur_cls_decs.clear()
+        }
+        if t.starts_with("@") {
+            pending_decs.push(t.clone())
+            i += 1
+            continue
+        }
+        if py_extract_class_name(t) is .Some(cname) {
+            cur_cls = cname
+            cur_cls_indent = ind
+            cur_cls_decs = std.mem.take(mut pending_decs)
+            i += 1
+            continue
+        }
+        if py_extract_def_name(t) is .Some(fname) {
+            let def_line = i + 1
+            let full_name = if !cur_cls.is_empty() && ind > cur_cls_indent { "$cur_cls::$fname" } else { fname }
+            let all_decs: Vec<str> = []
+            if !cur_cls.is_empty() && ind > cur_cls_indent {
+                for cd in cur_cls_decs { all_decs.push(cd.clone()) }
+            }
+            for pd in pending_decs { all_decs.push(pd.clone()) }
+            pending_decs.clear()
+            let body_code: Vec<(u64, str)> = []
+            let body_raw: Vec<str> = []
+            // Handle single-line def body: `def test_x(): assert True`
+            if (try t.find("):")) is .Ok(colon) {
+                let after = t[(colon + 2)..t.len()].trim()
+                if !after.is_empty() {
+                    body_code.push((def_line, after))
+                    body_raw.push(raw.clone())
+                    analyze_python_test(rel, def_line, full_name, all_decs, body_code, body_raw, mut stats, mut findings)
+                    i += 1
+                    continue
+                }
+            }
+            i += 1
+            let body_triple: u8 = 0
+            while i < lines.len() {
+                let braw = lines[i]
+                if body_triple != 0 {
+                    toggle_py_triple(braw, mut body_triple)
+                    i += 1
+                    continue
+                }
+                let bcode = strip_py_comment(braw)
+                let bt = bcode.trim()
+                if !bt.is_empty() && leading_indent(braw) <= ind { break }
+                if bt.starts_with("\"\"\"") || bt.starts_with("'''") {
+                    toggle_py_triple(braw, mut body_triple)
+                    body_raw.push(braw.clone())
+                    i += 1
+                    continue
+                }
+                toggle_py_triple(braw, mut body_triple)
+                body_code.push((i + 1, bcode))
+                body_raw.push(braw.clone())
+                i += 1
+            }
+            analyze_python_test(rel, def_line, full_name, all_decs, body_code, body_raw, mut stats, mut findings)
+            continue
+        }
+        pending_decs.clear()
+        toggle_py_triple(raw, mut triple_q)
+        i += 1
+    }
+    stats
+}
+
+fn extract_quoted_arg(s: str) -> Option<str> {
+    let lp = s.find("(") catch { std.NotFound { .. } => return .None }
+    let rest = s[(lp + 1)..s.len()].trim()
+    if rest.is_empty() { return .None }
+    let q = rest.byte(0)
+    if q != '"' && q != '\'' && q != '`' { return .None }
+    let i: u64 = 1
+    while i < rest.len() {
+        let b = rest.byte(i)
+        if b == '\\' { i += 2; continue }
+        if b == q { return .Some(rest[1..i].clone()) }
+        i += 1
+    }
+    .None
+}
+
+fn js_test_header(trimmed: str) -> Option<(str, bool)> {
+    let skipped_prefixes: [str; 8] = ["test.skip(", "it.skip(", "test.todo(", "it.todo(", "test.fixme(", "it.fixme(", "xtest(", "xit("]
+    for sp in skipped_prefixes {
+        if trimmed.starts_with(sp) {
+            return .Some((extract_quoted_arg(trimmed) ?? "<unnamed>", true))
+        }
+    }
+    let active_prefixes: [str; 6] = ["test(", "it(", "test.only(", "it.only(", "Deno.test(", "test.concurrent("]
+    for ap in active_prefixes {
+        if trimmed.starts_with(ap) {
+            return .Some((extract_quoted_arg(trimmed) ?? "<unnamed>", false))
+        }
+    }
+    .None
+}
+
+fn count_braces_in_line(code: str, mut depth: i64) -> bool {
+    let seen_open = false
+    let in_s = false
+    let in_d = false
+    let in_bt = false
+    let i: u64 = 0
+    while i < code.len() {
+        let b = code.byte(i)
+        if b == '\\' && (in_s || in_d || in_bt) { i += 2; continue }
+        if b == '\'' && !in_d && !in_bt { in_s = !in_s }
+        else if b == '"' && !in_s && !in_bt { in_d = !in_d }
+        else if b == '`' && !in_s && !in_d { in_bt = !in_bt }
+        else if !in_s && !in_d && !in_bt {
+            if b == '{' { depth += 1; seen_open = true }
+            else if b == '}' { depth -= 1 }
+        }
+        i += 1
+    }
+    seen_open
+}
+
+fn js_tautology_reason(trimmed: str) -> Option<str> {
+    if trimmed.contains("expect(") {
+        if (try trimmed.find("expect(")) is .Ok(p) {
+            let after = trimmed[(p + 7)..trimmed.len()].clone()
+            if (try after.find(")")) is .Ok(rp) {
+                let lhs = strip_outer_parens(after[0..rp].trim())
+                let chain = after[(rp + 1)..after.len()].trim()
+                if chain.starts_with(".toBeTruthy()") && lhs == "true" {
+                    return .Some("tautological assertion 'expect(true).toBeTruthy()' always passes")
+                }
+                if chain.starts_with(".toBeFalsy()") && lhs == "false" {
+                    return .Some("tautological assertion 'expect(false).toBeFalsy()' always passes")
+                }
+                for m in [".toBe(", ".toEqual(", ".toStrictEqual("] {
+                    if chain.starts_with(m) {
+                        let inner = chain[m.len()..chain.len()].clone()
+                        if (try inner.find(")")) is .Ok(ep) {
+                            let rhs = strip_outer_parens(inner[0..ep].trim())
+                            if lhs == rhs && (is_simple_ident(lhs) || is_simple_literal(lhs)) {
+                                return .Some("tautological assertion 'expect($lhs)${m}$rhs)' always passes")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for prefix in ["assert(", "assert.ok("] {
+        if trimmed.starts_with(prefix) {
+            let inner = trimmed[prefix.len()..trimmed.len()].clone()
+            if (try inner.find(")")) is .Ok(ep) {
+                let arg = strip_outer_parens(inner[0..ep].trim())
+                if arg == "true" { return .Some("tautological assertion '${prefix}true)' always passes") }
+                if is_tautological_comparison(arg, "===") is .Some(r) { return .Some(r) }
+                if is_tautological_comparison(arg, "==") is .Some(r) { return .Some(r) }
+            }
+        }
+    }
+    .None
+}
+
+fn js_is_mock_setup(line: str) -> bool {
+    line.contains("vi.fn(") || line.contains("jest.fn(") || line.contains("vi.spyOn(") || line.contains("jest.spyOn(")
+        || line.contains(".mockReturnValue(") || line.contains(".mockResolvedValue(") || line.contains(".mockImplementation(")
+}
+
+fn js_extract_const_var(line: str) -> Option<(str, str)> {
+    let rest = if line.starts_with("const ") { line[6..line.len()].trim() }
+        else if line.starts_with("let ") { line[4..line.len()].trim() }
+        else if line.starts_with("var ") { line[4..line.len()].trim() }
+        else { return .None }
+    let eq = rest.find("=") catch { std.NotFound { .. } => return .None }
+    let lhs = rest[0..eq].trim()
+    let rhs = rest[(eq + 1)..rest.len()].trim()
+    if is_simple_ident(lhs) { return .Some((lhs, rhs)) }
+    .None
+}
+
+fn js_is_assertion(line: str) -> bool {
+    line.contains("expect(") || line.contains("expectTypeOf(") || line.starts_with("assert(")
+        || line.contains("assert.") || line.contains("assertEquals(") || line.contains("assertStrictEquals(")
+        || line.contains("assertThrows(") || line.contains("assertRejects(") || line.contains("assertMatch(")
+        || contains_helper_call(line, "assert_") || contains_helper_call(line, "check_")
+        || contains_helper_call(line, "verify_") || contains_word(line, "fail") && line.contains("fail(")
+}
+
+fn js_is_mock_assertion(line: str, mock_vars: Set<str>, mock_ret_vars: Set<str>) -> bool {
+    let matchers: [str; 7] = [
+        ".toHaveBeenCalled", ".toHaveBeenCalledTimes", ".toHaveBeenCalledWith",
+        ".toHaveBeenLastCalledWith", ".toHaveBeenNthCalledWith", ".toHaveReturned", ".toHaveReturnedWith",
+    ]
+    for m in matchers {
+        if line.contains(m) { return true }
+    }
+    if line.contains("expect(") {
+        for mv in mock_vars.items_view() {
+            if line.contains("expect($mv(") || line.contains("expect(await $mv(") { return true }
+        }
+        for rv in mock_ret_vars.items_view() {
+            if line.contains("expect($rv)") { return true }
+        }
+    }
+    false
+}
+
+fn analyze_jsts_test(
+    rel: str,
+    start_line: u64,
+    test_name: str,
+    skipped: bool,
+    body_code: Vec<(u64, str)>,
+    body_raw: Vec<str>,
+    mut stats: FileStats,
+    mut findings: Vec<WeedFinding>
+) {
+    stats.tests += 1
+    let has_stub = false
+    for r in body_raw {
+        let lo = r.lower()
+        if lo.contains("// todo") || lo.contains("// fixme") || lo.contains("// stub") || lo.contains("not implemented") {
+            has_stub = true
+        }
+    }
+    let has_mock = false
+    let mock_vars = Set.new<str>()
+    let mock_ret_vars = Set.new<str>()
+    let real_asserts: u64 = 0
+    let mock_asserts: u64 = 0
+    let taut_flagged = false
+
+    for (lno, line) in body_code {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        if js_is_mock_setup(t) {
+            has_mock = true
+            if js_extract_const_var(t) is .Some((lhs, _)) { let _ = mock_vars.insert(lhs) }
+        } else if js_extract_const_var(t) is .Some((lhs, rhs)) {
+            for mv in mock_vars.items_view() {
+                if is_pure_mock_call(rhs, mv) {
+                    let _ = mock_ret_vars.insert(lhs.clone())
+                    break
+                }
+            }
+        }
+        if js_tautology_reason(t) is .Some(why) {
+            if !taut_flagged {
+                taut_flagged = true
+                stats.hygiene_findings += 1
+                findings.push(WeedFinding { file: rel.clone(), line: lno, test_name: test_name.clone(), kind: "tautological", reason: why })
+            }
+            continue
+        }
+        if js_is_assertion(t) {
+            if has_mock && js_is_mock_assertion(t, mock_vars, mock_ret_vars) {
+                mock_asserts += 1
+            } else {
+                real_asserts += 1
+            }
+        }
+    }
+
+    stats.real_assertions += real_asserts
+    if !skipped && !has_stub && real_asserts == 0 && mock_asserts == 0 && !taut_flagged {
+        stats.hygiene_findings += 1
+        findings.push(WeedFinding {
+            file: rel.clone(), line: start_line, test_name: test_name.clone(),
+            kind: "zero_assertion", reason: "test block has zero observable assertions",
+        })
+    } else if has_mock && mock_asserts > 0 && real_asserts == 0 {
+        stats.hygiene_findings += 1
+        findings.push(WeedFinding {
+            file: rel.clone(), line: start_line, test_name: test_name.clone(),
+            kind: "mock_mirror", reason: "test configures mocks and only asserts mock calls or canned return values without asserting real SUT state",
+        })
+    }
+}
+
+fn analyze_jsts_file(rel: str, src: str, mut findings: Vec<WeedFinding>) -> FileStats {
+    let stats = FileStats {}
+    let lines = src.lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        let code = strip_slash_comment(lines[i])
+        let t = code.trim()
+        if js_test_header(t) is .Some((tname, skipped)) {
+            let start_line = i + 1
+            let depth: i64 = 0
+            let seen_open = count_braces_in_line(code, mut depth)
+            let body_code: Vec<(u64, str)> = []
+            let body_raw: Vec<str> = []
+            // Single-line test body, e.g. `test("a", () => { expect(1).toBe(1) })`
+            if seen_open && depth <= 0 {
+                if (try code.find("{")) is .Ok(lb) {
+                    let inner = code[(lb + 1)..code.len()].clone()
+                    body_code.push((start_line, inner))
+                    body_raw.push(lines[i].clone())
+                }
+                analyze_jsts_test(rel, start_line, tname, skipped, body_code, body_raw, mut stats, mut findings)
+                i += 1
+                continue
+            }
+            // Arrow expression without braces: `test("a", () => expect(x).toBe(1))`
+            if !seen_open && t.contains("=>") {
+                if (try code.find("=>")) is .Ok(ar) {
+                    body_code.push((start_line, code[(ar + 2)..code.len()].clone()))
+                    body_raw.push(lines[i].clone())
+                }
+                analyze_jsts_test(rel, start_line, tname, skipped, body_code, body_raw, mut stats, mut findings)
+                i += 1
+                continue
+            }
+            i += 1
+            while i < lines.len() {
+                let braw = lines[i]
+                let bcode = strip_slash_comment(braw)
+                let opened = count_braces_in_line(bcode, mut depth)
+                if opened { seen_open = true }
+                if seen_open && depth <= 0 {
+                    // Include any code before closing `}` on the final line
+                    body_code.push((i + 1, bcode))
+                    body_raw.push(braw.clone())
+                    i += 1
+                    break
+                }
+                body_code.push((i + 1, bcode))
+                body_raw.push(braw.clone())
+                i += 1
+            }
+            analyze_jsts_test(rel, start_line, tname, skipped, body_code, body_raw, mut stats, mut findings)
+            continue
+        }
+        i += 1
+    }
+    stats
+}
+
+fn blood_test_header(trimmed: str) -> Option<str> {
+    if !trimmed.starts_with("test \"") { return .None }
+    let rest = trimmed[6..trimmed.len()].clone()
+    let i: u64 = 0
+    while i < rest.len() {
+        let b = rest.byte(i)
+        if b == '\\' { i += 2; continue }
+        if b == '"' { return .Some(rest[0..i].clone()) }
+        i += 1
+    }
+    .None
+}
+
+fn blood_tautology_reason(trimmed: str) -> Option<str> {
+    if trimmed.starts_with("assert ") || trimmed.starts_with("assert(") {
+        let rest = if trimmed.starts_with("assert ") {
+            trimmed[7..trimmed.len()].trim()
+        } else {
+            trimmed[6..trimmed.len()].trim()
+        }
+        // Only inspect simple single-assertion expressions (ignore `&&` / `||` compounds)
+        if rest.contains("&&") || rest.contains("||") { return .None }
+        let expr = strip_outer_parens(rest)
+        if expr == "true" || expr == "!false" {
+            return .Some("tautological assertion 'assert $expr' always passes")
+        }
+        if is_tautological_comparison(expr, "==") is .Some(r) { return .Some(r) }
+    }
+    .None
+}
+
+fn blood_is_assertion(line: str) -> bool {
+    contains_word(line, "assert") || contains_word(line, "fail")
+        || contains_helper_call(line, "assert_") || contains_helper_call(line, "check_")
+        || contains_helper_call(line, "verify_") || contains_helper_call(line, "expect_")
+}
+
+fn analyze_blood_test(
+    rel: str,
+    start_line: u64,
+    test_name: str,
+    body_code: Vec<(u64, str)>,
+    body_raw: Vec<str>,
+    mut stats: FileStats,
+    mut findings: Vec<WeedFinding>
+) {
+    stats.tests += 1
+    let has_stub = false
+    for r in body_raw {
+        let lo = r.lower()
+        if lo.contains("// todo") || lo.contains("// fixme") || lo.contains("// stub") { has_stub = true }
+    }
+    let real_asserts: u64 = 0
+    let taut_flagged = false
+    for (lno, line) in body_code {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        if blood_tautology_reason(t) is .Some(why) {
+            if !taut_flagged {
+                taut_flagged = true
+                stats.hygiene_findings += 1
+                findings.push(WeedFinding { file: rel.clone(), line: lno, test_name: test_name.clone(), kind: "tautological", reason: why })
+            }
+            continue
+        }
+        if blood_is_assertion(t) { real_asserts += 1 }
+    }
+    stats.real_assertions += real_asserts
+    if !has_stub && real_asserts == 0 && !taut_flagged {
+        stats.hygiene_findings += 1
+        findings.push(WeedFinding {
+            file: rel.clone(), line: start_line, test_name: test_name.clone(),
+            kind: "zero_assertion", reason: "Blood test block has zero observable assertions",
+        })
+    }
+}
+
+fn toggle_blood_triple(line: str, mut in_triple: bool) {
+    let i: u64 = 0
+    while i + 2 < line.len() {
+        let b = line.byte(i)
+        if !in_triple && b == '/' && line.byte(i + 1) == '/' { return () }
+        if b == '"' && line.byte(i + 1) == '"' && line.byte(i + 2) == '"' {
+            in_triple = !in_triple
+            i += 3
+            continue
+        }
+        i += 1
+    }
+}
+
+fn analyze_blood_file(rel: str, src: str, mut findings: Vec<WeedFinding>) -> FileStats {
+    let stats = FileStats {}
+    let lines = src.lines()
+    let in_triple = false
+    let i: u64 = 0
+    while i < lines.len() {
+        if in_triple {
+            toggle_blood_triple(lines[i], mut in_triple)
+            i += 1
+            continue
+        }
+        let code = strip_slash_comment(lines[i])
+        let t = code.trim()
+        if blood_test_header(t) is .Some(tname) {
+            let start_line = i + 1
+            let depth: i64 = 0
+            let seen_open = count_braces_in_line(code, mut depth)
+            let body_code: Vec<(u64, str)> = []
+            let body_raw: Vec<str> = []
+            if seen_open && depth <= 0 {
+                if (try code.find("{")) is .Ok(lb) {
+                    let rb = code.len()
+                    let inner = code[(lb + 1)..rb].clone().replace("}", "").trim()
+                    body_code.push((start_line, inner))
+                    body_raw.push(lines[i].clone())
+                }
+                analyze_blood_test(rel, start_line, tname, body_code, body_raw, mut stats, mut findings)
+                i += 1
+                continue
+            }
+            i += 1
+            let body_triple = false
+            while i < lines.len() {
+                let braw = lines[i]
+                if body_triple {
+                    toggle_blood_triple(braw, mut body_triple)
+                    i += 1
+                    continue
+                }
+                let bcode = strip_slash_comment(braw)
+                toggle_blood_triple(braw, mut body_triple)
+                if body_triple {
+                    // Opening line of a triple-quoted literal: ignore braces/text inside the literal
+                    body_raw.push(braw.clone())
+                    i += 1
+                    continue
+                }
+                let opened = count_braces_in_line(bcode, mut depth)
+                if opened { seen_open = true }
+                if seen_open && depth <= 0 {
+                    body_code.push((i + 1, bcode))
+                    body_raw.push(braw.clone())
+                    i += 1
+                    break
+                }
+                body_code.push((i + 1, bcode))
+                body_raw.push(braw.clone())
+                i += 1
+            }
+            analyze_blood_test(rel, start_line, tname, body_code, body_raw, mut stats, mut findings)
+            continue
+        }
+        toggle_blood_triple(lines[i], mut in_triple)
+        i += 1
+    }
+    stats
+}
+
+fn load_duration_ms_map(opts: WeedOptions) -> Result<Map<str, u64>, str> needs { std.sys.Clock, std.sys.Fs } {
+    let out = Map.new<str, u64>()
+    if !opts.cache_dir.is_empty() {
+        let cache_file = std.path.join(opts.cache_dir, "btest-cache.sqlite")
+        let exists = std.sys.Fs.exists(cache_file) catch { std.sys.IoError { .. } => false }
+        if exists {
+            match try btest.graph.CacheDb.open(cache_file) {
+                .Ok(db) => {
+                    defer btest.graph.CacheDb.close(move db)
+                    let rows_res: Result<Vec<btest.graph.CacheRow>, bsqlite.Error> = try db.export_all_rows()
+                    if rows_res is .Ok(rows) {
+                        for row in rows {
+                            let ms = row.duration_us / 1000
+                            let prev = out.get_view(row.module) ?? 0
+                            if ms > prev { out.insert(row.module.clone(), ms) }
+                            let bare = btest.shard_proto.strip_tests_prefix(row.module)
+                            let prev_b = out.get_view(bare) ?? 0
+                            if ms > prev_b { out.insert(bare, ms) }
+                        }
+                    }
+                }
+                .Err(_) => ()
+            }
+        }
+    }
+    if !opts.timings_paths.is_empty() {
+        let loaded = btest.shard_proto.load_timings_paths(opts.timings_paths)?
+        for k in loaded.keys_view() {
+            let secs = loaded.get_view(k) ?? 0.0
+            let ms = (secs * 1000.0).to_u64()
+            out.insert(k.clone(), ms)
+        }
+    }
+    .Ok(out)
+}
+
+fn lookup_file_duration_ms(rel: str, timings: Map<str, u64>) -> Option<u64> {
+    if timings.is_empty() { return .None }
+    if timings.get_view(rel) is .Some(ms) { return .Some(ms) }
+    let parts = rel.split("/")
+    let base = parts[parts.len() - 1].clone()
+    if timings.get_view(base) is .Some(ms) { return .Some(ms) }
+    let stem = if base.ends_with(".py") { base[0..(base.len() - 3)].clone() }
+        else if base.ends_with(".blood") { base[0..(base.len() - 6)].clone() }
+        else { base.clone() }
+    if timings.get_view(stem) is .Some(ms) { return .Some(ms) }
+    if rel.ends_with(".py") {
+        let no_ext = rel[0..(rel.len() - 3)].clone()
+        if timings.get_view(no_ext) is .Some(ms) { return .Some(ms) }
+        let dotted = no_ext.replace("/", ".")
+        if timings.get_view(dotted) is .Some(ms) { return .Some(ms) }
+        let stripped = btest.shard_proto.strip_tests_prefix(dotted)
+        if timings.get_view(stripped) is .Some(ms) { return .Some(ms) }
+    }
+    .None
+}
+
+pub fn scan_repo(opts: WeedOptions) -> Result<WeedReport, str> needs { std.sys.Clock, std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(opts.repo)) catch {
+        std.sys.IoError { .. } => return .Err("btest weed: repository path not found: '${opts.repo}'")
+    }
+    if st.kind != .Dir {
+        return .Err("btest weed: repository path is not a directory: '${opts.repo}'")
+    }
+    let timings = load_duration_ms_map(opts)?
+    let files: Vec<(str, str)> = []
+    collect_test_files(opts.repo, "", 0, mut files)
+    files.sort_by(|a, b| a.0.cmp(b.0))
+
+    let findings: Vec<WeedFinding> = []
+    let files_scanned: u64 = 0
+    let tests_scanned: u64 = 0
+
+    for (rel, lang) in files {
+        let full = std.path.join(opts.repo, rel)
+        let raw = std.sys.Fs.read(full) catch { std.sys.IoError { .. } => continue }
+        let src = btest.discover.decode_utf8_ascii_fallback(raw.view_of())
+        let fstats = if lang == "python" {
+            analyze_python_file(rel, src, mut findings)
+        } else if lang == "jsts" {
+            analyze_jsts_file(rel, src, mut findings)
+        } else {
+            analyze_blood_file(rel, src, mut findings)
+        }
+        if lang == "blood" && fstats.tests == 0 { continue }
+        files_scanned += 1
+        tests_scanned += fstats.tests
+
+        if lookup_file_duration_ms(rel, timings) is .Some(dur_ms) && dur_ms >= opts.slow_ms {
+            let low_density = fstats.tests > 0 && (fstats.real_assertions * 2 < fstats.tests)
+            if fstats.hygiene_findings > 0 || low_density {
+                findings.push(WeedFinding {
+                    file: rel.clone(),
+                    line: 1,
+                    test_name: rel.clone(),
+                    kind: "slow_low_signal",
+                    reason: "slow module (${dur_ms}ms >= ${opts.slow_ms}ms) with low verification signal (${fstats.tests} tests, ${fstats.real_assertions} real assertions, ${fstats.hygiene_findings} hygiene findings)",
+                })
+            }
+        }
+    }
+
+    let counts = WeedCounts {}
+    for f in findings {
+        if f.kind == "zero_assertion" { counts.zero_assertion += 1 }
+        else if f.kind == "tautological" { counts.tautological += 1 }
+        else if f.kind == "mock_mirror" { counts.mock_mirror += 1 }
+        else if f.kind == "slow_low_signal" { counts.slow_low_signal += 1 }
+    }
+
+    .Ok(WeedReport {
+        repo: opts.repo.clone(),
+        files_scanned,
+        tests_scanned,
+        slow_ms_threshold: opts.slow_ms,
+        counts,
+        findings,
+    })
+}
+
+pub fn format_text(report: WeedReport) -> str {
+    let out = "btest weed — ${report.repo} (files=${report.files_scanned}, tests=${report.tests_scanned}, findings=${report.findings.len()})\n"
+    if report.findings.is_empty() {
+        out.push("  clean (no test-hygiene findings)\n")
+        return out
+    }
+    for f in report.findings {
+        out.push("  ${f.file}:${f.line} [${f.kind}] ${f.test_name} — ${f.reason}\n")
+    }
+    out
+}
+
+test "weed detects zero_assertion, tautological, mock_mirror, and slow_low_signal across Python, TS, and Blood with clean controls" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("btest-weed-unit-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all("$root/tests")?
+        std.sys.Fs.make_dir_all("$root/web")?
+        std.sys.Fs.make_dir_all("$root/node_modules/pkg")?
+
+        // Ignored dir should never be scanned
+        std.sys.write_text("$root/node_modules/pkg/bad.test.ts", "test('ignored', () => { const x = 1; })\n")?
+
+        // Python: positive cases + clean controls
+        std.sys.write_text("$root/tests/test_py_hygiene.py", """
+import pytest
+from unittest.mock import MagicMock
+
+def test_zero():
+    val = 2 + 2
+    _ = val * 3
+
+@pytest.mark.skip(reason="intentional")
+def test_skipped_stub():
+    pass
+
+def test_not_impl_stub():
+    raise NotImplementedError()
+
+def test_tautology_true():
+    assert True
+
+def test_tautology_eq():
+    x = compute()
+    assert x == x
+
+def test_mock_mirror_bad():
+    svc = MagicMock()
+    svc.fetch.return_value = 42
+    got = svc.fetch()
+    assert got == 42
+    svc.fetch.assert_called_once()
+
+def test_mock_with_real_sut_ok():
+    dep = MagicMock(return_value=10)
+    total = dep() + 5
+    assert total == 15
+    dep.assert_called_once()
+
+def test_clean_assert():
+    assert 2 + 2 == 4
+
+def test_clean_raises():
+    with pytest.raises(ValueError):
+        int("nope")
+""")?
+
+        // TypeScript: positive cases + clean controls
+        std.sys.write_text("$root/web/app.test.ts", """
+test("ts_zero", () => {
+    const a = 1 + 2;
+})
+test.skip("ts_skipped", () => {
+    const a = 1;
+})
+test("ts_tautology", () => {
+    expect(true).toBe(true);
+})
+test("ts_mock_mirror", () => {
+    const fn = vi.fn().mockReturnValue(7);
+    const out = fn();
+    expect(fn).toHaveBeenCalledTimes(1);
+    expect(out).toBe(7);
+})
+test("ts_clean", () => {
+    const res = 2 + 3;
+    expect(res).toBe(5);
+})
+""")?
+
+        // Blood: positive cases + clean control
+        std.sys.write_text("$root/sample.blood", """
+test "blood zero" {
+    let x = 1 + 2
+    let _ = x
+}
+test "blood tautology" {
+    assert true
+}
+test "blood clean" {
+    let n = 4 + 5
+    assert n == 9
+}
+""")?
+
+        // Timings file marking test_py_hygiene as slow (3500ms >= 2000ms) and clean file as slow too
+        std.sys.write_text("$root/tests/test_clean_slow.py", "def test_a():\n    assert 2 + 2 == 4\n    assert 3 * 3 == 9\n")?
+        std.sys.write_text("$root/timings.json", "{\"test_py_hygiene\": 3.5, \"test_clean_slow\": 4.0}\n")?
+
+        let report = match scan_repo(WeedOptions {
+            repo: root.clone(),
+            slow_ms: 2000,
+            timings_paths: ["$root/timings.json"],
+            cache_dir: "",
+        }) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return () }
+        }
+
+        assert report.files_scanned == 4
+        assert report.counts.zero_assertion == 3
+        assert report.counts.tautological == 4
+        assert report.counts.mock_mirror == 2
+        assert report.counts.slow_low_signal == 1
+
+        // Verify clean controls were never flagged
+        for f in report.findings {
+            assert f.test_name != "test_skipped_stub"
+            assert f.test_name != "test_not_impl_stub"
+            assert f.test_name != "test_mock_with_real_sut_ok"
+            assert f.test_name != "test_clean_assert"
+            assert f.test_name != "test_clean_raises"
+            assert f.test_name != "ts_skipped"
+            assert f.test_name != "ts_clean"
+            assert f.test_name != "blood clean"
+            assert f.file != "tests/test_clean_slow.py"
+            assert !f.file.contains("node_modules")
+        }
+        let txt = format_text(report)
+        assert txt.contains("[zero_assertion]") && txt.contains("[tautological]")
+        assert txt.contains("[mock_mirror]") && txt.contains("[slow_low_signal]")
+    }
+}
+
+test "weed correlates slow_low_signal from btest SQLite cache without creating DB when absent" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("btest-weed-cache-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let cache_dir = "$root/cache"
+        std.sys.Fs.make_dir_all("$root/tests")?
+        std.sys.Fs.make_dir_all(cache_dir)?
+        std.sys.write_text("$root/tests/test_slow_zero.py", "def test_nothing():\n    x = 1 + 1\n")?
+
+        // Before cache exists, weed must NOT create btest-cache.sqlite
+        let r0 = match scan_repo(WeedOptions { repo: root.clone(), slow_ms: 500, timings_paths: [], cache_dir: cache_dir.clone() }) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return () }
+        }
+        assert !std.sys.Fs.exists("$cache_dir/btest-cache.sqlite")?
+        assert r0.counts.zero_assertion == 1 && r0.counts.slow_low_signal == 0
+
+        // Seed cache with a 1500ms duration entry for test_slow_zero
+        {
+            let db = btest.graph.CacheDb.open("$cache_dir/btest-cache.sqlite")?
+            defer btest.graph.CacheDb.close(move db)
+            db.record_pass("test_slow_zero", "k1", [], 1, 1500000, 1000)?
+        }
+
+        let r1 = match scan_repo(WeedOptions { repo: root.clone(), slow_ms: 500, timings_paths: [], cache_dir: cache_dir.clone() }) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return () }
+        }
+        assert r1.counts.zero_assertion == 1 && r1.counts.slow_low_signal == 1
+    }
+}

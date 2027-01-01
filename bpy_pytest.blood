@@ -25,6 +25,7 @@ pub struct PytestFileRequest {
     pub pg_url: str
     pub no_conftest: bool = false
     pub strict_markers: bool = false
+    pub strict_cli: bool = false
     pub worker_tag: str = ""
 }
 
@@ -763,9 +764,15 @@ fn apply_mark(mut vm: Vm, mark: PyVal, outer: PyVal) {
     }
     let kind = mark_str(vm, mark, "kind")
     let name = mark_str(vm, mark, "name")
+    let cond_err = mark_str(vm, mark, "cond_err")
     if !name.is_empty() {
         let names = match get_func_or_obj_attr(vm, target, "_pytest_marks") { .Some(v) => "${py_str(vm, v)}\n$name", .None => name }
         set_func_or_obj_attr(mut vm, target, "_pytest_marks", PyVal.Str(names))
+    }
+    if !cond_err.is_empty() {
+        if get_func_or_obj_attr(vm, target, "_pytest_mark_err").is_none() {
+            set_func_or_obj_attr(mut vm, target, "_pytest_mark_err", PyVal.Str(cond_err))
+        }
     }
     if kind == "skip" && mark_on(vm, mark) {
         let reason = get_func_or_obj_attr(vm, mark, "reason") ?? PyVal.Str("skipped")
@@ -804,7 +811,7 @@ fn apply_pytestmark(mut vm: Vm, mod_id: u64, funcs: Vec<(str, PyVal)>, classes: 
     let module = mark_list(vm, vm_mod_get(vm, mod_id, "pytestmark"))
     for (_, f) in funcs {
         for m in module {
-            if mark_str(vm, m, "kind") != "xfail" { apply_mark(mut vm, m, f) }
+            if mark_str(vm, m, "kind") != "xfail" || !mark_str(vm, m, "cond_err").is_empty() { apply_mark(mut vm, m, f) }
         }
     }
     for (_, cid) in classes {
@@ -812,7 +819,7 @@ fn apply_pytestmark(mut vm: Vm, mod_id: u64, funcs: Vec<(str, PyVal)>, classes: 
         for m in own { apply_mark(mut vm, m, PyVal.Obj(cid)) }
         let tc = is_test_case(vm, cid)
         for m in module {
-            if tc || mark_str(vm, m, "kind") != "xfail" { apply_mark(mut vm, m, PyVal.Obj(cid)) }
+            if tc || mark_str(vm, m, "kind") != "xfail" || !mark_str(vm, m, "cond_err").is_empty() { apply_mark(mut vm, m, PyVal.Obj(cid)) }
         }
     }
 }
@@ -1386,23 +1393,34 @@ fn call_stage4a_builtin_part_6(mut vm: Vm,
     .Ok(.None)
 }
 
-fn eval_mark_conditions(mut vm: Vm, pos_args: Vec<PyVal>, kw_args: Vec<(str, PyVal)>, default_cond: bool) -> Result<bool, VmErr> {
-    let has_cond = !pos_args.is_empty()
-    let active = false
-    for arg in pos_args {
+enum MarkCondEval {
+    Active(bool),
+    MissingReason(str),
+}
+
+fn eval_mark_conditions(mut vm: Vm, mark_name: str, pos_args: Vec<PyVal>, kw_args: Vec<(str, PyVal)>, default_cond: bool) -> Result<MarkCondEval, VmErr> {
+    let conds: Vec<PyVal> = if attrs_get(kw_args.view_of(), "condition") is .Some(cv) {
+        [cv]
+    } else {
+        pos_args
+    }
+    if conds.is_empty() { return .Ok(MarkCondEval.Active(default_cond)) }
+    for arg in conds {
         if arg is PyVal.Str(_) {
             return .Err(vm_unsupported(mut vm, "string mark condition"))
         }
-        if py_truthy(vm, arg) { active = true }
     }
-    if attrs_get(kw_args.view_of(), "condition") is .Some(cv) {
-        has_cond = true
-        if cv is PyVal.Str(_) {
-            return .Err(vm_unsupported(mut vm, "string mark condition"))
-        }
-        if py_truthy(vm, cv) { active = true }
+    let has_reason = match attrs_get(kw_args.view_of(), "reason") {
+        .Some(PyVal.NoneVal) | .None => false,
+        .Some(_) => true,
     }
-    .Ok(if has_cond { active } else { default_cond })
+    if !has_reason {
+        return .Ok(MarkCondEval.MissingReason("Error evaluating '$mark_name': you need to specify reason=STRING when using booleans as conditions."))
+    }
+    let active = for arg in conds {
+        if py_truthy(vm, arg) { break true }
+    } else { false }
+    .Ok(MarkCondEval.Active(active))
 }
 
 fn call_stage4a_builtin_part_7(mut vm: Vm,
@@ -1411,11 +1429,14 @@ fn call_stage4a_builtin_part_7(mut vm: Vm,
     pos_args: Vec<PyVal>,
     kw_args: Vec<(str, PyVal)>) -> Result<Option<PyVal>, VmErr> needs { btest.shim.Shim } {
     if id == "pytest.mark.skipif" {
-        let cond = eval_mark_conditions(mut vm, pos_args, kw_args, false)?
-        let reason = if attrs_get(kw_args.view_of(), "reason") is .Some(rv) {
+        let eval = eval_mark_conditions(mut vm, "skipif", pos_args, kw_args, true)?
+        let reason = if attrs_get(kw_args.view_of(), "reason") is .Some(rv) && !(rv is PyVal.NoneVal) {
             py_str(vm, rv)
-        } else { "skipif condition true" }
-        return .Ok(.Some(make_mark(mut vm, "skipif", "skip", [("cond", PyVal.Bool(cond)), ("reason", PyVal.Str(reason))])))
+        } else { "" }
+        return .Ok(.Some(match eval {
+            MarkCondEval.Active(cond) => make_mark(mut vm, "skipif", "skip", [("cond", PyVal.Bool(cond)), ("reason", PyVal.Str(reason))]),
+            MarkCondEval.MissingReason(err) => make_mark(mut vm, "skipif", "skip", [("cond", PyVal.Bool(false)), ("reason", PyVal.Str("")), ("cond_err", PyVal.Str(err))]),
+        }))
     }
     if id == "pytest.mark.usefixtures" {
         return .Err(vm_unsupported(mut vm, "pytest.mark.usefixtures"))
@@ -1439,7 +1460,7 @@ fn call_stage4a_builtin_part_7(mut vm: Vm,
             return .Ok(.Some(make_mark(mut vm, "skip", "skip", [("cond", PyVal.Bool(true)), ("reason", PyVal.Str(reason))])))
         }
         if kind == "xfail" {
-            let cond = eval_mark_conditions(mut vm, pos_args, kw_args, mark_on(vm, mark))?
+            let eval = eval_mark_conditions(mut vm, "xfail", pos_args, kw_args, mark_on(vm, mark))?
             let strict_val = match attrs_get(kw_args.view_of(), "strict") {
                 .Some(PyVal.NoneVal) => PyVal.NoneVal,
                 .Some(sv) => PyVal.Bool(py_truthy(vm, sv)),
@@ -1453,9 +1474,14 @@ fn call_stage4a_builtin_part_7(mut vm: Vm,
                 .Some(rv) => PyVal.Bool(py_truthy(vm, rv)),
                 .None => get_func_or_obj_attr(vm, mark, "run") ?? PyVal.Bool(true),
             }
-            return .Ok(.Some(make_mark(mut vm, "xfail", "xfail", [
-                ("cond", PyVal.Bool(cond)), ("strict", strict_val), ("raises", raises_val), ("run", run_val),
-            ])))
+            return .Ok(.Some(match eval {
+                MarkCondEval.Active(cond) => make_mark(mut vm, "xfail", "xfail", [
+                    ("cond", PyVal.Bool(cond)), ("strict", strict_val), ("raises", raises_val), ("run", run_val),
+                ]),
+                MarkCondEval.MissingReason(err) => make_mark(mut vm, "xfail", "xfail", [
+                    ("cond", PyVal.Bool(false)), ("strict", strict_val), ("raises", raises_val), ("run", run_val), ("cond_err", PyVal.Str(err)),
+                ]),
+            }))
         }
         // `@pytest.mark.db("main")`: the arguments give the same mark again.
         if pos_args.is_empty() || !is_mark_target(vm, pos_args[0]) { return .Ok(.Some(mark)) }
@@ -2521,11 +2547,14 @@ fn apply_xfail_outcome(
     .None
 }
 
-/// The skip reason and the xfail state that `pytest.param(..., marks=...)` gives one case.
-fn case_marks(vm: Vm, pc: ParamCase) -> (Option<str>, XfailSpec) {
+/// The mark condition error, skip reason, and xfail state that `pytest.param(..., marks=...)` gives one case.
+fn case_marks(vm: Vm, pc: ParamCase) -> (Option<str>, Option<str>, XfailSpec) {
+    let err: Option<str> = .None
     let skip: Option<str> = .None
     let xf = XfailSpec {}
     for m in pc.marks {
+        let ce = mark_str(vm, m, "cond_err")
+        if !ce.is_empty() && err.is_none() { err = .Some(ce) }
         if !mark_on(vm, m) { continue }
         let kind = mark_str(vm, m, "kind")
         if kind == "skip" { skip = .Some(mark_str(vm, m, "reason")) }
@@ -2539,7 +2568,17 @@ fn case_marks(vm: Vm, pc: ParamCase) -> (Option<str>, XfailSpec) {
             xf = XfailSpec { active: true, strict, raises, run }
         }
     }
-    (skip, xf)
+    (err, skip, xf)
+}
+
+fn mark_err_from_class(vm: Vm, cid: u64) -> str {
+    if cid < vm.heap.len() && vm.heap[cid] is HeapObj.Class(c) {
+        for base in c.mro {
+            let e = mark_str(vm, PyVal.Obj(base), "_pytest_mark_err")
+            if !e.is_empty() { return e }
+        }
+    }
+    mark_str(vm, PyVal.Obj(cid), "_pytest_mark_err")
 }
 
 // Collect keyword-selected cases before setup hooks. Save expanded rows so
@@ -3512,6 +3551,8 @@ pub fn toml_native_pytest_has_usefixtures(text: str) -> bool {
 struct PytestDirConfig {
     usefixtures: bool = false
     xfail_strict: bool = false
+    xfail_strict_explicit: Option<bool> = .None
+    strict_cfg: bool = false
     strict_markers: bool = false
     registered_markers: Vec<str> = []
 }
@@ -3527,6 +3568,8 @@ fn dir_pytest_config(dir: str) -> Option<PytestDirConfig> needs { std.sys.Fs } {
             return .Some(PytestDirConfig {
                 usefixtures: toml_native_pytest_has_usefixtures(txt),
                 xfail_strict: (if scan.xfail.is_some() { scan.xfail } else { scan.strict }) ?? false,
+                xfail_strict_explicit: scan.xfail,
+                strict_cfg: scan.strict ?? false,
                 strict_markers: strict_scan_markers_on(scan),
                 registered_markers: scan.registered,
             })
@@ -3539,6 +3582,8 @@ fn dir_pytest_config(dir: str) -> Option<PytestDirConfig> needs { std.sys.Fs } {
             return .Some(PytestDirConfig {
                 usefixtures: ini_section_has_usefixtures(txt, "pytest"),
                 xfail_strict: (if scan.xfail.is_some() { scan.xfail } else { scan.strict }) ?? false,
+                xfail_strict_explicit: scan.xfail,
+                strict_cfg: scan.strict ?? false,
                 strict_markers: strict_scan_markers_on(scan),
                 registered_markers: scan.registered,
             })
@@ -3550,6 +3595,8 @@ fn dir_pytest_config(dir: str) -> Option<PytestDirConfig> needs { std.sys.Fs } {
         return .Some(PytestDirConfig {
             usefixtures: toml_pytest_has_usefixtures(txt),
             xfail_strict: (if scan.xfail.is_some() { scan.xfail } else { scan.strict }) ?? false,
+            xfail_strict_explicit: scan.xfail,
+            strict_cfg: scan.strict ?? false,
             strict_markers: strict_scan_markers_on(scan),
             registered_markers: scan.registered,
         })
@@ -3561,6 +3608,8 @@ fn dir_pytest_config(dir: str) -> Option<PytestDirConfig> needs { std.sys.Fs } {
             return .Some(PytestDirConfig {
                 usefixtures: ini_section_has_usefixtures(txt, sec),
                 xfail_strict: (if scan.xfail.is_some() { scan.xfail } else { scan.strict }) ?? false,
+                xfail_strict_explicit: scan.xfail,
+                strict_cfg: scan.strict ?? false,
                 strict_markers: strict_scan_markers_on(scan),
                 registered_markers: scan.registered,
             })
@@ -3744,6 +3793,7 @@ fn pytest_run_top_funcs(
                 continue
             }
         }
+        let fn_mark_err = mark_str(vm, fval, "_pytest_mark_err")
         let is_skip = py_truthy(vm, get_func_or_obj_attr(vm, fval, "_pytest_skip") ?? PyVal.Bool(false))
         let skip_reason = py_str(vm, get_func_or_obj_attr(vm, fval, "_pytest_skip_reason") ?? PyVal.Str("skipped"))
         let fn_xfail = xfail_spec_from_target(vm, fval)
@@ -3752,7 +3802,15 @@ fn pytest_run_top_funcs(
         for pc in cases {
             let tid = if pc.id_suffix.is_empty() { "${req.module_name}::$fname" } else { "${req.module_name}::$fname[${pc.id_suffix}]" }
             if stopped(cnt) { break }
-            let (case_skip, case_xfail) = case_marks(vm, pc)
+            let (case_err, case_skip, case_xfail) = case_marks(vm, pc)
+            if !fn_mark_err.is_empty() {
+                pytest_record_outcome(mut cnt, tid, "error", 0, fn_mark_err)
+                continue
+            }
+            if case_err is .Some(ce) {
+                pytest_record_outcome(mut cnt, tid, "error", 0, ce)
+                continue
+            }
             if is_skip || case_skip.is_some() {
                 pytest_record_outcome(mut cnt, tid, "skip", 0, case_skip ?? skip_reason)
                 continue
@@ -3947,6 +4005,7 @@ fn pytest_run_test_classes(
             if fb.is_some() { return fb }
             continue
         }
+        let cls_mark_err = mark_err_from_class(vm, cid)
         let cls_skip = py_truthy(vm, get_func_or_obj_attr(vm, PyVal.Obj(cid), "_pytest_skip") ?? PyVal.Bool(false))
         let cls_skip_reason = py_str(vm, get_func_or_obj_attr(vm, PyVal.Obj(cid), "_pytest_skip_reason") ?? PyVal.Str("skipped"))
         for mname in selected_methods(vm, cid, cls_name, selector) {
@@ -3970,6 +4029,7 @@ fn pytest_run_test_classes(
                     continue
                 }
             }
+            let m_mark_err = mark_str(vm, mval, "_pytest_mark_err")
             let m_skip = cls_skip || py_truthy(vm, get_func_or_obj_attr(vm, mval, "_pytest_skip") ?? PyVal.Bool(false))
             let m_skip_reason = if cls_skip { cls_skip_reason } else { py_str(vm, get_func_or_obj_attr(vm, mval, "_pytest_skip_reason") ?? PyVal.Str("skipped")) }
             let m_xfail = xfail_spec_from_target(vm, mval)
@@ -3979,7 +4039,19 @@ fn pytest_run_test_classes(
             for pc in cases {
                 let tid = if pc.id_suffix.is_empty() { "$mod_label::$cls_name::$mname" } else { "$mod_label::$cls_name::$mname[${pc.id_suffix}]" }
                 if stopped(cnt) { break }
-                let (case_skip, case_xfail) = case_marks(vm, pc)
+                let (case_err, case_skip, case_xfail) = case_marks(vm, pc)
+                if !m_mark_err.is_empty() {
+                    pytest_record_outcome(mut cnt, tid, "error", 0, m_mark_err)
+                    continue
+                }
+                if !cls_mark_err.is_empty() {
+                    pytest_record_outcome(mut cnt, tid, "error", 0, cls_mark_err)
+                    continue
+                }
+                if case_err is .Some(ce) {
+                    pytest_record_outcome(mut cnt, tid, "error", 0, ce)
+                    continue
+                }
                 if m_skip || case_skip.is_some() {
                     pytest_record_outcome(mut cnt, tid, "skip", 0, case_skip ?? m_skip_reason)
                     continue
@@ -4168,8 +4240,11 @@ priv fn pytest_run_module(
         return BpyModuleOutcome.Fallback(u)
     }
     let dir_cfg = resolve_pytest_config(req.repo, full_path)
-    vm.pytest.xfail_strict = dir_cfg.xfail_strict
-    vm.pytest.strict_markers = req.strict_markers || dir_cfg.strict_markers
+    vm.pytest.xfail_strict = match dir_cfg.xfail_strict_explicit {
+        .Some(v) => v,
+        .None => req.strict_cli || dir_cfg.strict_cfg,
+    }
+    vm.pytest.strict_markers = req.strict_markers || req.strict_cli || dir_cfg.strict_markers
     for rm in dir_cfg.registered_markers {
         if !vm.pytest.registered_markers.contains(rm) { vm.pytest.registered_markers.push(rm.clone()) }
     }
@@ -4972,6 +5047,110 @@ test "bpy_pytest handles string/multi-positional mark conditions, strict_markers
                 BpyModuleOutcome.Fallback(why) => assert want_fb && why.contains("session.exitstatus"),
                 BpyModuleOutcome.Executed(res) => assert !want_fb && res.ok && res.passed == 1,
             }
+        }
+    }
+}
+
+test "Cold Stress #5: boolean mark conditions without reason= and CLI --strict precedence" {
+    provide { std.sys.Host, btest.shim.Shim } {
+        let tmp = std.r#test.TempDir.with_prefix("btest-cs5-unit-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let tests_dir = std.path.join(root, "tests")
+        std.sys.Fs.make_dir_all(tests_dir)?
+
+        // 1. Boolean xfail/skipif without reason= MUST error (matching pytest 9.0.3)
+        for (tag, src) in [
+            ("xf_two", "import pytest\n@pytest.mark.xfail(False, True)\ndef test_x():\n    assert True\n"),
+            ("sk_two", "import pytest\n@pytest.mark.skipif(False, True)\ndef test_x():\n    assert True\n"),
+            ("sk_one", "import pytest\n@pytest.mark.skipif(False)\ndef test_x():\n    assert True\n"),
+            ("xf_one", "import pytest\n@pytest.mark.xfail(False)\ndef test_x():\n    assert True\n"),
+            ("sk_kw", "import pytest\n@pytest.mark.skipif(condition=False)\ndef test_x():\n    assert True\n"),
+            ("xf_none", "import pytest\n@pytest.mark.xfail(False, reason=None)\ndef test_x():\n    assert True\n"),
+        ] {
+            let rel = "tests/test_$tag.py"
+            std.sys.write_text(std.path.join(root, rel), src)?
+            match run_pytest_file_bpy(PytestFileRequest {
+                repo: root.clone(), module_name: "tests/test_$tag", rel_path: rel,
+                cache_key: "cs5-$tag", invalidated_by: [], pg_url: "", no_conftest: true,
+            }) {
+                BpyModuleOutcome.Executed(res) => {
+                    assert !res.ok && res.errors == 1 && res.passed == 0
+                    assert res.tests.len() == 1 && res.tests[0].detail.contains("reason=STRING")
+                }
+                BpyModuleOutcome.Fallback(_) => assert false,
+            }
+        }
+
+        // Valid controls: empty skipif() skips unconditionally; empty reason="" passes; -k skips bad sibling
+        std.sys.write_text(
+            std.path.join(tests_dir, "test_valid_marks.py"),
+            "import pytest\n@pytest.mark.skipif()\ndef test_uncond():\n    assert False\n@pytest.mark.skipif(False, reason='')\ndef test_empty_reason():\n    assert True\n"
+        )?
+        match run_pytest_file_bpy(PytestFileRequest {
+            repo: root.clone(), module_name: "tests/test_valid_marks", rel_path: "tests/test_valid_marks.py",
+            cache_key: "cs5-valid", invalidated_by: [], pg_url: "", no_conftest: true,
+        }) {
+            BpyModuleOutcome.Executed(res) => assert res.ok && res.skipped == 1 && res.passed == 1,
+            BpyModuleOutcome.Fallback(_) => assert false,
+        }
+
+        std.sys.write_text(
+            std.path.join(tests_dir, "test_selective.py"),
+            "import pytest\ndef test_good():\n    assert 2 + 2 == 4\n@pytest.mark.xfail(False, True)\ndef test_bad():\n    assert True\n"
+        )?
+        match run_pytest_file_bpy(PytestFileRequest {
+            selection: btest.TestSelection { expr: "test_good", program: btest.keyword_program("test_good").ok() ?? [] },
+            repo: root.clone(), module_name: "tests/test_selective", rel_path: "tests/test_selective.py",
+            cache_key: "cs5-sel", invalidated_by: [], pg_url: "", no_conftest: true,
+        }) {
+            BpyModuleOutcome.Executed(res) => assert res.ok && res.passed == 1 && res.errors == 0,
+            BpyModuleOutcome.Fallback(_) => assert false,
+        }
+
+        // 2. CLI --strict enables xfail_strict while --strict-markers alone does not
+        std.sys.write_text(
+            std.path.join(tests_dir, "test_xf_pass.py"),
+            "import pytest\n@pytest.mark.xfail()\ndef test_p():\n    assert True\n"
+        )?
+        match run_pytest_file_bpy(PytestFileRequest {
+            repo: root.clone(), module_name: "tests/test_xf_pass", rel_path: "tests/test_xf_pass.py",
+            cache_key: "cs5-strict-cli", invalidated_by: [], pg_url: "", no_conftest: true, strict_markers: true, strict_cli: true,
+        }) {
+            BpyModuleOutcome.Executed(res) => assert !res.ok && res.failed == 1 && res.tests[0].detail.contains("XPASS(strict)"),
+            BpyModuleOutcome.Fallback(_) => assert false,
+        }
+        match run_pytest_file_bpy(PytestFileRequest {
+            repo: root.clone(), module_name: "tests/test_xf_pass", rel_path: "tests/test_xf_pass.py",
+            cache_key: "cs5-strict-mk", invalidated_by: [], pg_url: "", no_conftest: true, strict_markers: true, strict_cli: false,
+        }) {
+            BpyModuleOutcome.Executed(res) => assert res.ok && res.passed == 1,
+            BpyModuleOutcome.Fallback(_) => assert false,
+        }
+
+        // Precedence: explicit xfail_strict=false in pytest.ini overrides CLI --strict; strict=false does NOT
+        let p_off = std.path.join(root, "ini_xoff")
+        std.sys.Fs.make_dir_all("$p_off/tests")?
+        std.sys.write_text("$p_off/pytest.ini", "[pytest]\nxfail_strict = false\n")?
+        std.sys.write_text("$p_off/tests/test_p.py", "import pytest\n@pytest.mark.xfail()\ndef test_p():\n    assert True\n")?
+        match run_pytest_file_bpy(PytestFileRequest {
+            repo: p_off.clone(), module_name: "tests/test_p", rel_path: "tests/test_p.py",
+            cache_key: "cs5-xoff", invalidated_by: [], pg_url: "", no_conftest: true, strict_cli: true,
+        }) {
+            BpyModuleOutcome.Executed(res) => assert res.ok && res.passed == 1,
+            BpyModuleOutcome.Fallback(_) => assert false,
+        }
+
+        let p_soff = std.path.join(root, "ini_soff")
+        std.sys.Fs.make_dir_all("$p_soff/tests")?
+        std.sys.write_text("$p_soff/pytest.ini", "[pytest]\nstrict = false\n")?
+        std.sys.write_text("$p_soff/tests/test_p.py", "import pytest\n@pytest.mark.xfail()\ndef test_p():\n    assert True\n")?
+        match run_pytest_file_bpy(PytestFileRequest {
+            repo: p_soff.clone(), module_name: "tests/test_p", rel_path: "tests/test_p.py",
+            cache_key: "cs5-soff", invalidated_by: [], pg_url: "", no_conftest: true, strict_cli: true,
+        }) {
+            BpyModuleOutcome.Executed(res) => assert !res.ok && res.failed == 1,
+            BpyModuleOutcome.Fallback(_) => assert false,
         }
     }
 }

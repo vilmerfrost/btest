@@ -340,7 +340,7 @@ BTEST_EXPORT void btest_env_drop_time_scale(void) {
 
 // Scratch directories and active child process groups that a signal must not leave behind.
 // `defer` covers every normal/error exit; this async-signal-safe handler covers SIGINT/SIGTERM/SIGHUP.
-#define BTEST_GUARD_SLOTS 4
+#define BTEST_GUARD_SLOTS 64
 #define BTEST_PGID_SLOTS 256
 static pthread_mutex_t g_guard_mu = PTHREAD_MUTEX_INITIALIZER;
 static char g_scratch[BTEST_GUARD_SLOTS][1024];

@@ -57,6 +57,22 @@ btest affected --json
 
 `btest affected` lists the test files that `--changed-from` would run. Use `--files-only` for paths or `--run` for pytest with a default cap of 50 files. Override it with `--max-modules N`. JSON includes the conservative `closure` and a list ranked by test edits, fixtures, direct imports, indirect imports and conservative matches. Markdown, TypeScript and Vue changes no longer force a full Python run. `--explain` adds the reason for each: the changed function, the import path to it, the fixture in `conftest.py`, or the data file that the test names. If a change forces the full selection, it names the file that did.
 
+### Test-suite weeding (`btest weed`)
+
+```sh
+btest weed --repo . --json
+btest weed --repo . --slow-ms 2000 --timings timings.json --fail-on-findings
+```
+
+`btest weed` statically scans Python (`test_*.py`, `*_test.py`), JS/TS (`*.test.*`, `*.spec.*`), and Blood (`*.blood` `test "..."` blocks) test files (skipping `.git`, `node_modules`, `.venv`, `target`, `dist`, `build`, `__pycache__`) and flags four high-signal test-hygiene defects with exact `file`, `line`, `test_name`, `kind`, and `reason`:
+
+- `zero_assertion`: test executes with zero observable assertions (skips `@pytest.mark.skip`/`xfail` and explicit stubs).
+- `tautological`: blatant tautologies such as `assert True`, `assert 1 == 1`, `assert x == x`, `expect(true).toBe(true)`, or `assert true`.
+- `mock_mirror`: test configures mocks (`MagicMock`, `mock.patch`, `vi.fn().mockReturnValue`, `jest.fn().mockReturnValue`) and only asserts mock calls or canned return values without asserting real SUT state.
+- `slow_low_signal`: correlates module timings from the `btest` SQLite cache or `--timings` (`>= --slow-ms`, default `2000` ms) with low assertion density or hygiene findings.
+
+Pass `--fail-on-findings` to exit `1` when any finding is reported (default exit `0`; exit `2` on invalid flags, `--slow-ms 0`, or missing `--repo`/`--timings`).
+
 ### Disposable PostgreSQL
 
 ```sh

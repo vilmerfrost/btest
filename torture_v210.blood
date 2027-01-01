@@ -1671,7 +1671,12 @@ fn cs4_embed_run_sigign_check48(base: T45, tag: str, sig_name: str, sig_num: i32
         return .Err("cs4 sig ($tag/$sig_name) did not exit after signal")
     }
     let _ = child.close()?
-    // Immediately after btest exits (0 ms sleep!), zero descendants may remain alive.
+    // Immediately after btest exits (0 ms sleep!), zero descendants and zero btest-cow-pool-* dirs may remain.
+    for ent in std.sys.Fs.list(cs.root)? {
+        if ent.name.contains("btest-cow-pool-") {
+            return .Err("cs4 sig ($tag/$sig_name): leaked temp dir '${ent.name}' in ${cs.root}")
+        }
+    }
     let raw_pids: Option<str> = try std.sys.Fs.read_text(pids_file)
     let pid_count: u64 = 0
     for line in (raw_pids ?? "").lines() {
@@ -1797,8 +1802,100 @@ fn cs4_five_blockers48(base: T45) -> Result<(), str> needs { btest.shim.Shim, st
     // Finding 5: btest run --engine embed (zygote AND --in-order) with SIGTERM-ignoring child under SIGTERM & SIGINT
     for (sig_name, sig_num) in [("SIGTERM", 15i32), ("SIGINT", 2i32)] {
         if cs4_embed_run_sigign_check48(base, "zyg", sig_name, sig_num, false)? is .Err(m) { return .Err(m) }
+        if cs4_embed_run_sigign_check48(base, "ord", sig_name, sig_num, true)? is .Err(m) { return .Err(m) }
     }
-    if cs4_embed_run_sigign_check48(base, "ord", "SIGTERM", 15i32, true)? is .Err(m) { return .Err(m) }
+    .Ok(())
+}
+
+fn cs5_and_weed_regressions48(base: T45) -> Result<(), str> needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let has_bp = btest.engine.discover_bpython_bin("").is_some()
+    let py312_nosp = match make_venv_stub48_no_pytest(base.root, "v312_cs5_nosp", "3.12.12")? { .Ok(p) => p, .Err(m) => return .Err(m) }
+    let modes: Vec<Vec<str>> = [
+        ["--engine", "auto"],
+        ["--engine", "bpy"],
+        ["--engine", "embed"],
+        ["--strict-blood"],
+        ["--engine", "auto", "--in-order"],
+        ["--engine", "bpy", "--in-order"],
+        ["--engine", "auto", "--python", py312_nosp.clone()],
+    ]
+    if has_bp { modes.push(["--engine", "bpython"]) }
+
+    // Cold Stress #5 Fix #1: boolean xfail/skipif conditions without reason= MUST fail (0 false greens)
+    let c1 = t45_case(base, "cs5_bool_no_reason")?
+    t45_write(c1, [
+        ("tests/test_xf_2.py", "import pytest\n@pytest.mark.xfail(False, True)\ndef test_x():\n    assert True\n"),
+        ("tests/test_sk_2.py", "import pytest\n@pytest.mark.skipif(False, True)\ndef test_x():\n    assert True\n"),
+        ("tests/test_sk_1.py", "import pytest\n@pytest.mark.skipif(False)\ndef test_x():\n    assert True\n"),
+        ("tests/test_xf_1.py", "import pytest\n@pytest.mark.xfail(False)\ndef test_x():\n    assert True\n"),
+        ("tests/test_sk_ok.py", "import pytest\n@pytest.mark.skipif(False, reason='')\ndef test_ok():\n    assert 2 + 2 == 4\n"),
+    ])?
+    for extra in modes {
+        for tf in ["tests/test_xf_2.py", "tests/test_sk_2.py", "tests/test_sk_1.py", "tests/test_xf_1.py"] {
+            let args: Vec<str> = ["pytest", tf.clone(), "--no-cache"]
+            for x in extra { args.push(x.clone()) }
+            if t45(c1, s45(args, 1, []))? is .Err(m) { return .Err("cs5 bool no reason ($tf): $m") }
+        }
+        let ok_args: Vec<str> = ["pytest", "tests/test_sk_ok.py", "--no-cache"]
+        for x in extra { ok_args.push(x.clone()) }
+        if t45(c1, s45(ok_args, 0, ["pass=1  fail=0  error=0"]))? is .Err(m) { return .Err("cs5 valid skipif: $m") }
+    }
+
+    // Cold Stress #5 Fix #2: --strict vs --strict-markers on passing @pytest.mark.xfail() + cache isolation
+    let c2 = t45_case(base, "cs5_strict_xfail")?
+    t45_write(c2, [
+        ("tests/test_xf_pass.py", "import pytest\n@pytest.mark.xfail()\ndef test_p():\n    assert True\n"),
+    ])?
+    // Warm green under --strict-markers MUST NOT leak cached pass to --strict!
+    if t45(c2, s45(["pytest", "tests/test_xf_pass.py", "--strict-markers"], 0, ["pass=1  fail=0  error=0"]))? is .Err(m) {
+        return .Err("cs5 strict-markers warm: $m")
+    }
+    if t45(c2, s45(["pytest", "tests/test_xf_pass.py", "--strict"], 1, []))? is .Err(m) {
+        return .Err("cs5 strict cache isolation: $m")
+    }
+    for extra in modes {
+        let s_args: Vec<str> = ["pytest", "tests/test_xf_pass.py", "--strict", "--no-cache"]
+        for x in extra { s_args.push(x.clone()) }
+        if t45(c2, s45(s_args, 1, []))? is .Err(m) { return .Err("cs5 --strict: $m") }
+        let sm_args: Vec<str> = ["pytest", "tests/test_xf_pass.py", "--strict-markers", "--no-cache"]
+        for x in extra { sm_args.push(x.clone()) }
+        if t45(c2, s45(sm_args, 0, ["pass=1  fail=0  error=0"]))? is .Err(m) { return .Err("cs5 --strict-markers: $m") }
+    }
+    match t45(c2, e45(["BTEST_OFF=1", "BTEST_PYTEST_BIN=/bin/echo"], ["pytest", "tests/test_xf_pass.py", "--strict"], 0, []))? {
+        .Err(m) => return .Err(m),
+        .Ok(s) => if s.trim() != "tests/test_xf_pass.py --strict" { return .Err("BTEST_OFF dropped --strict: $s") },
+    }
+
+    // Phase 4 Pillar 3B: btest weed CLI (JSON, text, --fail-on-findings, --slow-ms, --timings, flag errors)
+    let cw = t45_case(base, "p4_weed")?
+    t45_write(cw, [
+        ("tests/test_bad.py", "import pytest\nfrom unittest.mock import MagicMock\ndef test_z():\n    x = 1 + 2\ndef test_t():\n    assert 1 == 1\ndef test_m():\n    m = MagicMock(return_value=9)\n    v = m()\n    assert v == 9\n    m.assert_called_once()\ndef test_ok():\n    assert 3 * 4 == 12\n"),
+        ("web/ui.test.ts", "test('zero', () => { const a = 1; })\ntest('ok', () => { expect(2 + 2).toBe(4); })\n"),
+        ("unit.blood", "test \"bl_taut\" {\n    assert true\n}\ntest \"bl_ok\" {\n    let v = 3 + 4\n    assert v == 7\n}\n"),
+        ("timings.json", "{\"test_bad\": 2.8}\n"),
+    ])?
+    let json_out = match t45(cw, s45(["weed", "--repo", cw.repo.clone(), "--timings", "${cw.repo}/timings.json", "--slow-ms", "2000", "--json"], 0, [
+        "\"zero_assertion\"", "\"tautological\"", "\"mock_mirror\"", "\"slow_low_signal\"",
+        "!\"test_ok\"", "!\"bl_ok\"",
+    ]))? {
+        .Ok(s) => s,
+        .Err(m) => return .Err("weed json: $m"),
+    }
+    if !json_out.contains("\"file\"") || !json_out.contains("\"line\"") || !json_out.contains("\"test_name\"") || !json_out.contains("\"reason\"") {
+        return .Err("weed json missing required fields: $json_out")
+    }
+    if t45_all(cw, [
+        s45(["weed", "--repo", cw.repo.clone(), "--timings", "${cw.repo}/timings.json", "--fail-on-findings"], 1, ["[zero_assertion]", "[tautological]", "[mock_mirror]", "[slow_low_signal]"]),
+        s45(["weed", "--repo", cw.repo.clone(), "--slow-ms", "0"], 2, ["--slow-ms"]),
+        s45(["weed", "--repo", cw.repo.clone(), "--bogus-flag"], 2, ["unknown flag"]),
+        s45(["weed", "--repo", "${cw.repo}/does-not-exist"], 2, ["not found"]),
+    ])? is .Err(m) { return .Err("weed cli: $m") }
+
+    let cw_clean = t45_case(base, "p4_weed_clean")?
+    t45_write(cw_clean, [("tests/test_good.py", "def test_add():\n    assert 2 + 2 == 4\n")])?
+    if t45(cw_clean, s45(["weed", "--repo", cw_clean.repo.clone(), "--fail-on-findings"], 0, ["findings=0", "clean"]))? is .Err(m) {
+        return .Err("weed clean: $m")
+    }
     .Ok(())
 }
 
@@ -1822,6 +1919,7 @@ fn run_torture_48(exe: str) -> Result<str, str> needs { btest.shim.Shim, std.sys
     if cs3_blocker5_signal_tree48(base)? is .Err(m) { return .Err(m) }
     if qa11_xfail_config_precedence_and_bare_pytestmark48(base)? is .Err(m) { return .Err(m) }
     if cs4_five_blockers48(base)? is .Err(m) { return .Err(m) }
+    if cs5_and_weed_regressions48(base)? is .Err(m) { return .Err(m) }
     if polyglot_vue_and_compact48(base)? is .Err(m) { return .Err(m) }
     if blockers_1_to_4_and_polyglot48(base)? is .Err(m) { return .Err(m) }
     if fe_recheck_and_rust_ws48(base)? is .Err(m) { return .Err(m) }
