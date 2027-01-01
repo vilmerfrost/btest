@@ -268,7 +268,7 @@ Both `run` and `pytest` accept `-k EXPR` and `-x` (alias `--exitfirst`). Keyword
 
 For example, select one test with `btest pytest FILE.py::LoginTests::testLogin` or `btest pytest FILE.py::testLogin`. Paths are relative to `--repo` when supplied, otherwise to the process working directory. The `run` command rejects node IDs with exit `2`, as does `btest pytest` for individual parameter IDs. Missing pytest test paths exit `4`. Ordinary empty selections exit `5`. Use `BTEST_GATE_UNITS` for the comma-separated shard and selftest filter.
 
-`btest run --no-cache` and `btest pytest --no-cache` skip pass lookups and writes. You can run with an unwritable cache directory. A failing test still invalidates an earlier pass if the database exists and is writable. Cache errors include the path.
+`btest run --no-cache` and `btest pytest --no-cache` skip pass lookups and writes, and also skip writing `runtime_witness_v1` rows to `witnesses.sqlite`. Set `BTEST_NO_WITNESS=1` to skip writing `runtime_witness_v1` rows to `witnesses.sqlite` while keeping pass caching enabled. You can run with an unwritable cache directory. A failing test still invalidates an earlier pass if the database exists and is writable. Cache errors include the path.
 
 Torture check #31 uses stock pytest, Python 3 and bpython to compare failing fixtures, passing controls, node IDs, relative paths and bypass behavior. It checks which engine ran and validates error details and warm cache counts. The virtual clock, watch and doctor checks allow five seconds of wall time to detect hangs. Their measured timings and the AOT speedup are diagnostic. The AOT check requires correct cold and warm outcomes, binary reuse and detection of a deliberate defect.
 

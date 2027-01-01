@@ -12,17 +12,18 @@ CREATE TABLE IF NOT EXISTS runtime_witness_v1 (
   repo_id          TEXT NOT NULL,
   target_path      TEXT NOT NULL,
   target_symbol    TEXT NOT NULL,
+  target_line      INTEGER NOT NULL DEFAULT 0,
   target_sha256    TEXT NOT NULL,
   test_path        TEXT NOT NULL,
   test_id          TEXT NOT NULL,
   test_sha256      TEXT NOT NULL,
   engine           TEXT NOT NULL,
   passed_at_s      INTEGER NOT NULL,
-  PRIMARY KEY (repo_id, target_path, target_symbol, test_id)
+  PRIMARY KEY (repo_id, target_path, target_symbol, target_line, test_id)
 )
 """
 
-const CREATE_WITNESS_INDEX: str = "CREATE INDEX IF NOT EXISTS idx_witness_lookup ON runtime_witness_v1 (repo_id, target_path, target_symbol)"
+const CREATE_WITNESS_INDEX: str = "CREATE INDEX IF NOT EXISTS idx_witness_lookup ON runtime_witness_v1 (repo_id, target_path, target_symbol, target_line)"
 
 @derive(std.Json)
 pub struct TestWitness {
@@ -47,6 +48,7 @@ pub struct PublishUnit {
 struct WitnessRow {
     target_path: str
     target_symbol: str
+    target_line: i64
     target_sha256: str
     test_path: str
     test_id: str
@@ -60,12 +62,34 @@ struct WitnessRow {
 pub const PY_WITNESS_HELPER: str = r##"
 class _BTestWitness:
     def __init__(self, repo, out_path, engine):
+        import hashlib as _w_hashlib
         import json as _w_json
         import os as _w_os
         import sys as _w_sys
+        import types as _w_types
         self._realpath = _w_os.path.realpath
+        self._stat = _w_os.stat
         self._open = open
         self._dumps = _w_json.dumps
+        self._compile = compile
+        self._sha256 = _w_hashlib.sha256
+        self._code_type = _w_types.CodeType
+        self._optimize = getattr(getattr(_w_sys, "flags", None), "optimize", 0)
+        try:
+            import importlib.util as _w_iu
+            self._cache_from_source = getattr(_w_iu, "cache_from_source", None)
+            self._pyc_magic = getattr(_w_iu, "MAGIC_NUMBER", None)
+        except Exception:
+            self._cache_from_source = None
+            self._pyc_magic = None
+        try:
+            import marshal as _w_marshal
+            import struct as _w_struct
+            self._marshal_loads = _w_marshal.loads
+            self._unpack_pyc_hdr = _w_struct.Struct("<4sIII").unpack_from
+        except Exception:
+            self._marshal_loads = None
+            self._unpack_pyc_hdr = None
         self.repo = self._realpath(repo) if repo else ""
         self.repo_prefix = (self.repo.rstrip(_w_os.sep) + _w_os.sep) if self.repo else ""
         self.out_path = out_path or ""
@@ -77,6 +101,7 @@ class _BTestWitness:
         self.cur_seen = set()
         self.tests = []
         self._path_cache = {}
+        self._file_cache = {}
         if self.mon is not None and self.out_path and self.repo:
             for cand in (4, 3, 2, 1, 0):
                 try:
@@ -130,14 +155,162 @@ class _BTestWitness:
             self._path_cache[fn] = ok_path
         if not ok_path:
             return self.mon.DISABLE
-        qname = getattr(code, "co_qualname", name) or name
-        if "<locals>" in qname:
-            return self.mon.DISABLE
-        pair = (ok_path, qname)
-        if pair not in self.cur_seen:
-            self.cur_seen.add(pair)
-            self.cur.append([ok_path, qname])
+        cid = id(code)
+        if cid not in self.cur_seen:
+            self.cur_seen.add(cid)
+            self.cur.append((ok_path, code))
         return self.mon.DISABLE
+
+    def _const_key(self, v):
+        if isinstance(v, self._code_type):
+            return ("code", getattr(v, "co_qualname", v.co_name) or v.co_name, getattr(v, "co_firstlineno", 0) or 0)
+        if isinstance(v, tuple):
+            return ("tuple", tuple(self._const_key(x) for x in v))
+        if isinstance(v, frozenset):
+            return ("frozenset", frozenset(self._const_key(x) for x in v))
+        if isinstance(v, slice):
+            return ("slice", self._const_key(v.start), self._const_key(v.stop), self._const_key(v.step))
+        if isinstance(v, float):
+            return ("float", repr(v))
+        if isinstance(v, complex):
+            return ("complex", repr(v.real), repr(v.imag))
+        try:
+            hash(v)
+            return (type(v).__name__, v)
+        except Exception:
+            return (type(v).__name__, repr(v))
+
+    def _code_sig(self, co):
+        return (
+            co.co_code,
+            self._const_key(co.co_consts),
+            co.co_names,
+            co.co_varnames,
+            co.co_freevars,
+            co.co_cellvars,
+            co.co_argcount,
+            getattr(co, "co_posonlyargcount", 0),
+            getattr(co, "co_kwonlyargcount", 0),
+        )
+
+    def _tree_sig(self, co):
+        subs = tuple(self._tree_sig(k) for k in co.co_consts if isinstance(k, self._code_type))
+        q = getattr(co, "co_qualname", co.co_name) or co.co_name
+        return (q, getattr(co, "co_firstlineno", 0) or 0, self._code_sig(co), subs)
+
+    def _pyc_is_stale(self, ok_path, pyc_bytes, src_root):
+        if pyc_bytes is None or len(pyc_bytes) < 16 or self._pyc_magic is None or self._marshal_loads is None or self._unpack_pyc_hdr is None:
+            return False
+        try:
+            magic, flags, mtime, size = self._unpack_pyc_hdr(pyc_bytes, 0)
+            if magic != self._pyc_magic:
+                return False
+            unchecked_hash = ((flags & 1) != 0 and (flags & 2) == 0)
+            if flags != 0 and not unchecked_hash:
+                return False
+            pyc_root = self._marshal_loads(pyc_bytes[16:])
+            if not isinstance(pyc_root, self._code_type):
+                return False
+            if self._tree_sig(pyc_root) == self._tree_sig(src_root):
+                return False
+            if unchecked_hash:
+                return True
+            st = self._stat(ok_path)
+            return mtime == (int(st.st_mtime) & 0xFFFFFFFF) and size == (st.st_size & 0xFFFFFFFF)
+        except Exception:
+            return False
+
+    def _load_file_index(self, ok_path):
+        try:
+            with self._open(ok_path, "rb") as fh:
+                src = fh.read()
+        except Exception:
+            return None
+        sha = self._sha256(src).hexdigest()[:32]
+        pyc_bytes = None
+        pyc_key = None
+        if self._cache_from_source is not None:
+            try:
+                pyc_path = self._cache_from_source(ok_path)
+                with self._open(pyc_path, "rb") as pfh:
+                    pyc_bytes = pfh.read()
+                pyc_key = pyc_bytes[:16]
+            except Exception:
+                pyc_bytes = None
+                pyc_key = None
+        ckey = (ok_path, sha, pyc_key)
+        cached = self._file_cache.get(ckey)
+        if cached is not None:
+            return cached
+        try:
+            root = self._compile(src, ok_path, "exec", dont_inherit=True, optimize=self._optimize)
+        except Exception:
+            return None
+        if self._pyc_is_stale(ok_path, pyc_bytes, root):
+            res = (sha, None)
+            if len(self._file_cache) > 512:
+                self._file_cache.clear()
+            self._file_cache[ckey] = res
+            return res
+        idx = {}
+        stack = [root]
+        while stack:
+            c = stack.pop()
+            q = getattr(c, "co_qualname", c.co_name) or c.co_name
+            ln = getattr(c, "co_firstlineno", 0) or 0
+            if ln > 0:
+                idx.setdefault((q, ln), set()).add(self._code_sig(c))
+            for k in c.co_consts:
+                if isinstance(k, self._code_type):
+                    stack.append(k)
+                elif isinstance(k, tuple):
+                    for item in k:
+                        if isinstance(item, self._code_type):
+                            stack.append(item)
+        res = (sha, idx)
+        if len(self._file_cache) > 512:
+            self._file_cache.clear()
+        self._file_cache[ckey] = res
+        return res
+
+    def verify_calls(self, raw_calls):
+        if not raw_calls:
+            return []
+        by_path = {}
+        for item in raw_calls:
+            if isinstance(item, list):
+                continue
+            ok_path, code = item
+            by_path.setdefault(ok_path, []).append(code)
+        out = []
+        seen = set()
+        for ok_path, codes in by_path.items():
+            if "/site-packages/" in ok_path or "/.venv/" in ok_path or "/__pycache__/" in ok_path:
+                continue
+            loaded = self._load_file_index(ok_path)
+            if loaded is None:
+                continue
+            sha, idx = loaded
+            if idx is None:
+                continue
+            file_rows = []
+            stale = False
+            for code in codes:
+                qname = getattr(code, "co_qualname", code.co_name) or code.co_name
+                lineno = getattr(code, "co_firstlineno", 0) or 0
+                if lineno <= 0:
+                    continue
+                sigs = idx.get((qname, lineno))
+                if sigs is None or self._code_sig(code) not in sigs:
+                    stale = True
+                    break
+                rkey = (ok_path, qname, lineno, sha)
+                if rkey not in seen:
+                    seen.add(rkey)
+                    file_rows.append([ok_path, qname, str(lineno), sha])
+            if not stale and file_rows:
+                out.extend(file_rows)
+        return out
 
     def begin_test(self):
         self.cur = []
@@ -165,9 +338,11 @@ class _BTestWitness:
         return calls
 
     def end_test(self, test_id, passed):
-        calls = self.take_calls()
-        if passed and calls:
-            self.tests.append({"id": test_id, "calls": calls})
+        raw = self.take_calls()
+        if passed and raw:
+            calls = self.verify_calls(raw)
+            if calls:
+                self.tests.append({"id": test_id, "calls": calls})
 
     def flush(self):
         self.active = False
@@ -175,7 +350,14 @@ class _BTestWitness:
         if not self.out_path:
             return
         try:
-            data = self._dumps({"engine": self.engine, "tests": self.tests})
+            final_tests = []
+            for t in self.tests:
+                cs = t.get("calls", [])
+                if cs and not isinstance(cs[0], list):
+                    cs = self.verify_calls(cs)
+                if cs:
+                    final_tests.append({"id": t["id"], "calls": cs})
+            data = self._dumps({"engine": self.engine, "tests": final_tests})
             with self._open(self.out_path, "w", encoding="utf-8") as fh:
                 fh.write(data)
         except Exception:
@@ -419,6 +601,10 @@ pub fn normalize_test_id(test_path: str, raw_id: str) -> str {
     if !base_stem.is_empty() && raw_id.starts_with("$base_stem::") {
         return "$tp::${raw_id[(base_stem.len() + 2u64)..raw_id.len()]}"
     }
+    if !stem.is_empty() && raw_id.starts_with("$stem.") {
+        let rest = raw_id[(stem.len() + 1u64)..raw_id.len()].clone().replace(".", "::")
+        return "$tp::$rest"
+    }
     let dotted = stem.replace("/", ".")
     if !dotted.is_empty() && raw_id.starts_with("$dotted.") {
         let rest = raw_id[(dotted.len() + 1u64)..raw_id.len()].clone().replace(".", "::")
@@ -458,6 +644,18 @@ fn busy_backoff(deadline: u64, mut delay_ms: u64) needs { std.sys.Clock } fails 
     let _ = remaining_ns(deadline)?
 }
 
+fn witness_table_schema_state(mut db: bsqlite.Database) -> (bool, bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let info = db.query("PRAGMA table_info(runtime_witness_v1)")?
+    let has_table = info.len() > 0u64
+    let has_target_line = false
+    for i in 0u64..info.len() {
+        if info.cell(i, 1u64) is .Some(v) && v.as_str() is .Some(col) && col == "target_line" {
+            has_target_line = true
+        }
+    }
+    (has_table, has_target_line)
+}
+
 fn open_witness_db_once(db_path: str, deadline: u64) -> bsqlite.Database needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     if (try std.path.parent(db_path)) is .Ok(parent) && !parent.is_empty() {
         std.sys.Fs.make_dir_all(parent) catch { std.sys.IoError { .. } => fail bsqlite.Error.Io }
@@ -469,8 +667,25 @@ fn open_witness_db_once(db_path: str, deadline: u64) -> bsqlite.Database needs {
     let _ = db.query("PRAGMA journal_mode=WAL")?
     let _ = db.query("PRAGMA synchronous=NORMAL")?
     db.set_busy_timeout(std.time.Duration { ns: remaining_ns(deadline)?.to_i64() })
-    let _ = db.exec(CREATE_WITNESS_TABLE)?
-    let _ = db.exec(CREATE_WITNESS_INDEX)?
+    let (has_table, has_target_line) = witness_table_schema_state(mut db)?
+    if has_table && !has_target_line {
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        let in_mig = true
+        errdefer {
+            if in_mig { let _ = try db.exec("ROLLBACK") }
+        }
+        let (ht2, hl2) = witness_table_schema_state(mut db)?
+        if ht2 && !hl2 {
+            let _ = db.exec("DROP TABLE IF EXISTS runtime_witness_v1")?
+        }
+        let _ = db.exec(CREATE_WITNESS_TABLE)?
+        let _ = db.exec(CREATE_WITNESS_INDEX)?
+        let _ = db.exec("COMMIT")?
+        in_mig = false
+    } else {
+        let _ = db.exec(CREATE_WITNESS_TABLE)?
+        let _ = db.exec(CREATE_WITNESS_INDEX)?
+    }
     db.set_busy_timeout(std.time.Duration { ns: 5000000000 })
     move db
 }
@@ -538,11 +753,12 @@ fn commit_witness_tx(
     for r in rows {
         exec_busy(
             mut db,
-            "INSERT OR REPLACE INTO runtime_witness_v1 (repo_id, target_path, target_symbol, target_sha256, test_path, test_id, test_sha256, engine, passed_at_s) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT OR REPLACE INTO runtime_witness_v1 (repo_id, target_path, target_symbol, target_line, target_sha256, test_path, test_id, test_sha256, engine, passed_at_s) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [
                 bsqlite.OwnedVal.text(repo_id),
                 bsqlite.OwnedVal.text(r.target_path),
                 bsqlite.OwnedVal.text(r.target_symbol),
+                bsqlite.OwnedVal.Int(r.target_line),
                 bsqlite.OwnedVal.text(r.target_sha256),
                 bsqlite.OwnedVal.text(r.test_path),
                 bsqlite.OwnedVal.text(r.test_id),
@@ -554,6 +770,18 @@ fn commit_witness_tx(
     }
     exec_busy(mut db, "COMMIT", [])?
     in_tx = false
+}
+
+fn is_valid_hex_32(s: str) -> bool {
+    if s.len() != 32u64 { return false }
+    let bs = std.bytes.of_str(s)
+    let v = bs.view_of()
+    for i in 0u64..v.len() {
+        let b = v[i]
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok { return false }
+    }
+    true
 }
 
 /// Best-effort atomic publication of runtime witnesses for executed units in a run.
@@ -597,18 +825,26 @@ pub fn publish_batch(repo: str, cache_dir: str, units: Vec<PublishUnit>) needs {
         for tw in stage.tests {
             let nid = normalize_test_id(tp, tw.id)
             if !passed_ids.contains(nid) { continue }
-            for pair in tw.calls {
-                if pair.len() < 2u64 { continue }
-                let sym = pair[1u64].trim()
+            for entry in tw.calls {
+                if entry.len() < 3u64 { continue }
+                let sym = entry[1u64].trim()
                 if sym.is_empty() || sym.starts_with("<") { continue }
-                let .Some(target_rel) = rel_path_under_repo(repo_id, pair[0u64]) else { continue }
+                let line_num = std.num.parse_i64(entry[2u64].trim()) catch { std.Malformed { .. } | std.Overflow { .. } => 0i64 }
+                if line_num <= 0i64 { continue }
+                let .Some(target_rel) = rel_path_under_repo(repo_id, entry[0u64]) else { continue }
                 if is_excluded_target_rel(target_rel, tp) { continue }
-                let .Some(target_sha) = cached_hash(repo_id, target_rel, mut hash_memo) else { continue }
-                let rkey = "$target_rel\0$sym\0$nid"
+                let target_sha = if entry.len() >= 4u64 && is_valid_hex_32(entry[3u64]) {
+                    entry[3u64].clone()
+                } else {
+                    let .Some(h) = cached_hash(repo_id, target_rel, mut hash_memo) else { continue }
+                    h
+                }
+                let rkey = "$target_rel\0$sym\0$line_num\0$nid"
                 if !seen_rows.insert(rkey) { continue }
                 rows.push(WitnessRow {
                     target_path: target_rel,
                     target_symbol: sym,
+                    target_line: line_num,
                     target_sha256: target_sha,
                     test_path: tp.clone(),
                     test_id: nid.clone(),
