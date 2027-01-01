@@ -319,10 +319,53 @@ const WITNESS_PLUGIN: str = r#"class _WitnessPlugin:
     def __init__(self):
         self._w = _BTestWitness(_w_repo, _w_out, "pytest") if _w_out else None
         self._pending = {}
+        self._item_chains = {}
+        self._failed_scopes = set()
+        self._last_popped = []
     @pytest.hookimpl(tryfirst=True)
     def pytest_runtest_setup(self, item):
         if self._w is not None:
             self._w.begin_test()
+    @pytest.hookimpl(hookwrapper=True)
+    def pytest_runtest_teardown(self, item, nextitem):
+        self._last_popped = []
+        if self._w is not None:
+            ss = getattr(getattr(item, "session", None), "_setupstate", None)
+            stack = getattr(ss, "stack", None) if ss is not None else None
+            if isinstance(stack, dict):
+                needed = (nextitem and nextitem.listchain()) or []
+                keys = list(stack.keys())
+                keep = 0
+                while keep < len(keys) and keep < len(needed) and keys[keep] == needed[keep]:
+                    keep += 1
+                popped = keys[keep:]
+                self._last_popped = popped
+                failed = self._failed_scopes
+                for node in popped:
+                    entry = stack.get(node)
+                    if not entry:
+                        continue
+                    fins = entry[0]
+                    for i, fn in enumerate(fins):
+                        if getattr(fn, "_btest_w_wrap", False):
+                            continue
+                        def _wrap(_fn=fn, _node=node, _failed=failed):
+                            try:
+                                return _fn()
+                            except BaseException:
+                                _failed.add(_node)
+                                raise
+                        _wrap._btest_w_wrap = True
+                        fins[i] = _wrap
+        yield
+    def _discard_scope(self, bad_nodes):
+        if not bad_nodes or not self._pending:
+            return
+        bad_set = set(bad_nodes)
+        for nid in list(self._pending.keys()):
+            chain = self._item_chains.get(nid, ())
+            if any(n in bad_set for n in chain):
+                self._pending.pop(nid, None)
     @pytest.hookimpl(hookwrapper=True)
     def pytest_runtest_makereport(self, item, call):
         outcome = yield
@@ -343,11 +386,26 @@ const WITNESS_PLUGIN: str = r#"class _WitnessPlugin:
                     calls = self._w.verify_calls(raw, pytest_config=cfg)
                     if calls:
                         self._pending[item.nodeid] = (calls, test_sha)
+                        try:
+                            self._item_chains[item.nodeid] = tuple(item.listchain())
+                        except Exception:
+                            self._item_chains[item.nodeid] = (item,)
         elif rep.when == "teardown":
             if rep.outcome != "passed":
                 self._pending.pop(item.nodeid, None)
+                if self._failed_scopes:
+                    self._discard_scope(self._failed_scopes)
+                elif self._last_popped:
+                    self._discard_scope(self._last_popped)
+                else:
+                    try:
+                        self._discard_scope(item.listchain())
+                    except Exception:
+                        self._pending.clear()
     def pytest_sessionfinish(self, session, exitstatus):
         if self._w is not None:
+            if self._failed_scopes:
+                self._discard_scope(self._failed_scopes)
             self._w.tests = [{"id": k, "calls": v[0], "test_sha256": v[1]} for k, v in self._pending.items()]
             self._w.flush()
 "#

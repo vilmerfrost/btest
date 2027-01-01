@@ -1605,6 +1605,7 @@ class _PytestModuleRunner:
         clone_fb = None
         c_ext_fb = None
         method_ready = False
+        func_ready = False
         in_body = False
         td_errs_before = len(self.teardown_errors)
         if self.witness is not None:
@@ -1613,6 +1614,9 @@ class _PytestModuleRunner:
             if instance is not None:
                 _call_method_hook(instance, "setup_method", fn)
                 method_ready = True
+            elif mod is not None:
+                _call_function_hook(mod, "setup_function", fn)
+                func_ready = True
             # Run autouse fixtures first (session/module/class/function), then config & mark usefixtures
             for af in self.autouse_fixtures:
                 self.resolve_fixture(af, req)
@@ -1683,13 +1687,13 @@ class _PytestModuleRunner:
                     elif matched:
                         status = "skip"
                         detail = f"xfail: {exc}"
-                    elif isinstance(exc, AssertionError) or in_body:
+                    elif in_body:
                         status = "fail"
                         detail = traceback.format_exc()
                     else:
                         status = "error"
                         detail = traceback.format_exc()
-                elif isinstance(exc, AssertionError) or in_body:
+                elif in_body:
                     status = "fail"
                     detail = traceback.format_exc()
                 else:
@@ -1700,6 +1704,8 @@ class _PytestModuleRunner:
             self.teardown_scope("function")
             if method_ready:
                 self.finalize(lambda: _call_method_hook(instance, "teardown_method", fn), full_id)
+            if func_ready:
+                self.finalize(lambda: _call_function_hook(mod, "teardown_function", fn), full_id)
             self.current_param_values = {}
             self.current_fixture_params = {}
             self.cur_capsys = None
@@ -1768,6 +1774,7 @@ class _DetailedUnittestResult(unittest.TestResult):
     def addError(self, test, err):
         if self._witness is not None:
             self._witness.end_test(test.id(), False)
+            self._witness.discard_unittest_error(test.id())
         fb = _detect_c_ext_fallback(err[1]) if (err and len(err) > 1) else None
         if fb is not None:
             self.fallback_reason = fb
@@ -1822,6 +1829,17 @@ class _DetailedUnittestResult(unittest.TestResult):
         if self._witness is not None:
             self._witness.end_test(test.id(), False)
         super().stopTest(test)
+
+
+def _call_function_hook(mod, name, fn):
+    if inspect.getattr_static(mod, name, None) is None:
+        return
+    hook = getattr(mod, name, None)
+    if callable(hook):
+        if inspect.signature(hook).parameters:
+            hook(fn)
+        else:
+            hook()
 
 
 def _call_method_hook(instance, name, method):
@@ -1989,6 +2007,7 @@ def _run_pytest_full(req, mod_name, session_state=None, witness=None):
     test_seq = 0
     module_ready = False
     stop_now = False
+    mod_w_mark = len(witness.tests) if witness is not None else 0
     try:
         runner.load_conftests()
         abs_fp = os.path.abspath(filepath) if filepath else filepath
@@ -2079,6 +2098,7 @@ def _run_pytest_full(req, mod_name, session_state=None, witness=None):
                 saved_auto = list(runner.autouse_fixtures)
                 runner.register_fixtures_from_cls(obj)
                 class_ready = False
+                cls_w_mark = len(witness.tests) if witness is not None else 0
                 try:
                     _call_hook(obj, "setup_class")
                     class_ready = True
@@ -2113,9 +2133,12 @@ def _run_pytest_full(req, mod_name, session_state=None, witness=None):
                             stop_now = True
                             break
                 finally:
+                    cls_td_before = len(runner.teardown_errors)
                     runner.teardown_scope("class")
                     if class_ready:
                         runner.finalize(lambda: _call_hook(obj, "teardown_class"), attr_name)
+                    if witness is not None and len(runner.teardown_errors) > cls_td_before:
+                        del witness.tests[cls_w_mark:]
                     runner.fixtures = saved_fix
                     runner.autouse_fixtures = saved_auto
             else:
@@ -2149,11 +2172,15 @@ def _run_pytest_full(req, mod_name, session_state=None, witness=None):
             else:
                 tests_out.append({"id": filepath, "status": "error", "duration_us": 0, "detail": traceback.format_exc()})
     finally:
+        mod_td_before = len(runner.teardown_errors)
         runner.teardown_scope("class")
         runner.teardown_scope("module")
         if module_ready:
             runner.finalize(lambda: _call_hook(mod, "teardown_module"), "module")
+        if witness is not None and len(runner.teardown_errors) > mod_td_before:
+            del witness.tests[mod_w_mark:]
         if session_state is None:
+            ses_td_before = len(runner.teardown_errors)
             runner.teardown_scope("session")
             # `pytest_unconfigure` cleans up what `pytest_configure` made, so it runs after every file.
             failed = any(t["status"] in ("fail", "error") for t in tests_out) or bool(runner.teardown_errors)
@@ -2170,6 +2197,8 @@ def _run_pytest_full(req, mod_name, session_state=None, witness=None):
                         "detail": f"conftest pytest_sessionfinish set session.exitstatus={es}",
                     })
             runner.run_hook("pytest_unconfigure", config=runner.config)
+            if witness is not None and (len(runner.teardown_errors) > ses_td_before or (es is not None and es != 0)):
+                witness.tests.clear()
             runner.tmp_factory.cleanup()
         tests_out.extend(runner.teardown_errors)
         if tx_rollback and pg_url:
@@ -2234,6 +2263,7 @@ def handle_ordered_session(reqs, out_stream=None):
     any_failed = False
     orig_out = sys.stdout
     orig_err = sys.stderr
+    session_witnesses = []
     for idx, req in enumerate(reqs):
         filepath = req.get("file", "")
         if filepath:
@@ -2255,7 +2285,9 @@ def handle_ordered_session(reqs, out_stream=None):
             tests_out, needs_clone_fb, fallback_reason = _run_pytest_full(req, mod_name, session_state=session_state, witness=witness)
         finally:
             if witness is not None:
-                witness.flush()
+                witness.active = False
+                witness._free()
+                session_witnesses.append(witness)
             sys.stdout = orig_out
             sys.stderr = orig_err
         failed_here = any(x["status"] in ("fail", "error") for x in tests_out) or bool(needs_clone_fb) or bool(fallback_reason)
@@ -2271,6 +2303,12 @@ def handle_ordered_session(reqs, out_stream=None):
                 sys.stdout = orig_out
                 sys.stderr = orig_err
             tests_out.extend(td_errs)
+            if td_errs:
+                for sw in session_witnesses:
+                    sw.tests.clear()
+            for sw in session_witnesses:
+                sw.flush()
+            session_witnesses.clear()
         duration_us = int((time.perf_counter() - t0) * 1_000_000)
         passed = sum(1 for x in tests_out if x["status"] == "pass")
         failed = sum(1 for x in tests_out if x["status"] == "fail")

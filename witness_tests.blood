@@ -1091,3 +1091,692 @@ def test_normal_pass():
         }
     }
 }
+
+test "Cold Stress #10 P0-1: stale .pyc with moved try/else (co_exceptiontable change, identical co_code) writes zero witness rows" {
+    provide { std.sys.Host, btest.shim.Shim, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("btest-wit-cs10-exc-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        let cache = std.path.join(tmp.path(), "cache")
+        std.sys.Fs.make_dir_all(std.path.join(repo, "tests"))?
+        std.sys.Fs.make_dir_all(cache)?
+        assert witness_init_git_repo(repo)?
+
+        let good_src = "def target(x):\n    try:\n        y = 1\n        x /= 0\n    except ZeroDivisionError:\n        return 42\n    else:\n        y = 2\n    return y\n"
+        let pkg_ts = std.path.join(repo, "pkg_ts.py")
+        let pkg_uh = std.path.join(repo, "pkg_uh.py")
+        let pkg_ul = std.path.join(repo, "pkg_ul.py")
+        let ok_mod = std.path.join(repo, "ok_mod.py")
+        std.sys.write_text(pkg_ts, good_src)?
+        std.sys.write_text(pkg_uh, good_src)?
+        std.sys.write_text(pkg_ul, good_src)?
+        std.sys.write_text(ok_mod, "def good_fn():\n    return 7\n")?
+
+        let py_exe = match btest.python_env.resolve_python(.None, repo) {
+            .Ok(p) => p.path,
+            .Err(_) => "python3",
+        }
+        let prep_exc = """
+import os, py_compile, sys
+p_ts, p_uh, p_ul = sys.argv[1:4]
+old_src = open(p_ts, "rb").read()
+new_src = b"def target(x):\\n    try:\\n        y = 1\\n    except ZeroDivisionError:\\n        return 42\\n    else:\\n        x /= 0\\n        y = 2\\n    return y\\n"
+assert len(old_src) == len(new_src)
+c1 = [k for k in compile(old_src, p_ts, "exec").co_consts if hasattr(k, "co_code")][0]
+c2 = [k for k in compile(new_src, p_ts, "exec").co_consts if hasattr(k, "co_code")][0]
+assert c1.co_code == c2.co_code and c1.co_consts == c2.co_consts
+assert c1.co_exceptiontable != c2.co_exceptiontable
+py_compile.compile(p_ts, doraise=True, invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP)
+py_compile.compile(p_uh, doraise=True, invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH)
+py_compile.compile(p_ul, doraise=True, invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP)
+for p in (p_ts, p_uh, p_ul):
+    st = os.stat(p)
+    with open(p, "wb") as fh:
+        fh.write(new_src)
+    os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
+    st2 = os.stat(p)
+    assert st2.st_size == st.st_size and int(st2.st_mtime) == int(st.st_mtime)
+"""
+        let prep_cmd = std.sys.argv_command([py_exe.clone(), "-c", prep_exc, pkg_ts, pkg_uh, pkg_ul])
+        prep_cmd.stdout = .Capture
+        prep_cmd.stderr = .Capture
+        let prep_out = std.sys.Process.run(prep_cmd)?
+        assert prep_out.status == (std.sys.Exit.Code { code: 0 })
+
+        std.sys.write_text(std.path.join(repo, "tests/test_exc_stale.py"), """
+import importlib.util
+from pathlib import Path
+import unittest
+import pkg_ts, pkg_uh, pkg_ul, ok_mod
+
+class TestExcStale(unittest.TestCase):
+    def test_variants(self):
+        pyc = getattr(pkg_ul, "__cached__", None) or importlib.util.cache_from_source(pkg_ul.__file__)
+        Path(pyc).unlink(missing_ok=True)
+        self.assertEqual(pkg_ts.target(1), 42)
+        self.assertEqual(pkg_uh.target(1), 42)
+        self.assertEqual(pkg_ul.target(1), 42)
+        self.assertEqual(ok_mod.good_fn(), 7)
+""")?
+
+        let rc = run_witness_cmd(["run", "--repo", repo.clone(), "--cache-dir", cache.clone(), "--engine", "embed", "--jobs", "2", "--compact"], false)?
+        assert rc == 0
+        let db_path = btest.witness.witness_db_path(repo, cache)
+        assert std.sys.Fs.exists(db_path)?
+        let rows = query_witness_rows(db_path)?
+        // Only ok_mod.py is witnessed; timestamp, unchecked-hash, and unlinked-after-import stale .pycs all produce 0 rows!
+        assert rows.len() == 1
+        assert rows[0][1] == "ok_mod.py" && rows[0][2] == "good_fn"
+
+        // Stale unittest .pyc itself with moved try/else (identical co_code, changed co_exceptiontable)
+        let repo_u = std.path.join(tmp.path(), "repo-ut")
+        let cache_u = std.path.join(tmp.path(), "cache-ut")
+        std.sys.Fs.make_dir_all(std.path.join(repo_u, "tests"))?
+        std.sys.Fs.make_dir_all(cache_u)?
+        assert witness_init_git_repo(repo_u)?
+        std.sys.write_text(std.path.join(repo_u, "ok_mod.py"), "def good_fn():\n    return 7\n")?
+        let test_u = std.path.join(repo_u, "tests/test_u_exc.py")
+        std.sys.write_text(test_u, "import unittest\nfrom ok_mod import good_fn\n\nclass T(unittest.TestCase):\n    def test_ok(self):\n        x = good_fn()\n        try:\n            y = 1\n            x /= 0\n        except ZeroDivisionError:\n            return\n        else:\n            y = 2\n        self.assertEqual(y, 99)\n")?
+        let prep_u = """
+import os, py_compile, sys
+p = sys.argv[1]
+py_compile.compile(p, doraise=True)
+st = os.stat(p)
+new_src = b"import unittest\\nfrom ok_mod import good_fn\\n\\nclass T(unittest.TestCase):\\n    def test_ok(self):\\n        x = good_fn()\\n        try:\\n            y = 1\\n        except ZeroDivisionError:\\n            return\\n        else:\\n            x /= 0\\n            y = 2\\n        self.assertEqual(y, 99)\\n"
+assert len(new_src) == st.st_size
+with open(p, "wb") as fh:
+    fh.write(new_src)
+os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
+"""
+        let prep_ucmd = std.sys.argv_command([py_exe, "-c", prep_u, test_u])
+        prep_ucmd.stdout = .Capture
+        prep_ucmd.stderr = .Capture
+        let prep_uout = std.sys.Process.run(prep_ucmd)?
+        assert prep_uout.status == (std.sys.Exit.Code { code: 0 })
+        let rc_u = run_witness_cmd(["run", "--repo", repo_u.clone(), "--cache-dir", cache_u.clone(), "--engine", "embed", "--jobs", "2", "--compact"], false)?
+        assert rc_u == 0
+        let db_u = btest.witness.witness_db_path(repo_u, cache_u)
+        if std.sys.Fs.exists(db_u)? {
+            let rows_u = query_witness_rows(db_u)?
+            assert rows_u.is_empty()
+        }
+
+        // Stale pytest assertion-rewritten .pyc with moved try/else (identical co_code, changed co_exceptiontable)
+        if find_pytest_py312_plus() is .Some(py_pt) {
+            let repo_p = std.path.join(tmp.path(), "repo-pt")
+            let cache_p = std.path.join(tmp.path(), "cache-pt")
+            std.sys.Fs.make_dir_all(std.path.join(repo_p, "tests"))?
+            std.sys.Fs.make_dir_all(cache_p)?
+            assert witness_init_git_repo(repo_p)?
+            std.sys.write_text(std.path.join(repo_p, "ok_mod.py"), "def good_fn():\n    return 7\n")?
+            std.sys.write_text(std.path.join(repo_p, "conftest.py"), "import sys\nsys.dont_write_bytecode = False\n")?
+            let test_p = std.path.join(repo_p, "tests/test_p_exc.py")
+            std.sys.write_text(test_p, "from ok_mod import good_fn\n\ndef test_ok():\n    x = good_fn()\n    try:\n        y = 1\n        x /= 0\n    except ZeroDivisionError:\n        assert x == 7\n        return\n    else:\n        y = 2\n    assert y == 99\n")?
+            let prime_p = """
+import glob, importlib.util, os, subprocess, sys
+repo, tp = sys.argv[1], sys.argv[2]
+os.utime(tp, (1700000000, 1700000000))
+st = os.stat(tp)
+env = dict(os.environ)
+env.pop("PYTHONDONTWRITEBYTECODE", None)
+env["PYTHONPATH"] = repo
+r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", tp], cwd=repo, env=env, capture_output=True, text=True)
+assert r.returncode == 0, r.stdout + r.stderr
+pycs = glob.glob(os.path.join(os.path.dirname(tp), "__pycache__", "test_p_exc.*pytest*.pyc"))
+assert pycs, "expected pytest .pyc"
+new_src = b"from ok_mod import good_fn\\n\\ndef test_ok():\\n    x = good_fn()\\n    try:\\n        y = 1\\n    except ZeroDivisionError:\\n        assert x == 7\\n        return\\n    else:\\n        x /= 0\\n        y = 2\\n    assert y == 99\\n"
+assert len(new_src) == st.st_size
+with open(tp, "wb") as fh:
+    fh.write(new_src)
+os.utime(tp, ns=(st.st_atime_ns, st.st_mtime_ns))
+for pyc_path in pycs:
+    raw = open(pyc_path, "rb").read()
+    if len(raw) >= 16 and raw[4:8] == b"\\x03\\x00\\x00\\x00":
+        sh = importlib.util.source_hash(new_src)[:8]
+        with open(pyc_path, "wb") as pfh:
+            pfh.write(raw[:8] + sh + raw[16:])
+"""
+            let pr_cmd = std.sys.argv_command([py_pt.clone(), "-c", prime_p, repo_p.clone(), test_p])
+            pr_cmd.stdout = .Capture
+            pr_cmd.stderr = .Capture
+            let pr_out = std.sys.Process.run(pr_cmd)?
+            assert pr_out.status == (std.sys.Exit.Code { code: 0 })
+
+            let env_snap = std.sys.EnvMap.set(std.sys.Env.snapshot(), "BTEST_PYTHON", py_pt)?
+            let rc_p = provide { std.sys.Env.Fixed(move env_snap) } {
+                run_witness_cmd(["pytest", "--repo", repo_p.clone(), "--cache-dir", cache_p.clone(), "--engine", "embed", "tests/test_p_exc.py", "--compact"], true)?
+            }
+            assert rc_p == 0
+            let db_p = btest.witness.witness_db_path(repo_p, cache_p)
+            if std.sys.Fs.exists(db_p)? {
+                let rows_p = query_witness_rows(db_p)?
+                assert rows_p.is_empty()
+            }
+        }
+    }
+}
+
+test "Cold Stress #10 P0-1: stale .pyc with shifted line number (co_linetable change, identical size/mtime/co_code) writes zero witness rows" {
+    provide { std.sys.Host, btest.shim.Shim, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("btest-wit-cs10-lt-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        let cache = std.path.join(tmp.path(), "cache")
+        std.sys.Fs.make_dir_all(std.path.join(repo, "tests"))?
+        std.sys.Fs.make_dir_all(cache)?
+        assert witness_init_git_repo(repo)?
+
+        let pkg = std.path.join(repo, "pkg_line.py")
+        std.sys.write_text(pkg, "import sys\ndef target():\n    return sys._getframe().f_lineno\n\n")?
+        std.sys.write_text(std.path.join(repo, "good.py"), "def ok_fn():\n    return 9\n")?
+
+        let py_exe = match btest.python_env.resolve_python(.None, repo) {
+            .Ok(p) => p.path,
+            .Err(_) => "python3",
+        }
+        let prep_lt = """
+import os, py_compile, sys
+p = sys.argv[1]
+old_src = open(p, "rb").read()
+new_src = b"import sys\\ndef target():\\n\\n    return sys._getframe().f_lineno\\n"
+assert len(old_src) == len(new_src)
+c1 = [k for k in compile(old_src, p, "exec").co_consts if hasattr(k, "co_code")][0]
+c2 = [k for k in compile(new_src, p, "exec").co_consts if hasattr(k, "co_code")][0]
+assert c1.co_code == c2.co_code and c1.co_firstlineno == c2.co_firstlineno
+assert c1.co_linetable != c2.co_linetable
+py_compile.compile(p, doraise=True)
+st = os.stat(p)
+with open(p, "wb") as fh:
+    fh.write(new_src)
+os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
+st2 = os.stat(p)
+assert st2.st_size == st.st_size and int(st2.st_mtime) == int(st.st_mtime)
+"""
+        let prep_cmd = std.sys.argv_command([py_exe, "-c", prep_lt, pkg])
+        prep_cmd.stdout = .Capture
+        prep_cmd.stderr = .Capture
+        let prep_out = std.sys.Process.run(prep_cmd)?
+        assert prep_out.status == (std.sys.Exit.Code { code: 0 })
+
+        std.sys.write_text(std.path.join(repo, "tests/test_lt.py"), """
+import unittest
+import pkg_line, good
+
+class TestLt(unittest.TestCase):
+    def test_shifted_line(self):
+        self.assertEqual(pkg_line.target(), 3)
+        self.assertEqual(good.ok_fn(), 9)
+""")?
+
+        let rc = run_witness_cmd(["run", "--repo", repo.clone(), "--cache-dir", cache.clone(), "--engine", "embed", "--jobs", "2", "--compact"], false)?
+        assert rc == 0
+        let db_path = btest.witness.witness_db_path(repo, cache)
+        assert std.sys.Fs.exists(db_path)?
+        let rows = query_witness_rows(db_path)?
+        assert rows.len() == 1
+        assert rows[0][1] == "good.py" && rows[0][2] == "ok_fn"
+
+        // Confirm clean passing pytest module with try/except + assert still publishes witness with full _code_sig!
+        if find_pytest_py312_plus() is .Some(py_pt) {
+            let cache_pt = std.path.join(tmp.path(), "cache-pt")
+            std.sys.Fs.make_dir_all(cache_pt)?
+            std.sys.write_text(std.path.join(repo, "tests/test_clean_pt.py"), """
+from good import ok_fn
+
+def test_clean_try_assert():
+    try:
+        v = ok_fn()
+    except RuntimeError:
+        v = -1
+    assert v == 9
+""")?
+            let env_snap = std.sys.EnvMap.set(std.sys.Env.snapshot(), "BTEST_PYTHON", py_pt)?
+            let rc_pt = provide { std.sys.Env.Fixed(move env_snap) } {
+                run_witness_cmd(["pytest", "--repo", repo.clone(), "--cache-dir", cache_pt, "--engine", "embed", "tests/test_clean_pt.py", "--compact"], true)?
+            }
+            assert rc_pt == 0
+            let rows_pt = query_witness_rows(db_path)?
+            let found_pt = for r in rows_pt { if r[1] == "good.py" && r[6] == "tests/test_clean_pt.py::test_clean_try_assert" && r[8] == "pytest" { break true } } else { false }
+            assert found_pt
+        }
+    }
+}
+
+fn run_bpy_pytest_witness(
+    repo: str,
+    rel_path: str,
+    cache: str,
+    stage_file: str
+) -> btest.py_embed.ModuleRunResult needs { btest.shim.Shim, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let mod_name = if rel_path.ends_with(".py") { rel_path[0u64..(rel_path.len() - 3u64)].clone() } else { rel_path.clone() }
+    let (out, conn) = btest.bpy.run_pytest_file_bpy_pooled(btest.bpy.PytestFileRequest {
+        repo: repo.clone(),
+        module_name: mod_name,
+        rel_path: rel_path.clone(),
+        cache_key: "",
+        invalidated_by: [],
+        pg_url: "",
+        witness_out: stage_file.clone(),
+    }, false, .None)
+    match move conn {
+        .Some(c) => btest.pg.PgConn.close(move c),
+        .None => (),
+    }
+    match out {
+        btest.bpy.PooledPytestOutcome.Executed(res) => {
+            btest.witness.publish_batch(repo, cache, [btest.witness.PublishUnit {
+                test_path: rel_path.clone(),
+                witness_out: stage_file.clone(),
+                full_file_run: true,
+                fallback_engine: "bpy",
+                result: res.clone(),
+            }])
+            res
+        }
+        _ => {
+            assert false
+            btest.py_embed.ModuleRunResult {
+                module: "", ok: false, passed: 0, failed: 0, errors: 1, skipped: 0, duration_us: 0,
+                path_mutated: false, sigaction_leaked: false, vexec_inproc: 0, vexec_real: 0,
+                vexec_python_real: 0, vexec_sandbox_pool_hits: 0, cached_pass: false,
+                cache_key: "", invalidated_by: [], tests: [],
+            }
+        }
+    }
+}
+
+test "Cold Stress #10 P0-2: setup_function and teardown_function failing hooks exit 1 with zero witnesses across bpy, pytest, embed, and bpython" {
+    provide { std.sys.Host, btest.shim.Shim, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("btest-wit-cs10-hooks-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        std.sys.Fs.make_dir_all(std.path.join(repo, "src"))?
+        std.sys.Fs.make_dir_all(std.path.join(repo, "tests"))?
+        assert witness_init_git_repo(repo)?
+        std.sys.write_text(std.path.join(repo, "src/__init__.py"), "")?
+        std.sys.write_text(std.path.join(repo, "src/real.py"), "def target():\n    return 42\n")?
+
+        let marker = std.path.join(tmp.path(), "body_ran.txt")
+        std.sys.write_text(std.path.join(repo, "tests/test_sf_fail.py"), """
+from src.real import target
+
+def setup_function():
+    assert False, "sf_boom"
+
+def test_one():
+    with open("$marker", "w") as fh:
+        fh.write("ran")
+    assert target() == 42
+""")?
+        std.sys.write_text(std.path.join(repo, "tests/test_sf_arg_fail.py"), """
+from src.real import target
+
+def setup_function(fn):
+    assert fn.__name__ == "test_one"
+    assert False, "sf_arg_boom"
+
+def test_one():
+    assert target() == 42
+""")?
+        std.sys.write_text(std.path.join(repo, "tests/test_tf_fail.py"), """
+from src.real import target
+
+def teardown_function():
+    assert False, "tf_boom"
+
+def test_one():
+    assert target() == 42
+""")?
+        std.sys.write_text(std.path.join(repo, "tests/test_tf_arg_fail.py"), """
+from src.real import target
+
+def teardown_function(fn):
+    assert fn.__name__ == "test_one"
+    assert False, "tf_arg_boom"
+
+def test_one():
+    assert target() == 42
+""")?
+        std.sys.write_text(std.path.join(repo, "tests/test_sm_fail.py"), """
+from src.real import target
+
+class TestM:
+    def setup_method(self):
+        assert False, "sm_boom"
+    def test_one(self):
+        assert target() == 42
+""")?
+        std.sys.write_text(std.path.join(repo, "tests/test_tm_fail.py"), """
+from src.real import target
+
+class TestM:
+    def teardown_method(self, method):
+        assert method.__name__ == "test_one"
+        assert False, "tm_boom"
+    def test_one(self):
+        assert target() == 42
+""")?
+        std.sys.write_text(std.path.join(repo, "tests/test_hooks_ok.py"), """
+from src.real import target
+log = []
+
+def setup_module(m): log.append("sm")
+def teardown_module(m): log.append("tm")
+def setup_function(fn): log.append("sf:" + fn.__name__)
+def teardown_function(fn): log.append("tf:" + fn.__name__)
+
+def test_one():
+    assert log == ["sm", "sf:test_one"]
+    assert target() == 42
+""")?
+
+        let db_path = btest.witness.witness_db_path(repo, std.path.join(tmp.path(), "c0"))
+        let ci: u64 = 0
+
+        // 1. Native `bpy` pytest engine directly
+        for tfile in ["tests/test_sf_fail.py", "tests/test_sf_arg_fail.py", "tests/test_tf_fail.py", "tests/test_tf_arg_fail.py", "tests/test_sm_fail.py", "tests/test_tm_fail.py"] {
+            ci += 1
+            let cdir = std.path.join(tmp.path(), "cbpy-$ci")
+            std.sys.Fs.make_dir_all(cdir)?
+            let stg = std.path.join(tmp.path(), "bpy-hook-$ci.json")
+            let res = run_bpy_pytest_witness(repo, tfile, cdir, stg)
+            assert !res.ok && res.errors >= 1
+            assert !std.sys.Fs.exists(marker)?
+            if std.sys.Fs.exists(db_path)? {
+                let rows = query_witness_rows(db_path)?
+                assert rows.is_empty()
+            }
+        }
+        ci += 1
+        let cbpy_ok = std.path.join(tmp.path(), "cbpy-ok-$ci")
+        std.sys.Fs.make_dir_all(cbpy_ok)?
+        let res_bpy_ok = run_bpy_pytest_witness(repo, "tests/test_hooks_ok.py", cbpy_ok, std.path.join(tmp.path(), "bpy-ok.json"))
+        assert res_bpy_ok.ok && res_bpy_ok.passed == 1
+        assert std.sys.Fs.exists(db_path)?
+        let rows_bpy_ok = query_witness_rows(db_path)?
+        assert rows_bpy_ok.len() == 1 && rows_bpy_ok[0][1] == "src/real.py" && rows_bpy_ok[0][2] == "target" && rows_bpy_ok[0][8] == "bpy"
+        std.sys.Fs.remove(db_path)?
+
+        // 2. `embed` (stock pytest or CPython harness) and `bpython` (when available)
+        let engines: Vec<str> = ["embed"]
+        if btest.engine.discover_bpython_bin("") is .Some(_) { engines.push("bpython") }
+        for eng in engines {
+            for tfile in ["tests/test_sf_fail.py", "tests/test_sf_arg_fail.py", "tests/test_tf_fail.py", "tests/test_tf_arg_fail.py"] {
+                ci += 1
+                let cdir = std.path.join(tmp.path(), "c-fail-$ci")
+                std.sys.Fs.make_dir_all(cdir)?
+                let rc = run_witness_cmd(["pytest", "--repo", repo.clone(), "--cache-dir", cdir, "--engine", eng.clone(), tfile.clone(), "--compact"], true)?
+                assert rc == 1
+                assert !std.sys.Fs.exists(marker)?
+                if std.sys.Fs.exists(db_path)? {
+                    let rows = query_witness_rows(db_path)?
+                    assert rows.is_empty()
+                }
+            }
+
+            ci += 1
+            let cok = std.path.join(tmp.path(), "c-ok-$ci")
+            std.sys.Fs.make_dir_all(cok)?
+            let rc_ok = run_witness_cmd(["pytest", "--repo", repo.clone(), "--cache-dir", cok, "--engine", eng.clone(), "tests/test_hooks_ok.py", "--compact"], true)?
+            assert rc_ok == 0
+            assert std.sys.Fs.exists(db_path)?
+            let rows_ok = query_witness_rows(db_path)?
+            assert rows_ok.len() == 1
+            assert rows_ok[0][1] == "src/real.py" && rows_ok[0][2] == "target"
+            std.sys.Fs.remove(db_path)?
+        }
+    }
+}
+
+test "Cold Stress #10 P1-1: failing teardown scopes discard buffered witnesses across bpy, stock_pytest, embed, and bpython" {
+    provide { std.sys.Host, btest.shim.Shim, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("btest-wit-cs10-td-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        std.sys.Fs.make_dir_all(std.path.join(repo, "src"))?
+        std.sys.Fs.make_dir_all(std.path.join(repo, "tests"))?
+        assert witness_init_git_repo(repo)?
+        std.sys.write_text(std.path.join(repo, "src/__init__.py"), "")?
+        std.sys.write_text(std.path.join(repo, "src/real.py"), "def target_a():\n    return 1\n\ndef target_b():\n    return 2\n")?
+
+        // 1. Failing teardown_module after TWO passing tests -> 0 witnesses for BOTH tests!
+        std.sys.write_text(std.path.join(repo, "tests/test_td_mod.py"), """
+from src.real import target_a, target_b
+
+def teardown_module():
+    assert False, "td_mod_boom"
+
+def test_one():
+    assert target_a() == 1
+
+def test_two():
+    assert target_b() == 2
+""")?
+        // 2. Failing function, module, and session yield fixture teardowns -> 0 witnesses!
+        std.sys.write_text(std.path.join(repo, "tests/test_td_fix_fn.py"), """
+import pytest
+from src.real import target_a
+
+@pytest.fixture
+def fx():
+    yield 1
+    assert False, "fn_fix_boom"
+
+def test_one(fx):
+    assert target_a() == fx
+""")?
+        std.sys.write_text(std.path.join(repo, "tests/test_td_fix_mod.py"), """
+import pytest
+from src.real import target_a, target_b
+
+@pytest.fixture(scope="module", autouse=True)
+def fx_mod():
+    yield
+    assert False, "mod_fix_boom"
+
+def test_one():
+    assert target_a() == 1
+
+def test_two():
+    assert target_b() == 2
+""")?
+        std.sys.write_text(std.path.join(repo, "tests/test_td_fix_ses.py"), """
+import pytest
+from src.real import target_a, target_b
+
+@pytest.fixture(scope="session", autouse=True)
+def fx_ses():
+    yield
+    assert False, "ses_fix_boom"
+
+def test_one():
+    assert target_a() == 1
+
+def test_two():
+    assert target_b() == 2
+""")?
+        // 3. Failing teardown_class on TestBad discards TestBad while keeping passing sibling TestGood!
+        std.sys.write_text(std.path.join(repo, "tests/test_td_cls.py"), """
+from src.real import target_a, target_b
+
+class TestBad:
+    @classmethod
+    def teardown_class(cls):
+        assert False, "cls_td_boom"
+
+    def test_a(self):
+        assert target_a() == 1
+
+class TestGood:
+    def test_b(self):
+        assert target_b() == 2
+""")?
+
+        let db_path = btest.witness.witness_db_path(repo, std.path.join(tmp.path(), "c0"))
+        let ci: u64 = 0
+
+        // A. Native `bpy` pytest engine directly
+        for tfile in ["tests/test_td_mod.py", "tests/test_td_fix_fn.py", "tests/test_td_fix_mod.py", "tests/test_td_fix_ses.py"] {
+            ci += 1
+            let cdir = std.path.join(tmp.path(), "cbpy-td-$ci")
+            std.sys.Fs.make_dir_all(cdir)?
+            let stg = std.path.join(tmp.path(), "bpy-td-$ci.json")
+            let res = run_bpy_pytest_witness(repo, tfile, cdir, stg)
+            assert !res.ok && res.errors >= 1
+            if std.sys.Fs.exists(db_path)? {
+                let rows = query_witness_rows(db_path)?
+                assert rows.is_empty()
+            }
+        }
+        ci += 1
+        let cbpy_cls = std.path.join(tmp.path(), "cbpy-td-cls-$ci")
+        std.sys.Fs.make_dir_all(cbpy_cls)?
+        let res_bpy_cls = run_bpy_pytest_witness(repo, "tests/test_td_cls.py", cbpy_cls, std.path.join(tmp.path(), "bpy-td-cls.json"))
+        assert !res_bpy_cls.ok && res_bpy_cls.errors >= 1
+        assert std.sys.Fs.exists(db_path)?
+        let rows_bpy_cls = query_witness_rows(db_path)?
+        assert rows_bpy_cls.len() == 1 && rows_bpy_cls[0][1] == "src/real.py" && rows_bpy_cls[0][2] == "target_b"
+        std.sys.Fs.remove(db_path)?
+
+        // B. `embed` and `bpython` (when available)
+        let engines: Vec<str> = ["embed"]
+        if btest.engine.discover_bpython_bin("") is .Some(_) { engines.push("bpython") }
+        for eng in engines {
+            for tfile in ["tests/test_td_mod.py", "tests/test_td_fix_fn.py", "tests/test_td_fix_mod.py", "tests/test_td_fix_ses.py"] {
+                ci += 1
+                let cdir = std.path.join(tmp.path(), "ctd-$ci")
+                std.sys.Fs.make_dir_all(cdir)?
+                let rc = run_witness_cmd(["pytest", "--repo", repo.clone(), "--cache-dir", cdir, "--engine", eng.clone(), tfile.clone(), "--compact"], true)?
+                assert rc == 1
+                if std.sys.Fs.exists(db_path)? {
+                    let rows = query_witness_rows(db_path)?
+                    assert rows.is_empty()
+                }
+            }
+
+            // Class teardown failure discards TestBad's target_a while preserving TestGood's target_b!
+            ci += 1
+            let ccls = std.path.join(tmp.path(), "ctd-cls-$ci")
+            std.sys.Fs.make_dir_all(ccls)?
+            let rc_cls = run_witness_cmd(["pytest", "--repo", repo.clone(), "--cache-dir", ccls, "--engine", eng.clone(), "tests/test_td_cls.py", "--compact"], true)?
+            assert rc_cls == 1
+            assert std.sys.Fs.exists(db_path)?
+            let rows_cls = query_witness_rows(db_path)?
+            assert rows_cls.len() == 1
+            assert rows_cls[0][1] == "src/real.py" && rows_cls[0][2] == "target_b"
+            std.sys.Fs.remove(db_path)?
+        }
+
+        // C. Stock pytest path directly (pytest 9.x) for teardown_module & session fixture teardown
+        if find_pytest_py312_plus() is .Some(py_pt) {
+            for tfile in ["tests/test_td_mod.py", "tests/test_td_fix_mod.py", "tests/test_td_fix_ses.py"] {
+                ci += 1
+                let cpt = std.path.join(tmp.path(), "ctd-pt-$ci")
+                std.sys.Fs.make_dir_all(cpt)?
+                let env_snap = std.sys.EnvMap.set(std.sys.Env.snapshot(), "BTEST_PYTHON", py_pt)?
+                let rc_pt = provide { std.sys.Env.Fixed(move env_snap) } {
+                    run_witness_cmd(["pytest", "--repo", repo.clone(), "--cache-dir", cpt, "--engine", "embed", tfile.clone(), "--compact"], true)?
+                }
+                assert rc_pt == 1
+                if std.sys.Fs.exists(db_path)? {
+                    let rows_pt = query_witness_rows(db_path)?
+                    assert rows_pt.is_empty()
+                }
+            }
+        }
+
+        // D. Unittest tearDownModule and tearDownClass failures across BOTH `embed` and `bpy`!
+        let repo_ut = std.path.join(tmp.path(), "repo-ut")
+        std.sys.Fs.make_dir_all(std.path.join(repo_ut, "src"))?
+        std.sys.Fs.make_dir_all(std.path.join(repo_ut, "tests"))?
+        assert witness_init_git_repo(repo_ut)?
+        std.sys.write_text(std.path.join(repo_ut, "src/__init__.py"), "")?
+        std.sys.write_text(std.path.join(repo_ut, "src/real.py"), "def target_a():\n    return 1\n\ndef target_b():\n    return 2\n")?
+        std.sys.write_text(std.path.join(repo_ut, "tests/test_ut_tdm.py"), """
+import unittest
+from src.real import target_a
+
+def tearDownModule():
+    raise RuntimeError("ut_tdm_boom")
+
+class T(unittest.TestCase):
+    def test_a(self):
+        self.assertEqual(target_a(), 1)
+""")?
+        std.sys.write_text(std.path.join(repo_ut, "tests/test_ut_tdc.py"), """
+import unittest
+from src.real import target_a, target_b
+
+class BadCls(unittest.TestCase):
+    @classmethod
+    def tearDownClass(cls):
+        raise RuntimeError("ut_tdc_boom")
+    def test_a(self):
+        self.assertEqual(target_a(), 1)
+
+class GoodCls(unittest.TestCase):
+    def test_b(self):
+        self.assertEqual(target_b(), 2)
+""")?
+
+        let db_ut = btest.witness.witness_db_path(repo_ut, std.path.join(tmp.path(), "cut0"))
+        // Embed unittest
+        ci += 1
+        let cm = std.path.join(tmp.path(), "cut-m-$ci")
+        std.sys.Fs.make_dir_all(cm)?
+        let rc_m = run_witness_cmd(["run", "--repo", repo_ut.clone(), "--cache-dir", cm, "--engine", "embed", "--module", "tests/test_ut_tdm", "--jobs", "2", "--compact"], false)?
+        assert rc_m == 1
+        if std.sys.Fs.exists(db_ut)? {
+            let rows_m = query_witness_rows(db_ut)?
+            assert rows_m.is_empty()
+        }
+        ci += 1
+        let cc = std.path.join(tmp.path(), "cut-c-$ci")
+        std.sys.Fs.make_dir_all(cc)?
+        let rc_c = run_witness_cmd(["run", "--repo", repo_ut.clone(), "--cache-dir", cc, "--engine", "embed", "--module", "tests/test_ut_tdc", "--jobs", "2", "--compact"], false)?
+        assert rc_c == 1
+        assert std.sys.Fs.exists(db_ut)?
+        let rows_c = query_witness_rows(db_ut)?
+        assert rows_c.len() == 1 && rows_c[0][1] == "src/real.py" && rows_c[0][2] == "target_b"
+        std.sys.Fs.remove(db_ut)?
+
+        // Native `bpy` unittest directly
+        let stg_m = std.path.join(tmp.path(), "bpy-ut-m.json")
+        match btest.bpy.run_python_module_bpy(btest.bpy.BpyRunRequest {
+            repo: repo_ut.clone(), module_name: "tests/test_ut_tdm", rel_path: "tests/test_ut_tdm.py",
+            cache_key: "", invalidated_by: [], witness_out: stg_m.clone(),
+        }) {
+            btest.bpy.BpyModuleOutcome.Executed(res) => {
+                assert !res.ok && res.errors >= 1
+                let cbm = std.path.join(tmp.path(), "cbpy-ut-m")
+                std.sys.Fs.make_dir_all(cbm)?
+                btest.witness.publish_batch(repo_ut, cbm, [btest.witness.PublishUnit {
+                    test_path: "tests/test_ut_tdm.py", witness_out: stg_m, full_file_run: true, fallback_engine: "bpy", result: res,
+                }])
+                if std.sys.Fs.exists(db_ut)? {
+                    let rows_bm = query_witness_rows(db_ut)?
+                    assert rows_bm.is_empty()
+                }
+            }
+            btest.bpy.BpyModuleOutcome.Fallback(_) => assert false,
+        }
+        let stg_c = std.path.join(tmp.path(), "bpy-ut-c.json")
+        match btest.bpy.run_python_module_bpy(btest.bpy.BpyRunRequest {
+            repo: repo_ut.clone(), module_name: "tests/test_ut_tdc", rel_path: "tests/test_ut_tdc.py",
+            cache_key: "", invalidated_by: [], witness_out: stg_c.clone(),
+        }) {
+            btest.bpy.BpyModuleOutcome.Executed(res) => {
+                assert !res.ok && res.errors >= 1
+                let cbc = std.path.join(tmp.path(), "cbpy-ut-c")
+                std.sys.Fs.make_dir_all(cbc)?
+                btest.witness.publish_batch(repo_ut, cbc, [btest.witness.PublishUnit {
+                    test_path: "tests/test_ut_tdc.py", witness_out: stg_c, full_file_run: true, fallback_engine: "bpy", result: res,
+                }])
+                assert std.sys.Fs.exists(db_ut)?
+                let rows_bc = query_witness_rows(db_ut)?
+                assert rows_bc.len() == 1 && rows_bc[0][1] == "src/real.py" && rows_bc[0][2] == "target_b"
+            }
+            btest.bpy.BpyModuleOutcome.Fallback(_) => assert false,
+        }
+    }
+}

@@ -3776,6 +3776,7 @@ fn resolve_autouse(
 
 fn pytest_run_top_funcs(
     mut vm: Vm,
+    mod_id: u64,
     req: PytestFileRequest,
     top_funcs: Vec<(str, PyVal)>,
     mod_xfail: XfailSpec,
@@ -3837,9 +3838,36 @@ fn pytest_run_top_funcs(
             let errs_before = cnt.errors
             bpy_witness_begin_test(mut vm)
 
-            if resolve_autouse(mut vm, fixtures, mut fn_scope, mut mod_scope, mut ses_scope, req.pg_url) is .Err(e) {
+            let did_setup_fn = true
+            if vm_mod_get(vm, mod_id, "setup_function") is .Some(sf) && !(sf is PyVal.NoneVal) {
+                if pytest_call_item_hook(mut vm, sf, fval, "setup_function") is .Err(e) {
+                    did_setup_fn = false
+                    match e {
+                        VmErr.Unsupported(u) => {
+                            bpy_witness_end_test(mut vm, tid, false)
+                            teardown_scope(mut vm, mut fn_scope, mut cnt, tid)
+                            pytest_tx_test_exit(mut vm, tx_sp)
+                            return .Some(u)
+                        }
+                        VmErr.PyExc(ex) => {
+                            if vm.unsupported_reason.clone() is .Some(ur) {
+                                bpy_witness_end_test(mut vm, tid, false)
+                                teardown_scope(mut vm, mut fn_scope, mut cnt, tid)
+                                pytest_tx_test_exit(mut vm, tx_sp)
+                                return .Some(ur)
+                            }
+                            if py_exc_matches(vm, ex, PyVal.Str("PytestSkipped")) || py_exc_matches(vm, ex, PyVal.Str("SkipTest")) {
+                                status = "skip"; detail = py_str(vm, ex)
+                            } else {
+                                status = "error"; detail = format_py_exception(vm, ex); caught_exc = .Some(ex)
+                            }
+                        }
+                    }
+                }
+            }
+            if did_setup_fn && resolve_autouse(mut vm, fixtures, mut fn_scope, mut mod_scope, mut ses_scope, req.pg_url) is .Err(e) {
                 match e {
-                    VmErr.Unsupported(u) => { teardown_scope(mut vm, mut fn_scope, mut cnt, tid); return .Some(u) }
+                    VmErr.Unsupported(u) => { bpy_witness_end_test(mut vm, tid, false); teardown_scope(mut vm, mut fn_scope, mut cnt, tid); pytest_tx_test_exit(mut vm, tx_sp); return .Some(u) }
                     VmErr.PyExc(ex) => { status = "error"; detail = format_py_exception(vm, ex); caught_exc = .Some(ex) }
                 }
             }
@@ -3851,9 +3879,9 @@ fn pytest_run_top_funcs(
                     } else {
                         match resolve_fixture(mut vm, pn, fixtures, mut fn_scope, mut mod_scope, mut ses_scope, req.pg_url, 0) {
                             .Ok(fv) => call_args.push(fv),
-                            .Err(VmErr.Unsupported(u)) => { teardown_scope(mut vm, mut fn_scope, mut cnt, tid); return .Some(u) }
+                            .Err(VmErr.Unsupported(u)) => { bpy_witness_end_test(mut vm, tid, false); teardown_scope(mut vm, mut fn_scope, mut cnt, tid); pytest_tx_test_exit(mut vm, tx_sp); return .Some(u) }
                             .Err(VmErr.PyExc(ex)) => {
-                                if vm.unsupported_reason.clone() is .Some(ur) { teardown_scope(mut vm, mut fn_scope, mut cnt, tid); return .Some(ur) }
+                                if vm.unsupported_reason.clone() is .Some(ur) { bpy_witness_end_test(mut vm, tid, false); teardown_scope(mut vm, mut fn_scope, mut cnt, tid); pytest_tx_test_exit(mut vm, tx_sp); return .Some(ur) }
                                 status = "error"; detail = format_py_exception(vm, ex); caught_exc = .Some(ex); break
                             }
                         }
@@ -3866,15 +3894,26 @@ fn pytest_run_top_funcs(
                 pytest_ctx_leave(mut vm, outer, mut fn_scope, mut mod_scope, mut ses_scope)
                 match ran {
                     .Ok(_) => ()
-                    .Err(VmErr.Unsupported(u)) => { teardown_scope(mut vm, mut fn_scope, mut cnt, tid); return .Some(u) }
+                    .Err(VmErr.Unsupported(u)) => { bpy_witness_end_test(mut vm, tid, false); teardown_scope(mut vm, mut fn_scope, mut cnt, tid); pytest_tx_test_exit(mut vm, tx_sp); return .Some(u) }
                     .Err(VmErr.PyExc(ex)) => {
-                        if vm.unsupported_reason.clone() is .Some(ur) { teardown_scope(mut vm, mut fn_scope, mut cnt, tid); return .Some(ur) }
+                        if vm.unsupported_reason.clone() is .Some(ur) { bpy_witness_end_test(mut vm, tid, false); teardown_scope(mut vm, mut fn_scope, mut cnt, tid); pytest_tx_test_exit(mut vm, tx_sp); return .Some(ur) }
                         let (st, dt) = pytest_classify_exc(vm, ex)
                         status = st; detail = dt; caught_exc = .Some(ex)
                     }
                 }
             }
             teardown_scope(mut vm, mut fn_scope, mut cnt, tid)
+            if did_setup_fn && vm_mod_get(vm, mod_id, "teardown_function") is .Some(tf) && !(tf is PyVal.NoneVal) {
+                if pytest_call_item_hook(mut vm, tf, fval, "teardown_function") is .Err(e) {
+                    match e {
+                        VmErr.Unsupported(u) => { bpy_witness_end_test(mut vm, tid, false); pytest_tx_test_exit(mut vm, tx_sp); return .Some(u) }
+                        VmErr.PyExc(ex) => {
+                            if vm.unsupported_reason.clone() is .Some(ur) { bpy_witness_end_test(mut vm, tid, false); pytest_tx_test_exit(mut vm, tx_sp); return .Some(ur) }
+                            pytest_record_outcome(mut cnt, "$tid::teardown_function", "error", 0, format_py_exception(vm, ex))
+                        }
+                    }
+                }
+            }
             pytest_tx_test_exit(mut vm, tx_sp)
             if apply_xfail_outcome(vm, xf_spec, vm.pytest.xfail_strict, caught_exc, mut status, mut detail) is .Some(u) {
                 bpy_witness_end_test(mut vm, tid, false)
@@ -3937,33 +3976,74 @@ fn collect_pytest_class(
     let _ = ancestors.remove(cid)
 }
 
-// Hooks accept zero or one argument. Class descriptors are already bound by getattr.
-fn pytest_hook(mut vm: Vm, target: PyVal, hook: str, label: str, mut cnt: PytestRunCounters) -> bool
+fn hook_wants_arg(vm: Vm, f: PyVal) -> Result<bool, str> {
+    let PyVal.Obj(fid) = f else { return .Err("non-callable pytest hook") }
+    if fid >= vm.heap.len() { return .Err("invalid pytest hook") }
+    match vm.heap[fid] {
+        HeapObj.Function(fn_obj) => {
+            let co = vm.units[fn_obj.view().code_unit_id].codes[fn_obj.view().code_id.to_u64()]
+            .Ok(!co.pos_params.is_empty() || co.star_arg.is_some())
+        }
+        HeapObj.BoundMethod { func, self_val: _ } => {
+            let PyVal.Obj(bfid) = func else { return .Err("non-callable bound pytest hook") }
+            if bfid >= vm.heap.len() { return .Err("invalid bound pytest hook") }
+            if vm.heap[bfid] is HeapObj.Function(fn_obj) {
+                let co = vm.units[fn_obj.view().code_unit_id].codes[fn_obj.view().code_id.to_u64()]
+                .Ok(co.pos_params.len() > 1u64 || co.star_arg.is_some())
+            } else {
+                .Err("unsupported bound pytest hook")
+            }
+        }
+        _ => .Err("unsupported pytest hook callable"),
+    }
+}
+
+fn pytest_call_item_hook(mut vm: Vm, hook_val: PyVal, arg_val: PyVal, hook_name: str) -> Result<(), VmErr>
     needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
-    let PyVal.Obj(id) = target else { return true }
+    let wants = match hook_wants_arg(vm, hook_val) {
+        .Ok(w) => w,
+        .Err(why) => return .Err(VmErr.Unsupported("$hook_name: $why")),
+    }
+    let args: Vec<PyVal> = if wants { [arg_val.clone()] } else { [] }
+    let _ = pytest_exec_call_and_await(mut vm, hook_val, args)?
+    .Ok(())
+}
+
+// Hooks accept zero or one argument. Class descriptors are already bound by getattr.
+fn pytest_hook(mut vm: Vm, target: PyVal, hook: str, label: str, mut cnt: PytestRunCounters) -> Result<bool, str>
+    needs { btest.shim.Shim, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let PyVal.Obj(id) = target else { return .Ok(true) }
     let raw = if vm.heap[id] is HeapObj.Class(_) { py_class_lookup_attr(vm, id, hook) } else { vm_mod_get(vm, id, hook) }
-    if raw.is_none() { return true }
+    let .Some(rv) = raw else { return .Ok(true) }
+    if rv is PyVal.NoneVal { return .Ok(true) }
     let res: Result<PyVal, VmErr> = match vm_getattr(mut vm, target, hook) {
         .Err(e) => .Err(e),
         .Ok(f) => {
-            let args: Vec<PyVal> = []
-            if !func_param_names(vm, f, false).is_empty() { args.push(target.clone()) }
+            let PyVal.Obj(fid) = f else { return .Err("unsupported $hook callable") }
+            if fid >= vm.heap.len() { return .Err("invalid $hook callable") }
+            let args: Vec<PyVal> = match vm.heap[fid] {
+                HeapObj.BoundMethod { .. } => [],
+                HeapObj.Function(fn_obj) => {
+                    let co = vm.units[fn_obj.view().code_unit_id].codes[fn_obj.view().code_id.to_u64()]
+                    if !co.pos_params.is_empty() || co.star_arg.is_some() { [target.clone()] } else { [] }
+                }
+                _ => return .Err("unsupported $hook callable"),
+            }
             pytest_exec_call_and_await(mut vm, f, args)
         }
     }
-    let detail = match res {
-        .Ok(_) => return true,
-        .Err(VmErr.PyExc(ex)) => format_py_exception(vm, ex),
-        .Err(VmErr.Unsupported(u)) => u,
+    match res {
+        .Ok(_) => .Ok(true),
+        .Err(VmErr.Unsupported(u)) => .Err(u),
+        .Err(VmErr.PyExc(ex)) => {
+            if vm.unsupported_reason.clone() is .Some(ur) { return .Err(ur) }
+            if py_exc_matches(vm, ex, PyVal.Str("PytestSkipped")) || py_exc_matches(vm, ex, PyVal.Str("SkipTest")) {
+                return .Err("pytest.skip in $hook")
+            }
+            pytest_record_outcome(mut cnt, "$label::$hook", "error", 0, format_py_exception(vm, ex))
+            .Ok(false)
+        }
     }
-    pytest_record_outcome(mut cnt, "$label::$hook", "error", 0, detail)
-    false
-}
-
-fn method_hook_args(vm: Vm, hook: PyVal, inst: PyVal, method: PyVal) -> Vec<PyVal> {
-    let args = [inst.clone()]
-    if !func_param_names(vm, hook, true).is_empty() { args.push(method.clone()) }
-    args
 }
 
 fn class_has_pytest_fixture(vm: Vm, cid: u64) -> bool {
@@ -4002,12 +4082,20 @@ fn pytest_run_test_classes(
         if stopped(cnt) { break }
         if class_has_pytest_fixture(vm, cid) { return .Some("class-level pytest.fixture") }
         let label = "$mod_label::$cls_name"
-        if !pytest_hook(mut vm, PyVal.Obj(cid), "setup_class", label, mut cnt) { continue }
+        let cls_w_mark = vm.witness_committed.len()
+        match pytest_hook(mut vm, PyVal.Obj(cid), "setup_class", label, mut cnt) {
+            .Err(u) => return .Some(u.clone()),
+            .Ok(false) => continue,
+            .Ok(true) => (),
+        }
         if is_test_case(vm, cid) {
             let fb = run_unittest_classes(mut vm, mod_label, [(cls_name.clone(), cid)], selector, mut cnt,
                 fixtures, mut mod_scope, mut ses_scope, req.pg_url)
-            let _ = pytest_hook(mut vm, PyVal.Obj(cid), "teardown_class", label, mut cnt)
+            let cls_td_errs = cnt.errors
+            let td_res = pytest_hook(mut vm, PyVal.Obj(cid), "teardown_class", label, mut cnt)
+            if cnt.errors > cls_td_errs { bpy_witness_truncate(mut vm, cls_w_mark) }
             if fb.is_some() { return fb }
+            if td_res is .Err(u) { return .Some(u.clone()) }
             continue
         }
         let cls_mark_err = mark_err_from_class(vm, cid)
@@ -4080,19 +4168,29 @@ fn pytest_run_test_classes(
                 let status = "pass"; let detail = ""; let caught_exc: Option<PyVal> = .None
                 let errs_before = cnt.errors
                 bpy_witness_begin_test(mut vm)
-                if py_class_lookup_attr(vm, cid, "setup_method") is .Some(su) {
-                    let args = method_hook_args(vm, su, inst_val, mval)
-                    if vm_call(mut vm, su, args, []) is .Err(e) {
+                if py_class_lookup_attr(vm, cid, "setup_method") is .Some(su_raw) && !(su_raw is PyVal.NoneVal) {
+                    let su_res: Result<(), VmErr> = match vm_getattr(mut vm, inst_val, "setup_method") {
+                        .Ok(su) => pytest_call_item_hook(mut vm, su, mval, "setup_method"),
+                        .Err(e) => .Err(e),
+                    }
+                    if su_res is .Err(e) {
                         match e {
-                            VmErr.Unsupported(u) => { teardown_scope(mut vm, mut fn_scope, mut cnt, tid); return .Some(u) }
-                            VmErr.PyExc(ex) => { status = "error"; detail = format_py_exception(vm, ex); caught_exc = .Some(ex) }
+                            VmErr.Unsupported(u) => { bpy_witness_end_test(mut vm, tid, false); teardown_scope(mut vm, mut fn_scope, mut cnt, tid); pytest_tx_test_exit(mut vm, tx_sp); return .Some(u) }
+                            VmErr.PyExc(ex) => {
+                                if vm.unsupported_reason.clone() is .Some(ur) { bpy_witness_end_test(mut vm, tid, false); teardown_scope(mut vm, mut fn_scope, mut cnt, tid); pytest_tx_test_exit(mut vm, tx_sp); return .Some(ur) }
+                                if py_exc_matches(vm, ex, PyVal.Str("PytestSkipped")) || py_exc_matches(vm, ex, PyVal.Str("SkipTest")) {
+                                    status = "skip"; detail = py_str(vm, ex)
+                                } else {
+                                    status = "error"; detail = format_py_exception(vm, ex); caught_exc = .Some(ex)
+                                }
+                            }
                         }
                     }
                 }
                 let did_setup = status == "pass"
                 if did_setup && resolve_autouse(mut vm, fixtures, mut fn_scope, mut mod_scope, mut ses_scope, req.pg_url) is .Err(e) {
                     match e {
-                        VmErr.Unsupported(u) => { teardown_scope(mut vm, mut fn_scope, mut cnt, tid); return .Some(u) }
+                        VmErr.Unsupported(u) => { bpy_witness_end_test(mut vm, tid, false); teardown_scope(mut vm, mut fn_scope, mut cnt, tid); pytest_tx_test_exit(mut vm, tx_sp); return .Some(u) }
                         VmErr.PyExc(ex) => { status = "error"; detail = format_py_exception(vm, ex); caught_exc = .Some(ex) }
                     }
                 }
@@ -4103,7 +4201,7 @@ fn pytest_run_test_classes(
                         if attrs_get(pc.bindings.view_of(), pn) is .Some(pv) { call_args.push(pv) } else {
                             match resolve_fixture(mut vm, pn, fixtures, mut fn_scope, mut mod_scope, mut ses_scope, req.pg_url, 0) {
                                 .Ok(fv) => call_args.push(fv),
-                                .Err(VmErr.Unsupported(u)) => { teardown_scope(mut vm, mut fn_scope, mut cnt, tid); return .Some(u) }
+                                .Err(VmErr.Unsupported(u)) => { bpy_witness_end_test(mut vm, tid, false); teardown_scope(mut vm, mut fn_scope, mut cnt, tid); pytest_tx_test_exit(mut vm, tx_sp); return .Some(u) }
                                 .Err(VmErr.PyExc(ex)) => { status = "error"; detail = format_py_exception(vm, ex); caught_exc = .Some(ex); break }
                             }
                         }
@@ -4115,22 +4213,30 @@ fn pytest_run_test_classes(
                     pytest_ctx_leave(mut vm, outer, mut fn_scope, mut mod_scope, mut ses_scope)
                     match ran {
                         .Ok(_) => ()
-                        .Err(VmErr.Unsupported(u)) => { teardown_scope(mut vm, mut fn_scope, mut cnt, tid); return .Some(u) }
+                        .Err(VmErr.Unsupported(u)) => { bpy_witness_end_test(mut vm, tid, false); teardown_scope(mut vm, mut fn_scope, mut cnt, tid); pytest_tx_test_exit(mut vm, tx_sp); return .Some(u) }
                         .Err(VmErr.PyExc(ex)) => {
-                            if vm.unsupported_reason.clone() is .Some(ur) { teardown_scope(mut vm, mut fn_scope, mut cnt, tid); return .Some(ur) }
+                            if vm.unsupported_reason.clone() is .Some(ur) { bpy_witness_end_test(mut vm, tid, false); teardown_scope(mut vm, mut fn_scope, mut cnt, tid); pytest_tx_test_exit(mut vm, tx_sp); return .Some(ur) }
                             let (st, dt) = pytest_classify_exc(vm, ex)
                             status = st; detail = dt; caught_exc = .Some(ex)
                         }
                     }
                 }
-                if did_setup && py_class_lookup_attr(vm, cid, "teardown_method") is .Some(td) {
-                    let args = method_hook_args(vm, td, inst_val, mval)
-                    if vm_call(mut vm, td, args, []) is .Err(e) {
-                        let why = match e { VmErr.PyExc(ex) => format_py_exception(vm, ex), VmErr.Unsupported(u) => u }
-                        pytest_record_outcome(mut cnt, "$tid::teardown_method", "error", 0, why)
+                teardown_scope(mut vm, mut fn_scope, mut cnt, tid)
+                if did_setup && py_class_lookup_attr(vm, cid, "teardown_method") is .Some(td_raw) && !(td_raw is PyVal.NoneVal) {
+                    let td_res: Result<(), VmErr> = match vm_getattr(mut vm, inst_val, "teardown_method") {
+                        .Ok(td) => pytest_call_item_hook(mut vm, td, mval, "teardown_method"),
+                        .Err(e) => .Err(e),
+                    }
+                    if td_res is .Err(e) {
+                        match e {
+                            VmErr.Unsupported(u) => { bpy_witness_end_test(mut vm, tid, false); pytest_tx_test_exit(mut vm, tx_sp); return .Some(u) }
+                            VmErr.PyExc(ex) => {
+                                if vm.unsupported_reason.clone() is .Some(ur) { bpy_witness_end_test(mut vm, tid, false); pytest_tx_test_exit(mut vm, tx_sp); return .Some(ur) }
+                                pytest_record_outcome(mut cnt, "$tid::teardown_method", "error", 0, format_py_exception(vm, ex))
+                            }
+                        }
                     }
                 }
-                teardown_scope(mut vm, mut fn_scope, mut cnt, tid)
                 pytest_tx_test_exit(mut vm, tx_sp)
                 if apply_xfail_outcome(vm, xf_spec, vm.pytest.xfail_strict, caught_exc, mut status, mut detail) is .Some(u) {
                     bpy_witness_end_test(mut vm, tid, false)
@@ -4141,7 +4247,10 @@ fn pytest_run_test_classes(
                 pytest_record_outcome(mut cnt, tid, status, mdur_us, detail)
             }
         }
-        let _ = pytest_hook(mut vm, PyVal.Obj(cid), "teardown_class", label, mut cnt)
+        let cls_td_errs = cnt.errors
+        let td_res = pytest_hook(mut vm, PyVal.Obj(cid), "teardown_class", label, mut cnt)
+        if cnt.errors > cls_td_errs { bpy_witness_truncate(mut vm, cls_w_mark) }
+        if td_res is .Err(u) { return .Some(u.clone()) }
     }
     .None
 }
@@ -4225,11 +4334,16 @@ pub fn run_pytest_file_bpy_pooled(
     let module_scope = scope_state_new_at(vm.pg_conns.len())
     let outcome = match pytest_start_hooks(mut vm) {
         .Some(why) => BpyModuleOutcome.Fallback(why),
-        .None => pytest_run_module(mut vm, req, src, full_path, t0, mut fixtures, mut session, mut module_scope, PytestBoundary {}),
+        .None => pytest_run_module(mut vm, req, src, full_path, t0, mut fixtures, mut session, mut module_scope, PytestBoundary { defer_witness_write: true }),
     }
     let exit: i64 = match outcome { BpyModuleOutcome.Executed(r) => if r.ok { 0 } else { 1 }, BpyModuleOutcome.Fallback(_) => 3 }
     if pytest_end_hooks(mut vm, exit) is .Some(why) && outcome is BpyModuleOutcome.Executed(_) {
+        vm.witness_committed.clear()
         outcome = BpyModuleOutcome.Fallback(why)
+    }
+    if outcome is BpyModuleOutcome.Executed(_) && !req.witness_out.is_empty() {
+        btest.witness.write_stage_file(req.witness_out, "bpy", vm.witness_committed)
+        vm.witness_committed.clear()
     }
     pytest_finish_pooled(move vm, outcome)
 }
@@ -4239,6 +4353,7 @@ struct PytestBoundary {
     start_module: bool = true
     end_module: bool = true
     end_session: bool = true
+    defer_witness_write: bool = false
 }
 
 priv fn pytest_run_module(
@@ -4248,6 +4363,8 @@ priv fn pytest_run_module(
     vm.witness_enabled = !req.witness_out.is_empty()
     vm.witness_active = false
     vm.witness_committed.clear()
+    vm.witness_mod_td_failed = false
+    vm.witness_ses_td_failed = false
     if check_pytest_plugins_unsupported(src) is .Err(VmErr.Unsupported(u)) {
         return BpyModuleOutcome.Fallback(u)
     }
@@ -4327,24 +4444,57 @@ priv fn pytest_run_module(
             .Err(VmErr.PyExc(ex)) => return pytest_make_import_err(req, t0, "collection", format_py_exception(vm, ex))
         }
     }
+    let has_ut_case = for (_, cid) in test_classes { if is_test_case(vm, cid) { break true } } else { false }
+    if has_ut_case && (vm_mod_get(vm, mod_id, "setUpModule").is_some() || vm_mod_get(vm, mod_id, "tearDownModule").is_some()) {
+        return BpyModuleOutcome.Fallback("unittest setUpModule/tearDownModule in pytest")
+    }
+    let mod_w_mark = vm.witness_committed.len()
     let selected = !top_funcs.is_empty() || !test_classes.is_empty()
-    let started = selected && (!boundary.start_module || pytest_hook(mut vm, PyVal.Obj(mod_id), "setup_module", req.module_name, mut cnt))
+    let started = false
+    if selected {
+        if !boundary.start_module {
+            started = true
+        } else {
+            match pytest_hook(mut vm, PyVal.Obj(mod_id), "setup_module", req.module_name, mut cnt) {
+                .Err(u) => return BpyModuleOutcome.Fallback(u.clone()),
+                .Ok(ok) => started = ok,
+            }
+        }
+    }
     if started {
-        fallback = pytest_run_top_funcs(mut vm, req, top_funcs, mod_xfail, fixtures, mut mod_scope, mut ses_scope, mut cnt)
+        fallback = pytest_run_top_funcs(mut vm, mod_id, req, top_funcs, mod_xfail, fixtures, mut mod_scope, mut ses_scope, mut cnt)
         if fallback.is_none() {
             fallback = pytest_run_test_classes(mut vm, req, test_classes, mod_xfail, fixtures, mut mod_scope, mut ses_scope, mut cnt)
         }
     }
     let stop = fallback.is_some() || (req.selection.exitfirst && cnt.failed + cnt.errors > 0)
     if boundary.end_module || stop {
+        let mod_td_errs = cnt.errors
         teardown_scope(mut vm, mut mod_scope, mut cnt, req.module_name)
         if started {
-            let _ = pytest_hook(mut vm, PyVal.Obj(mod_id), "teardown_module", req.module_name, mut cnt)
+            match pytest_hook(mut vm, PyVal.Obj(mod_id), "teardown_module", req.module_name, mut cnt) {
+                .Err(u) => if fallback.is_none() { fallback = .Some(u.clone()) },
+                .Ok(_) => (),
+            }
+        }
+        if cnt.errors > mod_td_errs {
+            vm.witness_mod_td_failed = true
+            bpy_witness_truncate(mut vm, mod_w_mark)
         }
     }
-    if boundary.end_session || stop { teardown_scope(mut vm, mut ses_scope, mut cnt, req.module_name) }
-    if fallback is .Some(fb) { return BpyModuleOutcome.Fallback(fb) }
-    if !req.witness_out.is_empty() {
+    if boundary.end_session || stop {
+        let ses_td_errs = cnt.errors
+        teardown_scope(mut vm, mut ses_scope, mut cnt, req.module_name)
+        if cnt.errors > ses_td_errs {
+            vm.witness_ses_td_failed = true
+            vm.witness_committed.clear()
+        }
+    }
+    if fallback is .Some(fb) {
+        vm.witness_committed.clear()
+        return BpyModuleOutcome.Fallback(fb)
+    }
+    if !boundary.defer_witness_write && !req.witness_out.is_empty() {
         btest.witness.write_stage_file(req.witness_out, "bpy", vm.witness_committed)
         vm.witness_committed.clear()
     }
